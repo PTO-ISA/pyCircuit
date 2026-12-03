@@ -207,8 +207,12 @@ LogicalResult Importer::structuredForStatement(
     scope.boundaries[binder] = inferredBoundary(binder, index, range->target);
   }
   scope.values[binder] = index;
-  if (failed(suite("body", inside, scope)))
-    return failure();
+  {
+    structuredInductions.emplace_back(binder, index);
+    auto leave = llvm::scope_exit([&] { structuredInductions.pop_back(); });
+    if (failed(suite("body", inside, scope)))
+      return failure();
+  }
 
   SmallVector<StringRef> newBindings;
   for (auto &entry : scope.values)

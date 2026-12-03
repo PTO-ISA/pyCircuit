@@ -1185,6 +1185,7 @@ private:
   SmallVector<DictionaryAttr> activeSourceExpansion;
   SmallVector<ac::detail::AuthoredSite> authoredSites;
   LoopLoweringContext *activeLoop = nullptr;
+  SmallVector<std::pair<StringRef, Value>> structuredInductions;
   SmallVector<SmallVector<StringRef>> queryArguments;
   bool queryBound(StringRef name) const {
     return llvm::any_of(queryArguments, [&](const auto &frame) {
@@ -3846,13 +3847,26 @@ FailureOr<Value> Importer::expression(
           return failure();
         if (!fixedValues.contains(*input))
           return staticCountError();
-        auto amount = expression(node.child("right"), at, ownerSymbol, values,
+        AstNode countSite = node.child("right");
+        auto amount = expression(countSite, at, ownerSymbol, values,
                                  instances, {}, captures);
-        if (failed(amount) || !fixedValues.contains(*amount))
+        if (failed(amount))
           return staticCountError();
+        if (!fixedValues.contains(*amount)) {
+          // The compact loop represents the live binder as a bounded ordinal.
+          // An alias or a rebinding has no authority as the induction binder.
+          if (countSite.kind() != "Name" ||
+              !llvm::is_contained(structuredInductions,
+                                  std::pair(countSite.string("id"), *amount)))
+            return staticCountError();
+          amount = unsignedBoundary(*amount, amount->getType(), countSite, at,
+                                    ownerSymbol);
+          if (failed(amount))
+            return failure();
+        }
         return fixedUnsignedShift(
             *input, *amount, form == "LShift" ? "shl" : "lshr", node,
-            node.child("left"), node.child("right"), at, ownerSymbol);
+            node.child("left"), countSite, at, ownerSymbol);
       }
       if (count->isNegative())
         return error() << (form == "RShift"
