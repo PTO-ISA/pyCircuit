@@ -959,10 +959,17 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (rule.requirements.empty())
       continue;
     auto invalid = rule.operation.walk([&](Operation *op) {
+      auto localMethod = plan.methodCalls.find(op);
+      // Read-only Methods may contribute ordered guards without changing the
+      // FIFO demand or proposing writes outside the Rule's resource inventory.
+      bool readOnlyMethod = localMethod != plan.methodCalls.end() &&
+          methodUses[localMethod->second].writes.empty() &&
+          methodUses[localMethod->second].formalWrites.empty() &&
+          methodUses[localMethod->second].effects == 0;
       if (loopWritesState(op) ||
           (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&
-           !plan.transactionMemoryCalls.contains(op))) {
-        op->emitOpError("ordered FIFO admission requires direct resource effects");
+           !plan.transactionMemoryCalls.contains(op) && !readOnlyMethod)) {
+        op->emitOpError("ordered FIFO admission requires direct resource effects or read-only Methods");
         return WalkResult::interrupt();
       }
       return WalkResult::advance();
