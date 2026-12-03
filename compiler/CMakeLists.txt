@@ -351,7 +351,7 @@ function(_pyc_link_closure target out)
           endforeach()
           # A layer target mentioned inside an entry that did not resolve to
           # a dependency must not slip through silently (r8 review batch 3).
-          foreach(_pyc_layer IN ITEMS GFIRDialect SACDialect ACIRDialect ACIRAnalysis ACIRCore
+          foreach(_pyc_layer IN ITEMS GFIRDialect GFIRStructured SACDialect ACIRDialect ACIRAnalysis ACIRCore
               GFIRValidation HWIRValidation ACIRConversionCommon ACIRToGFIR
               GFIRToHWIR)
             if("${entry}" MATCHES "(^|[^A-Za-z0-9_:.${_pyc_layer}])${_pyc_layer}([^A-Za-z0-9_:.]|$)")
@@ -387,6 +387,9 @@ function(pycircuit_verify_layering)
     "SACDialect:ACIRTransforms"
     "SACDialect:ACIRCodegen"
     "GFIRDialect:ACIRAnalysis"
+    "GFIRStructured:HWIRValidation"
+    "GFIRStructured:ACIRToGFIR"
+    "GFIRStructured:ACIRCodegen"
     "ACIRCore:ACIRDialect"
     "ACIRCore:ACIRAnalysis"
     "ACIRDialect:ACIRAnalysis"
@@ -437,6 +440,7 @@ function(pycircuit_verify_layering)
     "ACIRToGFIR:ACIRAnalysis"
     "ACIRToGFIR:GFIRDialect"
     "GFIRToHWIR:GFIRDialect"
+    "GFIRToHWIR:GFIRStructured"
     "GFIRToHWIR:HWIRValidation")
   foreach(pair IN LISTS required)
     string(REPLACE ":" ";" ends "${pair}")

@@ -51,6 +51,7 @@ target_link_libraries(pycircuit-opt PRIVATE
   HWIRValidation
   GFIRDialect
   SACDialect
+  GFIRStructured
   ACIRToGFIR
   GFIRToHWIR
   ACIRSourceCompiler

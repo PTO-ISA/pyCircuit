@@ -64,8 +64,15 @@ template<class Wire> bool same(const Wire& a,const Wire& b){
  if(!a.isFullyKnown()||!b.isFullyKnown())return false;
  auto x=a.packed(),y=b.packed();for(unsigned i=0;i<(Wire::width+63)/64;++i)
   if(x.value().word(i)!=y.value().word(i))return false;return true;}
+// Only roots with an emitted check plan expose the source-check hook.
+template<class Model>
+bool validate_checks(const Model& model, gfsim::SimFailureInfo& failure) noexcept {
+ if constexpr (requires { model.pyc_validate_checks(failure); })
+  return model.pyc_validate_checks(failure);
+ return true;
+}
 class System final:public gfsim::SimSystem{Root& r;gfsim::SimFailureInfo f{};
- bool Precheck()noexcept override{return r.pyc_validate_checks(f);}
+ bool Precheck()noexcept override{return validate_checks(r,f);}
  public:explicit System(Root& x):r(x){} };
 int main(){try{
  Root root("clocked");root.@INPUT@=decode<decltype(root.@INPUT@)>(std::string(decltype(root.@INPUT@)::width,'0'));
@@ -79,7 +86,7 @@ int main(){try{
   root.@CLK@=bit(true);root.@RST@=bit(command=="R");
   if(command=="Q"){
    root.Work();gfsim::SimFailureInfo f{};
-   if(!root.pyc_validate_checks(f)){root.DiscardNext();throw std::runtime_error("query precheck failed");}
+   if(!validate_checks(root,f)){root.DiscardNext();throw std::runtime_error("query precheck failed");}
    std::cout<<bits(root.@PACKET@)<<std::endl;root.DiscardNext();continue;
   }
   auto before=root.@STATE@;

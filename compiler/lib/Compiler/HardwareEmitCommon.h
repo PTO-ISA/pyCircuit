@@ -165,6 +165,7 @@ mlir::FailureOr<std::string> emissionMetadataJson(mlir::Attribute value,
                                                   mlir::Operation *site);
 mlir::FailureOr<std::string>
 observationSiteMetadataJson(ac::SourceObserveOp observe);
+llvm::StringRef cppSystemClockSupport();
 mlir::FailureOr<std::string>
 cppObservationRunnerMetadata(HardwareEmitContext &context);
 mlir::FailureOr<std::string>
