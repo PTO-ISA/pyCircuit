@@ -455,3 +455,101 @@ def test_saved_gfir_rejects_state_name_collisions(
     assembly, count = re.subn(pattern, replacement, assembly, flags=re.M)
     assert count == 1
     _reject(tmp_path, package, assembly, "redefinition of symbol named 'current'")
+
+
+def _published_design(tmp_path: Path, text: str) -> Path:
+    source = tmp_path / "design.py"
+    source.write_text(text, encoding="utf-8")
+    unit = tmp_path / "unit"
+    _cli(
+        "compile", "-c", str(source), "--source-root", str(tmp_path),
+        "--package-prefix", "contracts", "-o", str(unit),
+    )
+    package = tmp_path / "published"
+    _cli(
+        "link", "--top", "contracts.design.Top", "--target", "gfir",
+        str(unit), "-o", str(package),
+    )
+    _cli(
+        "link", "--from-gfir", str(package), "--target", "final",
+        "-o", str(tmp_path / "accepted.ac"),
+    )
+    return package
+
+
+def test_saved_state_rejects_a_different_nominal_type_with_the_same_width(
+    tmp_path: Path,
+) -> None:
+    package = _published_design(
+        tmp_path,
+        """import pycircuit as ac
+
+@ac.struct
+class Word:
+    data: ac.u8
+
+@ac.struct
+class Foreign:
+    data: ac.u8
+
+@ac.module
+def Top(incoming: Word, other: Foreign) -> tuple[Word, Foreign]:
+    current: Word = Word(data=0)
+
+    @ac.rule
+    def update() -> Foreign:
+        if other.data != 0:
+            current = incoming
+        return other
+
+    return current, update
+""",
+    )
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    foreign = ' !ac.struct<"contracts.design.Foreign">'
+    state_type = ' !ac.struct<"contracts.design.Word">'
+    bound = re.search(r'(%\w+) = %\w+ :' + re.escape(foreign), assembly)
+    assert bound, assembly
+    assembly, count = re.subn(
+        r"gfir\.write @current, %\w+ :" + re.escape(state_type),
+        f"gfir.write @current, {bound[1]} :{foreign}",
+        assembly,
+    )
+    assert count == 1
+    _reject(tmp_path, package, assembly, "state access payload type does not match its target")
+
+
+@pytest.mark.parametrize(
+    "statement, diagnostic",
+    [
+        ("%invalid = gfir.read @count : !ac.bits<8>", "requires a module graph or ordered body"),
+        (
+            'gfir.effect log() {spec = {event = "trace", items = [], level = "info"}} : ()',
+            "effect requires an ordered Rule or Method body",
+        ),
+    ],
+    ids=["state-read", "ordered-log"],
+)
+def test_saved_table_map_rejects_hidden_transaction_effects(
+    tmp_path: Path, statement: str, diagnostic: str,
+) -> None:
+    package = _published_design(
+        tmp_path,
+        """import pycircuit as ac
+
+@ac.module
+def Top(values: ac.table[2, ac.u8], index: ac.u1) -> ac.u8:
+    count: ac.u8 = 0
+
+    @ac.rule
+    def tick() -> None:
+        count = count + 1
+
+    return values.map(lambda element: element + 1)[index]
+""",
+    )
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    table = re.search(r'"ac\.table\.map"\([^\n]*\(\{\n +\^bb\d+\([^\n]*\):\n', assembly)
+    assert table, assembly
+    assembly = assembly[:table.end()] + f"      {statement}\n" + assembly[table.end():]
+    _reject(tmp_path, package, assembly, diagnostic)
