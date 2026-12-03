@@ -1015,6 +1015,39 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
   auto &methods = sourceMethods[decl.node.string("name")];
   SmallVector<std::pair<StringRef, ValueHelperDecl *>> lexicalHelpers;
+  // Aliases and pure computations retain their dependency on a local Rule.
+  // A child Module or sampled resource provides a separate interface.
+  auto verifyRuleInput = [&](Value value, const AstNode &site) -> LogicalResult {
+    SmallVector<Value> pending{value};
+    llvm::DenseSet<Value> seen;
+    while (!pending.empty()) {
+      Value current = pending.pop_back_val();
+      if (!seen.insert(current).second)
+        continue;
+      Operation *producer = current.getDefiningOp();
+      if (!producer ||
+          isa<sac::StateOp, sac::RegisterOp, sac::QueueOp, sac::MemoryOp>(producer))
+        continue;
+      if (auto call = dyn_cast<sac::CallOp>(producer);
+          call && call.getReceiver() && !call.getInterfaceAttr())
+        continue;
+      if (isa<sac::ResultOp>(producer))
+        return mlir::emitError(site.location(b.getContext(), source.path))
+               << "local Rule result alias is not a Rule input; wire through a child Module interface";
+      if (failed(chargeLoopDescriptorWork(site, "Rule input dependency",
+                                         1 + producer->getNumOperands())))
+        return failure();
+      llvm::append_range(pending, producer->getOperands());
+      unsigned ordinal = cast<OpResult>(current).getResultNumber();
+      if (isa<scf::IfOp, sac::IfOp, sac::MatchOp>(producer)) {
+        for (Region &arm : producer->getRegions())
+          if (!arm.empty() &&
+              ordinal < arm.front().getTerminator()->getNumOperands())
+            pending.push_back(arm.front().getTerminator()->getOperand(ordinal));
+      }
+    }
+    return success();
+  };
   struct BoundRule {
     StringAttr interface;
     FunctionType signature;
@@ -1052,8 +1085,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         Value argument = block->addArgument(
             input.type, declaration.location(b.getContext(), source.path));
         values[input.name] = argument;
-        if (callable.syntax.marker == MarkerKind::Rule)
-          locals.insert(input.name);
+        locals.insert(input.name);
         remember(argument, input.sourceKind);
         if (input.fixedBits)
           fixedValues.insert(argument);
@@ -2917,6 +2949,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                       instances);
         if (failed(value))
           return failure();
+        if (callable.lexical && failed(verifyRuleInput(*value, actualNode)))
+          return failure();
         capture = *value;
       }
       captures.push_back({formalName.str(), capture});
@@ -3073,8 +3107,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (used.contains(entry.first()) && !formalNames.contains(entry.first()))
         valueNames.push_back(entry.first());
     llvm::sort(valueNames);
-    for (StringRef name : valueNames)
-      captures.push_back({name.str(), moduleValues.lookup(name)});
+    for (StringRef name : valueNames) {
+      Value capture = moduleValues.lookup(name);
+      if (failed(verifyRuleInput(capture, declaration)))
+        return failure();
+      captures.push_back({name.str(), capture});
+    }
     SmallVector<StringRef> stateNames;
     for (const auto &entry : stateHandles)
       if (used.contains(entry.first()) && !formalNames.contains(entry.first()))
@@ -3100,11 +3138,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         continue;
       if (failed(lowerValueHelper(*helper)))
         return failure();
-      for (const auto &capture : helper->captures)
+      for (const auto &capture : helper->captures) {
+        if (failed(verifyRuleInput(capture.second, declaration)))
+          return failure();
         if (llvm::none_of(captures, [&](const auto &existing) {
               return existing.second == capture.second;
             }))
           captures.push_back({{}, capture.second});
+      }
     }
     SmallVector<Type> captureTypes;
     for (const auto &capture : captures)
