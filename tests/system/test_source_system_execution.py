@@ -3210,6 +3210,106 @@ def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_pa
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
 
 
+def test_method_effects_survive_when_the_result_is_unused(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "discarded.py").write_text(
+        """import pycircuit as ac
+
+@ac.module
+def Counter():
+    count: ac.u8 = 0
+
+    @ac.method
+    def bump(delta: ac.u8) -> ac.u8:
+        count = count + delta
+        return count
+
+    @ac.method
+    def inspect(limit: ac.u8) -> None:
+        assert count < limit, "unused return must preserve its state write"
+        ac.log("info", "candidate after discarded call", count)
+
+@ac.system
+def Run():
+    counter = Counter()
+
+    @ac.rule
+    def tick() -> None:
+        counter.bump(1)
+        counter.inspect(3)
+""",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    _ok(_compile(source, "discarded.py", unit, ir="sac"))
+    gfir = tmp_path / "gfir"
+    _ok(_cli(
+        "link", "--target", "gfir", "--top", "checks.discarded.Run",
+        str(unit), "-o", str(gfir),
+    ))
+    final = tmp_path / "final.ac"
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+
+    expected = [(epoch, epoch + 1, count) for epoch, count in enumerate((1, 1, 2, 2))]
+    for target in ("cpp", "verilog"):
+        output = tmp_path / target
+        output.mkdir()
+        binary = _bundle(final, output, target)
+        arguments = ["--cycles", "3", "--workers", "2"] if target == "cpp" else ["+cycles=3"]
+        result = _run([str(binary), *arguments], timeout=30)
+        assert result.returncode != 0, result.stdout + result.stderr
+        if target == "cpp":
+            assert "unused return must preserve its state write" in result.stdout + result.stderr
+        else:
+            assert "check failed at epoch 4" in result.stdout + result.stderr
+        assert _observations(
+            _records(result.stdout), "log", "candidate after discarded call"
+        ) == expected
+
+
+@pytest.mark.parametrize("index_width", [1, 2])
+def test_unused_checked_state_read_keeps_its_index_obligation(
+    tmp_path: Path, index_width: int
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "read.py").write_text(
+        f"""import pycircuit as ac
+
+@ac.module
+def Top(index: ac.u{index_width}) -> ac.u8:
+    entries = ac.table[3, ac.u8](init=0)
+    output: ac.u8 = 0
+
+    @ac.rule
+    def tick() -> None:
+        unused = entries[index]
+        output = output + 1
+
+    return output
+""",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    compiled = _compile(source, "read.py", unit, ir="sac")
+    if index_width == 2:
+        assert compiled.returncode != 0
+        assert "table index complete width is not proven in range" in compiled.stderr
+        assert not unit.exists()
+        return
+    _ok(compiled)
+    gfir = tmp_path / "gfir"
+    _ok(_cli(
+        "link", "--target", "gfir", "--top", "checks.read.Top",
+        str(unit), "-o", str(gfir),
+    ))
+    _ok(_cli(
+        "link", "--from-gfir", str(gfir), "--target", "final",
+        "-o", str(tmp_path / "final.ac"),
+    ))
+
+
 def test_method_branch_system_executes_shared_candidates_from_one_final_artifact(
     tmp_path,
 ):
