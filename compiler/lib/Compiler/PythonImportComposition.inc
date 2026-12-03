@@ -154,7 +154,7 @@ LogicalResult Importer::inferModuleGraph() {
     if (failed(visit(visit, i)))
       return failure();
   for (auto &decl : modules) {
-    if (decl.needsDomain) {
+    if (decl.needsDomain && !structuredSource) {
       for (StringRef pin : {StringRef("pyc_clk"), StringRef("pyc_rst")}) {
         if (llvm::any_of(decl.inputs,
                          [&](const Port &port) { return port.name == pin; }) ||
@@ -175,7 +175,7 @@ LogicalResult Importer::inferModuleGraph() {
     for (auto &port : decl.outputs)
       outputs.push_back(port.type);
     decl.type = FunctionType::get(b.getContext(), inputs, outputs);
-    if (failed(serializeSourceCall(decl)))
+    if (!structuredSource && failed(serializeSourceCall(decl)))
       return failure();
   }
   return success();

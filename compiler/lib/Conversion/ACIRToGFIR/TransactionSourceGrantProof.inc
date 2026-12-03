@@ -142,7 +142,7 @@ private:
     }
     return true;
   }
-  FailureOr<std::optional<llvm::APSInt>> integer(ac::StaticExprAttr expression,
+  FailureOr<std::optional<llvm::APSInt>> integer(Attribute expression,
                                                  const ac::HardwareBindings &bound, Operation *site) {
     if (!payAttribute(expression)) return failure();
     if (!hardware.isStaticEvaluable(expression, bound)) return std::optional<llvm::APSInt>();

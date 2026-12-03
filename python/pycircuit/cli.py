@@ -54,6 +54,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             output=args.output,
             package_prefix=args.package_prefix,
             interface_units=args.interface_units,
+            ir=args.ir,
             replace=args.replace,
         )
     except (
@@ -249,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Republish the target under the same owner and artifact kind",
     )
+    compile_units.add_argument("--ir", choices=("acir", "sac"), default="acir")
     compile_units.set_defaults(fn=_cmd_compile)
 
     link_program = sub.add_parser(

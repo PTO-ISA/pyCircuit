@@ -80,6 +80,9 @@ public:
   mlir::func::FuncOp lookupHelper(mlir::FlatSymbolRefAttr symbol) const;
   mlir::Operation *lookupDeclaration(mlir::FlatSymbolRefAttr canonical) const;
   ModuleInterfaceView lookupModule(mlir::FlatSymbolRefAttr canonical) const;
+  // A module published by a SAC interface as `sac.module.import`.
+  mlir::Operation *
+  lookupStructuredModule(mlir::FlatSymbolRefAttr symbol) const;
   ModuleInterfaceView lookupBuiltin(llvm::StringRef kind) const;
   bool isTrustedBuiltin(ac::ModuleImportOp declaration) const;
   mlir::LogicalResult verifyModuleImport(ac::ModuleImportOp declaration,
@@ -102,6 +105,7 @@ private:
   llvm::DenseMap<mlir::Attribute, ac::StructOp> records_;
   llvm::DenseMap<mlir::Attribute, mlir::func::FuncOp> helpers_;
   llvm::DenseMap<mlir::Attribute, ac::ModuleImportOp> modules_;
+  llvm::DenseMap<mlir::Attribute, mlir::Operation *> structuredModules_;
   llvm::StringMap<ac::ModuleImportOp> builtins_;
   llvm::StringMap<mlir::DictionaryAttr> moduleOwners_;
   llvm::StringMap<mlir::ArrayAttr> interfaceClosures_;

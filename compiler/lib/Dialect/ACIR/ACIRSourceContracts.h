@@ -129,6 +129,7 @@ mlir::LogicalResult verifyHardwareTypeScope(mlir::Type type,
                                             mlir::Operation *owner);
 
 mlir::DictionaryAttr declarationSourceOwner(mlir::Operation *operation);
+bool hasCompactStructuredSource(mlir::Operation *operation);
 bool hasQualifiedDeclarationIdentityForOwner(mlir::Operation *operation,
                                              mlir::DictionaryAttr owner);
 mlir::LogicalResult verifyOriginDefinition(mlir::DictionaryAttr origin,

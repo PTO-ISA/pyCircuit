@@ -5395,7 +5395,8 @@ def Selected() -> ac.u8:
         initial = extract.getInput();
       auto constant = initial.getDefiningOp<ac::BitsConstantOp>();
       ASSERT_TRUE(constant);
-      auto zero = extractLow ? extraction.getLow() : constant.getValue();
+      auto zero = extractLow ? extraction.getLow()
+                             : cast<ac::StaticExprAttr>(constant.getValue());
       auto value = zero.getTree().getAs<DictionaryAttr>("value");
       ASSERT_TRUE(value);
       auto one = ac::StaticExprAttr::get(

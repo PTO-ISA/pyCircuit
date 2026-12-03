@@ -16,9 +16,10 @@ bool directTrue(BitsConstantOp constant) {
     return kind && kind.getValue() == "literal" && value
                ? value.get("value") : Attribute();
   };
-  auto width = dyn_cast_or_null<MathIntAttr>(
-      literal(constant.getResult().getType().getWidth()));
-  auto value = literal(constant.getValue());
+  auto width = constant.getResult().getType().getLiteralWidth();
+  auto value = constant.getValue();
+  if (auto expression = dyn_cast<StaticExprAttr>(value))
+    value = literal(expression);
   if (!width || width.getCanonicalValue() != "1")
     return false;
   if (auto integer = dyn_cast_or_null<MathIntAttr>(value))

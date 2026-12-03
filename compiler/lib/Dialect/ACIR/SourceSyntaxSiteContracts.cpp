@@ -25,19 +25,19 @@ LogicalResult verifyLexicalPath(ArrayAttr path, EmitError error) {
 LogicalResult verifyNamespaceSite(DictionaryAttr site, EmitError error,
                                   DictionaryAttr expectedOwner) {
   auto path = site ? site.getAs<ArrayAttr>("ast_path") : ArrayAttr();
-  auto location =
-      site ? site.getAs<DictionaryAttr>("location") : DictionaryAttr();
-  if (!site || site.size() != 2 || !path ||
-      failed(verifySourceSpan(location, error)))
+  auto rawLocation = site ? site.get("location") : Attribute();
+  auto location = dyn_cast_or_null<DictionaryAttr>(rawLocation);
+  if (!site || !path || site.size() != (rawLocation ? 2u : 1u) ||
+      (rawLocation && failed(verifySourceSpan(location, error))))
     return error()
-           << "NamespaceSite requires exactly ast_path and SourceSpan location";
+           << "NamespaceSite requires ast_path with optional SourceSpan location";
   for (Attribute component : path)
     if (failed(verifyPathComponent(dyn_cast<DictionaryAttr>(component), error)))
       return failure();
   if (expectedOwner) {
     if (failed(verifySourceOwner(expectedOwner, error)))
       return failure();
-    if (location.get("path") != expectedOwner.get("path"))
+    if (location && location.get("path") != expectedOwner.get("path"))
       return error() << "NamespaceSite path must match expected SourceOwner";
   }
   return success();

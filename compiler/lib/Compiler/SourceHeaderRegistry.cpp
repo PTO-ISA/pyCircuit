@@ -4,6 +4,7 @@
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
+#include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OperationSupport.h"
@@ -461,7 +462,9 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
                  << "source interfaces cannot declare trusted primitive "
                     "metadata; use the canonical builtin catalog";
         registry.modules_.try_emplace(flat, module);
-      } else
+      } else if (isa<sac::ModuleImportOp>(operation))
+        registry.structuredModules_.try_emplace(flat, &operation);
+      else
         return emitError() << "interface contains an unsupported declaration";
     }
   }
@@ -500,7 +503,8 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
       return emitError() << "import snapshot does not resolve to its explicit "
                             "owning declaration";
     if (auto helper = dyn_cast<func::FuncOp>(snapshot)) {
-      if (failed(detail::verifyHeaderHelper(helper, registry, emitError)))
+      if (!helper.isExternal() &&
+          failed(detail::verifyHeaderHelper(helper, registry, emitError)))
         return emitError() << "invalid helper snapshot metadata";
     }
     if (!detail::sameDeclaration(authority, snapshot))
@@ -657,6 +661,12 @@ func::FuncOp
 SourceHeaderRegistry::lookupHelper(FlatSymbolRefAttr symbol) const {
   auto found = helpers_.find(symbol);
   return found == helpers_.end() ? func::FuncOp() : found->second;
+}
+
+mlir::Operation *
+SourceHeaderRegistry::lookupStructuredModule(mlir::FlatSymbolRefAttr symbol) const {
+  auto found = structuredModules_.find(symbol);
+  return found == structuredModules_.end() ? nullptr : found->second;
 }
 
 Operation *

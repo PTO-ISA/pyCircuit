@@ -1,0 +1,2 @@
+# A literal address of a memory call in a structured ordered body compiles.
+# RUN: %python %S/Inputs/structured-memory-literal-address.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t

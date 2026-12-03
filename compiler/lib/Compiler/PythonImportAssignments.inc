@@ -617,6 +617,61 @@ LogicalResult Importer::updateAssignment(
   if (failed(target) || failed(validateAssignmentRoot(**target, node, at)))
     return failure();
   llvm::StringMap<Instance *> noInstances;
+  if (structuredSource && !path.steps.empty()) {
+    // Functional source updates retain exactly the accessed path.  The common
+    // access resolver has already proved the root, fields, index types and
+    // selected replacement boundary; no whole-record reconstruction is needed.
+    auto container = readAccessPath(path, at, symbol, values, noInstances,
+                                    nullptr, path.steps.size() - 1);
+    if (failed(container))
+      return failure();
+    path.steps.back().parent = *container;
+    if (failed(bindAccessIndex(path, path.steps.back(), at, symbol, values,
+                               noInstances)))
+      return failure();
+    for (auto &step : llvm::reverse(path.steps)) {
+      Location loc = node.location(b.getContext(), source.path);
+      // sac.struct.set and sac.table.set are typed exactly. A Bits value whose
+      // spelling differs from the path endpoint only by provenance is retyped
+      // with an identity, the same way a structured branch join is.
+      if (replacement.getType() != step.type) {
+        if (!isa<ac::BitsType>(replacement.getType()) ||
+            !isa<ac::BitsType>(step.type) ||
+            !ac::areEquivalentHardwareTypes(replacement.getType(), step.type))
+          return error() << "structured assignment changes the hardware type: "
+                            "expected "
+                         << step.type << ", got "
+                         << replacement.getType();
+        replacement = boundaryBitsIdentity(replacement, step.type, node, at,
+                                           symbol);
+      }
+      if (step.field) {
+        SmallVector<Attribute> fields{step.field.getAs<StringAttr>("name")};
+        replacement = createOp(at, loc, "sac.struct.set",
+                               {step.parent, replacement},
+                               {step.parent.getType()},
+                               {at.getNamedAttr("fields",
+                                                at.getArrayAttr(fields))})
+                          ->getResult(0);
+      } else {
+        if (!isa<ac::TableType>(step.parentType))
+          return error() << "indexed assignment requires a Table payload";
+        replacement = createOp(at, loc, "sac.table.set",
+                               {step.parent, replacement, step.index},
+                               {step.parent.getType()}, {})
+                          ->getResult(0);
+      }
+    }
+    auto root = accessSite(path, path.steps.size());
+    if (failed(root) || failed(validateAssignmentRoot(**root, node, at)))
+      return failure();
+    if (boundIndices)
+      for (const auto &step : path.steps)
+        if (!step.field)
+          boundIndices->push_back(step.index);
+    return bindLocalValues({{path.name(), std::nullopt}}, {replacement}, node,
+                           at, symbol, values);
+  }
   bool selectedField = path.steps.size() > 1 && !path.steps.front().field &&
       llvm::all_of(ArrayRef<TypedAccessStep>(path.steps).drop_front(),
                    [](const TypedAccessStep &step) { return bool(step.field); });

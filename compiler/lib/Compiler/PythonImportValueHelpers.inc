@@ -345,6 +345,8 @@ FailureOr<ValueHelperDecl *> Importer::resolveValueHelper(const AstNode &functio
   auto helper = std::make_unique<ValueHelperDecl>();
   helper->symbol = binding->symbol;
   helper->function = dyn_cast_or_null<func::FuncOp>(SymbolTable::lookupSymbolIn(*body, binding->symbol));
+  if (!helper->function && structuredSource)
+    helper->function = functionBody;
   if (!helper->function) return error() << "imported helper snapshot is missing";
   helper->state = 2;
   for (Attribute raw : helper->function->getAttrOfType<ArrayAttr>("ac.parameters")) {
@@ -476,7 +478,13 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
   auto inside = OpBuilder::atBlockEnd(block);
   llvm::StringSet<> noOwners;
   AstNode returned;
-  if (failed(statements(helper.node, "body", inside, helper.symbol, environment, noOwners, returned))) return failure();
+  if (structuredSource) {
+    if (failed(structuredStatements(helper.node, "body", inside, helper.symbol,
+                                    environment, returned)))
+      return failure();
+  } else if (failed(statements(helper.node, "body", inside, helper.symbol,
+                               environment, noOwners, returned)))
+    return failure();
   SmallVector<Value> results;
   llvm::StringMap<Instance *> noInstances;
   auto valueNode = returned ? returned.child("value") : AstNode();
@@ -496,10 +504,15 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
   inside.create<func::ReturnOp>(helper.function.getLoc(), results);
   auto verifyHelper = [&] {
     return ac::verifySourceValueHelper(helper.function, [&](FlatSymbolRefAttr symbol) {
+      // External declarations make the call syntactically closed, while helper
+      // verification still reads the provider's actual executable definition.
+      if (structuredSource)
+        if (auto published = headers.lookupHelper(symbol))
+          return published;
       return dyn_cast_or_null<func::FuncOp>(SymbolTable::lookupSymbolIn(*body, symbol));
     });
   };
-  if (failed(verifyHelper())) return failure();
+  if (!structuredSource && failed(verifyHelper())) return failure();
   // This is a newly captured local definition, never an imported snapshot.
   // Prepay the scans, metadata erases and use rewrites before changing either
   // its SSA or importer facts. The existing clone planner then sees smaller IR.
@@ -544,7 +557,7 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
     result.replaceAllUsesWith(representative);
     constant.erase();
   }
-  if (failed(verifyHelper())) return failure();
+  if (!structuredSource && failed(verifyHelper())) return failure();
   helper.state = 2;
   return success();
 }
@@ -855,9 +868,9 @@ LogicalResult Importer::reserveValueHelper(func::FuncOp helper, const AstNode &c
 FailureOr<SmallVector<Value>> Importer::instantiateValueHelper(
     ValueHelperDecl &helper, ValueRange inputs, const AstNode &call,
     OpBuilder &at, FlatSymbolRefAttr symbol, bool forceInline) {
-  if (activeValueHelper && !forceInline) {
-    // Loop statement envelopes leave helper expansion to this existing DAG
-    // budget, including typed calls retained until the outer helper is inlined.
+  if ((structuredSource || activeValueHelper) && !forceInline) {
+    // SAC preserves a genuine call edge.  Cross-unit helpers deliberately use
+    // the provider's registry definition without cloning it into this unit.
     if (activeLoop && failed(reserveValueHelper(helper.function, call, true))) return failure();
     auto op = at.create<func::CallOp>(call.location(b.getContext(), source.path),
                                     helper.symbol, helper.function.getResultTypes(), inputs);

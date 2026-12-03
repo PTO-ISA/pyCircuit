@@ -472,8 +472,10 @@ public:
   Importer(const CapturedSource &source, DictionaryAttr owner,
            const SourceHeaderRegistry &headers,
            const SourceRuleWritesAnalysis &ruleWrites,
-           std::function<InFlightDiagnostic()> error)
+           std::function<InFlightDiagnostic()> error,
+           bool structuredSource = false)
       : source(source), owner(owner), headers(headers), ruleWrites(ruleWrites),
+        structuredSource(structuredSource),
         error([this, error = std::move(error)] {
           diagnosticFailed = true;
           return error();
@@ -790,6 +792,7 @@ private:
       llvm::StringMap<Instance *> &instances);
   LogicalResult emitBehavioral(ModuleDecl &decl);
   LogicalResult emitSourceTransactions(ModuleDecl &decl);
+  LogicalResult emitStructuredModule(ModuleDecl &decl);
   FailureOr<std::optional<Value>> sourceEffectExpression(
       const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
       llvm::StringMap<Value> &values,
@@ -800,7 +803,13 @@ private:
       std::optional<bool> tupleCall = false);
   ac::StaticExprAttr literal(uint64_t value, const AstNode &node,
                              FlatSymbolRefAttr owner);
-  Type bits(unsigned width, const AstNode &node, FlatSymbolRefAttr owner);
+  ac::StaticExprAttr literal(ac::MathIntAttr value, const AstNode &node,
+                             FlatSymbolRefAttr owner);
+  Attribute bitsConstantLiteral(ac::MathIntAttr value, const AstNode &node,
+                                FlatSymbolRefAttr owner);
+  Attribute bitsConstantLiteral(uint64_t value, const AstNode &node,
+                                FlatSymbolRefAttr owner);
+  Type bits(uint64_t width, const AstNode &node, FlatSymbolRefAttr owner);
   Type internalBits(unsigned width, const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<Value> constant(Type type, unsigned value, const AstNode &node,
                             OpBuilder &at, FlatSymbolRefAttr owner);
@@ -920,6 +929,13 @@ private:
                            llvm::StringSet<> &owners, AstNode &returned,
                            size_t begin = 0,
                            size_t end = std::numeric_limits<size_t>::max());
+  LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
+                                      FlatSymbolRefAttr symbol,
+                                      BranchEnvironment &environment);
+  LogicalResult structuredStatements(const AstNode &parent, StringRef field,
+                                     OpBuilder &at, FlatSymbolRefAttr symbol,
+                                     BranchEnvironment &environment,
+                                     AstNode &returned);
   LogicalResult moduleStatement(const ModuleDecl &decl, size_t ordinal,
                                 OpBuilder &at, llvm::StringMap<Value> &values,
                                 llvm::StringMap<BindingBoundary> &boundaries,
@@ -1052,6 +1068,12 @@ private:
              llvm::StringMap<Instance *> &instances,
              std::optional<Type> expected = std::nullopt,
              llvm::StringMap<SmallVector<Value>> *captures = nullptr);
+  // The test of a branch in a structured ordered body: a pure expression,
+  // so a Method, queue or memory call nested in it is refused like one in
+  // the ordinary path.
+  FailureOr<Value>
+  pureTest(const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
+           llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances);
   FailureOr<Type> expressionType(const AstNode &node,
                                  llvm::StringMap<Value> &values,
                                  llvm::StringMap<Instance *> &instances,
@@ -1106,6 +1128,14 @@ private:
   DictionaryAttr owner;
   const SourceHeaderRegistry &headers;
   const SourceRuleWritesAnalysis &ruleWrites;
+  bool structuredSource = false;
+  // Set while a structured ordered body is lowered: a Call nested in any
+  // expression of that body is a Method, queue or memory access, and this
+  // resolver lowers it. Null elsewhere, where Calls keep their ordinary
+  // meaning.
+  std::function<FailureOr<std::optional<SmallVector<Value>>>(
+      const AstNode &, OpBuilder &, llvm::StringMap<Value> &)>
+      structuredCallResolver;
   bool diagnosticFailed = false;
   std::function<InFlightDiagnostic()> error;
   OpBuilder b;
@@ -1180,6 +1210,8 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportValueHelpers.inc"
 #include "PythonImportSourceCalls.inc"
 #include "PythonImportTransactions.inc"
+#include "StructuredSourceModule.inc"
+#include "StructuredSourceStatements.inc"
 
 std::optional<ac::detail::ValueKind>
 Importer::annotationKind(const AstNode &node) {
@@ -1196,7 +1228,7 @@ NumericLoweringSite Importer::numericSite(const AstNode &node,
                                           FlatSymbolRefAttr ownerSymbol) {
   return {node.location(b.getContext(), source.path),
           sourceOccurrence(b, ownerSymbol, node),
-          sourceSpan(b, source.path, node)};
+          sourceSpan(b, source.path, node), structuredSource};
 }
 const NumericValue *Importer::findValueInfo(Value value) const {
   auto found = numericValues.find(value);
@@ -1247,21 +1279,22 @@ void Importer::remember(Value value, std::optional<ac::detail::ValueKind> kind,
     if (auto argument = dyn_cast<BlockArgument>(value))
       site = argument.getOwner()->getParentOp();
     ac::HardwareAnalysis analysis(*body);
-    if (bits && analysis.isStaticEvaluable(bits.getWidth(), {})) {
+    auto integer = bits ? bits.getLiteralWidth() : ac::MathIntAttr();
+    if (bits && !integer && analysis.isStaticEvaluable(bits.getWidth(), {})) {
       auto width = analysis.evaluateStatic(bits.getWidth(), {}, site);
-      auto integer = succeeded(width) ? dyn_cast<ac::MathIntAttr>(*width)
-                                      : ac::MathIntAttr();
-      if (integer) {
-        llvm::APSInt amount(integer.getCanonicalValue());
-        if (!amount.isNegative() && !amount.isZero() &&
-            amount.getActiveBits() <= std::numeric_limits<unsigned>::digits &&
-            amount.getZExtValue() < std::numeric_limits<unsigned>::max()) {
-          unsigned count = static_cast<unsigned>(amount.getZExtValue());
-          llvm::APInt upper(count + 1, 0);
-          upper.setBit(count);
-          interval = IntegerInterval{llvm::APSInt::getUnsigned(0),
-                                     llvm::APSInt(std::move(upper), true)};
-        }
+      if (succeeded(width))
+        integer = dyn_cast<ac::MathIntAttr>(*width);
+    }
+    if (integer) {
+      llvm::APSInt amount(integer.getCanonicalValue());
+      if (!amount.isNegative() && !amount.isZero() &&
+          amount.getActiveBits() <= std::numeric_limits<unsigned>::digits &&
+          amount.getZExtValue() < std::numeric_limits<unsigned>::max()) {
+        unsigned count = static_cast<unsigned>(amount.getZExtValue());
+        llvm::APInt upper(count + 1, 0);
+        upper.setBit(count);
+        interval = IntegerInterval{llvm::APSInt::getUnsigned(0),
+                                   llvm::APSInt(std::move(upper), true)};
       }
     }
   }
@@ -1477,13 +1510,7 @@ void Importer::refineSelectFacts(Value result, Value condition, Value yes,
   };
   auto literalWidth = [](Value value) -> std::optional<uint64_t> {
     auto type = dyn_cast<ac::BitsType>(value.getType());
-    auto tree = type ? type.getWidth().getTree() : DictionaryAttr();
-    auto kind = tree ? tree.getAs<StringAttr>("kind") : StringAttr();
-    if (!kind || kind.getValue() != "literal")
-      return std::nullopt;
-    auto literal = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        literal ? literal.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
+    auto integer = type ? type.getLiteralWidth() : ac::MathIntAttr();
     if (!integer)
       return std::nullopt;
     llvm::APSInt width(integer.getCanonicalValue());
@@ -2225,9 +2252,14 @@ LogicalResult Importer::scanImports() {
       auto provider = headers.ownerForModule(module.getValue());
       Operation *declaration =
           symbol ? headers.lookupDeclaration(symbol) : nullptr;
+      // A SAC interface publishes its module as `sac.module.import`.
+      bool structuredModule =
+          declaration &&
+          declaration->getName().getStringRef() == "sac.module.import";
       if (!symbol || !provider ||
-          !isa_and_nonnull<ac::ModuleImportOp, ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp>(
-              declaration))
+          (!structuredModule &&
+           !isa_and_nonnull<ac::ModuleImportOp, ac::StructOp, ac::EnumOp,
+                            ac::ConstantOp, func::FuncOp>(declaration)))
         return error() << "imported declaration '" << module.getValue() << "."
                        << remote << "' is absent from explicit headers";
       if (auto constant = dyn_cast<ac::ConstantOp>(declaration))
@@ -2418,6 +2450,19 @@ LogicalResult Importer::stageImports() {
     auto symbol = FlatSymbolRefAttr::get(b.getContext(), name.getValue());
     if (!cloned.insert(symbol).second)
       return;
+    if (structuredSource && isa<func::FuncOp>(declaration)) {
+      // MLIR requires a visible function symbol for func.call even though the
+      // owning definition belongs to another unit.  Publish only an external
+      // declaration, retaining the provider's exact signature and contract.
+      OperationState external(declaration->getLoc(), "func.func");
+      NamedAttrList attrs(declaration->getAttrs());
+      attrs.set("ac.declaration_role", b.getStringAttr("import_snapshot"));
+      attrs.set("sym_visibility", b.getStringAttr("private"));
+      external.addAttributes(attrs.getAttrs());
+      external.addRegion();
+      body->getBody()->push_back(Operation::create(external));
+      return;
+    }
     Operation *canonical = headers.lookupDeclaration(symbol);
     Operation *copy = (canonical ? canonical : declaration)->clone();
     copy->setAttr("ac.declaration_role", b.getStringAttr("import_snapshot"));
@@ -2425,15 +2470,27 @@ LogicalResult Importer::stageImports() {
   };
   for (auto &entry : names)
     if (entry.second.declaration &&
-        (entry.second.provider || entry.second.builtin))
+        (entry.second.provider || entry.second.builtin)) {
+      // SAC calls remain symbolic references to the owning unit.  Nominal and
+      // constant snapshots stay available to local analysis, but copying a
+      // helper definition would create a second definition authority.
+      if (structuredSource &&
+          (entry.second.declaration->getName().getStringRef() ==
+               "sac.module.import" ||
+           isa<ac::ModuleImportOp>(entry.second.declaration)))
+        continue;
       retain(entry.second.declaration);
+    }
   for (auto header : headers.suppliedHeaders()) {
     auto provider = header->getAttrOfType<DictionaryAttr>("ac.source_owner");
     if (!llvm::is_contained(dependencies, provider))
       continue;
-    for (Operation &declaration : header.getBody()->getOperations())
+    for (Operation &declaration : header.getBody()->getOperations()) {
+      if (structuredSource && isa<ac::ModuleImportOp>(declaration))
+        continue;
       if (isa<ac::ModuleImportOp, ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp>(declaration))
         retain(&declaration);
+    }
   }
   return success();
 }
@@ -2582,12 +2639,37 @@ FailureOr<Type> Importer::portType(const AstNode &node,
             fixedBitsAliasWidth(binding->importedModule, binding->remote))
       return bits(*width, node, ownerSymbol);
   }
-  if (node.kind() == "Subscript" && intrinsic(node.child("value"), "bits")) {
-    auto width = staticExpr(node.child("slice"), ownerSymbol);
+  auto widthType = [&](const AstNode &widthNode) -> FailureOr<Type> {
+    if (structuredSource && widthNode.kind() == "Constant") {
+      auto value = dyn_cast_or_null<DictionaryAttr>(widthNode.get("value"));
+      auto spelling = value ? value.getAs<StringAttr>("integer") : StringAttr();
+      if (spelling) {
+        auto width = parseStaticInteger(b, spelling, error);
+        if (failed(width))
+          return failure();
+        return Type(ac::BitsType::get(b.getContext(), *width));
+      }
+    }
+    auto width = staticExpr(widthNode, ownerSymbol);
     if (failed(width))
       return failure();
+    if (structuredSource) {
+      ac::HardwareAnalysis analysis(*body);
+      if (analysis.isStaticEvaluable(*width, {})) {
+        auto evaluated =
+            analysis.evaluateStatic(*width, {}, body->getOperation());
+        if (failed(evaluated))
+          return failure();
+        auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+        if (!integer)
+          return error() << "bits width must be a static Integer";
+        return Type(ac::BitsType::get(b.getContext(), integer));
+      }
+    }
     return Type(ac::BitsType::get(b.getContext(), *width));
-  }
+  };
+  if (node.kind() == "Subscript" && intrinsic(node.child("value"), "bits"))
+    return widthType(node.child("slice"));
   if (node.kind() == "Subscript" && intrinsic(node.child("value"), "table")) {
     auto tuple = node.child("slice");
     if (tuple.kind() != "Tuple" || tuple.array("elts").size() != 2)
@@ -2605,22 +2687,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     return Type(ac::TableType::get(b.getContext(), b.getArrayAttr({*extent}),
                                    *element));
   }
-  if (node.kind() == "Name" && node.string("id") == "bool") {
-    auto one = parseStaticInteger(b, "1", error);
-    if (failed(one))
-      return failure();
-    DictionaryAttr value =
-        b.getDictionaryAttr({b.getNamedAttr("kind", b.getStringAttr("integer")),
-                             b.getNamedAttr("value", *one)});
-    auto width = ac::StaticExprAttr::get(
-        b.getContext(),
-        b.getDictionaryAttr(
-            {b.getNamedAttr("kind", b.getStringAttr("literal")),
-             b.getNamedAttr("value", value),
-             b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)),
-             b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
-    return Type(ac::BitsType::get(b.getContext(), width));
-  }
+  if (node.kind() == "Name" && node.string("id") == "bool")
+    return bits(1, node, ownerSymbol);
   if (node.kind() != "Subscript" || node.child("value").kind() != "Name" ||
       node.child("value").string("id") != "Annotated")
     return error() << "ports require bool or Annotated[int, range(1 << WIDTH)]";
@@ -2642,12 +2710,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
         dyn_cast_or_null<DictionaryAttr>(bound.child("left").get("value"));
     auto one = lhs ? lhs.getAs<StringAttr>("integer") : StringAttr();
     if (bound.child("left").kind() == "Constant" && one &&
-        one.getValue() == "1") {
-      auto width = staticExpr(bound.child("right"), ownerSymbol);
-      if (failed(width))
-        return failure();
-      return Type(ac::BitsType::get(b.getContext(), *width));
-    }
+        one.getValue() == "1")
+      return widthType(bound.child("right"));
   }
   // Every other spelling goes through the existing static evaluator. Infer
   // the exact width only from a closed mathematical value, never an AST recipe
@@ -3238,7 +3302,7 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
     return Type(ac::TableType::get(b.getContext(), shape, *element));
   }
   auto bits = dyn_cast<ac::BitsType>(type);
-  if (!bits)
+  if (!bits || isa<ac::MathIntAttr>(bits.getWidthSpec()))
     return type;
   return Type(ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
@@ -3319,7 +3383,8 @@ Importer::fixedUnsignedShift(Value input, const llvm::APSInt &count,
   auto knownCount =
       createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                TypeRange{input.getType()},
-               {at.getNamedAttr("value", literal(amount, node, symbol))})
+               {at.getNamedAttr("value",
+                                bitsConstantLiteral(amount, node, symbol))})
           ->getResult(0);
   auto result = createOp(at, loc, ac::BitsBinaryOp::getOperationName(),
                          {input, knownCount}, TypeRange{input.getType()},
@@ -3405,6 +3470,44 @@ FailureOr<Value> Importer::expression(
     llvm::StringMap<SmallVector<Value>> *captures) {
   if (!captures && activeRule && activeRule->outputs)
     captures = activeRule->outputs;
+  // Inside a structured ordered body, a Call nested in an expression is a
+  // call of that body and resolves through its resolver: one result is the
+  // value, none or several is an error, and an ordinary Call falls through.
+  if (structuredSource && node.kind() == "Call" && activeSourceEffects &&
+      structuredCallResolver) {
+    auto invocation = structuredCallResolver(node, at, values);
+    if (failed(invocation))
+      return failure();
+    if (invocation->has_value()) {
+      if (invocation->value().size() != 1)
+        return mlir::emitError(node.location(b.getContext(), source.path))
+               << "a call nested in an expression requires one result";
+      return invocation->value().front();
+    }
+  }
+  // Structured source reads a Rule of the enclosing Module as its result of
+  // this cycle, one sac.result per read. Rule bodies and helpers keep the
+  // ordinary visibility checks.
+  if (structuredSource && node.kind() == "Name" && activeBehavioralDecl &&
+      !activeSourceEffects && !activeValueHelper && !activeHelperFrame) {
+    StringRef name = node.string("id");
+    auto *binding = nestedRuleBinding(name);
+    auto &moduleRules = sourceRules[activeBehavioralDecl->node.string("name")];
+    auto rule = moduleRules.find(name);
+    // The Rule's declared results are known before its body is lowered.
+    if (binding && rule != moduleRules.end()) {
+      if (rule->second.results.size() != 1)
+        return mlir::emitError(node.location(b.getContext(), source.path))
+               << "a Rule read as a value requires exactly one result: '"
+               << name << "'";
+      return createOp(at, node.location(b.getContext(), source.path),
+                      "sac.result", {}, {rule->second.results.front()},
+                      {at.getNamedAttr("rule",
+                                       FlatSymbolRefAttr::get(b.getContext(), name)),
+                       at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
+          ->getResult(0);
+    }
+  }
   if (node.kind() == "Name" &&
       failed(requireNestedRuleDataVisible(node.string("id"), node))) return failure();
   if (node.kind() == "Attribute" || node.kind() == "Subscript")
@@ -3456,9 +3559,7 @@ FailureOr<Value> Importer::expression(
   };
   auto literalWidth = [&](Type type) {
     auto bits = dyn_cast<ac::BitsType>(type);
-    auto tag = bits ? bits.getWidth().getTree().getAs<StringAttr>("kind")
-                    : StringAttr();
-    return tag && tag.getValue() == "literal";
+    return bits && bits.getLiteralWidth();
   };
   auto provenStatic =
       [&](const AstNode &candidate) -> std::optional<llvm::APSInt> {
@@ -3529,34 +3630,54 @@ FailureOr<Value> Importer::expression(
 #include "PythonImportExpressions.inc"
   if (staticOnly(staticOnly, node) &&
       (!expected || isa<ac::BitsType>(*expected))) {
-    auto expression = staticExpr(node, ownerSymbol);
-    if (failed(expression))
-      return failure();
     ac::HardwareAnalysis analysis(*body);
     std::optional<llvm::APSInt> known;
-    if (analysis.isStaticEvaluable(*expression, {})) {
-      auto evaluated = analysis.evaluateStatic(
-          *expression, {}, at.getInsertionBlock()->getParentOp());
-      if (failed(evaluated))
-        return failure();
-      if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+    ac::StaticExprAttr expression;
+    if (structuredSource && sourceLiteral) {
+      if (auto integer = sourceLiteral.getAs<ac::MathIntAttr>("value"))
         known = llvm::APSInt(integer.getCanonicalValue());
+    } else if (structuredSource && node.kind() == "Constant") {
+      if (auto encoded = dyn_cast_or_null<DictionaryAttr>(node.get("value"));
+          encoded && encoded.getAs<StringAttr>("integer")) {
+        auto integer = parseStaticInteger(
+            b, encoded.getAs<StringAttr>("integer").getValue(), error);
+        if (failed(integer))
+          return failure();
+        known = llvm::APSInt(integer->getCanonicalValue());
+      }
+    }
+    if (!known) {
+      auto lowered = staticExpr(node, ownerSymbol);
+      if (failed(lowered))
+        return failure();
+      expression = *lowered;
+      if (analysis.isStaticEvaluable(expression, {})) {
+        auto evaluated = analysis.evaluateStatic(
+            expression, {}, at.getInsertionBlock()->getParentOp());
+        if (failed(evaluated))
+          return failure();
+        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+          known = llvm::APSInt(integer.getCanonicalValue());
+      }
     }
     Type type;
     if (expected && !known)
       type = *expected;
     if (expected && known && !known->isNegative()) {
       auto hint = cast<ac::BitsType>(*expected);
-      if (!analysis.isStaticEvaluable(hint.getWidth(), {})) {
+      auto width = hint.getLiteralWidth();
+      if (!width && !analysis.isStaticEvaluable(hint.getWidth(), {})) {
         // An unresolved parameter remains contextual; its default is not a
         // proof for all bindings. Mathematical consumers require later proof.
         type = *expected;
       } else {
-        auto resolved = analysis.evaluateStatic(
-            hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
-        if (failed(resolved))
-          return failure();
-        auto width = dyn_cast<ac::MathIntAttr>(*resolved);
+        if (!width) {
+          auto resolved = analysis.evaluateStatic(
+              hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
+          if (failed(resolved))
+            return failure();
+          width = dyn_cast<ac::MathIntAttr>(*resolved);
+        }
         if (!width)
           return error() << "integer literal hint requires an integer width";
         llvm::APSInt amount(width.getCanonicalValue());
@@ -3579,35 +3700,23 @@ FailureOr<Value> Importer::expression(
     } else if (!type)
       return error()
              << "static integer width is unproved without concrete bindings";
+    Attribute payload = expression;
     if (known && known->isNegative()) {
       auto width = llvm::APSInt(cast<ac::BitsType>(type)
-                                    .getWidth()
-                                    .getTree()
-                                    .getAs<DictionaryAttr>("value")
-                                    .getAs<ac::MathIntAttr>("value")
+                                    .getLiteralWidth()
                                     .getCanonicalValue())
                        .getZExtValue();
       auto encoded =
           llvm::APSInt(known->sextOrTrunc(static_cast<unsigned>(width)), true);
-      auto site = numericSite(node, ownerSymbol);
-      expression = ac::StaticExprAttr::get(
-          at.getContext(),
-          at.getDictionaryAttr(
-              {at.getNamedAttr("kind", at.getStringAttr("literal")),
-               at.getNamedAttr(
-                   "value",
-                   at.getDictionaryAttr(
-                       {at.getNamedAttr("kind", at.getStringAttr("integer")),
-                        at.getNamedAttr(
-                            "value",
-                            ac::MathIntAttr::get(at.getContext(), encoded))})),
-               at.getNamedAttr("origin", site.origin),
-               at.getNamedAttr("location", site.sourceSpan)}));
+      payload = bitsConstantLiteral(
+          ac::MathIntAttr::get(at.getContext(), encoded), node, ownerSymbol);
+    } else if (structuredSource && known) {
+      payload = ac::MathIntAttr::get(at.getContext(), *known);
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsConstantOp::getOperationName(), {}, TypeRange{type},
-                 {at.getNamedAttr("value", *expression)})
+                 {at.getNamedAttr("value", payload)})
             ->getResult(0);
     std::optional<IntegerInterval> interval;
     if (known) {
@@ -3663,25 +3772,19 @@ FailureOr<Value> Importer::expression(
       expected = makeWidth(1);
     if (!expected || !isa<ac::BitsType>(*expected))
       return error() << "hardware literal width is ambiguous";
-    auto expression = staticExpr(node, ownerSymbol);
-    if (failed(expression))
-      return failure();
+    Attribute payload;
     if (auto boolean = dyn_cast_or_null<BoolAttr>(literalValue)) {
-      auto integer =
-          parseStaticInteger(b, boolean.getValue() ? "1" : "0", error);
-      if (failed(integer))
+      payload = bitsConstantLiteral(boolean.getValue(), node, ownerSymbol);
+    } else {
+      auto expression = staticExpr(node, ownerSymbol);
+      if (failed(expression))
         return failure();
-      NamedAttrList tree(expression->getTree());
-      tree.set("value", b.getDictionaryAttr(
-                            {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                             b.getNamedAttr("value", *integer)}));
-      expression = ac::StaticExprAttr::get(b.getContext(),
-                                           tree.getDictionary(b.getContext()));
+      payload = *expression;
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsConstantOp::getOperationName(), {},
-                 TypeRange{*expected}, {at.getNamedAttr("value", *expression)})
+                 TypeRange{*expected}, {at.getNamedAttr("value", payload)})
             ->getResult(0);
     remember(value, ValueKind::Boolean, {}, literalValue);
     return value;
@@ -4073,6 +4176,19 @@ FailureOr<Value> Importer::expression(
   return error() << "unsupported hardware expression '" << node.kind() << "'";
 }
 
+FailureOr<Value> Importer::pureTest(
+    const AstNode &node, OpBuilder &at, FlatSymbolRefAttr ownerSymbol,
+    llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances) {
+  bool saved = activeSourceEffects && activeSourceEffects->pureExpression;
+  if (activeSourceEffects)
+    activeSourceEffects->pureExpression = true;
+  auto restore = llvm::scope_exit([&] {
+    if (activeSourceEffects)
+      activeSourceEffects->pureExpression = saved;
+  });
+  return expression(node, at, ownerSymbol, values, instances);
+}
+
 FailureOr<Value>
 Importer::compareSourceValues(Value lhs, Value rhs, StringRef predicate,
                               const AstNode &leftSite, const AstNode &rightSite,
@@ -4222,8 +4338,7 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
         enumeration, body->getOperation());
     if (failed(definition))
       return failure();
-    return Type(ac::BitsType::get(
-        b.getContext(), literal(definition->width, node, ownerSymbol)));
+    return bits(definition->width, node, ownerSymbol);
   }
   if (node.kind() == "Call") {
     TableQueryCharge fee;
@@ -4346,23 +4461,11 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
 
 FailureOr<Value> Importer::trueValue(const AstNode &node, OpBuilder &at,
                                      FlatSymbolRefAttr ownerSymbol) {
-  auto one = parseStaticInteger(b, "1", error);
-  if (failed(one))
-    return failure();
-  DictionaryAttr integer =
-      b.getDictionaryAttr({b.getNamedAttr("kind", b.getStringAttr("integer")),
-                           b.getNamedAttr("value", *one)});
-  auto expression = ac::StaticExprAttr::get(
-      b.getContext(),
-      b.getDictionaryAttr(
-          {b.getNamedAttr("kind", b.getStringAttr("literal")),
-           b.getNamedAttr("value", integer),
-           b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)),
-           b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
   Type type = internalBits(1, node, ownerSymbol);
   return createOp(at, node.location(b.getContext(), source.path),
                   ac::BitsConstantOp::getOperationName(), {}, TypeRange{type},
-                  {at.getNamedAttr("value", expression)})
+                  {at.getNamedAttr("value",
+                                   bitsConstantLiteral(1, node, ownerSymbol))})
       ->getResult(0);
 }
 
@@ -5065,6 +5168,8 @@ LogicalResult Importer::emitModule(ModuleDecl &decl) {
             declaration, NestedRulePhase::Future, false, behavioralRules.contains(name)}).second)
       return error() << "duplicate nested Rule declaration";
   }
+  if (structuredSource)
+    return emitStructuredModule(decl);
   if (decl.transactionEffects)
     return emitSourceTransactions(decl);
   if (decl.behavioral)
@@ -6314,7 +6419,7 @@ LogicalResult Importer::prepare() {
   for (Operation &declaration : body->getBody()->getOperations())
     if (auto name = SymbolTable::getSymbolName(&declaration))
       cloned.insert(FlatSymbolRefAttr::get(b.getContext(), name.getValue()));
-  if (llvm::any_of(modules,
+  if (!structuredSource && llvm::any_of(modules,
                    [](const ModuleDecl &decl) { return decl.persistent; })) {
     // Lowering selects a plain DFF only after proving an unconditional local
     // update; every other leaf retains DFFE. Both canonical primitives are
@@ -6375,6 +6480,19 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
+  if (structuredSource) {
+    SmallVector<Attribute> imports;
+    if (auto interfaces = (*body)->getAttrOfType<ArrayAttr>("ac.interfaces"))
+      for (Attribute raw : interfaces)
+        if (raw != owner)
+          imports.push_back(raw);
+    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
+    (*body)->setAttr("sac.stage", b.getStringAttr("source"));
+    (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
+    (*body)->removeAttr("ac.unit_kind");
+    (*body)->removeAttr("ac.stage");
+    (*body)->removeAttr("ac.interfaces");
+  }
   grantProof =
       std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)
@@ -6385,7 +6503,8 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     if (entry.second->state == 0) pendingHelpers.push_back(entry.second.get());
   for (auto *helper : pendingHelpers)
     if (failed(lowerValueHelper(*helper))) return failure();
-  for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
+  if (!structuredSource)
+    for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
     if (dischargedPairs.contains(index)) continue;
     // Typed effects transfer these ownership obligations to state/call analysis
     // and independent final transaction verification. Only ordinary Rule pairs
@@ -6407,6 +6526,10 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Enum &&
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
+      continue;
+    // Imported declarations are callable through sac.import_bindings, not new
+    // exports owned by this unit.  The provider remains the sole definition.
+    if (structuredSource && item.declaration && item.provider)
       continue;
     exports.push_back(b.getDictionaryAttr(
         {b.getNamedAttr("name", b.getStringAttr(name)),
@@ -6452,8 +6575,13 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     return ac::detail::compareClosedSourceStructure(left.get("target"),
                                                     right.get("target")) < 0;
   });
-  (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
-  (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
+  if (structuredSource) {
+    (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
+    (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
+  } else {
+    (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
+    (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
+  }
   return std::move(body);
 }
 
@@ -6469,7 +6597,8 @@ std::unique_ptr<SourceDeclarationContext> createSourceDeclarationContext(
   transport->getContext()->getOrLoadDialect<scf::SCFDialect>();
   return std::make_unique<SourceDeclarationContext>(std::make_unique<Importer>(
       source, inputs.owner, *inputs.headers, writes,
-      [transport] { return transport->emitError(); }));
+      [transport] { return transport->emitError(); },
+      transport->hasAttr("sac.request")));
 }
 
 namespace {
@@ -6488,9 +6617,11 @@ public:
   }
   void runOnOperation() override {
     auto transport = getOperation();
+    bool structured = transport->hasAttr("sac.request");
     auto &bindings = getAnalysis<SourceMemoryBindingsAnalysis>();
     auto result = bindings.lower(owner, *headers);
-    if (failed(result) || failed(::acir::normalizeSourceControlFlow(**result)) ||
+    if (failed(result) ||
+        (!structured && failed(::acir::normalizeSourceControlFlow(**result))) ||
         failed(verify(**result))) {
       signalPassFailure();
       return;

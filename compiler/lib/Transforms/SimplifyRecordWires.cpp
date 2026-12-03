@@ -56,28 +56,18 @@ public:
         return failure();
       replacement = findExtract(selected, resultType, get);
       if (!replacement) {
-        auto width = outputBits.getWidth().getTree();
-        auto origin = width.getAs<DictionaryAttr>("origin");
-        auto location = width.getAs<DictionaryAttr>("location");
-        if (!origin || !location)
-          return reject(get,
-                        "record forwarding requires declared width provenance");
+        NamedAttrList expression({
+            rewriter.getNamedAttr("kind", rewriter.getStringAttr("literal")),
+            rewriter.getNamedAttr("value", rewriter.getDictionaryAttr({
+                rewriter.getNamedAttr("kind", rewriter.getStringAttr("integer")),
+                rewriter.getNamedAttr("value", ac::MathIntAttr::get(
+                    get.getContext(), llvm::APSInt::getUnsigned(0)))}))});
+        if (auto width = dyn_cast<ac::StaticExprAttr>(outputBits.getWidthSpec()))
+          for (StringRef key : {"origin", "location"})
+            if (auto field = width.getTree().get(key))
+              expression.set(key, field);
         auto zero = ac::StaticExprAttr::get(
-            get.getContext(),
-            rewriter.getDictionaryAttr(
-                {rewriter.getNamedAttr("kind",
-                                       rewriter.getStringAttr("literal")),
-                 rewriter.getNamedAttr(
-                     "value",
-                     rewriter.getDictionaryAttr(
-                         {rewriter.getNamedAttr(
-                              "kind", rewriter.getStringAttr("integer")),
-                          rewriter.getNamedAttr(
-                              "value", ac::MathIntAttr::get(
-                                           get.getContext(),
-                                           llvm::APSInt::getUnsigned(0)))})),
-                 rewriter.getNamedAttr("origin", origin),
-                 rewriter.getNamedAttr("location", location)}));
+            get.getContext(), expression.getDictionary(get.getContext()));
         rewriter.setInsertionPoint(get);
         OperationState state(get.getLoc(),
                              ac::BitsExtractOp::getOperationName());

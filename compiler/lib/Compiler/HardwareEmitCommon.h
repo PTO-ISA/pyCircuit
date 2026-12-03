@@ -74,9 +74,9 @@ public:
                                        mlir::Operation *site) const;
   mlir::FailureOr<std::string> staticValue(ac::StaticExprAttr expression,
                                            mlir::Operation *site) const;
-  bool isClosedStatic(ac::StaticExprAttr expression,
+  bool isClosedStatic(mlir::Attribute expression,
                       const ac::HardwareBindings &bindings = {}) const;
-  mlir::FailureOr<std::string> staticRtlValue(ac::StaticExprAttr expression,
+  mlir::FailureOr<std::string> staticRtlValue(mlir::Attribute expression,
                                               mlir::Operation *site) const;
   mlir::FailureOr<ac::HardwareBindings> rootBindings() const;
   mlir::FailureOr<std::string> rootPortMap(bool rtl = true);

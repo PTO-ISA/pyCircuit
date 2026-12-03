@@ -1,5 +1,7 @@
 #include "Compiler/SourceUnit.h"
+#include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -33,6 +35,13 @@ llvm::cl::opt<std::string> depsOutput("deps-out", llvm::cl::init(""));
 llvm::cl::opt<std::string> sourceImportOutput(
     "source-import-out", llvm::cl::init(""),
     llvm::cl::desc("Retain reproduction post-Lower, pre-Simplify IR text"));
+enum class SourceIRKind { ACIR, SAC };
+llvm::cl::opt<SourceIRKind> sourceIRKind(
+    "ir", llvm::cl::init(SourceIRKind::ACIR),
+    llvm::cl::desc("Source unit representation"),
+    llvm::cl::values(clEnumValN(SourceIRKind::ACIR, "acir", "legacy source ACIR"),
+                     clEnumValN(SourceIRKind::SAC, "sac",
+                                "structured source ACIR")));
 
 void printNonfatalDiagnostic(const mlir::Diagnostic &diagnostic) {
   llvm::errs() << diagnostic.getLocation() << ": ";
@@ -78,7 +87,10 @@ bool writeModule(mlir::ModuleOp module, llvm::StringRef path) {
     llvm::errs() << error.message() << '\n';
     return false;
   }
-  module.print(output.os(), mlir::OpPrintingFlags().enableDebugInfo());
+  mlir::OpPrintingFlags flags;
+  if (!module->hasAttr("sac.compact"))
+    flags.enableDebugInfo();
+  module.print(output.os(), flags);
   output.os() << '\n';
   if (!closeOutput(output))
     return false;
@@ -126,7 +138,8 @@ std::string jsonString(llvm::StringRef value) {
 bool writeConsumedDependencies(mlir::ModuleOp body,
                                mlir::DictionaryAttr owner,
                                llvm::StringRef path) {
-  auto interfaces = body->getAttrOfType<mlir::ArrayAttr>("ac.interfaces");
+  auto interfaces = body->getAttrOfType<mlir::ArrayAttr>(
+      body->hasAttr("sac.unit_kind") ? "sac.imports" : "ac.interfaces");
   auto ownerPackage = owner.getAs<mlir::StringAttr>("package");
   auto ownerPath = owner.getAs<mlir::StringAttr>("path");
   if (!interfaces || !ownerPackage || !ownerPath)
@@ -234,14 +247,70 @@ openSourceImport(llvm::ArrayRef<llvm::StringRef> otherPaths) {
   return output;
 }
 
+// Adapt only the SAC envelope for the established declaration registry.  The
+// actual ac.struct/ac.enum/func.func operations, source owners, export targets
+// and import evidence are retained, so registry validation and lookups operate
+// on real published authorities rather than an empty-header bypass.
+mlir::OwningOpRef<mlir::ModuleOp>
+structuredRegistryHeader(mlir::ModuleOp header) {
+  auto owner = header->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+  if (!owner)
+    return header.emitError("SAC interface registry input requires an owner"),
+           nullptr;
+  mlir::OwningOpRef<mlir::ModuleOp> result(
+      mlir::cast<mlir::ModuleOp>(header->clone()));
+  mlir::OpBuilder builder(header.getContext());
+  auto exports = header->getAttrOfType<mlir::ArrayAttr>("sac.exports");
+  auto imports = header->getAttrOfType<mlir::ArrayAttr>("sac.imports");
+  auto bindings =
+      header->getAttrOfType<mlir::ArrayAttr>("sac.import_bindings");
+  (*result)->setAttr("ac.exports",
+                     exports ? exports : builder.getArrayAttr({}));
+  (*result)->setAttr("ac.import_bindings",
+                     bindings ? bindings : builder.getArrayAttr({}));
+  llvm::SmallVector<mlir::Attribute> closure{owner};
+  if (imports)
+    for (mlir::Attribute raw : imports) {
+      if (!mlir::isa<mlir::DictionaryAttr>(raw))
+        return header.emitError("SAC imports must contain source owners"),
+               nullptr;
+      if (raw != owner && !llvm::is_contained(closure, raw))
+        closure.push_back(raw);
+    }
+  llvm::sort(closure, [](mlir::Attribute left, mlir::Attribute right) {
+    return acir::ac::detail::compareClosedSourceStructure(left, right) < 0;
+  });
+  // The owner remains the first entry; only dependencies are sorted.
+  if (!closure.empty() && closure.front() != owner) {
+    auto found = llvm::find(closure, owner);
+    if (found != closure.end()) {
+      closure.erase(found);
+      closure.insert(closure.begin(), owner);
+    }
+  }
+  (*result)->setAttr("ac.interfaces", builder.getArrayAttr(closure));
+  (*result)->setAttr("ac.unit_kind", builder.getStringAttr("interface"));
+  (*result)->setAttr("ac.stage", builder.getStringAttr("source"));
+  for (llvm::StringRef attr : {"sac.stage", "sac.exports", "sac.imports",
+                               "sac.import_bindings"})
+    (*result)->removeAttr(attr);
+  if ((*result)->getAttrOfType<mlir::StringAttr>("sac.unit_kind") &&
+      !(*result)->hasAttr("sac.compact")) {
+    (*result)->setAttr("sac.compact",
+                      mlir::UnitAttr::get(header.getContext()));
+    acir::compiler::stripStructuredProvenance(*result);
+  }
+  return result;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "isolated pyCircuit source-unit harness\n");
   mlir::DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect, mlir::arith::ArithDialect,
-                  mlir::func::FuncDialect>();
+  dialects.insert<acir::ac::ACIRDialect, acir::sac::SACDialect,
+                  mlir::arith::ArithDialect, mlir::func::FuncDialect>();
   mlir::MLIRContext context(dialects);
   mlir::ScopedDiagnosticHandler nonfatalDiagnostics(
       &context, [](mlir::Diagnostic &diagnostic) {
@@ -267,8 +336,21 @@ int main(int argc, char **argv) {
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
-  auto registry =
-      acir::compiler::SourceHeaderRegistry::create(&context, headers, emitError);
+  llvm::SmallVector<mlir::OwningOpRef<mlir::ModuleOp>> ownedRegistryHeaders;
+  llvm::SmallVector<mlir::ModuleOp> registryHeaders;
+  for (mlir::ModuleOp header : headers) {
+    if (sourceIRKind != SourceIRKind::SAC) {
+      registryHeaders.push_back(header);
+      continue;
+    }
+    auto normalized = structuredRegistryHeader(header);
+    if (!normalized)
+      return 1;
+    registryHeaders.push_back(*normalized);
+    ownedRegistryHeaders.push_back(std::move(normalized));
+  }
+  auto registry = acir::compiler::SourceHeaderRegistry::create(
+      &context, registryHeaders, emitError);
   if (mlir::failed(registry))
     return 1;
   mlir::Builder builder(&context);
@@ -277,8 +359,16 @@ int main(int argc, char **argv) {
       builder.getNamedAttr("path", builder.getStringAttr(sourcePath)),
   });
   bool retainSourceImport = sourceImportOutput.getNumOccurrences() != 0;
-  auto result = acir::compiler::compilePythonSourceUnit(
-      *capture, owner, *registry, emitError, retainSourceImport);
+  if (sourceIRKind == SourceIRKind::SAC && retainSourceImport) {
+    llvm::errs() << "--source-import-out is specific to the legacy ACIR pipeline\n";
+    return 1;
+  }
+  auto result = sourceIRKind == SourceIRKind::SAC
+                    ? acir::compiler::compileStructuredPythonSourceUnit(
+                          *capture, owner, *registry, emitError)
+                    : acir::compiler::compilePythonSourceUnit(
+                          *capture, owner, *registry, emitError,
+                          retainSourceImport);
   if (mlir::failed(result) || mlir::failed(mlir::verify(*result->body)) ||
       mlir::failed(mlir::verify(*result->interface)))
     return 1;

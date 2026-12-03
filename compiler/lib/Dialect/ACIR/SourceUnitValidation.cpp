@@ -37,6 +37,12 @@ bool ownerLess(DictionaryAttr left, DictionaryAttr right) {
   return detail::compareClosedSourceStructure(left, right) < 0;
 }
 
+// A SAC interface publishes its module as `sac.module.import`. It is
+// classified by registered name: this layer carries no SAC operation classes.
+bool structuredModuleImport(Operation *operation) {
+  return operation->getName().getStringRef() == "sac.module.import";
+}
+
 FailureOr<DictionaryAttr> verifyEnvelope(mlir::ModuleOp unit,
                                          StringRef expectedKind,
                                          detail::EmitError emitError) {
@@ -83,7 +89,8 @@ FailureOr<DictionaryAttr> verifyEnvelope(mlir::ModuleOp unit,
 
 bool retainedDeclaration(Operation *operation) {
   return isa<TypeAliasOp, ConstantOp, StructOp, EnumOp, ModuleImportOp,
-             func::FuncOp>(operation);
+             func::FuncOp>(operation) ||
+         structuredModuleImport(operation);
 }
 
 LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
@@ -94,13 +101,16 @@ LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
   auto role = operation->getAttrOfType<StringAttr>("ac.declaration_role");
   auto name =
       operation->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  bool checkOrigin = !detail::hasCompactStructuredSource(operation) ||
+                     operation->hasAttr("ac.origin");
   if (!isa<SymbolOpInterface>(operation) || !name || name.getValue().empty() ||
       failed(detail::verifySourceOwner(declarationOwner, emitError)) ||
-      failed(detail::verifyOccurrence(origin, emitError)) ||
-      failed(detail::verifyOriginDefinition(
-          origin,
-          FlatSymbolRefAttr::get(operation->getContext(), name.getValue()),
-          "source declaration", emitError)) ||
+      (checkOrigin &&
+       (failed(detail::verifyOccurrence(origin, emitError)) ||
+        failed(detail::verifyOriginDefinition(
+            origin,
+            FlatSymbolRefAttr::get(operation->getContext(), name.getValue()),
+            "source declaration", emitError)))) ||
       !role)
     return emitError() << "source declaration envelope is malformed";
   if (role.getValue() == "definition") {
@@ -308,7 +318,8 @@ bool hasQualifiedDeclarationIdentityForOwner(Operation *operation,
   StringRef local =
       module.empty() ? symbol : symbol.drop_front(module.size() + 1);
   if (isa<TypeAliasOp, ConstantOp, StructOp, EnumOp, ModuleOp, ModuleImportOp>(
-          operation))
+          operation) ||
+      structuredModuleImport(operation))
     return !local.empty() && !local.contains('.');
   if (auto helper = dyn_cast<func::FuncOp>(operation)) {
     auto lexical = helper->getAttrOfType<FlatSymbolRefAttr>("ac.lexical_owner");

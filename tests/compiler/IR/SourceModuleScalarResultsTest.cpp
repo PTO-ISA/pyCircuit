@@ -185,15 +185,8 @@ output.write_text(_emit_source_transport(_capture_source_file(source, source_roo
     return result;
   }
   static bool isLiteralZero(ac::BitsConstantOp constant) {
-    auto tree = constant.getValue().getTree();
-    auto kind = tree.getAs<StringAttr>("kind");
-    auto value = tree.getAs<DictionaryAttr>("value");
-    auto valueKind = value ? value.getAs<StringAttr>("kind") : StringAttr();
-    auto integer =
-        value ? value.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
-    return kind && kind.getValue() == "literal" && valueKind &&
-           valueKind.getValue() == "integer" && integer &&
-           integer.getCanonicalValue() == "0";
+    auto integer = ac::directBitsConstantInteger(constant.getValue());
+    return integer && integer.getCanonicalValue() == "0";
   }
   SmallVector<ac::BitsConstantOp>
   literalConstructorConstants(ac::ModuleOp module) {
@@ -339,7 +332,9 @@ output.write_text(_emit_source_transport(_capture_source_file(source, source_roo
                          ac::BitsConstantOp::getOperationName());
     state.addTypes(representative.getResult().getType());
     state.addAttribute("value",
-                       withInteger(representative.getValue(), 0, line));
+                       withInteger(cast<ac::StaticExprAttr>(
+                                       representative.getValue()),
+                                   0, line));
     auto duplicate = cast<ac::BitsConstantOp>(builder.create(state));
     target->set(duplicate.getResult());
     return true;
@@ -364,7 +359,8 @@ output.write_text(_emit_source_transport(_capture_source_file(source, source_roo
                          ac::BitsExtractOp::getOperationName());
     state.addOperands(constant.getResult());
     state.addTypes(constant.getResult().getType());
-    state.addAttribute("low", withInteger(constant.getValue(), 0));
+    state.addAttribute(
+        "low", withInteger(cast<ac::StaticExprAttr>(constant.getValue()), 0));
     auto extract = cast<ac::BitsExtractOp>(builder.create(state));
     use.set(extract.getResult());
     return true;

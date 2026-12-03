@@ -580,6 +580,8 @@ Type branchCarrierType(uint64_t width, Operation *branch,
     location = predicateType.getWidth().getTree().getAs<DictionaryAttr>("location");
   auto literal = ac::MathIntAttr::get(
       branch->getContext(), llvm::APSInt(llvm::APInt(64, width), true));
+  if (!location)
+    return ac::BitsType::get(branch->getContext(), literal);
   auto tree = builder.getDictionaryAttr(
       {builder.getNamedAttr("kind", builder.getStringAttr("literal")),
        builder.getNamedAttr(
@@ -8349,12 +8351,7 @@ bool isControlLiteralOne(Value value) {
   auto op = value.getDefiningOp<ac::BitsConstantOp>();
   if (!op)
     return false;
-  auto tree = op.getValue().getTree();
-  if (tree.getAs<StringAttr>("kind").getValue() != "literal")
-    return false;
-  auto attribute = tree.getAs<DictionaryAttr>("value");
-  auto integer = attribute ? attribute.getAs<ac::MathIntAttr>("value")
-                           : ac::MathIntAttr();
+  auto integer = ac::directBitsConstantInteger(op.getValue());
   return integer && llvm::APSInt(integer.getCanonicalValue()) == 1;
 }
 

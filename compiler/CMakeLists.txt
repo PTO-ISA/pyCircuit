@@ -351,7 +351,7 @@ function(_pyc_link_closure target out)
           endforeach()
           # A layer target mentioned inside an entry that did not resolve to
           # a dependency must not slip through silently (r8 review batch 3).
-          foreach(_pyc_layer IN ITEMS GFIRDialect ACIRDialect ACIRAnalysis ACIRCore
+          foreach(_pyc_layer IN ITEMS GFIRDialect SACDialect ACIRDialect ACIRAnalysis ACIRCore
               GFIRValidation HWIRValidation ACIRConversionCommon ACIRToGFIR
               GFIRToHWIR)
             if("${entry}" MATCHES "(^|[^A-Za-z0-9_:.${_pyc_layer}])${_pyc_layer}([^A-Za-z0-9_:.]|$)")
@@ -378,6 +378,14 @@ endfunction()
 function(pycircuit_verify_layering)
   set(forbidden
     "GFIRDialect:ACIRDialect"
+    # The structured source dialect sits beside GFIR and depends on the
+    # common ac core only; it never links the routed dialect or any layer
+    # above it.
+    "SACDialect:GFIRDialect"
+    "SACDialect:ACIRDialect"
+    "SACDialect:ACIRAnalysis"
+    "SACDialect:ACIRTransforms"
+    "SACDialect:ACIRCodegen"
     "GFIRDialect:ACIRAnalysis"
     "ACIRCore:ACIRDialect"
     "ACIRCore:ACIRAnalysis"

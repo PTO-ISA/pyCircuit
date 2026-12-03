@@ -2,6 +2,7 @@ add_executable(pycircuit-source-unit source-unit.cpp)
 target_link_libraries(pycircuit-source-unit PRIVATE
   pycircuit_project_options
   ACIRDialect
+  SACDialect
   ACIRAnalysis
   ACIRSourceCompiler
   MLIRArithDialect
@@ -18,6 +19,7 @@ target_link_libraries(pycircuit-link PRIVATE
   GFIRValidation
   HWIRValidation
   GFIRDialect
+  SACDialect
   ACIRSourceCompiler
   MLIRArithDialect
   MLIRFuncDialect
@@ -48,6 +50,7 @@ target_link_libraries(pycircuit-opt PRIVATE
   GFIRValidation
   HWIRValidation
   GFIRDialect
+  SACDialect
   ACIRToGFIR
   GFIRToHWIR
   ACIRSourceCompiler

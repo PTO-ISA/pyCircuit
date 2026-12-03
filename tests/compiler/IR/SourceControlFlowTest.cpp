@@ -506,12 +506,9 @@ TEST_F(SourceControlFlowTest,
   auto result = cast<func::ReturnOp>(function.front().getTerminator());
   auto payload = result.getOperand(0).getDefiningOp<ac::BitsConstantOp>();
   ASSERT_TRUE(payload);
-  EXPECT_EQ(payload.getValue()
-                .getTree()
-                .getAs<DictionaryAttr>("value")
-                .getAs<ac::MathIntAttr>("value")
-                .getCanonicalValue(),
-            "3");
+  auto number = ac::directBitsConstantInteger(payload.getValue());
+  ASSERT_TRUE(number);
+  EXPECT_EQ(number.getCanonicalValue(), "3");
 }
 
 } // namespace

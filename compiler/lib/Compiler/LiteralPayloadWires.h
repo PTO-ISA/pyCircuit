@@ -64,13 +64,8 @@ literalPayloadConstantKey(ac::BitsConstantOp constant, mlir::Block &block) {
                isa<ac::StructCreateOp, ac::TableCreateOp>(user);
       }))
     return std::nullopt;
-  auto tree = constant.getValue().getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  auto value = tree.getAs<DictionaryAttr>("value");
-  auto valueKind = value ? value.getAs<StringAttr>("kind") : StringAttr();
-  auto integer = value ? value.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
-  if (!kind || kind.getValue() != "literal" || !valueKind ||
-      valueKind.getValue() != "integer" || !integer)
+  auto integer = ac::directBitsConstantInteger(constant.getValue());
+  if (!integer)
     return std::nullopt;
   return LiteralPayloadKey{constant.getResult().getType(), integer};
 }

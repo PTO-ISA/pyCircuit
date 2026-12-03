@@ -99,8 +99,7 @@ FailureOr<Value> Importer::enumToBits(Value value, const AstNode &node,
   auto definition = analysis.resolveEnum(type, body->getOperation());
   if (failed(definition))
     return failure();
-  auto bitsType = ac::BitsType::get(b.getContext(),
-                                    literal(definition->width, node, symbol));
+  Type bitsType = bits(definition->width, node, symbol);
   auto operation = createOp(at, node.location(b.getContext(), source.path),
                             ac::EnumToBitsOp::getOperationName(), {value},
                             TypeRange{bitsType}, {});
@@ -167,27 +166,51 @@ bool Importer::hasDecorator(const AstNode &node, StringRef name) const {
 
 ac::StaticExprAttr Importer::literal(uint64_t value, const AstNode &node,
                                      FlatSymbolRefAttr symbol) {
+  return literal(
+      ac::MathIntAttr::get(b.getContext(), llvm::APSInt::getUnsigned(value)),
+      node, symbol);
+}
+ac::StaticExprAttr Importer::literal(ac::MathIntAttr value, const AstNode &node,
+                                     FlatSymbolRefAttr symbol) {
   return ac::StaticExprAttr::get(
       b.getContext(),
       b.getDictionaryAttr(
           {b.getNamedAttr("kind", b.getStringAttr("literal")),
            b.getNamedAttr(
-               "value",
-               b.getDictionaryAttr(
-                   {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                    b.getNamedAttr("value",
-                                   ac::MathIntAttr::get(
-                                       b.getContext(),
-                                       llvm::APSInt::getUnsigned(value)))})),
+               "value", b.getDictionaryAttr(
+                            {b.getNamedAttr("kind", b.getStringAttr("integer")),
+                             b.getNamedAttr("value", value)})),
            b.getNamedAttr("origin", sourceOccurrence(b, symbol, node)),
            b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
 }
-Type Importer::bits(unsigned width, const AstNode &node,
+
+Attribute Importer::bitsConstantLiteral(ac::MathIntAttr value,
+                                       const AstNode &node,
+                                       FlatSymbolRefAttr symbol) {
+  if (structuredSource)
+    return value;
+  return literal(value, node, symbol);
+}
+
+Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
+                                        FlatSymbolRefAttr symbol) {
+  return bitsConstantLiteral(
+      ac::MathIntAttr::get(b.getContext(), llvm::APSInt::getUnsigned(value)),
+      node, symbol);
+}
+
+Type Importer::bits(uint64_t width, const AstNode &node,
                     FlatSymbolRefAttr symbol) {
+  if (structuredSource)
+    return ac::BitsType::get(
+        b.getContext(), ac::MathIntAttr::get(b.getContext(),
+                                            llvm::APSInt::getUnsigned(width)));
   return ac::BitsType::get(b.getContext(), literal(width, node, symbol));
 }
 Type Importer::internalBits(unsigned width, const AstNode &node,
                             FlatSymbolRefAttr symbol) {
+  if (structuredSource)
+    return bits(width, node, symbol);
   // Generated control widths share one proof origin per lexical Module. Keep
   // the operation/value occurrence at its actual source site and leave all
   // authored boundary types unchanged.
@@ -227,7 +250,6 @@ FailureOr<Type> Importer::resolveConcatType(const AstNode &node,
                                             ArrayRef<Type> operands,
                                             FlatSymbolRefAttr symbol) {
   ac::HardwareAnalysis analysis(*body);
-  ac::StaticExprAttr total;
   uint64_t knownTotal = 0;
   bool allKnown = true;
   for (auto [i, type] : llvm::enumerate(operands)) {
@@ -239,8 +261,8 @@ FailureOr<Type> Importer::resolveConcatType(const AstNode &node,
                                   << " requires explicitly unsigned fixed bits";
     // Keep demanded width arithmetic in the common static expression language.
     // Bound concat validation checks positivity and overflow for every actual.
-    auto width = fixed.getWidth();
-    if (analysis.isStaticEvaluable(width, {})) {
+    if (fixed.getLiteralWidth() ||
+        analysis.isStaticEvaluable(fixed.getWidth(), {})) {
       auto resolved = analysis.getPackedWidth(type, {}, body->getOperation());
       if (failed(resolved))
         return failure();
@@ -250,22 +272,22 @@ FailureOr<Type> Importer::resolveConcatType(const AstNode &node,
       knownTotal += *resolved;
     } else
       allKnown = false;
-    if (!total)
-      total = width;
-    else {
-      auto tree = literal(0, node, symbol).getTree();
-      NamedAttrList sum(tree);
-      sum.set("kind", b.getStringAttr("binary"));
-      sum.erase("value");
-      sum.set("operator", b.getStringAttr("add"));
-      sum.set("lhs", total);
-      sum.set("rhs", width);
-      total = ac::StaticExprAttr::get(
-          b.getContext(), sum.getDictionary(b.getContext()));
-    }
   }
-  return Type(ac::BitsType::get(
-      b.getContext(), allKnown ? literal(knownTotal, node, symbol) : total));
+  if (allKnown)
+    return bits(knownTotal, node, symbol);
+
+  auto total = cast<ac::BitsType>(operands.front()).getWidth();
+  for (Type type : operands.drop_front()) {
+    NamedAttrList sum(literal(0, node, symbol).getTree());
+    sum.set("kind", b.getStringAttr("binary"));
+    sum.erase("value");
+    sum.set("operator", b.getStringAttr("add"));
+    sum.set("lhs", total);
+    sum.set("rhs", cast<ac::BitsType>(type).getWidth());
+    total = ac::StaticExprAttr::get(
+        b.getContext(), sum.getDictionary(b.getContext()));
+  }
+  return Type(ac::BitsType::get(b.getContext(), total));
 }
 StringRef Importer::fixedCountCall(const AstNode &node) const {
   if (node.kind() != "Call")
@@ -302,7 +324,8 @@ Importer::resolveFixedCountShape(const AstNode &node, Type operand,
     return mlir::emitError(loc)
            << name << " operand requires explicitly unsigned fixed bits";
   ac::HardwareAnalysis analysis(*body);
-  if (!analysis.isStaticEvaluable(fixed.getWidth(), {}))
+  if (!fixed.getLiteralWidth() &&
+      !analysis.isStaticEvaluable(fixed.getWidth(), {}))
     return mlir::emitError(loc)
            << name << " operand requires a positive resolved width";
   auto width = analysis.getPackedWidth(operand, {}, body->getOperation());
@@ -314,7 +337,7 @@ Importer::resolveFixedCountShape(const AstNode &node, Type operand,
   uint64_t resultWidth = llvm::Log2_64(*width) + 1;
   return FixedCountShape{
       *width,
-      ac::BitsType::get(b.getContext(), literal(resultWidth, node, symbol))};
+      bits(resultWidth, node, symbol)};
 }
 FailureOr<FixedCountShape>
 Importer::resolveFixedInputShape(Value input, const AstNode &node,
@@ -332,12 +355,12 @@ SmallVector<std::pair<uint64_t, Value>, 64>
 Importer::lowerFixedMasks(uint64_t width, const AstNode &node, OpBuilder &at,
                           FlatSymbolRefAttr symbol) {
   auto loc = node.location(b.getContext(), source.path);
-  Type workingType =
-      ac::BitsType::get(b.getContext(), literal(width, node, symbol));
+  Type workingType = bits(width, node, symbol);
   auto constant = [&](uint64_t value) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{workingType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto binary = [&](StringRef opcode, Value lhs, Value rhs) -> Value {
@@ -371,12 +394,12 @@ Value Importer::lowerPopcountValue(Value input, const FixedCountShape &shape,
   if (shape.width == 1)
     return input;
   auto loc = node.location(b.getContext(), source.path);
-  Type workingType =
-      ac::BitsType::get(b.getContext(), literal(shape.width, node, symbol));
+  Type workingType = bits(shape.width, node, symbol);
   auto constant = [&](uint64_t value) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{workingType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto binary = [&](StringRef opcode, Value lhs, Value rhs) -> Value {
@@ -416,12 +439,13 @@ FailureOr<Value> Importer::lowerFixedCount(Value input, const AstNode &node,
   }
 
   auto type = [&](uint64_t width) -> Type {
-    return ac::BitsType::get(b.getContext(), literal(width, node, symbol));
+    return bits(width, node, symbol);
   };
   auto constant = [&](uint64_t value, Type resultType) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{resultType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto unaryNot = [&](Value value) -> Value {
@@ -544,12 +568,13 @@ Importer::lowerFixedEncodingValue(Value input, const FixedCountShape &shape,
                                   OpBuilder &at, FlatSymbolRefAttr symbol) {
   auto loc = node.location(b.getContext(), source.path);
   auto type = [&](uint64_t width) -> Type {
-    return ac::BitsType::get(b.getContext(), literal(width, node, symbol));
+    return bits(width, node, symbol);
   };
   auto constant = [&](uint64_t value, Type resultType) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{resultType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto unaryNot = [&](Value value) -> Value {
@@ -653,9 +678,10 @@ FailureOr<SliceShape> Importer::resolveSlice(const AstNode &slice, Type base,
 
   ac::HardwareAnalysis analysis(*body);
   Operation *site = body->getOperation();
-  auto sourceWidth = cast<ac::BitsType>(base).getWidth();
+  auto sourceType = cast<ac::BitsType>(base);
   std::optional<uint64_t> width;
-  if (analysis.isStaticEvaluable(sourceWidth, {})) {
+  if (sourceType.getLiteralWidth() ||
+      analysis.isStaticEvaluable(sourceType.getWidth(), {})) {
     auto resolved = analysis.getPackedWidth(base, {}, site);
     if (failed(resolved))
       return failure();
@@ -718,17 +744,16 @@ FailureOr<SliceShape> Importer::resolveSlice(const AstNode &slice, Type base,
 
   // Conversion is safe only after the arbitrary-precision range proof above.
   uint64_t lowValue = low.getZExtValue();
-  ac::StaticExprAttr resultWidth;
   if (!symbolicHigh)
-    resultWidth = literal(high.getZExtValue() - lowValue, slice, symbol);
-  else if (!lowValue)
-    resultWidth = sourceWidth;
-  else {
+    return SliceShape{bits(high.getZExtValue() - lowValue, slice, symbol),
+                      literal(lowValue, slice, symbol)};
+  auto resultWidth = sourceType.getWidth();
+  if (lowValue) {
     NamedAttrList difference(literal(0, slice, symbol).getTree());
     difference.set("kind", b.getStringAttr("binary"));
     difference.erase("value");
     difference.set("operator", b.getStringAttr("sub"));
-    difference.set("lhs", sourceWidth);
+    difference.set("lhs", resultWidth);
     difference.set("rhs", literal(lowValue, slice, symbol));
     resultWidth = ac::StaticExprAttr::get(
         b.getContext(), difference.getDictionary(b.getContext()));
@@ -849,7 +874,8 @@ FailureOr<Value> Importer::constant(Type type, unsigned value,
     auto result =
         createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                  TypeRange{type},
-                 {at.getNamedAttr("value", literal(value, node, symbol))})
+                 {at.getNamedAttr("value",
+                                  bitsConstantLiteral(value, node, symbol))})
             ->getResult(0);
     fixedValues.insert(result);
     return result;
@@ -1184,13 +1210,16 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
         : parent->getParentOfType<ac::ModuleOp>().getOperation();
     bool contextualStaticConstant = *equivalent && constant &&
         (!closed || !llvm::APSInt(closed.getCanonicalValue()).isNegative()) &&
-        (!analysis.isStaticEvaluable(targetBits.getWidth(), lexical) ||
+        ((!targetBits.getLiteralWidth() &&
+          !analysis.isStaticEvaluable(targetBits.getWidth(), lexical)) ||
          !analysis.isStaticEvaluable(constant.getValue(), lexical));
-    if (contextualStaticConstant &&
-        (failed(ac::StaticExprAttr::verify([&] { return constant.emitOpError(); },
-                                           constant.getValue().getTree())) ||
-         failed(ac::detail::verifyHardwareAttributeScope(constant.getValue(), lexical.owner))))
-      return failure();
+    if (contextualStaticConstant)
+      if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
+        if (failed(ac::StaticExprAttr::verify(
+                [&] { return constant.emitOpError(); }, expression.getTree())) ||
+            failed(ac::detail::verifyHardwareAttributeScope(expression,
+                                                             lexical.owner)))
+          return failure();
     if (!contextualStaticConstant) {
       if (*equivalent &&
           !ac::areEquivalentHardwareTypes(value.getType(), target)) {
