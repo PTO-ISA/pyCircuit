@@ -16,6 +16,7 @@ target_link_libraries(GFIRDialect PUBLIC
   ACIRCore
   PycircuitStateInterfaces
   MLIRIR
+  MLIRFuncDialect
   MLIRSideEffectInterfaces
 )
 target_include_directories(GFIRDialect PRIVATE
