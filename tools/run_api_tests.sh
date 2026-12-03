@@ -26,7 +26,11 @@ nightly_python_tests=(
   tests/system/test_functional_numeric_source.py
   tests/system/test_runtime_install.py
   tests/system/test_public_emit.py
+  tests/system/test_driver_compile_link.py
+  tests/system/test_source_compile_publication.py
+  tests/system/test_source_assertion_controls.py
   tests/system/test_scalar_generic_modules.py
+  tests/system/test_generic_assignment_roundtrip.py
   tests/system/test_stateful_static_parameters.py
   tests/system/test_physical_rtl_export.py
   tests/system/test_physical_projection_rejections.py
@@ -67,6 +71,9 @@ nightly_python_tests=(
   tests/system/test_unannotated_rule_execution.py
   tests/system/test_source_map.py
   tests/system/test_source_unit_pair_verification.py
+  tests/system/test_source_unit_cmake_build.py
+  tests/system/test_example_build.py
+  tests/system/test_register_pipeline_example.py
   tests/system/test_incremental_build.py
   tests/system/test_relocated_compiler.py
   tests/system/test_publication_process_recovery.py
