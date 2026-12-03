@@ -124,8 +124,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     primitive.addAttribute("latency", queue.getLatencyAttr());
     primitive.addAttribute("ready_policy", queue.getPolicyAttr());
   } else {
-    if (!isa<ac::BitsType>(memory.getElement()))
-      return memory.emitOpError("transaction Memory requires Bits storage");
+    if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(memory.getElement()))
+      return memory.emitOpError("transaction Memory requires Bits, Struct or Enum storage");
     primitive.addAttribute("kind", memory.getKindAttr());
     primitive.addAttribute("access", builder.getStringAttr("transaction"));
   }

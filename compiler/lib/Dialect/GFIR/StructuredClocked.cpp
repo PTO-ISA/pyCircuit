@@ -1218,8 +1218,6 @@ describeRawMemory(PrimitiveOp primitive, const ac::HardwareAnalysis &hardware) {
     return primitive.emitOpError("expected Memory v1 with access, kind, element and positive i64 depth");
   auto type = element.getValue();
   bool transactional = access.getValue() == "transaction";
-  if (transactional && !isa<ac::BitsType>(type))
-    return primitive.emitOpError("transaction Memory requires Bits storage");
   if (failed(verifyValueType(hardware, type, primitive)) ||
       failed(verifyPayloadConstraint(primitive, type, hardware)))
     return failure();

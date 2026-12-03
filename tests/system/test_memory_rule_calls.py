@@ -303,7 +303,7 @@ def Exercise():
 def test_struct_memory_masked_write_and_readfirst_preserve_packed_fields(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "struct_payload",
         """from typing import Annotated
@@ -362,7 +362,7 @@ def Exercise():
 def test_enum_memory_without_zero_member_uses_valid_idle_carrier(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "enum_payload",
         """from enum import Enum

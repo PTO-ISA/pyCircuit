@@ -118,7 +118,7 @@ private:
   LogicalResult lowerSampled(unsigned index);
   LogicalResult bindTransactionWiring();
   void bindQueueWiring();
-  FailureOr<Value> zero(Type type);
+  FailureOr<Value> idlePayload(Type type);
   LogicalResult makeModule();
   LogicalResult allocate();
   LogicalResult cloneGraph();
@@ -670,19 +670,29 @@ LogicalResult ClockedMaterializer::lowerMemory(
   return success();
 }
 
-FailureOr<Value> ClockedMaterializer::zero(Type type) {
-  if (isa<ac::BitsType>(type)) {
-    auto width = hardware.getPackedWidth(type, {}, source);
-    if (failed(width))
+FailureOr<Value> ClockedMaterializer::idlePayload(Type type) {
+  if (isa<ac::BitsType>(type))
+    return make(ac::BitsConstantOp::getOperationName(), {}, {type}, {
+        builder.getNamedAttr("value", literal(0))})->getResult(0);
+  if (auto enumeration = dyn_cast<ac::EnumType>(type)) {
+    auto definition = hardware.resolveEnum(enumeration, source);
+    if (failed(definition))
       return failure();
-    return make(ac::BitsConstant4Op::getOperationName(), {}, {type}, {
-        builder.getNamedAttr("pattern", builder.getStringAttr(std::string(*width, '0')))})->getResult(0);
+    return make(ac::EnumCreateOp::getOperationName(), {}, {type}, {
+        builder.getNamedAttr("member", definition->members.front().name)})->getResult(0);
+  }
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    auto element = idlePayload(table.getElementType());
+    if (failed(element))
+      return failure();
+    return make(ac::TableSplatOp::getOperationName(), {*element}, {type}, {
+        builder.getNamedAttr("shape", table.getShape())})->getResult(0);
   }
   auto structure = hardware.lookupStruct(cast<ac::StructType>(type));
   SmallVector<Value> fields;
   for (Attribute raw : structure.getFields()) {
     auto field = cast<DictionaryAttr>(raw);
-    auto value = zero(field.getAs<TypeAttr>("type").getValue());
+    auto value = idlePayload(field.getAs<TypeAttr>("type").getValue());
     if (failed(value))
       return failure();
     fields.push_back(*value);
@@ -2462,9 +2472,13 @@ LogicalResult ClockedMaterializer::bindStorage() {
       };
       Value pinZero = pinLiteral(bit, 0), pinOne = pinLiteral(bit, 1);
       Value addressZero = pinLiteral(bits(memory.addressWidth), 0);
-      Value dataZero = pinLiteral(memory.element, 0);
+      auto dataIdle = idlePayload(memory.element);
+      if (failed(dataIdle))
+        return failure();
       Value maskZero = pinLiteral(bits(memory.maskWidth), 0);
-      auto select = [&](Value path, Value payload, Value idle) {
+      auto select = [&](Value path, Value payload, Value idle) -> Value {
+        if (!isa<ac::BitsType>(payload.getType()))
+          return merge(idle, path, payload);
         return make(ac::BitsSelectOp::getOperationName(), {path, payload, idle},
                     {payload.getType()})->getResult(0);
       };
@@ -2474,7 +2488,7 @@ LogicalResult ClockedMaterializer::bindStorage() {
       else
         for (unsigned port = 0; port < memory.readPorts(); ++port)
           pins.append({pinZero, addressZero});
-      pins.append({pinZero, addressZero, dataZero, maskZero});
+      pins.append({pinZero, addressZero, *dataIdle, maskZero});
       // Keep each actual port's contributors in source order. The common
       // HWIR verifier proves that active requests or writes are exclusive.
       for (const auto &issue : memoryIssues[index]) {
@@ -2524,7 +2538,7 @@ LogicalResult ClockedMaterializer::bindStorage() {
     if (rawOutput)
       outputReady = graph.lookup(rawOutput.getInputs()[0]);
     if (!inputData) {
-      auto value = zero(fifo.element);
+      auto value = idlePayload(fifo.element);
       if (failed(value))
         return failure();
       inputData = *value;
