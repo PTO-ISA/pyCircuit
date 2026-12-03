@@ -106,7 +106,10 @@ private:
   ac::StaticExprAttr literal(uint64_t value);
   Type bits(unsigned width);
   DictionaryAttr occurrence(StringRef kind, unsigned ordinal);
-  StringRef storagePrimitive() const {
+  StringRef storagePrimitive(bool plain = false) const {
+    if (plain)
+      return explicitStorage ? "pycircuit.__builtins__.dff_policy"
+                             : "pycircuit.__builtins__.dff";
     return explicitStorage ? "pycircuit.__builtins__.dffe_policy"
                            : "pycircuit.__builtins__.dffe";
   }
@@ -288,9 +291,11 @@ Type ClockedMaterializer::bits(unsigned width) {
 }
 
 LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
-  bool useRegisterPolicy = kind == "dffe" && explicitStorage;
-  std::string name = kind == "dffe" ? storagePrimitive().str()
-                                     : ("pycircuit.__builtins__." + kind).str();
+  bool plainRegister = kind == "dff";
+  bool isRegister = plainRegister || kind == "dffe";
+  bool useRegisterPolicy = isRegister && explicitStorage;
+  std::string name = isRegister ? storagePrimitive(plainRegister).str()
+                                : ("pycircuit.__builtins__." + kind).str();
   for (Operation &op : *package.getBody()) {
     auto symbol = op.getAttrOfType<StringAttr>("sym_name");
     if (!symbol || symbol.getValue() != name)
@@ -317,6 +322,10 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
   SmallVector<StringRef> outputNames = fifo
       ? SmallVector<StringRef>{"ready", "valid", "data", "local_capacity"}
       : SmallVector<StringRef>{"q"};
+  if (plainRegister) {
+    inputs.erase(inputs.begin() + 2);
+    inputNames.erase(inputNames.begin() + 2);
+  }
   if (useRegisterPolicy) {
     inputs.push_back(payload);
     inputNames.push_back("reset_value");
@@ -3014,8 +3023,22 @@ LogicalResult ClockedMaterializer::bindStorage() {
       if (failed(closed)) return failure();
       data = *closed;
     }
-    SmallVector<Value> inputs{clock, reset, enable, data,
-                              graph.lookup(var.getInitial())};
+    auto instance = dyn_cast<ac::InstanceOp>(states[index]);
+    // Only discard the actual enable pin proved constant by SSA identity.
+    // Keep sampled Rule enables and incoming or composed updates intact. Global
+    // phase and commit permission still gate the DFF in each backend.
+    const bool plain = instance && enable == one && stateWriterCounts[index] == 1 &&
+                       !sampledEnables[index] && !incomingLocal(index);
+    SmallVector<Value> inputs{clock, reset};
+    if (plain) {
+      if (failed(addPrimitive("dff")))
+        return failure();
+      instance.setCalleeAttr(
+          FlatSymbolRefAttr::get(builder.getContext(), storagePrimitive(true)));
+    } else {
+      inputs.push_back(enable);
+    }
+    inputs.append({data, graph.lookup(var.getInitial())});
     if (explicitStorage)
       inputs.push_back(graph.lookup(var.getResetValue() ? var.getResetValue()
                                                         : var.getInitial()));
