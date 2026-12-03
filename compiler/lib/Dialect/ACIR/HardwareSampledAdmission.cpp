@@ -4344,6 +4344,38 @@ private:
       if (failed(known)) return failure();
       return known->value_or(false);
     };
+    auto samePath = [](SampledPathRef left, SampledPathRef right) {
+      return left.selectionControl == right.selectionControl &&
+             (!left.selectionControl || left.whenTrue == right.whenTrue);
+    };
+    auto matchesPath = [&](Value value, SampledPathRef path) -> FailureOr<bool> {
+      if (!path.selectionControl)
+        return isOne(value);
+      while (path.selectionControl) {
+        if (*path.selectionControl >= view.controls.size() || failed(budget.debit(1, consumer)))
+          return failure();
+        const auto &selection = view.controls[*path.selectionControl];
+        Value predicate = value;
+        if (selection.executionPath.selectionControl) {
+          auto pair = value.getDefiningOp<BitsBinaryOp>();
+          if (!pair || pair.getOpcode() != "and") return false;
+          value = pair.getLhs();
+          predicate = pair.getRhs();
+        }
+        auto compare = predicate.getDefiningOp<BitsCompareOp>();
+        if (!compare || compare.getPredicate() != "case_eq") return false;
+        auto actual = normal(compare.getLhs(), entry.scope);
+        auto expected = normal(selection.raw, entry.scope);
+        auto level = normal(compare.getRhs(), entry.scope);
+        if (failed(actual) || failed(expected) || failed(level)) return failure();
+        auto known = literal(*level, analysis, budget);
+        if (failed(known)) return failure();
+        if (!sameEndpoint(*actual, *expected) || !*known || **known != path.whenTrue)
+          return false;
+        path = selection.executionPath;
+      }
+      return true;
+    };
     auto capturedAvailability = [&](Value root) -> FailureOr<bool> {
       SmallVector<Value> pending{root};
       llvm::DenseSet<Value> visited;
@@ -4362,10 +4394,45 @@ private:
       }
       return true;
     };
-    // A direct data consumer may expose the captured payload only through a
-    // checked whole-state proposal or its ordinary return. Admission parsing
-    // authenticates the complete prefix and the proposal's final enable;
-    // the independent availability proof authenticates the supplied masks.
+    // Admission parsing authenticated these prefix outputs. Track their
+    // selection operators separately from ordinary data computation, and
+    // stop at raw controls: those still need their own payload witness.
+    llvm::DenseSet<unsigned> prefixSlots;
+    llvm::DenseSet<Operation *> prefixSelects;
+    if (llvm::any_of(view.requirements, [](const auto &requirement) {
+          return requirement.kind.getValue() == "branch";
+        })) {
+      SmallVector<Value> prefixes;
+      auto prefix = [&](unsigned slot) {
+        if (prefixSlots.insert(slot).second)
+          prefixes.push_back(body.getTerminator()->getOperand(slot));
+      };
+      prefix(view.fireResult);
+      llvm::DenseSet<Value> rawInputs;
+      for (const auto &control : view.controls) {
+        if (failed(budget.debit(1, consumer))) return failure();
+        prefix(control.reachedResult);
+        rawInputs.insert(control.raw);
+      }
+      for (const auto &check : view.bodyChecks) prefix(check.pathResult);
+      for (const auto &observation : view.observations) prefix(observation.pathResult);
+      if (writer)
+        for (const auto &candidate : writer->candidates) prefix(candidate.enableIndex);
+      llvm::DenseSet<Value> visited;
+      while (!prefixes.empty()) {
+        Value value = prefixes.pop_back_val();
+        if (failed(budget.debit(1, consumer))) return failure();
+        if (rawInputs.contains(value) || !visited.insert(value).second) continue;
+        auto *op = value.getDefiningOp();
+        if (!op || op->getParentOp() != consumer) continue;
+        if (isa<BitsSelectOp>(op)) prefixSelects.insert(op);
+        else if (!isStrictBitsOperation(op)) continue;
+        llvm::append_range(prefixes, op->getOperands());
+      }
+    }
+
+    // A checked data consumer may use an unavailable capture only through
+    // the exact statement and payload certified by its requirement.
     llvm::DenseSet<Operation *> dataRequirements;
     llvm::DenseSet<unsigned> dataSlots;
     llvm::DenseSet<Value> dataValues;
@@ -4376,28 +4443,32 @@ private:
       Value value = work.pop_back_val();
       for (Operation *user : value.getUsers()) {
         if (failed(budget.debit(1, user))) return failure();
-        if (user->getParentOp() != consumer || !isStrictBitsOperation(user)) continue;
+        if (user->getParentOp() != consumer ||
+            (!isStrictBitsOperation(user) && !prefixSelects.contains(user))) continue;
         computations.insert(user);
         for (Value result : user->getResults())
           if (dataValues.insert(result).second) work.push_back(result);
       }
     }
     auto *terminator = body.getTerminator();
+    bool branchAvailable = false;
     for (const auto &requirement : view.requirements) {
       auto operation = requirement.operation;
       Value requiredPayload = operation.getPayload();
       if (!dataValues.contains(requiredPayload))
         continue;
       auto kind = requirement.kind.getValue();
-      if (kind != "state_write" && kind != "return" && kind != "log")
+      if (kind != "state_write" && kind != "return" && kind != "log" &&
+          kind != "branch")
         continue;
       if (failed(budget.debit(1, consumer))) return failure();
       const auto &control = view.controls[requirement.control];
       auto available = capturedAvailability(operation.getAvailability());
-      auto reached = isOne(operation.getPath());
+      auto reached = matchesPath(operation.getPath(), control.executionPath);
       if (failed(reached) || failed(available)) return failure();
       if (!*reached || !*available ||
-          control.executionPath.selectionControl || !control.invocation.empty())
+          ((kind == "state_write" || kind == "return") && control.executionPath.selectionControl) ||
+          !control.invocation.empty())
         return false;
       bool matched = false;
       if (kind == "state_write" && requirement.operand == 1 && writer) {
@@ -4422,14 +4493,25 @@ private:
           dataSlots.insert(requirement.operand);
           matched = true;
         }
-      }
-      if (kind == "log") {
+      } else if (kind == "branch") {
+        if (requirement.operand != 0 || requirement.control + 1 >= view.controls.size())
+          return false;
+        const auto &selection = view.controls[requirement.control + 1];
+        matched = selection.kind == SampledControlKind::BranchSelect &&
+                  selection.raw == requiredPayload && selection.invocation.empty() &&
+                  selection.id.get("check") == requirement.occurrence &&
+                  samePath(selection.executionPath, control.executionPath);
+        if (matched) {
+          dataSlots.insert(selection.rawResult);
+          branchAvailable = true;
+        }
+      } else if (kind == "log") {
         for (const auto &observation : view.observations) {
           if (failed(budget.debit(1, consumer))) return failure();
           // Bind this demand to the actual ordered observation instance and
           // operand, not merely another equal payload in the Rule's suffix.
           if (observation.id.get("site") != requirement.occurrence ||
-              observation.executionPath.selectionControl ||
+              !samePath(observation.executionPath, control.executionPath) ||
               observation.id.getAs<ArrayAttr>("invocation").size() ||
               requirement.operand >= observation.values.size()) continue;
           if (observation.values[requirement.operand] != requiredPayload) continue;
@@ -4525,13 +4607,18 @@ private:
       if (operand == 0 && (requirements.contains(owner) ||
                            dataRequirements.contains(owner)))
         continue;
+      if (operand == 2 && dataRequirements.contains(owner))
+        continue;
       if (owner != terminator) return false;
       if (dataSlots.contains(operand) ||
           (value == payload && rawSlots.contains(operand)))
         continue;
-      if (!guardValues.contains(value) || !guardSlots.contains(operand))
+      if (guardValues.contains(value) && guardSlots.contains(operand)) {
+        livePrefix = true;
+        continue;
+      }
+      if (!branchAvailable || !prefixSlots.contains(operand))
         return false;
-      livePrefix = true;
     }
     return requirements.empty() || livePrefix;
   }

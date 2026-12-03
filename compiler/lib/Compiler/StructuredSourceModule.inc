@@ -63,6 +63,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                      b.getArrayAttr({b.getStringAttr("default")})),
       b.getNamedAttr("root_kind",
                      b.getStringAttr(decl.system ? "system" : "module"))};
+  SmallVector<NamedAttribute> resultKinds;
+  for (const Port &output : decl.outputs) {
+    StringRef kind;
+    if (output.sourceKind == ac::detail::ValueKind::Boolean)
+      kind = "boolean";
+    else if (output.sourceKind == ac::detail::ValueKind::Integer)
+      kind = "integer";
+    else if (output.fixedBits && isa<ac::BitsType>(output.type))
+      kind = "fixed_bits";
+    if (!kind.empty())
+      resultKinds.push_back(b.getNamedAttr(output.name, b.getStringAttr(kind)));
+  }
+  if (!resultKinds.empty())
+    moduleAttrs.push_back(b.getNamedAttr("result_kinds", b.getDictionaryAttr(resultKinds)));
   if (decl.executionModel)
     moduleAttrs.push_back(
         b.getNamedAttr("execution_model", decl.executionModel));
@@ -72,6 +86,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   Operation *module = createOp(
       b, decl.node.location(b.getContext(), source.path), "sac.module", {}, {},
       moduleAttrs, 1);
+  if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
+    return failure();
   Block *graph = new Block();
   module->getRegion(0).push_back(graph);
   OpBuilder at = OpBuilder::atBlockEnd(graph);
@@ -376,12 +392,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return error() << "structured module call requires a Module";
     FunctionType signature;
     SmallVector<StringRef> formals;
-    bool parameters = false;
+    ArrayAttr parameterFormals;
     const ModuleDecl *provider = nullptr;
     if (auto found = local.find(function.string("id"));
         found != local.end()) {
       provider = &modules[found->second];
-      parameters = !provider->parameters.empty();
+      if (!provider->parameters.empty()) {
+        auto declaration = moduleSignatureAttrs(*provider);
+        if (failed(declaration))
+          return failure();
+        parameterFormals = declaration->getAs<ArrayAttr>("parameters");
+      }
       // Merge the reference and ordinary inputs in source order; a
       // reference parameter is an ordinary module_ref input here.
       llvm::StringMap<FlatSymbolRefAttr> refsByName;
@@ -419,17 +440,48 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               binding->declaration->getAttrOfType<ArrayAttr>("input_names"))
         for (Attribute raw : inputs)
           formals.push_back(cast<StringAttr>(raw).getValue());
-      if (auto declared =
-              binding->declaration->getAttrOfType<ArrayAttr>("parameters"))
-        parameters = !declared.empty();
+      parameterFormals =
+          binding->declaration->getAttrOfType<ArrayAttr>("parameters");
     }
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
-    if (parameters)
-      return error() << "structured v1 does not admit integer module parameters";
-    auto actuals = normalizeCallArguments(
-        call, formals, error,
-        "module call arguments differ from the callee declaration");
+    SmallVector<Attribute> integerActuals;
+    auto actuals = [&]() -> FailureOr<SmallVector<AstNode>> {
+      if (!parameterFormals || parameterFormals.empty())
+        return normalizeCallArguments(
+            call, formals, error,
+            "module call arguments differ from the callee declaration");
+
+      // The direct-call binder keeps static keywords out of the SSA arguments.
+      SmallVector<Attribute> portFormals;
+      for (StringRef name : formals)
+        portFormals.push_back(b.getDictionaryAttr(
+            {b.getNamedAttr("name", b.getStringAttr(name))}));
+      auto callSignature = b.getDictionaryAttr({
+          b.getNamedAttr("sym_name", b.getStringAttr(binding->symbol.getValue())),
+          b.getNamedAttr("parameters", parameterFormals),
+          b.getNamedAttr("type_parameters", b.getArrayAttr({})),
+          b.getNamedAttr("ac.parameters", b.getArrayAttr(portFormals))});
+      auto bound = bindParameters(callSignature, call, decl.symbol,
+                                  /*directCall=*/true);
+      if (failed(bound))
+        return failure();
+      integerActuals = std::move(*bound);
+
+      SmallVector<Type> specialized(signature.getInputs());
+      llvm::append_range(specialized, signature.getResults());
+      for (Type &type : specialized) {
+        auto resolved = substitute(type, callSignature, integerActuals, {});
+        if (failed(resolved))
+          return failure();
+        type = *resolved;
+      }
+      ArrayRef<Type> types = specialized;
+      unsigned inputCount = signature.getNumInputs();
+      signature = FunctionType::get(b.getContext(), types.take_front(inputCount),
+                                    types.drop_front(inputCount));
+      return moduleActuals(callSignature, call);
+    }();
     if (failed(actuals))
       return failure();
     // Module-reference actuals bind the instance itself; ordinary actuals
@@ -452,7 +504,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (failed(value))
         return failure();
       auto converted = [&]() -> FailureOr<Value> {
-        if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target)) {
+        if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target) &&
+            !ac::areEquivalentHardwareTypes((*value).getType(), target)) {
           // A callee's wider unsigned input boundary zero-extends a narrower
           // unsigned Bits actual, matching the legacy module-call boundary.
           ac::HardwareAnalysis analysis(*body);
@@ -485,10 +538,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     declaredNames.insert(name);
     Location location = call.location(b.getContext(), source.path);
     Type handleType = ac::ModuleRefType::get(b.getContext(), binding->symbol);
+    SmallVector<NamedAttribute> instanceAttrs{
+        at.getNamedAttr("sym_name", at.getStringAttr(name)),
+        at.getNamedAttr("callee", binding->symbol)};
+    if (!integerActuals.empty())
+      instanceAttrs.push_back(at.getNamedAttr("integer_actuals",
+                                             at.getArrayAttr(integerActuals)));
     Operation *instance = createOp(
         at, location, "sac.instance", instanceParams, {handleType},
-        {at.getNamedAttr("sym_name", at.getStringAttr(name)),
-         at.getNamedAttr("callee", binding->symbol)});
+        instanceAttrs);
     SmallVector<Type> callInputs{handleType};
     llvm::append_range(callInputs, inputTypes);
     SmallVector<Value> operands{instance->getResult(0)};
@@ -502,19 +560,29 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(
                              {1, static_cast<int32_t>(inputs.size())}))});
-    // Local module outputs keep their declared source kinds so later
-    // boundaries (e.g. struct constructor fields) accept them.  Imported
-    // module outputs carry no contract in the SAC interface; aggregate
-    // results need none, and scalar imported outputs remain a known gap.
-    if (provider)
+    // The source kind of a scalar result is separate from its packed type.
+    // For imported modules, the header carries the same facts as the body.
+    if (provider) {
       for (auto [result, output] :
            llvm::zip(evaluation->getResults(), provider->outputs)) {
-        if (result.getType() != output.type)
-          continue;
         remember(result, output.sourceKind);
         if (output.fixedBits)
           fixedValues.insert(result);
       }
+    } else if (auto kinds = binding->declaration->getAttrOfType<DictionaryAttr>("result_kinds")) {
+      auto outputNames = binding->declaration->getAttrOfType<ArrayAttr>("output_names");
+      for (auto [result, raw] : llvm::zip_equal(evaluation->getResults(), outputNames)) {
+        auto kind = kinds.getAs<StringAttr>(cast<StringAttr>(raw).getValue());
+        if (!kind)
+          continue;
+        if (kind.getValue() == "fixed_bits")
+          fixedValues.insert(result);
+        else if (kind.getValue() == "boolean")
+          remember(result, ac::detail::ValueKind::Boolean);
+        else if (kind.getValue() == "integer")
+          remember(result, ac::detail::ValueKind::Integer);
+      }
+    }
     // A module call evaluates to its instance handle followed by its
     // outputs; an assignment of one fewer Name consumes the outputs and
     // discards the handle, and an assignment of exactly one Name to an
@@ -667,6 +735,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   auto lowerStructuredReturn = [&](AstNode node, llvm::StringMap<Value> &values)
       -> FailureOr<SmallVector<Value>> {
     SmallVector<Value> outputs;
+    bool namedMapping = decl.returnShape == ReturnShape::Mapping;
     if (decl.returnShape == ReturnShape::None) {
       if (node && !(node.kind() == "Constant" &&
                     isa<UnitAttr>(node.get("value"))))
@@ -698,7 +767,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     } else if (decl.returnShape == ReturnShape::Struct) {
       elements.push_back(node);
     } else {
-      return error() << "named output mapping is not a SAC module return";
+      if (node.kind() != "Dict" ||
+          node.array("keys").size() != decl.outputs.size() ||
+          node.array("values").size() != decl.outputs.size())
+        return error() << "return requires matching named output mapping";
+      for (auto [index, output] : llvm::enumerate(decl.outputs)) {
+        AstNode key = node.item("keys", index);
+        auto name = key.kind() == "Constant"
+                        ? dyn_cast_or_null<StringAttr>(key.get("value"))
+                        : StringAttr();
+        if (!name || name.getValue() != output.name)
+          return error() << "return output key/order mismatch";
+        elements.push_back(node.item("values", index));
+      }
     }
     for (auto [element, output] : llvm::zip(elements, decl.outputs)) {
       FailureOr<Value> value = failure();
@@ -725,6 +806,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       }
       if (failed(value))
         return failure();
+      if (namedMapping) {
+        value = boundary(*value, output, element, at, decl.symbol);
+        if (failed(value))
+          return failure();
+      }
       auto converted = exactType(*value, output.type, element, at);
       if (failed(converted))
         return failure();
@@ -2695,6 +2781,25 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       operands.push_back(*value);
     }
     pending.queue->setOperands(operands);
+  }
+  // Execution roles are declared with source names, whereas SAC instance
+  // symbols are allocation identities and may be generated from the callee.
+  // Preserve the root's binding while the source name environment is available.
+  if (decl.executionModel) {
+    if (auto worker = decl.executionModel.getAs<StringAttr>("worker")) {
+      Value handle = moduleValues.lookup(worker.getValue());
+      if (!handle || !isa<ac::ModuleRefType>(handle.getType()))
+        handle = instanceHandles.lookup(worker.getValue());
+      Operation *instance = handle ? handle.getDefiningOp() : nullptr;
+      auto symbol = instance && instance->getName().getStringRef() == "sac.instance"
+                        ? instance->getAttrOfType<StringAttr>("sym_name")
+                        : StringAttr();
+      if (!symbol)
+        return module->emitOpError("execution worker must name a directly allocated Module instance");
+      NamedAttrList model(decl.executionModel);
+      model.set("worker", symbol);
+      module->setAttr("execution_model", model.getDictionary(b.getContext()));
+    }
   }
   createOp(at, decl.node.location(b.getContext(), source.path), "sac.yield",
            moduleOutputs, {}, {});

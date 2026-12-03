@@ -1,6 +1,7 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareValueAvailability.h"
+#include "Dialect/ACIR/HardwareValueProofs.h"
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
@@ -114,6 +115,158 @@ LogicalResult verifyRoot(RootOp root) {
     if (!policy || policy.size() != 1 || !reset ||
         (reset.getValue() != "strict" && reset.getValue() != "if_one"))
       return root.emitOpError("execution policy requires reset = strict or if_one");
+  }
+  return success();
+}
+
+LogicalResult verifyReplayValue(Operation *op, const ac::HardwareAnalysis &hardware,
+                                StringRef scope) {
+  if (auto constant = dyn_cast<ac::BitsConstant4Op>(op))
+    if (constant.getPattern().find_first_of("xXzZ") != StringRef::npos)
+      return op->emitOpError() << scope << " requires known literals";
+  if (auto binary = dyn_cast<ac::BitsBinaryOp>(op))
+    if ((binary.getOpcode() == "udiv" || binary.getOpcode() == "urem") &&
+        !ac::detail::nonzero(binary.getRhs(), hardware, op))
+      return op->emitOpError() << scope << " division requires a proven nonzero denominator";
+  return success();
+}
+
+// Stutter reduction requires a complete finite-state witness. The caller
+// checks that the witness is a whole read of the root's sole variable; the
+// closed program analysis supplies instance/domain and resource identities.
+LogicalResult verifyFixedPointExecution(
+    const StructuredProgram &program, const ac::HardwareAnalysis &hardware,
+    ac::detail::SourceCheckBudget &budget) {
+  budget.setPhase("structured fixed-point execution");
+  for (auto [index, definition] : llvm::enumerate(program.definitions)) {
+    auto module = definition.module;
+    const bool isRoot = index == program.rootIndex;
+    if (definition.explicitDomains || !definition.childStates.empty() ||
+        !definition.incomingStates.empty())
+      return module.emitOpError(
+          "fixed-point execution requires a single inherited domain and local state");
+    if (const auto &clocked = definition.clocked) {
+      if (!clocked->fifos.empty() || !clocked->memories.empty() ||
+          (!isRoot && !clocked->variables.empty()))
+        return module.emitOpError(
+            "fixed-point execution does not admit hidden state or native resources");
+      if (isRoot && clocked->rules.size() != 1)
+        return module.emitOpError(
+            "fixed-point root requires one atomic clocked Rule");
+    }
+    if (module.walk([&](Operation *op) {
+          if (failed(budget.debit(1, op)))
+            return WalkResult::interrupt();
+          auto reject = [&](StringRef message) {
+            op->emitOpError(message);
+            return WalkResult::interrupt();
+          };
+          if (isa<RegisterOp, EffectOp>(op))
+            return reject("fixed-point execution does not admit explicit "
+                          "registers, assertions or observations");
+          if (auto guard = dyn_cast<GuardOp>(op))
+            if (!ac::detail::literalIs(guard.getPredicate(), 1, hardware, op))
+              return reject("fixed-point callable guards must be total and unconditional");
+          return failed(verifyReplayValue(op, hardware, "fixed-point execution"))
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        }).wasInterrupted())
+      return failure();
+  }
+  return success();
+}
+
+LogicalResult verifyRequestInterface(
+    ModuleOp module, const StructuredClocked &clocked, StringAttr publication,
+    const ac::HardwareAnalysis &hardware, bool timing) {
+  auto signature = module.getFunctionType();
+  auto inputs = module.getInputNames();
+  auto outputs = module.getOutputNames();
+  auto error = [&] {
+    return module.emitOpError("request execution requires the checked request/response ABI for its strategy");
+  };
+  if (!publication || signature.getNumInputs() != (timing ? 3u : 2u) || signature.getNumResults() < 2 ||
+      inputs[0] != StringAttr::get(module.getContext(), "request") ||
+      inputs[1] != StringAttr::get(module.getContext(), "active") ||
+      (timing && inputs[2] != StringAttr::get(module.getContext(), "consume")) ||
+      outputs[0] != StringAttr::get(module.getContext(), "ack") ||
+      outputs[1] != StringAttr::get(module.getContext(), "completion") ||
+      clocked.fifos.size() != (timing ? 2u : 0u) || !clocked.memories.empty())
+    return error();
+  auto bitOne = [&](Type type) {
+    auto width = hardware.getPackedWidth(type, {}, module);
+    return isa<ac::BitsType>(type) && succeeded(width) && *width == 1;
+  };
+  if (!bitOne(signature.getInput(1)) || (timing && !bitOne(signature.getInput(2))) ||
+      !bitOne(signature.getResult(0)))
+    return error();
+  auto request = dyn_cast<ac::StructType>(signature.getInput(0));
+  auto response = dyn_cast<ac::StructType>(signature.getResult(1));
+  auto declaration = response ? hardware.lookupStruct(response) : ac::StructOp();
+  if (!request || !declaration || !llvm::any_of(declaration.getFields(), [&](Attribute raw) {
+        auto field = cast<DictionaryAttr>(raw);
+        return field.getAs<StringAttr>("name") == publication &&
+               bitOne(field.getAs<TypeAttr>("type").getValue());
+      }))
+    return error();
+  auto *yield = module.getBody().front().getTerminator();
+  auto ruleIndex = [&](unsigned result) -> std::optional<unsigned> {
+    auto value = yield->getOperand(result).getDefiningOp<ResultOp>();
+    if (value)
+      for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
+        auto operation = rule.operation;
+        if (operation.getSymName() == value.getRule())
+          return index;
+      }
+    return std::nullopt;
+  };
+  auto offer = ruleIndex(0), consume = ruleIndex(1);
+  if (!offer || !consume || offer == consume)
+    return error();
+  for (unsigned port = 2; port < outputs.size(); ++port)
+    if (!isa<ac::BitsType>(signature.getResult(port)) ||
+        outputs[port] != StringAttr::get(module.getContext(), "snapshot_" + std::to_string(port - 2)))
+      return error();
+  if (!timing)
+    return success();
+  for (auto [index, ingress] : llvm::enumerate(clocked.fifos)) {
+    const auto &egress = clocked.fifos[1 - index];
+    if (ingress.producer == offer && egress.consumer == consume && ingress.consumer &&
+        ingress.consumer == egress.producer && ingress.consumer != offer &&
+        ingress.consumer != consume &&
+        ac::areEquivalentHardwareTypes(ingress.element, request) &&
+        ac::areEquivalentHardwareTypes(egress.element, response))
+      return success();
+  }
+  return error();
+}
+
+LogicalResult verifyFunctionalRequestClosure(
+    const StructuredProgram &program, const ac::HardwareAnalysis &hardware,
+    ac::detail::SourceCheckBudget &budget) {
+  budget.setPhase("structured functional request execution");
+  for (const auto &definition : program.definitions) {
+    auto module = definition.module;
+    if (definition.explicitDomains ||
+        (definition.clocked && (!definition.clocked->fifos.empty() || !definition.clocked->memories.empty())))
+      return module.emitOpError("functional requests require scalar state and a resource-free closure");
+    if (module.walk([&](Operation *op) {
+          if (failed(budget.debit(1, op)))
+            return WalkResult::interrupt();
+          if (auto variable = dyn_cast<VarOp>(op))
+            if (!isa<ac::BitsType>(variable.getInitial().getType())) {
+              variable.emitOpError("functional requests require finite scalar state");
+              return WalkResult::interrupt();
+            }
+          if (isa<RegisterOp>(op)) {
+            op->emitOpError("functional requests do not admit hidden registers");
+            return WalkResult::interrupt();
+          }
+          return failed(verifyReplayValue(op, hardware, "functional request execution"))
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        }).wasInterrupted())
+      return failure();
   }
   return success();
 }
@@ -1054,11 +1207,11 @@ LogicalResult Analyzer::analyzeAvailability(
         } else if (auto yield = dyn_cast<YieldOp>(user); yield && yield->getParentOp() == rule) {
           // A pure computation before this return does not demand the value.
         } else if (auto effect = dyn_cast<EffectOp>(user);
-                   effect && effect->getParentOp() == rule && effect.getKind() != "assert") {
+                   effect && effect.getKind() != "assert") {
           // Observation payloads are demanded only at this reached statement.
-        } else if (ac::detail::isStrictBitsOperation(user) && user->getParentOp() == rule) {
+        } else if (isa<IfOp>(user) || ac::detail::isStrictBitsOperation(user)) {
         } else {
-          return user->emitOpError("available capture requires a direct guard, state write or return");
+          return user->emitOpError("capture availability requires a supported ordered use");
         }
       }
       const auto &sources = wireSources[leaves.front()];
@@ -1066,11 +1219,33 @@ LogicalResult Analyzer::analyzeAvailability(
         return failure();
       consumer.guardCaptures.push_back({unsigned(index), sources});
     }
+    if (consumer.guardCaptures.empty())
+      continue;
+
+    SmallVector<Operation *> statements;
+    auto visited = ordered.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<CallOp, LoopOp>(op)) {
+        op->emitOpError("capture availability is unsupported through a call or loop");
+        return WalkResult::interrupt();
+      }
+      if (auto branch = dyn_cast<IfOp>(op);
+          branch && (branch.getNumResults() || !clocked->branchWrites.lookup(branch).empty())) {
+        branch.emitOpError("capture availability requires observation-only arms");
+        return WalkResult::interrupt();
+      }
+      if (failed(budget.debit(1, op)))
+        return WalkResult::interrupt();
+      statements.push_back(op);
+      return WalkResult::advance();
+    });
+    if (visited.wasInterrupted())
+      return failure();
     llvm::DenseMap<Value, SmallVector<unsigned>> required;
     llvm::DenseMap<unsigned, SmallVector<unsigned>> candidateRequired;
     for (const auto &capture : consumer.guardCaptures)
       required[ordered.getArgument(capture.capture)].push_back(capture.capture);
-    for (Operation &op : ordered) {
+    for (Operation *statement : statements) {
+      Operation &op = *statement;
       if (auto read = dyn_cast<ReadOp>(op)) {
         required[read.getValue()] = candidateRequired.lookup(clocked->stateAccesses.lookup(read));
         continue;
@@ -1085,6 +1260,13 @@ LogicalResult Analyzer::analyzeAvailability(
       inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
       if (ac::detail::isStrictBitsOperation(&op)) {
         for (Value value : op.getResults()) required[value] = inputs;
+      } else if (auto branch = dyn_cast<IfOp>(op)) {
+        if (!inputs.empty()) {
+          if (!clocked->checkedBranches.contains(branch))
+            return branch.emitOpError("an available selector requires an ordered observation");
+          clocked->dataCaptureUses[branch].push_back(
+              {inputs, 0, StructuredDataCaptureUse::Kind::Branch});
+        }
       } else if (auto write = dyn_cast<WriteOp>(op)) {
         if (!inputs.empty() && (write.getIndex() || clocked->writePaths.contains(write)))
           return write.emitOpError("available writes currently require a whole scalar state");
@@ -1104,10 +1286,6 @@ LogicalResult Analyzer::analyzeAvailability(
         return op.emitOpError("available local values require a strict computation, whole state write or return");
       }
     }
-    if (!consumer.guardCaptures.empty())
-      for (Operation &op : ordered)
-        if (isa<CallOp, IfOp, LoopOp>(op))
-          return op.emitOpError("gated guard consumer requires a direct ordered body");
   }
 
   SmallVector<StructuredAvailability> ports(module.getFunctionType().getNumResults());
@@ -1472,7 +1650,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
 FailureOr<StructuredProgram> Analyzer::run() {
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
-                                        "gfir.execution_model", "ac.source_units"})))
+                                        "gfir.execution_model", "gfir.execution_selection",
+                                        "ac.source_units"})))
     return failure();
   if (Attribute raw = package->getAttr("gfir.profile")) {
     auto profile = dyn_cast<StringAttr>(raw);
@@ -1604,6 +1783,10 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  auto selection = package->getAttrOfType<StringAttr>("gfir.execution_selection");
+  if (package->hasAttr("gfir.execution_selection") &&
+      (!selection || (selection.getValue() != "timing" && selection.getValue() != "functional")))
+    return result.root.emitOpError("execution selection must be timing or functional");
   if (Attribute raw = package->getAttr("gfir.execution_model")) {
     auto model = dyn_cast<DictionaryAttr>(raw);
     auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
@@ -1611,23 +1794,34 @@ FailureOr<StructuredProgram> Analyzer::run() {
                              : IntegerAttr();
     auto signature = top.getFunctionType();
     const auto &rootDefinition = result.definitions[result.rootIndex];
-    if (!model || model.size() != 2 || !profile ||
-        profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
-        !stateOutput.getType().isSignlessInteger(64) ||
-        stateOutput.getInt() < 0 || stateOutput.getInt() >= 2 ||
-        result.root.getKind() != "module" ||
-        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked ||
-        signature.getNumInputs() != 1 || signature.getNumResults() != 2)
-      return result.root.emitOpError(
-          "inconsistent clocked fixed-point execution model");
-    const auto &states = rootDefinition.clocked->variables;
-    auto *yield = top.getBody().front().getTerminator();
-    auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
-    if (states.size() != 1 || !read ||
-        read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
-      return top.emitOpError("fixed-point state output must read the sole whole state cell");
+    if (!model || model.size() != 2 || !profile || result.root.getKind() != "module" ||
+        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked)
+      return result.root.emitOpError("invalid Structured execution model");
+    if (profile.getValue() == "request_response_v1") {
+      bool timing = !selection || selection.getValue() == "timing";
+      if (failed(verifyRequestInterface(top, *rootDefinition.clocked,
+              model.getAs<StringAttr>("publication_field"), hardware, timing)) ||
+          (!timing && failed(verifyFunctionalRequestClosure(result, hardware, budget))))
+        return failure();
+    } else {
+      if (profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
+          !stateOutput.getType().isSignlessInteger(64) || stateOutput.getInt() < 0 ||
+          stateOutput.getInt() >= 2 || signature.getNumInputs() != 1 ||
+          signature.getNumResults() != 2)
+        return result.root.emitOpError("inconsistent clocked fixed-point execution model");
+      const auto &states = rootDefinition.clocked->variables;
+      auto *yield = top.getBody().front().getTerminator();
+      auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
+      if (states.size() != 1 || !read ||
+          read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
+        return top.emitOpError("fixed-point state output must read the sole whole state cell");
+      if (failed(verifyFixedPointExecution(result, hardware, budget)))
+        return failure();
+    }
     result.executionModel = model;
   }
+  if (selection && !result.executionModel)
+    return result.root.emitOpError("execution selection requires a checked model");
   if (result.root.getFunctionalStepAttr()) {
     auto plan = analyzeAtomicStep(result.root, result.definitions[result.rootIndex], hardware);
     if (failed(plan))

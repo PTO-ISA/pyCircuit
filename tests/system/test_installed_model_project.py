@@ -11,7 +11,8 @@ import pytest
 pytestmark = pytest.mark.system
 
 
-def test_installed_model_project(tmp_path):
+@pytest.mark.parametrize("ir", ("acir", "structured"))
+def test_installed_model_project(tmp_path, ir):
     prefix = os.environ.get("PYC_TOOLCHAIN_ROOT")
     if not prefix:
         pytest.skip("installed CompilerDev/Runtime required")
@@ -30,11 +31,17 @@ def test_installed_model_project(tmp_path):
         return result
 
     invoke("init", project, "--template", "backpressure")
-    invoke("verify", project, "--build-dir", build, "--toolchain", prefix, "--rtl")
+    verify = ("verify", project, "--ir", ir, "--build-dir", build, "--toolchain", prefix)
+    invoke(*verify, "--rtl")
     result = json.loads((build / "verification.json").read_text())
     assert result["status"] == "passed" and len(result["views"]) == 4
     assert result["same_final_ir_per_strategy"] is True
     assert all(view["final_state"] == [4, 27912, 4, 1] for view in result["views"])
+    if ir == "structured":
+        for strategy in ("functional", "timing"):
+            for target in ("cpp", "verilog"):
+                directory = build / f"{strategy}-{target}"
+                assert (directory / "structured/design.gfir.mlir").is_file()
     # Independent discrete reference: input depth2/L1, output depth1/L2,
     # II1, consumer waits until6. No DUT event times or outputs enter this model.
     requests = json.loads((project / "requests.json").read_text())
@@ -108,9 +115,7 @@ def test_installed_model_project(tmp_path):
     data = json.loads(golden.read_text())
     data["functional_completions"][0]["value"] += 1
     golden.write_text(json.dumps(data))
-    error = invoke(
-        "verify", project, "--build-dir", build, "--toolchain", prefix, success=False
-    )
+    error = invoke(*verify, success=False)
     assert "completion[0]" in error.stderr
     assert json.loads((build / "verification.json").read_text())["status"] == "failed"
 
@@ -118,7 +123,5 @@ def test_installed_model_project(tmp_path):
     rows = json.loads(inputs.read_text())
     rows[0]["request"]["value"] = 65536
     inputs.write_text(json.dumps(rows))
-    error = invoke(
-        "verify", project, "--build-dir", build, "--toolchain", prefix, success=False
-    )
+    error = invoke(*verify, success=False)
     assert "inputs[0].request.value" in error.stderr

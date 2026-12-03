@@ -242,7 +242,10 @@ void stripStructuredProvenance(ModuleOp module) {
     return DictionaryAttr::get(dictionary.getContext(), fields);
   });
   module->walk([&](Operation *operation) {
-    operation->removeAttr("ac.origin");
+    // Final verification uses the authored occurrence to identify restricted
+    // four-state observers and prove their results only reach diagnostics.
+    if (!operation->hasAttr("ac.verification_observer"))
+      operation->removeAttr("ac.origin");
     for (StringRef name : {"system_samples", "ac.system_samples"})
       if (auto samples = operation->getAttrOfType<DictionaryAttr>(name))
         sampleSchedules.insert(samples);
@@ -352,6 +355,12 @@ extractStructuredSourceInterface(ModuleOp body) {
          builder.getNamedAttr("ac.source_owner", owner),
          builder.getNamedAttr("ac.declaration_role",
                               builder.getStringAttr("definition"))});
+    if (auto parameters = operation.getAttrOfType<ArrayAttr>("parameters");
+        parameters && !parameters.empty())
+      state.addAttribute("parameters", parameters);
+    if (auto kinds = operation.getAttrOfType<DictionaryAttr>("result_kinds");
+        kinds && !kinds.empty())
+      state.addAttribute("result_kinds", kinds);
     if (!body->hasAttr("sac.compact"))
       state.addAttribute(
           "ac.origin",

@@ -19,6 +19,7 @@ target_link_libraries(pycircuit-link PRIVATE
   GFIRValidation
   HWIRValidation
   GFIRDialect
+  GFIRStructured
   SACDialect
   ACIRSourceCompiler
   MLIRArithDialect

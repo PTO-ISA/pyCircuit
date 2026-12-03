@@ -27,14 +27,10 @@ def main():
         help="Select existing latency/reset scenarios without changing them",
     )
     a = p.parse_args()
+    strategies = a.strategy or ["timing", "functional"]
+    build_dir = a.output / "build"
     if a.ir == "structured":
-        if a.strategy and "functional" in a.strategy:
-            p.error("structured RV32I verification requires the timing strategy")
-        strategies = ["timing"]
-        build_dir = a.output / "build" / "structured"
-    else:
-        strategies = a.strategy or ["timing", "functional"]
-        build_dir = a.output / "build"
+        build_dir /= "structured"
     targets = a.target or ["cpp", "verilog"]
     a.prefix = a.prefix.resolve()
     a.programs = a.programs.resolve()

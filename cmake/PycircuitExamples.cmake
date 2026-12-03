@@ -46,8 +46,8 @@ function(pycircuit_add_example name)
   set(_source_ir_args)
   if(PYC_EXAMPLE_IR STREQUAL "structured")
     if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
-       (NOT PYC_EXAMPLE_EXECUTION STREQUAL "timing" OR NOT PYC_EXAMPLE_MODEL_TOP))
-      message(FATAL_ERROR "Structured execution models require timing and a model root")
+       (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
+      message(FATAL_ERROR "Structured execution models require a strategy and a model root")
     endif()
     set(_body_extension sac)
     set(_interface_extension interface.sac)
@@ -253,11 +253,14 @@ function(pycircuit_add_example name)
     add_custom_command(OUTPUT "${_structured}/gfir.json"
       BYPRODUCTS "${_structured_ir}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured -o "${_structured}" --replace
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured
+        --target gfir ${_execution_args} -o "${_structured}" --replace
       DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
     add_custom_command(OUTPUT "${_final}"
-      COMMAND "${_opt}" "${_structured_ir}" --gfir-to-hwir --ac-verify-hardware -o "${_final}"
-      DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}" VERBATIM)
+      COMMAND "${PYC_DRIVER}" link --from-gfir "${_structured}" --target final
+        -o "${_final}" --replace
+      DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}"
+        ${_helpers} VERBATIM)
   else()
     add_custom_command(OUTPUT "${_final}"
       COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace

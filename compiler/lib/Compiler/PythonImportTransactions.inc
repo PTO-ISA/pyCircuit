@@ -791,7 +791,8 @@ LogicalResult Importer::emitSourceTransactions(ModuleDecl &decl) {
     module->setAttr("ac.reference_parameters", decl.references);
   if (decl.executionModel)
     module->setAttr("ac.execution_model", decl.executionModel);
-  if (failed(validateExecutionModelDeclaration(module))) return failure();
+  if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
+    return failure();
   if (decl.system)
     module->setAttr("ac.root_kind", b.getStringAttr("system"));
   if (decl.systemSamples)

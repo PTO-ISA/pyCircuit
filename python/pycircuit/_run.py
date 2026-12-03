@@ -63,14 +63,6 @@ def run_command(
         raise _DriverError("execution must be functional or timing")
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
-    if (
-        ir == "structured"
-        and execution is not None
-        and (execution != "timing" or memory is None)
-    ):
-        raise _DriverError(
-            "structured execution models require --execution timing, --model and --memory"
-        )
     if memory is not None and (
         inputs is not None
         or model is None
@@ -197,6 +189,7 @@ def run_command(
         "PYCIRCUIT_SOURCE_COMPILER",
         "PYCIRCUIT_LINKER",
         "PYCIRCUIT_EMITTER",
+        "PYCIRCUIT_OPT",
         "PYCIRCUIT_NATIVE_BUILD",
     ):
         env.pop(name, None)

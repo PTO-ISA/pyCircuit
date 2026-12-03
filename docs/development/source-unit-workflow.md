@@ -14,7 +14,7 @@ while an external consumer retains scheduling and architectural state ownership.
 ## Publishing final HWIR from SAC
 
 ```sh
-pycircuit compile --ir sac -c src/counter.py --source-root src --package-prefix demo -o units/counter
+pycircuit compile --ir sac -c counter.py --source-root src --package-prefix demo -o units/counter
 pycircuit link --ir structured units/counter --top demo.counter.Counter --target final -o counter.ac
 pycircuit emit counter.ac --target cpp -o cpp
 pycircuit emit counter.ac --target verilog -o rtl
@@ -52,6 +52,14 @@ also takes `--cycles` and `--consumer-start`. The run receipt records execution,
 not oracle approval. The example helper's explicit `PROVIDER_UNITS` and
 `MODEL_SOURCES` close public providers and model units independently from their
 consuming System bench. See the example README for portable commands.
+
+The Structured path supports the `clocked_fixedpoint_v1` memory adapter in
+both strategies. It checks the complete state witness and the closed clock
+domain in GFIR. The Structured request adapter accepts the declared single-worker
+FIFO profile with II 1 or II 2. Its timing view preserves the authored transport.
+Its functional view invokes the same worker once per enabled request and retains
+the original architectural state and snapshot. Both views use the existing
+`run --ir structured --execution … --model … --inputs …` interface.
 
 ## Ownership through the compiler
 

@@ -1,5 +1,6 @@
 #include "Compiler/SourceLink.h"
 #include "Compiler/StructuredLink.h"
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "Compiler/AnchorArtifact.h"
 #include "Compiler/ArtifactDigest.h"
@@ -9,12 +10,14 @@
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
+#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/SmallString.h"
@@ -194,11 +197,17 @@ bool parseOptions(int argc, char **argv, Options &options) {
   }
   if (structured) {
     if (options.fromAnchor || options.verifyOnly || options.design ||
-        options.parameters || options.execution || options.glueOutput ||
+        options.glueOutput ||
         options.entryOwnerOutput || options.unitOwnerOutput ||
         options.transactionInputOutput || options.transactionOutputOutput) {
       llvm::errs() << "error: --ir structured accepts only body/interface link "
-                      "inputs, --top, --reset-semantics and --output\n";
+                      "inputs, --top, --parameters, --reset-semantics, "
+                      "--execution and --output\n";
+      return false;
+    }
+    if (options.execution && *options.execution != "timing" &&
+        *options.execution != "functional") {
+      llvm::errs() << "error: --execution must be timing or functional\n";
       return false;
     }
     if (options.bodies.empty() || options.bodies.size() != options.headers.size() ||
@@ -702,10 +711,35 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
+  mlir::NamedAttrList overrides;
+  if (options.parameters) {
+    auto parameters = readParameterBindings(*options.parameters);
+    if (mlir::failed(parameters))
+      return mlir::failure();
+    for (const auto &binding : *parameters) {
+      auto value = acir::ac::detail::parseMathIntAttr(&context, binding.value,
+                                                     emitError);
+      if (mlir::failed(value))
+        return mlir::failure();
+      overrides.set(binding.name, *value);
+    }
+  }
   auto program = acir::compiler::linkStructuredUnits(
-      units, *options.top, emitError, options.resetSemantics.value_or("strict"));
+      units, *options.top, emitError, options.resetSemantics.value_or("strict"),
+      overrides.getDictionary(&context), options.execution.value_or(""));
   if (mlir::failed(program))
     return mlir::failure();
+  if (options.execution) {
+    auto model =
+        (**program)->getAttrOfType<mlir::DictionaryAttr>("gfir.execution_model");
+    auto profile = model ? model.getAs<mlir::StringAttr>("profile")
+                         : mlir::StringAttr();
+    if (!profile || (profile.getValue() != "clocked_fixedpoint_v1" &&
+                     profile.getValue() != "request_response_v1"))
+      return emitError() << "structured execution selection requires a checked model";
+    (**program)->setAttr("gfir.execution_selection",
+                         mlir::StringAttr::get(&context, *options.execution));
+  }
   llvm::raw_string_ostream output(result);
   (*program)->print(output);
   output << '\n';
@@ -885,6 +919,10 @@ mlir::LogicalResult runVerify(const Options &options,
             actualRoot != manifest->root)
           return emitError() << "structured design does not match gfir.json";
       }
+      if (((*input)->hasAttr("gfir.execution_model") ||
+           (*input)->hasAttr("gfir.execution_selection")) &&
+          mlir::failed(acir::gfir::analyzeStructured(*input)))
+        return mlir::failure();
       if (options.entryOwnerOutput &&
           !writeEntryOwner(*options.entryOwnerOutput, root->getSourceOwner(),
                            root->getSymName()))

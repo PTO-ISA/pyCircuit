@@ -329,6 +329,8 @@ def _link_structured(
     output: str | Path,
     target: str,
     reset_semantics: str,
+    execution: str | None,
+    parameters: str | Path | None,
     replace: bool,
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
@@ -336,6 +338,7 @@ def _link_structured(
 
     if reset_semantics not in ("strict", "if_one"):
         raise _DriverError("reset semantics must be strict or if_one")
+    parameter_bindings = _read_parameter_bindings(parameters)
     fs = filesystem or _PublicationFileSystem()
     destination = Path(output)
     validate_output = (
@@ -381,6 +384,14 @@ def _link_structured(
                 "--reset-semantics",
                 reset_semantics,
             ]
+            if execution is not None:
+                command += ["--execution", execution]
+            if parameter_bindings:
+                parameter_snapshot = scratch / "parameters.json"
+                parameter_snapshot.write_text(
+                    json.dumps(parameter_bindings), encoding="utf-8"
+                )
+                command += ["--parameters", str(parameter_snapshot)]
             for index, key in enumerate(sorted(directories)):
                 view = locks.snapshot(
                     directories[key],
@@ -479,12 +490,10 @@ def link_command(
             from_gfir, output=output, replace=replace, filesystem=filesystem
         )
     if ir == "structured":
-        if parameters is not None or from_anchor is not None or verify_only:
+        if from_anchor is not None or verify_only:
             raise _DriverError(
-                "structured link forbids parameters/from-anchor/verify-only"
+                "structured unit linking forbids anchor inputs and verify-only"
             )
-        if execution is not None:
-            raise _DriverError("structured link does not accept execution selection")
         if target not in (None, "gfir", "final"):
             raise _DriverError("structured link target must be gfir or final")
         if top is None or output is None:
@@ -495,6 +504,8 @@ def link_command(
             output=output,
             target=target or "gfir",
             reset_semantics=reset_semantics or "strict",
+            execution=execution,
+            parameters=parameters,
             replace=replace,
             filesystem=filesystem,
         )
@@ -612,6 +623,10 @@ def link_command(
             filesystem=fs,
         ) as locks:
             command = [str(harness), "--reset-semantics", reset_semantics]
+            if execution is not None:
+                command += ["--execution", execution]
+            if parameter_bindings:
+                command += ["--parameters", str(parameter_snapshot)]
             for index, key in enumerate(sorted(directories)):
                 view = locks.snapshot(
                     directories[key],

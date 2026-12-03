@@ -35,6 +35,7 @@ def SAC_ModuleOp : SAC_Op<"module", [
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<DictionaryAttr>:$result_kinds,
       OptionalAttr<StrArrayAttr>:$domains,
       OptionalAttr<ArrayAttr>:$parameters,
       OptionalAttr<StrAttr>:$root_kind,
@@ -58,7 +59,8 @@ def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
-      StrAttr:$kind, ArrayAttr:$methods);
+      OptionalAttr<DictionaryAttr>:$result_kinds,
+      StrAttr:$kind, ArrayAttr:$methods, OptionalAttr<ArrayAttr>:$parameters);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
@@ -114,10 +116,13 @@ def SAC_InstanceOp : SAC_Op<"instance"> {
     One child instance written in the source, named after the source binding
     or synthesized from the callee. The operands supply the callee's declared
     module_ref-typed instance parameters in declaration order; the handle
-    result is the callee-typed module reference used by sac.call.
+    result is the callee-typed module reference used by sac.call. The optional
+    integer_actuals attribute binds the callee's static Integer parameters in
+    declaration order, with expressions in the caller's scope.
   }];
   let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee,
-      OptionalAttr<DictionaryAttr>:$domains, Variadic<AnyType>:$params);
+      OptionalAttr<DictionaryAttr>:$domains,
+      OptionalAttr<ArrayAttr>:$integer_actuals, Variadic<AnyType>:$params);
   let results = (outs ACIR_ModuleRefType:$handle);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;

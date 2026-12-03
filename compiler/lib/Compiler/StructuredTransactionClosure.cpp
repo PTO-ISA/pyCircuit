@@ -425,7 +425,9 @@ bool needsStructuredTransactionClosure(sac::ModuleOp module) {
         return WalkResult::interrupt();
     if (auto call = dyn_cast<sac::CallOp>(op))
       if (Value receiver = call.getReceiver())
-        if (isa<ac::QueueType, ac::PrimitiveType>(receiver.getType()) &&
+        // The ordered GFIR body can bind another instance in a Rule. A
+        // Method's external receiver instead belongs to its caller's closure.
+        if (isa<ac::QueueType, ac::PrimitiveType, ac::ModuleRefType>(receiver.getType()) &&
             call->getParentOfType<sac::MethodOp>())
           return WalkResult::interrupt();
     return WalkResult::advance();

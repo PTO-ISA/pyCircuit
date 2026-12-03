@@ -254,7 +254,10 @@ def toolchain():
     return Path(prefix)
 
 
-def run(toolchain, directory, profile, rows, strategy, target, workers=1, success=True):
+def run(
+    toolchain, directory, profile, rows, strategy, target,
+    workers=1, success=True, ir="acir",
+):
     directory.parent.mkdir(parents=True, exist_ok=True)
     vectors = directory.parent / (profile[0] + "-requests.json")
     vectors.write_text(json.dumps(rows) + "\n")
@@ -262,6 +265,8 @@ def run(toolchain, directory, profile, rows, strategy, target, workers=1, succes
         str(toolchain / "bin/pycircuit"),
         "run",
         str(EXAMPLE),
+        "--ir",
+        ir,
         "--execution",
         strategy,
         "--model",
@@ -294,7 +299,8 @@ def run(toolchain, directory, profile, rows, strategy, target, workers=1, succes
 
 
 @pytest.mark.parametrize("profile", PROFILES, ids=lambda value: value[0])
-def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, profile):
+@pytest.mark.parametrize("ir", ("acir", "structured"))
+def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, profile, ir):
     digest = profile[-1]
     rows = digest_requests() if digest else word_requests()
     expected = {
@@ -305,7 +311,9 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
     for strategy in ("functional", "timing"):
         for target in ("cpp", "verilog"):
             directory = tmp_path / f"{strategy}-{target}"
-            run(toolchain, directory, profile, rows, strategy, target)
+            run(toolchain, directory, profile, rows, strategy, target, ir=ir)
+            if ir == "structured":
+                assert (directory / "structured/design.gfir.mlir").is_file()
             results[strategy, target] = compare(directory, expected[strategy])
         assert (tmp_path / f"{strategy}-cpp/bench.ac").read_bytes() == (
             tmp_path / f"{strategy}-verilog/bench.ac"
@@ -320,6 +328,7 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
             strategy,
             "cpp",
             workers=2,
+            ir=ir,
         )
         assert (
             compare(tmp_path / f"{strategy}-cpp", expected[strategy])
@@ -335,10 +344,10 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
             check_inactive_and_unknown(
                 tmp_path / f"{strategy}-cpp", toolchain, strategy
             )
-            check_rtl_admission(tmp_path, toolchain, strategy)
+            check_rtl_admission(tmp_path, toolchain, strategy, ir=ir)
 
 
-def check_rtl_admission(directory, toolchain, strategy):
+def check_rtl_admission(directory, toolchain, strategy, *, ir="acir"):
     ports = json.loads(
         (directory / f"{strategy}-verilog/verilog/ports.json").read_text()
     )
@@ -353,7 +362,7 @@ def check_rtl_admission(directory, toolchain, strategy):
     ]
     target = directory / f"{strategy}-rtl-admission"
     profile = ("word_admission", *PROFILES[0][1:])
-    run(toolchain, target, profile, rows, strategy, "verilog", success=False)
+    run(toolchain, target, profile, rows, strategy, "verilog", success=False, ir=ir)
     # The first two logical offers have no effects; the reached unknown third
     # offer fails managed precheck, publishing no successful sample or payload.
     compare(target, [(False, None, [0, 0, 0, 0]), (True, None, [0, 0, 0, 0])])
@@ -398,7 +407,8 @@ def check_inactive_and_unknown(directory, toolchain, strategy):
     assert result.stdout.count("held_state=1,3,1,0") == 4
 
 
-def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchain):
+@pytest.mark.parametrize("ir", ("acir", "structured"))
+def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchain, ir):
     """A timer, a second effect and a trapping worker are not pure waiting."""
     source = tmp_path / "model.py"
     original = (EXAMPLE / "alternate_model.py").read_text()
@@ -415,6 +425,8 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
 
     compile_args = [
         "compile",
+        "--ir",
+        "sac" if ir == "structured" else "acir",
         "-c",
         str(source),
         "--source-root",
@@ -427,11 +439,15 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
     ]
     link_args = [
         "link",
+        "--ir",
+        ir,
         str(unit),
         "--top",
         "projection.model.TimedDigestPipeline",
         "--execution",
         "functional",
+        "--target",
+        "final",
         "-o",
         str(final),
         "--replace",

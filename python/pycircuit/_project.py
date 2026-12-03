@@ -238,7 +238,7 @@ def _compare_view(directory, expected, strategy):
     }
 
 
-def verify_project(source, output, selected=None, rtl=False, timeout=180):
+def verify_project(source, output, selected=None, rtl=False, timeout=180, *, ir="acir"):
     root = Path(source).resolve()
     output = Path(output).resolve()
     if output == root or root in output.parents or output in root.parents:
@@ -262,6 +262,8 @@ def verify_project(source, output, selected=None, rtl=False, timeout=180):
                     str(prefix / "bin/pycircuit"),
                     "run",
                     str(root),
+                    "--ir",
+                    ir,
                     "--execution",
                     strategy,
                     "--model",
@@ -348,6 +350,8 @@ def benchmark_project(
     warmup=1,
     batches=(1, 32, 256),
     timeout=180,
+    *,
+    ir="acir",
 ):
     if samples < 5 or warmup < 1 or not batches or any(n <= 0 for n in batches):
         raise _DriverError(
@@ -426,6 +430,8 @@ def benchmark_project(
                 str(cli),
                 "verify",
                 str(root),
+                "--ir",
+                ir,
                 "--build-dir",
                 str(build),
                 "--toolchain",

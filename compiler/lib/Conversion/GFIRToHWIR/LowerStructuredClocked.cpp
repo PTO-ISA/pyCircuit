@@ -1487,10 +1487,17 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
               builder.getNamedAttr("source_location", check.location)})->getResult(0);
           if (failed(addControl("value_available", &op, required)))
             return failure();
+          using Kind = gfir::StructuredDataCaptureUse::Kind;
+          StringRef kind = "state_write";
+          switch (use.kind) {
+          case Kind::StateWrite: break;
+          case Kind::Return: kind = "return"; break;
+          case Kind::Observation: kind = "log"; break;
+          case Kind::Branch: kind = "branch"; break;
+          }
           sampled->requirements.push_back(builder.getDictionaryAttr({
               builder.getNamedAttr("control", builder.getI64IntegerAttr(control)),
-              builder.getNamedAttr("kind", builder.getStringAttr(use.kind == gfir::StructuredDataCaptureUse::Kind::Return ? "return" :
-                  use.kind == gfir::StructuredDataCaptureUse::Kind::Observation ? "log" : "state_write")),
+              builder.getNamedAttr("kind", builder.getStringAttr(kind)),
               builder.getNamedAttr("operand", builder.getI64IntegerAttr(use.operand)),
               builder.getNamedAttr("occurrence", check.id.get("check")),
               builder.getNamedAttr("location", check.location)}));

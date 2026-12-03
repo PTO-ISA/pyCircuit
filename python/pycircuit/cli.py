@@ -155,7 +155,12 @@ def _cmd_project(args: argparse.Namespace) -> int:
             return 0
         if args.cmd == "verify":
             result = verify_project(
-                args.source, args.build_dir, args.toolchain, args.rtl, args.timeout
+                args.source,
+                args.build_dir,
+                args.toolchain,
+                args.rtl,
+                args.timeout,
+                ir=args.ir,
             )
         else:
             result = benchmark_project(
@@ -166,6 +171,7 @@ def _cmd_project(args: argparse.Namespace) -> int:
                 args.warmup,
                 tuple(args.batches),
                 args.timeout,
+                ir=args.ir,
             )
         print(json.dumps(result, indent=2))
         return 0
@@ -367,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
         project.add_argument("source")
+        project.add_argument("--ir", choices=("acir", "structured"), default="acir")
         project.add_argument("--toolchain")
         project.add_argument("--timeout", type=int, default=180)
         if name == "verify":

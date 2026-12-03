@@ -527,10 +527,16 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       return failure();
   if (auto model = program->executionModel) {
     auto *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
-    root->setAttr("ac.execution_model", model);
     candidate->getOperation()->setAttr("ac.execution_protocol", model.get("profile"));
-    candidate->getOperation()->setAttr("ac.execution_selection", builder.getStringAttr("timing"));
-    candidate->getOperation()->setAttr("ac.execution_state_output", model.get("state_output"));
+    auto selection = package->getAttrOfType<StringAttr>("gfir.execution_selection");
+    candidate->getOperation()->setAttr("ac.execution_selection",
+                                       selection ? selection : builder.getStringAttr("timing"));
+    if (auto state = model.get("state_output")) {
+      root->setAttr("ac.execution_model", model);
+      candidate->getOperation()->setAttr("ac.execution_state_output", state);
+    }
+    if (auto field = model.get("publication_field"))
+      candidate->getOperation()->setAttr("ac.execution_publication_field", field);
   }
   if (program->root.getKind() == "system") {
     Operation *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());

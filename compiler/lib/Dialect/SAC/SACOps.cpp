@@ -227,6 +227,33 @@ void ModuleOp::print(OpAsmPrinter &printer) {
                       /*printBlockTerminators=*/true);
 }
 
+static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
+                                       ArrayAttr names, TypeRange types) {
+  if (!kinds)
+    return success();
+  unsigned matched = 0;
+  for (auto [name, type] : llvm::zip_equal(names, types)) {
+    Attribute raw = kinds.get(cast<StringAttr>(name).getValue());
+    if (!raw)
+      continue;
+    ++matched;
+    auto bits = dyn_cast<ac::BitsType>(type);
+    auto kind = dyn_cast<StringAttr>(raw);
+    if (!bits || !kind || (kind.getValue() != "fixed_bits" &&
+                           kind.getValue() != "boolean" &&
+                           kind.getValue() != "integer"))
+      return op->emitOpError("result_kinds must name a Bits result and its source kind");
+    if (kind.getValue() == "boolean") {
+      auto width = bits.getLiteralWidth();
+      if (!width || width.getCanonicalValue() != "1")
+        return op->emitOpError("boolean source results require Bits1");
+    }
+  }
+  if (matched != kinds.size())
+    return op->emitOpError("result_kinds must refer to distinct declared results");
+  return success();
+}
+
 LogicalResult ModuleOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
@@ -238,6 +265,9 @@ LogicalResult ModuleOp::verify() {
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
+  if (failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+                               signature.getResults())))
+    return failure();
   llvm::StringSet<> names;
   for (ArrayAttr list : {getInputNames(), getOutputNames()})
     for (Attribute raw : list) {
@@ -321,6 +351,23 @@ LogicalResult ModuleImportOp::verify() {
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
+  if (failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+                               signature.getResults())))
+    return failure();
+  if (auto parameters = getParametersAttr()) {
+    llvm::StringSet<> names;
+    for (Attribute raw : parameters) {
+      auto parameter = dyn_cast<DictionaryAttr>(raw);
+      auto name = parameter ? parameter.getAs<StringAttr>("name") : StringAttr();
+      auto type = parameter ? parameter.getAs<TypeAttr>("type") : TypeAttr();
+      if (!name || name.getValue().empty() || !names.insert(name.getValue()).second ||
+          !type || !isa<ac::MathIntType>(type.getValue()))
+        return emitOpError("parameters must declare unique named Integers");
+      if (auto value = parameter.get("default");
+          value && !isa<ac::StaticExprAttr>(value))
+        return emitOpError("Integer parameter defaults must be static expressions");
+    }
+  }
   for (Attribute raw : getMethods()) {
     auto method = dyn_cast<DictionaryAttr>(raw);
     if (!method)
@@ -572,6 +619,15 @@ LogicalResult InstanceOp::verify() {
         return !isa<ac::ModuleRefType>(param.getType());
       }))
     return emitOpError("instance parameters must be module_ref handles");
+  if (auto integerActuals = getIntegerActualsAttr()) {
+    if (llvm::any_of(integerActuals, [](Attribute actual) {
+          return !isa<ac::StaticExprAttr>(actual);
+        }))
+      return emitOpError("integer_actuals must contain static expressions");
+    if (failed(ac::detail::verifyHardwareAttributeScope(integerActuals,
+                                                       (*this)->getParentOp())))
+      return failure();
+  }
   if (getHandle().getType() != ac::ModuleRefType::get(getContext(), getCalleeAttr()))
     return emitOpError("handle type must be !ac.module_ref<@callee>");
   return verifyUniqueDeclaration(getOperation());

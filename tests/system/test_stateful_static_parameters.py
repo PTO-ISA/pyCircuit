@@ -718,19 +718,99 @@ def ExerciseCounterParents():
 
 
 @pytest.mark.parametrize("width", [3, 5])
-def test_counter_root_override_execution_checkpoint(tmp_path, width):
+@pytest.mark.parametrize("ir", ["acir", "structured"])
+def test_counter_root_override_execution_checkpoint(tmp_path, width, ir):
     source = _source(tmp_path, COUNTER)
     unit, final = tmp_path / "unit", tmp_path / "root.ac"
-    _ok(_compile(source, "provider.py", unit))
+    actuals = _parameters(tmp_path / "actuals.json", W=width)
+    if ir == "structured":
+        _ok(
+            _cli(
+                "compile",
+                "-c",
+                str(source / "provider.py"),
+                "--source-root",
+                str(source),
+                "--package-prefix",
+                "checks",
+                "--ir",
+                "sac",
+                "-o",
+                str(unit),
+            )
+        )
+        _ok(
+            _cli(
+                "link",
+                str(unit),
+                "--top",
+                "checks.provider.Counter",
+                "--ir",
+                "structured",
+                "--target",
+                "final",
+                "--parameters",
+                str(actuals),
+                "-o",
+                str(final),
+            )
+        )
+    else:
+        _ok(_compile(source, "provider.py", unit))
+        _ok(_link([unit], "checks.provider.Counter", final, actuals))
+    _execute_counter_root(final, tmp_path, width)
+
+
+def test_structured_equal_integer_actuals_share_child_definition(tmp_path):
+    source = _source(
+        tmp_path,
+        COUNTER
+        + """
+@ac.module
+def Root(enable: ac.u1) -> tuple[ac.u8, ac.u8, ac.bits[5]]:
+    default = Counter(enable)
+    same = Counter(enable, W=8)
+    shorter = Counter(enable, W=5)
+    return default, same, shorter
+""",
+    )
+    unit, gfir, final = (tmp_path / name for name in ("unit", "gfir", "final.ac"))
     _ok(
-        _link(
-            [unit],
-            "checks.provider.Counter",
-            final,
-            _parameters(tmp_path / "actuals.json", W=width),
+        _cli(
+            "compile",
+            "-c",
+            str(source / "provider.py"),
+            "--source-root",
+            str(source),
+            "--package-prefix",
+            "checks",
+            "--ir",
+            "sac",
+            "-o",
+            str(unit),
         )
     )
-    _execute_counter_root(final, tmp_path, width)
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            "checks.provider.Root",
+            "--ir",
+            "structured",
+            "--target",
+            "gfir",
+            "-o",
+            str(gfir),
+        )
+    )
+    design = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    # The root has three independent instances and only two bound child
+    # definitions. Explicit and default W=8 must converge on the same one.
+    lines = [row.lstrip() for row in design.splitlines()]
+    assert sum(row.startswith("gfir.module ") for row in lines) == 3
+    assert sum(row.startswith("gfir.instance ") for row in lines) == 3
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
 
 
 def _execute_counter_root(final, tmp_path, width):
