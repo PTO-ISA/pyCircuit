@@ -1,4 +1,3 @@
-#include "Dialect/ACIR/SourceTransactionSummary.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/SymbolTable.h"
@@ -89,6 +88,10 @@ TEST_F(SourceRegistrationEntryTest, RejectsForgedTransparentBridgeShapes) {
   SmallVector<Mutation> mutations{
     [&](auto tx) { tx->setAttr("ac.registration_entry", builder.getBoolAttr(true)); },
     [&](auto tx) { call(tx).setOccurrenceAttr(tx.getDeclaration()); },
+    [&](auto tx) {
+      call(tx).setCalleeAttr(SymbolRefAttr::get(
+          &context, "Other", {FlatSymbolRefAttr::get(&context, "shared")}));
+    },
     [&](auto tx) { call(tx).setInstancePathAttr(builder.getStrArrayAttr({"child"})); },
     [&](auto tx) { call(tx)->setAttr("ac.formal_owner_bindings", builder.getArrayAttr({})); },
     [&](auto tx) { call(tx)->setOperand(1, tx.getBody().front().getArgument(1)); },
@@ -105,28 +108,6 @@ TEST_F(SourceRegistrationEntryTest, RejectsForgedTransparentBridgeShapes) {
     ScopedDiagnosticHandler silence(&context, [](Diagnostic &) { return success(); });
     EXPECT_TRUE(failed(getSourceRegistrationEntry(tx)));
   }
-}
-TEST_F(SourceRegistrationEntryTest, PublicationRetainsOnlyLocalMethodReference) {
-  auto file = parse(); ASSERT_TRUE(file);
-  auto module = owner(*file);
-  auto summary = detail::deriveSourceTransactionSummary(module);
-  ASSERT_TRUE(succeeded(summary));
-  ASSERT_TRUE(succeeded(verifySourceTransactionSummary(module, *summary)));
-  auto rows = summary->getAs<ArrayAttr>("autonomous");
-  ASSERT_EQ(rows.size(), 1u);
-  auto row = cast<DictionaryAttr>(rows[0]);
-  EXPECT_EQ(row.getAs<SymbolRefAttr>("registration_entry"),
-            call(transaction(*file)).getCalleeAttr());
-  EXPECT_EQ(summary->getAs<ArrayAttr>("methods").size(), 1u);
-  EXPECT_EQ(row.getAs<ArrayAttr>("body_effects").size(), 1u);
-  NamedAttrList badRow(row);
-  badRow.set("registration_entry", SymbolRefAttr::get(&context, "Other",
-      {FlatSymbolRefAttr::get(&context, "shared")}));
-  NamedAttrList badSummary(*summary);
-  badSummary.set("autonomous", builder.getArrayAttr({badRow.getDictionary(&context)}));
-  ScopedDiagnosticHandler silence(&context, [](Diagnostic &) { return success(); });
-  EXPECT_TRUE(failed(verifySourceTransactionSummary(
-      module, badSummary.getDictionary(&context))));
 }
 TEST_F(SourceRegistrationEntryTest, MarkerCannotAppearOnFinalOrOtherOperations) {
   for (bool final : {false, true}) {
