@@ -38,8 +38,8 @@ class RoutedDependencyOracleTests(unittest.TestCase):
         manifest = self.cases["provenance"]
         self.assertEqual(len(manifest["assets"]), 4)
         baseline = (
-            Path(__file__).resolve().parents[2]
-            / "lit/Source/Inputs/history-routed/baseline"
+            Path(__file__).resolve().parents[3]
+            / "system/fixtures/history_routed/baseline"
         )
         topology_test = (baseline / "test_queue_codegen.py.txt").read_text()
         start = topology_test.index(

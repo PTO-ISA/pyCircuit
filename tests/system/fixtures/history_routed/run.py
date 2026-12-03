@@ -1,14 +1,17 @@
 """Own the full routed graph gate, with independent state/transaction oracles."""
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import drivers
@@ -38,6 +41,47 @@ def load_checker(path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.check_case
+
+
+def authored_assertions(fixture):
+    assertions = {}
+    for name in SOURCES:
+        source = fixture / (name + ".py")
+        for node in ast.walk(ast.parse(source.read_text())):
+            if isinstance(node, ast.Assert):
+                location = f'loc("{source.name}":{node.lineno}:{node.col_offset + 1})'
+                assertions[location] = ast.literal_eval(node.msg)
+    assert len(assertions) == 46
+    return assertions
+
+
+def check_generated_assertions(generated, backend, assertions):
+    source_dir = generated / "sources"
+    locations = Counter(
+        row["location"]
+        for path in source_dir.rglob("*.source-map.json")
+        for row in json.loads(path.read_text())["origins"]
+        if row["operation"] == "ac.expect"
+    )
+    assert locations == Counter(assertions.keys())
+    if backend != "cpp":
+        return
+    pattern = re.compile(
+        r'std::string_view\{"source_check_failed", \d+\}, '
+        r'std::string_view\{("(?:\\.|[^"\\])*"), \d+\}'
+    )
+    messages = Counter(
+        json.loads(message)
+        for header in source_dir.rglob("*.hpp")
+        for message in pattern.findall(header.read_text())
+    )
+    metadata = json.loads((generated / "simulation_verification.json").read_text())
+    assert metadata["source_checks"] == messages.total()
+    # Structured admission also checks that reached branch selectors are
+    # known. Keep the exact authored assertion inventory and the full
+    # independent per-evaluation trace.
+    messages.pop("source guard_known check failed", None)
+    assert messages == Counter(assertions.values())
 
 
 def system_trace(output, case):
@@ -93,6 +137,7 @@ def main():
     oracle = repo / "tests/compiler/oracles/history_routed/vectors.json"
     vectors = json.loads(oracle.read_text())
     check_case = load_checker(oracle.parent / "check.py")
+    assertions = authored_assertions(fixture)
     assert len(vectors["executable"]) == 11
     assert (
         sum(case["executed_epochs"] for case in vectors["executable"].values()) == 1792
@@ -108,7 +153,7 @@ def main():
         repo / "include/verilog/dff.v",
         repo / "include/verilog/dffe.v",
         repo / "cmake/verify_example.py",
-        repo / "tests/compiler/lit/Source/source-historical-routed.test",
+        repo / "tests/system/test_structured_historical_graph.py",
     ]
     input_hashes = {
         str(path.relative_to(repo)): digest(path) for path in inputs if path.is_file()
@@ -137,6 +182,7 @@ def main():
         PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
         PYCIRCUIT_LINKER=args.linker,
         PYCIRCUIT_EMITTER=args.emitter,
+        PYCIRCUIT_OPT=str(opt),
         MAKEFLAGS="CFG_CXXFLAGS_PCH_I=-include",
     )
     commands, receipts, visibility, stages = [], [], [], []
@@ -191,6 +237,8 @@ def main():
         cli(
             "compile-" + name,
             "compile",
+            "--ir",
+            "sac",
             "-c",
             fixture / (name + ".py"),
             "--source-root",
@@ -221,7 +269,10 @@ def main():
         )
         closure = units[:5] if profile == "module" else units
         final = scratch / (root + ".ac")
-        cli(root + "-link", "link", *closure, "--top", top, "-o", final, "--replace")
+        cli(
+            root + "-link", "link", "--ir", "structured", "--target", "final",
+            *closure, "--top", top, "-o", final, "--replace",
+        )
         stages.append(
             {"path": str(final), "sha256": digest(final), "stage": "verified-final"}
         )
@@ -245,6 +296,8 @@ def main():
                 for path in generated.rglob("*")
                 if path.is_file()
             )
+            if profile == "system":
+                check_generated_assertions(generated, backend, assertions)
             executable = scratch / (label + "-driver")
             if backend == "cpp":
                 native_sources = [
@@ -285,10 +338,6 @@ def main():
                     includes = probe
                 else:
                     includes = generated
-                    metadata = json.loads(
-                        (generated / "simulation_verification.json").read_text()
-                    )
-                    assert metadata["source_checks"] == 46
                 run(
                     label + "-build",
                     [
@@ -320,6 +369,7 @@ def main():
                         "-j",
                         "2",
                         "-Wno-fatal",
+                        "-Wno-BLKANDNBLK",
                         "--Mdir",
                         scratch / (label + "-build"),
                         "-o",

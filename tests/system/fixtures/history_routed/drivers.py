@@ -107,8 +107,8 @@ def cpp(layout, graph="dut.root_->pyc_implementation", system=False):
         snap += [f"append_fifo<{depth}>(out, {owner}->{name}_state->current(0));"]
         raw += [f"raw_fifo(out, {owner}->{name}_state->current(0));"]
         flags += [
-            f"if ({owner}->{name}_out_valid.element(0).value().toBool() && {owner}->{name}_out_ready.element(0).value().toBool()) pop |= (1u<<{i});",
-            f"if ({owner}->{name}_in_ready.element(0).value().toBool() && {owner}->{name}_in_valid.element(0).value().toBool()) push |= (1u<<{i});",
+            f"if ({owner}->{name}_valid.element(0).value().toBool() && {owner}->{name}_out_ready.element(0).value().toBool()) pop |= (1u<<{i});",
+            f"if ({owner}->{name}_ready.element(0).value().toBool() && {owner}->{name}_in_valid.element(0).value().toBool()) push |= (1u<<{i});",
         ]
     for owner, field, count in (
         (sched, "entries", 8),
@@ -209,6 +209,12 @@ def verilog(layout, graph="dut.dut", system=False):
         raw += [
             f's={{s,$sformatf("%b",{{{owner}.pyc_instance_{field}.q_current,{owner}.pyc_instance_{field}.managed.clock_current}})}};'
         ]
+    # Some Verilator releases limit a single format argument to 8192
+    # bits. Four-nibble-aligned slices preserve the existing full snapshot.
+    snapshot_chunks = ",".join(
+        f'$sformatf("%h",bits[{min(21933, low + 4095)}:{low}])'
+        for low in reversed(range(0, 21934, 4096))
+    )
     public = graph + ".result"
     ports = "" if system else ".valid(valid),.data(data),.take(take),.result(result),"
     return f"""module tb;
@@ -217,6 +223,7 @@ logic pyc_7079635f636c6b=0,pyc_7079635f727374=0;
 logic[2:0]pyc_phase=0;logic pyc_root_commit_ok=0;wire pyc_local_error;
 pyc_root dut({ports}.pyc_7079635f636c6b(pyc_7079635f636c6b),.pyc_7079635f727374(pyc_7079635f727374),.pyc_phase(pyc_phase),.pyc_root_commit_ok(pyc_root_commit_ok),.pyc_local_error(pyc_local_error));
 function automatic logic[21933:0] snapshot();logic[21933:0]s;s='0;{' '.join(snap)}return s;endfunction
+function automatic string snapshot_hex();logic[21933:0]bits;bits=snapshot();return {{{snapshot_chunks}}};endfunction
 function automatic string raw();string s;s="";{' '.join(raw)}return s;endfunction
 integer file,epochs,status,v,t,reset_host;logic[63:0]lo,hi;string stimulus,before_state,physical_before,work_state,after_state,public_value;
 logic[535:0]low_result;logic[13:0]pop,push;bit failed=0;
@@ -225,7 +232,7 @@ initial begin
  #1;host_reset();if(!$value$plusargs("stimulus=%s",stimulus))$fatal(1,"stimulus");file=$fopen(stimulus,"r");status=$fscanf(file,"%d",epochs);
  for(int attempt=0;attempt<epochs;++attempt)begin
   status=$fscanf(file,"%d %d %d %h %h",v,t,reset_host,lo,hi);valid=v;take=t;data={{hi[41:0],lo}};pyc_7079635f636c6b=0;#1;
-  before_state=$sformatf("%h",snapshot());if(reset_host)host_reset();work_state=$sformatf("%h",snapshot());physical_before=raw();pop=0;push=0;public_value="-";
+  before_state=snapshot_hex();if(reset_host)host_reset();work_state=snapshot_hex();physical_before=raw();pop=0;push=0;public_value="-";
   if(!failed&&!reset_host)begin
    pyc_phase=1;#1;pyc_root_commit_ok=(pyc_local_error===1'b0);
    if(!pyc_root_commit_ok)begin
@@ -240,7 +247,7 @@ initial begin
    pyc_phase=0;pyc_root_commit_ok=0;#1;
   end
   if(failed)begin pop=0;push=0;if(raw()!=physical_before)$fatal(1,"failure changed physical state");end
-  after_state=$sformatf("%h",snapshot());
+  after_state=snapshot_hex();
   $display("ROW %0d %0d %0d %s %s %s %0d %0d - %s",attempt,!failed,failed,before_state,after_state,public_value,pop,push,work_state);
  end
  $finish;

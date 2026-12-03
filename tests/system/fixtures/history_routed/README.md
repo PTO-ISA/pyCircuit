@@ -31,7 +31,7 @@ are u2 and therefore all fit four branches. An invalid known route four cannot
 be manufactured by widening the original payload. Seeded near-u64-overflow and
 control-reference vectors are retained independently but are not executions.
 
-`run.py`, owned by `source-historical-routed.test`, compiles every source
+`run.py`, run by `tests/system/test_structured_historical_graph.py`, compiles every source
 independently in this order: `records.py`, `scheduler.py`, `merge.py`, `reorder.py`,
 `routed_dependency_pipeline.py`, `routed_systems.py`, package `history_routed`.
 All eleven independent module histories contain 1,792 attempts, run with C++
