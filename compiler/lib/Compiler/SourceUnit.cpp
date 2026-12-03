@@ -166,11 +166,9 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
   bool hasLexicalHelpers = false;
   for (Operation &operation : unit.getBody()->getOperations()) {
     StringRef name = operation.getName().getStringRef();
-    bool allowed = name == "ac.struct" || name == "ac.enum" ||
-                   name == "ac.type_alias";
-    allowed |= interface ? name == "sac.module.import" || name == "func.func"
-                         : name == "sac.module" || name == "ac.constant" ||
-                               name == "func.func";
+    bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp,
+                       ac::ConstantOp, func::FuncOp>(operation);
+    allowed |= interface ? name == "sac.module.import" : name == "sac.module";
     if (!interface && ac::detail::isExplicitRegisterImport(
                           dyn_cast<ac::ModuleImportOp>(operation)))
       allowed = true;
@@ -347,8 +345,8 @@ extractStructuredSourceInterface(ModuleOp body) {
     StringRef name = operation.getName().getStringRef();
     if (isa<func::FuncOp>(operation) && operation.hasAttr("ac.lexical_owner"))
       continue;
-    if (name == "ac.struct" || name == "ac.enum" ||
-        name == "ac.type_alias" || name == "func.func") {
+    if (isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, ac::ConstantOp,
+            func::FuncOp>(operation)) {
       // Public pure helpers carry their already verified definitions in the
       // interface.  Consumers can therefore type-check a real func.call while
       // the linker retains only the provider's definition in the closed package.
@@ -525,7 +523,6 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
         role && role.getValue() == "import_snapshot")
       snapshot->erase();
   }
-  (*body)->setAttr("sac.compact", UnitAttr::get(body->getContext()));
   stripStructuredProvenance(*body);
   if (failed(verify(*body)) ||
       failed(verifyStructuredSourceUnit(*body, /*interface=*/false, emitError)))

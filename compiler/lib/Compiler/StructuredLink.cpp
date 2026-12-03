@@ -92,10 +92,9 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
           owner, [&] { return unit.emitOpError(); })))
     return failure();
   for (Operation &op : unit.getBody()->getOperations()) {
-    bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op);
+    bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, ac::ConstantOp>(op);
     if (kind == "implementation")
-      allowed |= isa<ac::ConstantOp, func::FuncOp, sac::ModuleOp,
-                     sac::ModuleImportOp>(op) ||
+      allowed |= isa<func::FuncOp, sac::ModuleOp, sac::ModuleImportOp>(op) ||
                  ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op));
     else
       allowed |= isa<sac::ModuleImportOp, func::FuncOp>(op);
@@ -796,7 +795,7 @@ private:
           ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
       if (failed(interface))
         return failure();
-      hasNamespaceImports |= !interface->importBindings.empty();
+      hasNamespaceImports |= interface->interfaces.size() > 1;
       headers.push_back(unit.header);
       // Rich SAC artifacts remain linkable alongside new compact units.
       if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {

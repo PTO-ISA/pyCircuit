@@ -6469,6 +6469,12 @@ LogicalResult Importer::prepare() {
   Location loc = source.module.location(b.getContext(), source.path);
   body = unit(b.getContext(), loc, owner, "declarations",
               b.getArrayAttr(interfaces));
+  if (structuredSource) {
+    // Imported compact declarations already lack inline provenance. Use the
+    // same verification contract while staging them and after publication.
+    (*body)->setAttr("sac.compact", b.getUnitAttr());
+    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
+  }
   if (failed(scanConstants()) || failed(scanNominals()) ||
       failed(stageImports()) || failed(stageEnums()) || failed(scanStructs()))
     return failure();
@@ -6566,7 +6572,6 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
       for (Attribute raw : interfaces)
         if (raw != owner)
           imports.push_back(raw);
-    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
     (*body)->setAttr("sac.stage", b.getStringAttr("source"));
     (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
     (*body)->removeAttr("ac.unit_kind");
@@ -6607,12 +6612,11 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
       continue;
-    // Structured nominal imports retain their canonical snapshots in the
-    // published interface. Re-export the local name while recording its
-    // explicit provider binding. Other imported categories have distinct
-    // interface representations.
+    // Structured interfaces can re-export a retained nominal or literal
+    // declaration under the local name and record its provider binding.
     if (structuredSource && item.declaration &&
-        ((item.provider && !isa<ac::StructOp, ac::EnumOp>(item.declaration)) ||
+        ((item.provider &&
+          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp>(item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
                               dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;

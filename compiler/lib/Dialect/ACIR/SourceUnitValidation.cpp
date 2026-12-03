@@ -320,14 +320,14 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
           static_cast<uint64_t>(ordinal.getInt()) >= result.importBindings.size() ||
           entry.size() != 2)
         return emitError() << "external SAC export requires an explicit nominal "
-                             "import binding";
+                              "import or constant import binding";
       auto binding = dyn_cast<DictionaryAttr>(result.importBindings[ordinal.getInt()]);
       auto target = binding ? binding.getAs<FlatSymbolRefAttr>("target")
                             : FlatSymbolRefAttr();
       auto site = binding ? binding.getAs<DictionaryAttr>("site") : DictionaryAttr();
       if (!target || !site)
         return emitError() << "external SAC export requires an explicit nominal "
-                             "import with a target and source site";
+                              "import or constant import with a target and source site";
       raw = builder.getDictionaryAttr({builder.getNamedAttr("name", name),
                                        builder.getNamedAttr("target", target),
                                        builder.getNamedAttr("site", site)});
@@ -395,10 +395,10 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
       auto target = binding.getAs<FlatSymbolRefAttr>("target");
       Operation *declaration = result.declarations.lookup(target.getValue());
       if (detail::declarationSourceOwner(declaration) != result.owner &&
-          (!isa<StructOp, EnumOp>(declaration) ||
+          (!isa<StructOp, EnumOp, ConstantOp>(declaration) ||
            !importedSites.contains({target, binding.get("site")})))
         return emitError() << "external SAC export requires an explicit nominal "
-                              "import at the same source site: "
+                              "import or constant import at the same source site: "
                            << target;
     }
   }

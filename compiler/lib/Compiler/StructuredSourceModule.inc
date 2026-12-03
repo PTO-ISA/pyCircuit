@@ -1029,6 +1029,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                             ArrayRef<std::pair<std::string, Value>> captures,
                             llvm::StringMap<StateOwner> &ruleStates)
       -> LogicalResult {
+      auto verifyLocalName = [&](StringRef name, const AstNode &site) -> LogicalResult {
+        auto binding = names.find(name);
+        if (binding == names.end() || binding->second.category != BindingCategory::Constant)
+          return success();
+        return mlir::emitError(site.location(b.getContext(), source.path))
+               << "Method/Rule binding shadows a protected constant '" << name
+               << "'";
+      };
+      for (const Port &input : callable.inputs)
+        if (failed(verifyLocalName(input.name, input.node)))
+          return failure();
       ArrayRef<Port> explicitInputs = isMethod ? ArrayRef<Port>(callable.inputs)
                                                 : ArrayRef<Port>();
       Block *block = new Block();
@@ -1649,9 +1660,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return failure();
             if (!*targets)
               return error() << "fixed-result producer requires its Tuple of Names";
-            for (StringRef name : **targets)
+            for (StringRef name : **targets) {
+              if (failed(verifyLocalName(name, statement)))
+                return failure();
               if (values.contains(name) && !locals.contains(name))
                 return error() << "fixed-result producer cannot rebind a captured input";
+            }
             auto bound = bindFixedResults(statement, where, decl.symbol, values,
                                           instances, nullptr, {}, false);
             if (failed(bound))
@@ -1664,6 +1678,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                    OpBuilder &where,
                                    llvm::StringMap<Value> &values) -> FailureOr<Value> {
         StringRef name = target.string("id");
+        if (failed(verifyLocalName(name, target)))
+          return failure();
         AstNode rhs = statement.child("value");
         std::optional<BindingBoundary> boundary;
         bool annotated = statement.kind() == "AnnAssign";
@@ -1717,6 +1733,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (auto [index, result] : llvm::enumerate(**invocation)) {
           auto leaf = target.item("elts", index);
           auto name = leaf.string("id");
+          if (failed(verifyLocalName(name, leaf)))
+            return failure();
           if (leaf.kind() != "Name" || ruleStates.contains(name) ||
               (!locals.contains(name) && values.contains(name)))
             return mlir::emitError(leaf.location(b.getContext(), source.path))
@@ -2227,6 +2245,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           if (target.kind() != "Name")
             return error() << "a structured loop target must be a Name";
           variable = target.string("id");
+          if (failed(verifyLocalName(variable, target)))
+            return failure();
           if (ruleStates.contains(variable))
             return error() << "a structured loop cannot bind persistent state as its index";
           if (!loopLocals.contains(variable) && loopValues.contains(variable))
