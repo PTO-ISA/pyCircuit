@@ -151,6 +151,13 @@ private:
                             SmallVector<Value> &localIntents,
                             IRMapping &mapping, LowerArm lowerArm,
                             bool bound = false);
+  using LowerIteration = llvm::function_ref<FailureOr<SmallVector<Value>>(
+      Block &, SmallVector<Value> &, SmallVector<Value> &, IRMapping &, uint64_t)>;
+  LogicalResult lowerLoop(gfir::LoopOp loop, SmallVector<Value> &local,
+                           SmallVector<Value> &localIntents, IRMapping &mapping,
+                           LowerIteration lowerIteration);
+  LogicalResult lowerOrdinal(gfir::OrdinalBitsOp converted, IRMapping &mapping,
+                             std::optional<uint64_t> ordinal);
   FailureOr<Value> indexedWrite(Value previous, Value index, Value replacement);
   LogicalResult bindStorage();
   LogicalResult bindObservations();
@@ -1328,8 +1335,8 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
             builder.getNamedAttr("field", field)})->getResult(0);
     return value;
   };
-  auto readPlace = [&](const MethodPlace &place) {
-    Value value = project(local[place.slot], place.projection);
+  auto readPlace = [&](const MethodPlace &place, ArrayRef<Value> candidates) {
+    Value value = project(candidates[place.slot], place.projection);
     if (place.index)
       value = make(ac::TableGetOp::getOperationName(), {value, place.index},
                    {cast<ac::TableType>(value.getType()).getElementType(), bit})->getResult(0);
@@ -1339,27 +1346,42 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
   unsigned supplied = 0;
   for (BlockArgument argument : method.getBody().front().getArguments()) {
     auto place = boundPlace(argument.getArgNumber());
-    nested.map(argument, place ? readPlace(*place) : mapping.lookup(call.getInputs()[supplied++]));
+    nested.map(argument, place ? readPlace(*place, local)
+                               : mapping.lookup(call.getInputs()[supplied++]));
   }
   auto lowerRegion = [&](auto &&self, Block &body, SmallVector<Value> &local,
-                         SmallVector<Value> &localIntents,
-                         IRMapping &nested) -> FailureOr<SmallVector<Value>> {
+                         SmallVector<Value> &localIntents, IRMapping &nested,
+                         std::optional<uint64_t> ordinal = {})
+      -> FailureOr<SmallVector<Value>> {
     auto recurse = [&](Block &arm, SmallVector<Value> &state,
                        SmallVector<Value> &intents, IRMapping &mapping) {
       return self(self, arm, state, intents, mapping);
     };
     for (Operation &op : body) {
-      if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
+      if (isa<gfir::YieldOp, gfir::StepOp>(op)) {
         SmallVector<Value> results;
-        for (Value value : yield.getValues())
+        ValueRange returned = isa<gfir::StepOp>(op)
+            ? ValueRange(cast<gfir::StepOp>(op).getValues()) : ValueRange(op.getOperands());
+        for (Value value : returned)
           results.push_back(nested.lookup(value));
         return results;
       }
-      if (auto read = dyn_cast<gfir::ReadOp>(op)) {
+      if (auto converted = dyn_cast<gfir::OrdinalBitsOp>(op)) {
+        if (failed(lowerOrdinal(converted, nested, ordinal)))
+          return failure();
+      } else if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
+        auto lowerIteration = [&](Block &body, SmallVector<Value> &state,
+                                  SmallVector<Value> &intents, IRMapping &mapping,
+                                  uint64_t index) {
+          return self(self, body, state, intents, mapping, index);
+        };
+        if (failed(lowerLoop(loop, local, localIntents, nested, lowerIteration)))
+          return failure();
+      } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
         auto place = statePlace(read);
         if (!place)
           return read.emitOpError("missing verified child state slot");
-        nested.map(read.getValue(), readPlace(*place));
+        nested.map(read.getValue(), readPlace(*place, local));
       } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
         auto place = statePlace(write);
         if (!place)
@@ -1599,6 +1621,96 @@ LogicalResult ClockedMaterializer::lowerBranch(
   return success();
 }
 
+LogicalResult ClockedMaterializer::lowerOrdinal(
+    gfir::OrdinalBitsOp converted, IRMapping &mapping,
+    std::optional<uint64_t> ordinal) {
+  if (!ordinal)
+    return converted.emitOpError("missing verified loop ordinal in hardware refinement");
+  Value value = make(ac::BitsConstantOp::getOperationName(), {},
+      {converted.getValue().getType()}, {
+      builder.getNamedAttr("value", literal(*ordinal))})->getResult(0);
+  mapping.map(converted.getValue(), value);
+  return success();
+}
+
+LogicalResult ClockedMaterializer::lowerLoop(
+    gfir::LoopOp loop, SmallVector<Value> &local, SmallVector<Value> &localIntents,
+    IRMapping &mapping, LowerIteration lowerIteration) {
+  SmallVector<Value> carried;
+  for (Value initial : loop.getInitial())
+    carried.push_back(mapping.lookup(initial));
+  auto &body = loop.getBody().front();
+  auto step = cast<gfir::StepOp>(body.getTerminator());
+  uint64_t count = loop.getTripCountAttr().getInt();
+  Value continuation = one;
+  Value parentPath;
+  DictionaryAttr parentPathIdentity;
+  if (step.getBreakIf() && count) {
+    if (!sampled)
+      return loop.emitOpError("break_if requires sampled Rule refinement");
+    parentPath = sampled->path;
+    parentPathIdentity = sampled->pathIdentity;
+  }
+  for (uint64_t iteration = 0; iteration < count; ++iteration) {
+    // Every iteration starts with the enclosing immutable SSA bindings.
+    // Candidates and write intent belong to the same transaction and flow
+    // through the complete sequence of iterations.
+    IRMapping nested(mapping);
+    for (auto [argument, value] :
+         llvm::zip(body.getArguments().drop_front(), carried))
+      nested.map(argument, value);
+    SmallVector<Value> previous, previousIntents;
+    if (step.getBreakIf() && iteration) {
+      previous.assign(local.begin(), local.end());
+      previousIntents.assign(localIntents.begin(), localIntents.end());
+      sampled->rawAncestors.push_back(continuation);
+    }
+    auto next = lowerIteration(body, local, localIntents, nested, iteration);
+    if (step.getBreakIf() && iteration)
+      sampled->rawAncestors.pop_back();
+    if (failed(next))
+      return failure();
+    if (step.getBreakIf()) {
+      // Later unrolled bodies still have immutable SSA definitions, but
+      // only reached iterations may update candidates, carried values
+      // and the write intents of conditional stores.
+      if (iteration) {
+        for (unsigned state = 0; state < local.size(); ++state) {
+          if (local[state] && local[state] != previous[state])
+            local[state] = merge(previous[state], continuation, local[state]);
+          if (localIntents[state] != previousIntents[state])
+            localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
+                {continuation, localIntents[state], previousIntents[state]},
+                {bit})->getResult(0);
+        }
+        for (auto [value, old] : llvm::zip(*next, carried))
+          value = merge(old, continuation, value);
+      }
+      Value stop = nested.lookup(step.getBreakIf());
+      auto selection = addControl("branch_select", step, stop);
+      if (failed(selection))
+        return failure();
+      Value keepGoing = known(stop, false);
+      continuation = binary("and", continuation, keepGoing);
+      sampled->path = sampled->path
+          ? binary("and", sampled->path, keepGoing) : keepGoing;
+      sampled->pathIdentity = builder.getDictionaryAttr({
+          builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+          builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
+    }
+    carried = std::move(*next);
+  }
+  if (step.getBreakIf() && count) {
+    sampled->path = parentPath;
+    sampled->pathIdentity = parentPathIdentity;
+  }
+  for (auto [result, value] :
+       llvm::zip(loop.getResults().drop_back(), carried))
+    mapping.map(result, value);
+  mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
+  return success();
+}
+
 FailureOr<SmallVector<Value>>
 ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                                SmallVector<Value> &local,
@@ -1704,85 +1816,16 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       return values;
     }
     if (auto converted = dyn_cast<gfir::OrdinalBitsOp>(op)) {
-      if (!ordinal)
-        return converted.emitOpError("missing verified loop ordinal in hardware refinement");
-      Value value = make(ac::BitsConstantOp::getOperationName(), {},
-          {converted.getValue().getType()}, {
-          builder.getNamedAttr("value", literal(*ordinal))})->getResult(0);
-      mapping.map(converted.getValue(), value);
+      if (failed(lowerOrdinal(converted, mapping, ordinal)))
+        return failure();
     } else if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
-      SmallVector<Value> carried;
-      for (Value initial : loop.getInitial())
-        carried.push_back(mapping.lookup(initial));
-      auto &body = loop.getBody().front();
-      auto step = cast<gfir::StepOp>(body.getTerminator());
-      uint64_t count = loop.getTripCountAttr().getInt();
-      Value continuation = one;
-      Value parentPath;
-      DictionaryAttr parentPathIdentity;
-      if (step.getBreakIf() && count) {
-        if (!sampled)
-          return loop.emitOpError("break_if requires sampled Rule refinement");
-        parentPath = sampled->path;
-        parentPathIdentity = sampled->pathIdentity;
-      }
-      for (uint64_t iteration = 0; iteration < count; ++iteration) {
-        // Every iteration starts with the enclosing immutable SSA bindings.
-        // Candidates and write intent belong to the same transaction and flow
-        // through the complete sequence of iterations.
-        IRMapping nested(mapping);
-        for (auto [argument, value] :
-             llvm::zip(body.getArguments().drop_front(), carried))
-          nested.map(argument, value);
-        SmallVector<Value> previous, previousIntents;
-        if (step.getBreakIf() && iteration) {
-          previous.assign(local.begin(), local.end());
-          previousIntents.assign(localIntents.begin(), localIntents.end());
-          sampled->rawAncestors.push_back(continuation);
-        }
-        auto next = lowerBody(body, {}, local, localIntents, nested, iteration);
-        if (step.getBreakIf() && iteration)
-          sampled->rawAncestors.pop_back();
-        if (failed(next))
-          return failure();
-        if (step.getBreakIf()) {
-          // Later unrolled bodies still have immutable SSA definitions, but
-          // only reached iterations may update candidates, carried values
-          // and the write intents of conditional stores.
-          if (iteration) {
-            for (unsigned state = 0; state < local.size(); ++state) {
-              if (local[state] && local[state] != previous[state])
-                local[state] = merge(previous[state], continuation, local[state]);
-              if (localIntents[state] != previousIntents[state])
-                localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
-                    {continuation, localIntents[state], previousIntents[state]},
-                    {bit})->getResult(0);
-            }
-            for (auto [value, old] : llvm::zip(*next, carried))
-              value = merge(old, continuation, value);
-          }
-          Value stop = nested.lookup(step.getBreakIf());
-          auto selection = addControl("branch_select", step, stop);
-          if (failed(selection))
-            return failure();
-          Value keepGoing = known(stop, false);
-          continuation = binary("and", continuation, keepGoing);
-          sampled->path = sampled->path
-              ? binary("and", sampled->path, keepGoing) : keepGoing;
-          sampled->pathIdentity = builder.getDictionaryAttr({
-              builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-              builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
-        }
-        carried = std::move(*next);
-      }
-      if (step.getBreakIf() && count) {
-        sampled->path = parentPath;
-        sampled->pathIdentity = parentPathIdentity;
-      }
-      for (auto [result, value] :
-           llvm::zip(loop.getResults().drop_back(), carried))
-        mapping.map(result, value);
-      mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
+      auto lowerIteration = [&](Block &body, SmallVector<Value> &state,
+                                SmallVector<Value> &intents, IRMapping &nested,
+                                uint64_t index) {
+        return lowerBody(body, {}, state, intents, nested, index);
+      };
+      if (failed(lowerLoop(loop, local, localIntents, mapping, lowerIteration)))
+        return failure();
     } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
       mapping.map(read.getValue(), local[plan.stateAccesses.lookup(read)]);
     } else if (write) {

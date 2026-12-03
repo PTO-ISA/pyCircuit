@@ -2077,7 +2077,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             auto initial = constant(ordinalType, 0, target, loopAt, decl.symbol);
             if (failed(initial))
               return failure();
+            // This seed carries the lexical binding out of the loop. The
+            // implicit range index keeps mathematical Integer arithmetic.
             remember(*initial, ac::detail::ValueKind::Integer);
+            fixedValues.erase(*initial);
             loopValues[variable] = *initial;
           }
           loopLocals.insert(variable);

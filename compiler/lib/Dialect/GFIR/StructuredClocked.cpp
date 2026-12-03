@@ -527,6 +527,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (count != 0) {
         uses.states.append(iteration.states.begin(), iteration.states.end());
         uses.writes.append(iteration.writes.begin(), iteration.writes.end());
+        uses.formalWrites.append(iteration.formalWrites);
         uses.sampledControls = ac::detail::SourceCheckBudget::add(
             uses.sampledControls,
             ac::detail::SourceCheckBudget::multiply(count, iteration.sampledControls));
@@ -743,6 +744,7 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
   if (order.size() != methodUses.size())
     return module.emitOpError("recursive GFIR methods are unsupported");
   plan.methodOrder = std::move(order);
+  SmallVector<uint64_t> callableEntries(plan.methods.size());
   for (unsigned index : plan.methodOrder) {
     auto method = plan.methods[index];
     auto &body = methodUses[index];
@@ -758,19 +760,12 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
     if (uses.sampledControls != 0)
       plan.sampledMethods.insert(index);
     using Budget = ac::detail::SourceCheckBudget;
-    uint64_t boundChecks = 1; // Callable entry.
-    bool requiresSampling = false;
+    uint64_t entries = 1; // Callable entry.
     auto supported = method.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (op == method.getOperation())
+      if (op == method.getOperation() || isa<IfOp, LoopOp>(op))
         return WalkResult::advance();
-      if (isa<GuardOp>(op) || plan.checkedBranches.contains(op)) {
-        requiresSampling = true;
-        boundChecks = Budget::add(boundChecks, 1);
-      }
-      if (isa<IfOp>(op))
-        return WalkResult::advance();
-      if (isa<GuardOp, ReadOp, WriteOp, YieldOp, CallOp, ac::TableGetOp>(op) ||
-          isCombinational(op))
+      if (isa<GuardOp, ReadOp, WriteOp, YieldOp, StepOp, OrdinalBitsOp,
+              CallOp, ac::TableGetOp>(op) || isCombinational(op))
         return WalkResult::skip();
       return WalkResult::interrupt();
     });
@@ -784,15 +779,19 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
         break;
       }
       depth = std::max(depth, effects->second.depth + 1);
-      boundChecks = Budget::add(boundChecks, effects->second.boundChecks);
-      requiresSampling |= effects->second.requiresSampling;
+      entries = Budget::add(entries, callableEntries[callee]);
     }
+    // The structured body analysis already counted controls at every reached
+    // iteration and in every invocation. Add one check per callable entry.
     // Use the same source transaction call depth as the staged ownership proof.
-    if (depth && depth <= 128)
+    if (depth && depth <= 128) {
+      callableEntries[index] = entries;
       plan.directMethodEffects.try_emplace(
-          index, StructuredMethodEffects{uses.expandedWork, boundChecks, depth,
-                                         requiresSampling, uses.states,
-                                         uses.writes, uses.formalWrites});
+          index, StructuredMethodEffects{uses.expandedWork,
+                                         Budget::add(entries, uses.sampledControls),
+                                         depth, uses.sampledControls != 0,
+                                         uses.states, uses.writes, uses.formalWrites});
+    }
   }
   return success();
 }
