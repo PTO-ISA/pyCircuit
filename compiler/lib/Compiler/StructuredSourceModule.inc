@@ -406,6 +406,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (auto found = local.find(function.string("id"));
         found != local.end()) {
       provider = &modules[found->second];
+      if (provider->system)
+        return error() << "a System is root-only and cannot be a structural child";
       if (!provider->parameters.empty()) {
         auto declaration = moduleSignatureAttrs(*provider);
         if (failed(declaration))
@@ -442,6 +444,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       signature = FunctionType::get(b.getContext(), providerInputTypes,
                                     provider->type.getResults());
     } else if (binding->declaration) {
+      if (auto role =
+              binding->declaration->getAttrOfType<StringAttr>("root_kind");
+          role && role.getValue() == "system")
+        return error() << "a System is root-only and cannot be a structural child";
       if (auto type = binding->declaration->getAttrOfType<TypeAttr>(
               "function_type"))
         signature = dyn_cast<FunctionType>(type.getValue());

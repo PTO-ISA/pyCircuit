@@ -135,16 +135,21 @@ def _compile(
     return _cli(*arguments)
 
 
-def _program(tmp_path: Path, variant=False, spelling="bits", assertions=True):
+def _program(
+    tmp_path: Path, variant=False, spelling="bits", assertions=True, *, ir=None
+):
     source = _source(tmp_path, variant, spelling, assertions)
     dut, bench = tmp_path / "dut unit", tmp_path / "bench unit"
-    _ok(_compile(source, "dut.py", dut))
-    _ok(_compile(source, "bench.py", bench, [dut]))
+    _ok(_compile(source, "dut.py", dut, ir=ir))
+    _ok(_compile(source, "bench.py", bench, [dut], ir=ir))
     final = tmp_path / "system.ac"
     name = "ExerciseWindowCounter" if variant else "ExerciseAccumulator"
+    link_ir = "structured" if ir == "sac" else ir
+    options = ("--ir", link_ir, "--target", "final") if link_ir else ()
     _ok(
         _cli(
             "link",
+            *options,
             str(dut),
             str(bench),
             "--top",
@@ -3801,7 +3806,7 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     parent.write_text(
         "from pycircuit import module\n@module\ndef Parent() -> {}:\n    return {}\n"
     )
-    _ok(_compile(source, filename, output))
+    _ok(_compile(source, filename, output, ir="sac"))
     before = {
         path.name: path.read_bytes() for path in output.iterdir() if path.is_file()
     }
@@ -3810,7 +3815,7 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     if imported:
         (source / "provider.py").write_text(declaration)
         provider = tmp_path / "provider"
-        _ok(_compile(source, "provider.py", provider))
+        _ok(_compile(source, "provider.py", provider, ir="sac"))
         providers = [provider]
         declaration = "from checks.provider import Provider\n"
     parent.write_text(
@@ -3819,6 +3824,8 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     )
     arguments = [
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(parent),
         "--source-root",
@@ -3843,16 +3850,20 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
 def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
     tmp_path, artifact
 ):
-    _source_root, dut, bench, final = _program(tmp_path)
-    suffix = ".ac" if artifact == "body" else ".interface.ac"
+    _source_root, dut, bench, final = _program(tmp_path, ir="sac")
+    suffix = ".sac" if artifact == "body" else ".interface.sac"
     tampered = bench / ("bench" + suffix)
     original = tampered.read_text()
-    assert 'ac.root_kind = "system"' in original
-    tampered.write_text(original.replace(', ac.root_kind = "system"', ""))
+    assert 'root_kind = "system"' in original
+    tampered.write_text(original.replace(', root_kind = "system"', ""))
     assert tampered.read_text() != original
     before = final.read_bytes()
     rejected = _cli(
         "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         str(dut),
         str(bench),
         "--top",
@@ -3872,29 +3883,30 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
         [
             str(linker),
             "--body",
-            str(bench / "bench.ac"),
+            str(bench / "bench.sac"),
             "--header",
-            str(bench / "bench.interface.ac"),
+            str(bench / "bench.interface.sac"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
         ]
     )
     assert pair.returncode != 0
+    assert "Rebuild the source unit" in pair.stderr
     assert not report.exists()
 
 
-@pytest.mark.parametrize("marker", ["unit", "7 : i64", '"module"'])
+@pytest.mark.parametrize("marker", ["unit", "7 : i64", '"invalid"'])
 def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
     tmp_path, marker
 ):
-    _source_root, dut, bench, final = _program(tmp_path)
-    for filename in ("bench.ac", "bench.interface.ac"):
+    _source_root, dut, bench, final = _program(tmp_path, ir="sac")
+    for filename in ("bench.sac", "bench.interface.sac"):
         artifact = bench / filename
         original = artifact.read_text()
-        assert original.count('ac.root_kind = "system"') == 1
+        assert original.count('root_kind = "system"') == 1
         artifact.write_text(
-            original.replace('ac.root_kind = "system"', f"ac.root_kind = {marker}")
+            original.replace('root_kind = "system"', f"root_kind = {marker}")
         )
     before = final.read_bytes()
     linker = Path(
@@ -3906,19 +3918,23 @@ def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
         [
             str(linker),
             "--body",
-            str(bench / "bench.ac"),
+            str(bench / "bench.sac"),
             "--header",
-            str(bench / "bench.interface.ac"),
+            str(bench / "bench.interface.sac"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
         ]
     )
     assert pair.returncode != 0
-    assert "ac.root_kind must be 'system' when present" in pair.stderr
+    assert "root_kind" in pair.stderr
     assert report.read_bytes() == b"preserved owner output\n"
     rejected = _cli(
         "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         str(dut),
         str(bench),
         "--top",

@@ -52,15 +52,16 @@ def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
   let summary = "Declare a module exported by another source unit";
   let description = [{
     The interface half of an imported module: its signature, whether it is
-    pure or clocked, and the method table callers may invoke. Bodies, state
-    and resources of the imported module are implementation details of the
-    providing unit and are never named here.
+    pure or clocked, and the method table callers may invoke. A root-only
+    System also retains its role. Bodies, state and resources belong to the
+    providing unit.
   }];
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
       OptionalAttr<DictionaryAttr>:$result_kinds,
-      StrAttr:$kind, ArrayAttr:$methods, OptionalAttr<ArrayAttr>:$parameters);
+      StrAttr:$kind, ArrayAttr:$methods, OptionalAttr<ArrayAttr>:$parameters,
+      OptionalAttr<StrAttr>:$root_kind);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

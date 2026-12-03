@@ -176,6 +176,17 @@ void printCaptureBinding(OpAsmPrinter &printer, BlockArgument argument,
 
 } // namespace
 
+static ParseResult parseModuleAttributes(OpAsmParser &parser,
+                                         NamedAttrList &attributes) {
+  if (parser.parseOptionalAttrDictWithKeyword(attributes))
+    return failure();
+  // Check before generated property conversion turns a bad optional value
+  // into an absent role.
+  if (auto role = attributes.get("root_kind"); role && !isa<StringAttr>(role))
+    return parser.emitError(parser.getNameLoc(), "root_kind must be a string");
+  return success();
+}
+
 ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments;
@@ -184,7 +195,7 @@ ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
       parser.parseArgumentList(arguments, OpAsmParser::Delimiter::Paren,
                                /*allowType=*/true) ||
       parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+      parseModuleAttributes(parser, result.attributes))
     return failure();
   for (auto [qualified, local] : {std::pair{"ac.system_samples", "system_samples"}}) {
     if (Attribute mapped = result.attributes.erase(qualified)) {
@@ -320,7 +331,7 @@ ParseResult ModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
       (parser.parseTypeList(inputTypes) || parser.parseRParen()))
     return failure();
   if (parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+      parseModuleAttributes(parser, result.attributes))
     return failure();
   result.addAttribute("function_type",
                       TypeAttr::get(parser.getBuilder().getFunctionType(
@@ -349,6 +360,13 @@ LogicalResult ModuleImportOp::verify() {
   if (getKind() != "pure" && getKind() != "clocked")
     return emitOpError("kind must be pure or clocked");
   FunctionType signature = getFunctionType();
+  if (auto rootKind = getRootKindAttr()) {
+    if (rootKind.getValue() != "system")
+      return emitOpError("interface root_kind must be system when present");
+    if (signature.getNumInputs() || signature.getNumResults() ||
+        (getParametersAttr() && !getParametersAttr().empty()))
+      return emitOpError("a System declaration takes no inputs, outputs or parameters");
+  }
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");

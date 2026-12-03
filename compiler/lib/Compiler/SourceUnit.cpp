@@ -360,6 +360,9 @@ extractStructuredSourceInterface(ModuleOp body) {
          builder.getNamedAttr("ac.source_owner", owner),
          builder.getNamedAttr("ac.declaration_role",
                               builder.getStringAttr("definition"))});
+    if (auto role = operation.getAttrOfType<StringAttr>("root_kind");
+        role && role.getValue() == "system")
+      state.addAttribute("root_kind", role);
     if (auto parameters = operation.getAttrOfType<ArrayAttr>("parameters");
         parameters && !parameters.empty())
       state.addAttribute("parameters", parameters);

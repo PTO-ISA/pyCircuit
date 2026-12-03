@@ -788,7 +788,8 @@ private:
               (*expected)->getOperation(), unit.header.getOperation(),
               OperationEquivalence::IgnoreLocations))
         return unit.header.emitOpError(
-            "SAC interface is stale or differs from the body-derived interface");
+            "SAC interface is stale or differs from the body-derived interface. "
+            "Rebuild the source unit.");
       auto interface =
           ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
       if (failed(interface))
@@ -893,6 +894,9 @@ private:
     auto found = modules_.find(name);
     if (found == modules_.end())
       return use.emitOpError() << "no supplied SAC unit provides @" << name;
+    if (auto role = cast<sac::ModuleOp>(found->second).getRootKindAttr();
+        role && role.getValue() == "system")
+      return use.emitOpError("a System is root-only and cannot be a structural child");
     request(found->second);
     return success();
   }
