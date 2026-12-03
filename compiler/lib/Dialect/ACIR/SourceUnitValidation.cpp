@@ -355,6 +355,24 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
           result.owner, result.exports, result.importBindings,
           result.declarations, emitError)))
     return failure();
+  if (structured) {
+    llvm::DenseSet<std::pair<Attribute, Attribute>> importedSites;
+    for (Attribute raw : result.importBindings) {
+      auto binding = cast<DictionaryAttr>(raw);
+      importedSites.insert({binding.get("target"), binding.get("site")});
+    }
+    for (Attribute raw : result.exports) {
+      auto binding = cast<DictionaryAttr>(raw);
+      auto target = binding.getAs<FlatSymbolRefAttr>("target");
+      Operation *declaration = result.declarations.lookup(target.getValue());
+      if (detail::declarationSourceOwner(declaration) != result.owner &&
+          (!isa<StructOp, EnumOp>(declaration) ||
+           !importedSites.contains({target, binding.get("site")})))
+        return emitError() << "external SAC export requires an explicit nominal "
+                              "import at the same source site: "
+                           << target;
+    }
+  }
   return std::move(result);
 }
 } // namespace

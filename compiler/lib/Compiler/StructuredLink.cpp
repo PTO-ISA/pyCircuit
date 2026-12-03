@@ -12,6 +12,7 @@
 #include "StructuredValueUpdates.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -768,6 +769,8 @@ private:
   }
 
   LogicalResult admit(bool requireOwningDefinitions) {
+    SmallVector<ModuleOp> headers;
+    bool hasNamespaceImports = false;
     for (StructuredLinkUnit unit : units) {
       if (!unit.body || !unit.header)
         return emitError() << "structured link requires body/interface pairs";
@@ -786,6 +789,12 @@ private:
               OperationEquivalence::IgnoreLocations))
         return unit.header.emitOpError(
             "SAC interface is stale or differs from the body-derived interface");
+      auto interface =
+          ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
+      if (failed(interface))
+        return failure();
+      hasNamespaceImports |= !interface->importBindings.empty();
+      headers.push_back(unit.header);
       // Rich SAC artifacts remain linkable alongside new compact units.
       if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {
         OwningOpRef<ModuleOp> compact(cast<ModuleOp>(unit.body->clone()));
@@ -855,6 +864,10 @@ private:
         }
       }
     }
+    if (requireOwningDefinitions && hasNamespaceImports &&
+        failed(SourceHeaderRegistry::create(context, headers, emitError,
+                                            /*structured=*/true)))
+      return failure();
     // Every import snapshot must resolve to the owning definition of the
     // explicitly supplied units and equal it. A single published unit is
     // checked on its own, without the units it imports.

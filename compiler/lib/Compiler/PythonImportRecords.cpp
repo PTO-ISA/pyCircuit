@@ -6565,10 +6565,12 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
       continue;
-    // Imported declarations are callable through sac.import_bindings, not new
-    // exports owned by this unit.  The provider remains the sole definition.
+    // Structured nominal imports retain their canonical snapshots in the
+    // published interface. Re-export the local name while recording its
+    // explicit provider binding. Other imported categories have distinct
+    // interface representations.
     if (structuredSource && item.declaration &&
-        (item.provider ||
+        ((item.provider && !isa<ac::StructOp, ac::EnumOp>(item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
                               dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;

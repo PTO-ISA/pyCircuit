@@ -2293,10 +2293,10 @@ def test_source_builtin_type_requires_pycircuit_binding(tmp_path, binding, annot
     assert not output.exists()
 
 
-def _record_source(tmp_path):
+def _record_source(tmp_path, *, ir=None):
     source = _source(tmp_path)
     provider = tmp_path / "record provider"
-    _ok(_compile(source, "record_types.py", provider))
+    _ok(_compile(source, "record_types.py", provider, ir=ir))
     return source, provider
 
 
@@ -2304,7 +2304,7 @@ def _record_source(tmp_path):
 def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_result(
     tmp_path, spelling
 ):
-    source, provider = _record_source(tmp_path)
+    source, provider = _record_source(tmp_path, ir="sac")
     providers = [provider]
     bench = source / "record_bench.py"
     if spelling == "alias":
@@ -2322,17 +2322,21 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
             "from checks.record_types import Inner, Packet\n"
         )
         facade = tmp_path / "record facade"
-        _ok(_compile(source, "record_facade.py", facade, [provider]))
+        _ok(_compile(source, "record_facade.py", facade, [provider], ir="sac"))
         providers.append(facade)
         bench.write_text(
             bench.read_text().replace("checks.record_types", "checks.record_facade")
         )
     unit = tmp_path / "record bench"
-    _ok(_compile(source, "record_bench.py", unit, providers))
+    _ok(_compile(source, "record_bench.py", unit, providers, ir="sac"))
     final = tmp_path / "records.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
             *map(str, [*providers, unit]),
             "--top",
             "checks.record_bench.ConstructPacket",
@@ -2362,6 +2366,53 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
     assert transcripts[0] == transcripts[1] == transcripts[2]
 
 
+def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
+    source, provider = _record_source(tmp_path, ir="sac")
+    (source / "record_facade.py").write_text(
+        "from checks.record_types import Inner, Packet\n"
+    )
+    facade = tmp_path / "record facade"
+    _ok(_compile(source, "record_facade.py", facade, [provider], ir="sac"))
+    (source / "hidden.py").write_text("from checks.record_facade import ForeignPacket\n")
+    output = tmp_path / "unpublished"
+    rejected = _compile(source, "hidden.py", output, [provider, facade], ir="sac")
+    assert rejected.returncode != 0
+    assert "checks.record_facade.ForeignPacket" in rejected.stderr
+    assert not output.exists()
+
+
+    # Removing the import proof from both artifacts preserves pairing, so the
+    # namespace verifier must independently reject the unsupported export.
+    def drop_import_bindings(text):
+        before, sep, rest = text.partition("sac.import_bindings = ")
+        _, boundary, after = rest.partition(", sac.imports = ")
+        assert sep and boundary
+        return before + sep + "[]" + boundary + after
+
+    corrupted = tmp_path / "forged"
+    corrupted.mkdir()
+    for filename in ("record_facade.sac", "record_facade.interface.sac"):
+        (corrupted / filename).write_text(
+            drop_import_bindings((facade / filename).read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
+    linker = Path(
+        _environment().get("PYCIRCUIT_LINKER", str(_install() / "bin/pycircuit-link"))
+    )
+    pair = _run(
+        [
+            str(linker),
+            "--verify-only",
+            "--body",
+            str(corrupted / "record_facade.sac"),
+            "--header",
+            str(corrupted / "record_facade.interface.sac"),
+        ]
+    )
+    assert pair.returncode != 0
+    assert "external SAC export requires an explicit nominal import" in pair.stderr
+
+
 @pytest.mark.parametrize(
     "mutation,diagnostic",
     [
@@ -2378,10 +2429,10 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
 def test_imported_struct_constructor_refusals_preserve_published_unit(
     tmp_path, mutation, diagnostic
 ):
-    source, provider = _record_source(tmp_path)
+    source, provider = _record_source(tmp_path, ir="sac")
     bench = source / "record_bench.py"
     output = tmp_path / "record bench"
-    _ok(_compile(source, "record_bench.py", output, [provider]))
+    _ok(_compile(source, "record_bench.py", output, [provider], ir="sac"))
     before = {
         path.name: path.read_bytes() for path in output.iterdir() if path.is_file()
     }
@@ -2415,6 +2466,8 @@ def test_imported_struct_constructor_refusals_preserve_published_unit(
     bench.write_text(changed)
     rejected = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(bench),
         "--source-root",
