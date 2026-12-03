@@ -409,6 +409,111 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
   SmallVector<PendingQueueSides, 0> pendingQueueSides;
   llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
+  struct ModuleCallInputs {
+    SmallVector<Value> references;
+    SmallVector<Value> inputs;
+  };
+  auto lowerModuleCallInputs = [&](ArrayRef<AstNode> actuals,
+                                   FunctionType signature,
+                                   llvm::StringMap<Value> &values,
+                                   llvm::StringMap<Instance *> &registers)
+      -> FailureOr<ModuleCallInputs> {
+    // Module-reference actuals bind the instance itself; ordinary actuals
+    // evaluate through the call with the instance as its receiver.
+    ModuleCallInputs result;
+    for (auto [index, node] : llvm::enumerate(actuals)) {
+      Type target = signature.getInput(index);
+      if (isa<ac::ModuleRefType>(target)) {
+        auto value = expression(node, at, decl.symbol, values, registers);
+        if (failed(value))
+          return failure();
+        if ((*value).getType() != target)
+          return error() << "instance parameter type differs from its formal";
+        result.references.push_back(*value);
+        continue;
+      }
+      auto value = expression(node, at, decl.symbol, values, registers,
+                              target);
+      if (failed(value))
+        return failure();
+      auto converted = [&]() -> FailureOr<Value> {
+        if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target) &&
+            !ac::areEquivalentHardwareTypes((*value).getType(), target)) {
+          // A callee's wider unsigned input boundary zero-extends a narrower
+          // unsigned Bits actual, matching the legacy module-call boundary.
+          ac::HardwareAnalysis analysis(*body);
+          auto from = analysis.getPackedWidth((*value).getType(), {},
+                                              at.getBlock()->getParentOp());
+          auto to = analysis.getPackedWidth(target, {},
+                                          at.getBlock()->getParentOp());
+          if (failed(from) || failed(to))
+            return failure();
+          if (*from < *to)
+            return createOp(
+                at, node.location(b.getContext(), source.path),
+                ac::BitsResizeOp::getOperationName(), {*value},
+                TypeRange{target},
+                {at.getNamedAttr("mode", at.getStringAttr("zext"))})
+                ->getResult(0);
+        }
+        return exactType(*value, target, node, at);
+      }();
+      if (failed(converted))
+        return failure();
+      result.inputs.push_back(*converted);
+    }
+    return result;
+  };
+  // A direct module actual may reference a later, uniquely bound graph
+  // result. Ordinary local wires remain lexical. Queue status binds three
+  // immutable result names and participates in the same graph wiring.
+  std::optional<llvm::StringMap<unsigned>> graphWrites;
+  llvm::StringSet<> graphResultNames;
+  for (size_t index = 0; index < decl.node.array("body").size(); ++index) {
+    auto statement = decl.node.item("body", index);
+    if (statement.kind() != "Assign" || statement.array("targets").size() != 1)
+      continue;
+    auto rhs = statement.child("value");
+    auto target = statement.item("targets", 0);
+    if (!moduleCall(rhs) && !(target.kind() == "Tuple" && queueCall(rhs)))
+      continue;
+    auto record = [&](const AstNode &leaf) {
+      if (leaf.kind() == "Name")
+        graphResultNames.insert(leaf.string("id"));
+      return success();
+    };
+    if (failed(forEachAssignmentLeaf(target, record)))
+      return failure();
+  }
+  struct PendingModuleInputs {
+    Operation *instance;
+    Operation *evaluation;
+    FunctionType signature;
+    SmallVector<AstNode> actuals;
+    llvm::StringMap<Value> captures;
+    llvm::StringMap<Instance *> registers;
+    SmallVector<std::string> forwardNames;
+  };
+  SmallVector<PendingModuleInputs, 0> pendingModuleInputs;
+  auto collectActualNames = [&](auto &&self, DictionaryAttr node,
+                                llvm::StringSet<> &names) -> void {
+    if (!node)
+      return;
+    auto kind = node.getAs<StringAttr>("kind");
+    auto fields = node.getAs<DictionaryAttr>("fields");
+    if (!kind || !fields)
+      return;
+    if (kind.getValue() == "Name")
+      names.insert(fields.getAs<StringAttr>("id").getValue());
+    for (auto field : fields) {
+      if (auto child = dyn_cast<DictionaryAttr>(field.getValue()))
+        self(self, child, names);
+      else if (auto children = dyn_cast<ArrayAttr>(field.getValue()))
+        for (Attribute child : children)
+          if (auto childNode = dyn_cast<DictionaryAttr>(child))
+            self(self, childNode, names);
+    }
+  };
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values,
                                   StringRef bindingName = {})
@@ -517,51 +622,28 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }();
     if (failed(actuals))
       return failure();
-    // Module-reference actuals bind the instance itself; ordinary actuals
-    // evaluate through the call with the instance as its receiver.
-    SmallVector<Value> instanceParams, inputs;
-    SmallVector<Type> inputTypes;
-    for (auto [index, node] : llvm::enumerate(*actuals)) {
-      Type target = signature.getInput(index);
-      if (isa<ac::ModuleRefType>(target)) {
-        auto value = expression(node, at, decl.symbol, values, instances);
-        if (failed(value))
-          return failure();
-        if ((*value).getType() != target)
-          return error() << "instance parameter type differs from its formal";
-        instanceParams.push_back(*value);
+    llvm::StringSet<> namesUsed;
+    for (const AstNode &actual : *actuals)
+      collectActualNames(collectActualNames, actual.value, namesUsed);
+    SmallVector<std::string> forwardNames;
+    for (const auto &name : namesUsed.keys()) {
+      if (values.contains(name) || instances.contains(name) ||
+          !graphResultNames.contains(name))
         continue;
-      }
-      auto value = expression(node, at, decl.symbol, values, instances,
-                              target);
-      if (failed(value))
+      if (!graphWrites)
+        graphWrites.emplace(sourceNameWrites(decl.node));
+      if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
+        return mlir::emitError(call.location(b.getContext(), source.path))
+               << "ambiguous forward module result '" << name << "'";
+      forwardNames.push_back(name.str());
+    }
+    llvm::sort(forwardNames);
+    ModuleCallInputs pins;
+    if (forwardNames.empty()) {
+      auto lowered = lowerModuleCallInputs(*actuals, signature, values, instances);
+      if (failed(lowered))
         return failure();
-      auto converted = [&]() -> FailureOr<Value> {
-        if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target) &&
-            !ac::areEquivalentHardwareTypes((*value).getType(), target)) {
-          // A callee's wider unsigned input boundary zero-extends a narrower
-          // unsigned Bits actual, matching the legacy module-call boundary.
-          ac::HardwareAnalysis analysis(*body);
-          auto from = analysis.getPackedWidth((*value).getType(), {},
-                                              at.getBlock()->getParentOp());
-          auto to = analysis.getPackedWidth(target, {},
-                                          at.getBlock()->getParentOp());
-          if (failed(from) || failed(to))
-            return failure();
-          if (*from < *to)
-            return createOp(
-                at, node.location(b.getContext(), source.path),
-                ac::BitsResizeOp::getOperationName(), {*value},
-                TypeRange{target},
-                {at.getNamedAttr("mode", at.getStringAttr("zext"))})
-                ->getResult(0);
-        }
-        return exactType(*value, target, node, at);
-      }();
-      if (failed(converted))
-        return failure();
-      inputs.push_back(*converted);
-      inputTypes.push_back(target);
+      pins = std::move(*lowered);
     }
     StringRef calleeName =
         function.kind() == "Name" ? function.string("id") : binding->remote;
@@ -579,13 +661,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       instanceAttrs.push_back(at.getNamedAttr("integer_actuals",
                                              at.getArrayAttr(integerActuals)));
     Operation *instance = createOp(
-        at, location, "sac.instance", instanceParams, {handleType},
+        at, location, "sac.instance", pins.references, {handleType},
         instanceAttrs);
     recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<Type> callInputs{handleType};
-    llvm::append_range(callInputs, inputTypes);
+    for (Type input : signature.getInputs())
+      if (!isa<ac::ModuleRefType>(input))
+        callInputs.push_back(input);
     SmallVector<Value> operands{instance->getResult(0)};
-    llvm::append_range(operands, inputs);
+    llvm::append_range(operands, pins.inputs);
     Operation *evaluation = createOp(
         at, location, "sac.call", operands, signature.getResults(),
         {at.getNamedAttr(
@@ -594,7 +678,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                              signature.getResults()))),
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(
-                             {1, static_cast<int32_t>(inputs.size())}))});
+                             {1, static_cast<int32_t>(pins.inputs.size())}))});
+    if (!forwardNames.empty()) {
+      PendingModuleInputs plan{instance, evaluation, signature, std::move(*actuals),
+                               {}, {}, std::move(forwardNames)};
+      // Freeze the already-bound SSA values and register owners at this
+      // call. Only the authorized graph results are filled in later.
+      for (StringRef name : namesUsed.keys()) {
+        if (Value value = values.lookup(name))
+          plan.captures.try_emplace(name, value);
+        if (Instance *reg = instances.lookup(name))
+          plan.registers.try_emplace(name, reg);
+      }
+      pendingModuleInputs.push_back(std::move(plan));
+    }
     // The source kind of a scalar result is separate from its packed type.
     // For imported modules, the header carries the same facts as the body.
     if (provider) {
@@ -3190,6 +3287,27 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   for (const auto &reg : registerStorage)
     if (!reg->bound)
       return reg->op->emitOpError("explicit register requires one complete pin binding");
+  for (PendingModuleInputs &pending : pendingModuleInputs) {
+    for (StringRef name : pending.forwardNames) {
+      Value value = moduleValues.lookup(name);
+      if (!value ||
+          isa<ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
+        return pending.evaluation->emitOpError()
+               << "forward value '" << name << "' must be a typed graph result";
+      pending.captures.try_emplace(name, value);
+    }
+    auto pins = lowerModuleCallInputs(pending.actuals, pending.signature,
+                                      pending.captures, pending.registers);
+    if (failed(pins))
+      return failure();
+    pending.instance->setOperands(pins->references);
+    SmallVector<Value> operands{pending.instance->getResult(0)};
+    llvm::append_range(operands, pins->inputs);
+    pending.evaluation->setOperands(operands);
+    pending.evaluation->setAttr(
+        "operandSegmentSizes",
+        b.getDenseI32ArrayAttr({1, static_cast<int32_t>(pins->inputs.size())}));
+  }
   for (PendingQueueSides &pending : pendingQueueSides) {
     auto values = expressionValues();
     SmallVector<Value> operands;
