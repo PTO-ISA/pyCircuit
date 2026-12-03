@@ -83,7 +83,7 @@ add_acir_api_test(ACIRSourceContractsTests TableQuerySourceTest.cpp
   SourceHelperAuthorityTest.cpp)
 target_link_libraries(ACIRSourceContractsTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRTransactionEffectsTests TransactionEffectsTest.cpp
-  MethodSummaryAuthorityTest.cpp TransactionStateSSATest.cpp
+  MethodSummaryAuthorityTest.cpp
   SourceRegistrationEntryTest.cpp)
 target_link_libraries(ACIRTransactionEffectsTests PRIVATE
   ACIRSourceCompiler MLIRPass)

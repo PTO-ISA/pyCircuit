@@ -117,7 +117,6 @@ add_acir_library(ACIRAnalysis SOURCES
   SourceHelperAnalysis.cpp
   SourceMethodAnalysis.cpp
   SourceMethodResolution.cpp
-  SourceTransactionStateAnalysis.cpp
   SourceTransactionSummary.cpp
   CollectionAnalysis.cpp
   EnumAnalysis.cpp
