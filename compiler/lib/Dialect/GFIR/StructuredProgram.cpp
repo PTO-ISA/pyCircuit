@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareValueAvailability.h"
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "mlir/IR/Verifier.h"
@@ -27,7 +28,8 @@ LogicalResult verifyAttributes(Operation *op, ArrayRef<StringRef> allowed) {
 bool isCombinational(Operation *op) {
   return ac::detail::isStrictBitsOperation(op) ||
          isa<ac::BitsConstantOp, ac::BitsConstant4Op, ac::BitsSelectOp,
-             ac::StructCreateOp, ac::StructGetOp>(op);
+             ac::StructCreateOp, ac::StructGetOp, ac::EnumCreateOp,
+             ac::EnumToBitsOp, ac::EnumFromBitsOp>(op);
 }
 
 bool isStructuredLeaf(Type type) {
@@ -358,7 +360,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
           !isa<ac::BitsType>(input.getElementType()))
         return view.emitOpError("structured GFIR supports rank-one rotations of Bits rows");
     } else if (!isCombinational(&op) &&
-               !isa<ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp>(op))
+               !isa<ac::TableCreateOp, ac::TableGetOp, ac::TableSplatOp,
+                    ac::TableMapOp>(op))
       return op.emitOpError("operation is unavailable in the structured GFIR graph");
     if (failed(hardware.verifyResolvedOperation(&op, {})))
       return failure();
@@ -1369,8 +1372,29 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
 }
 
 FailureOr<StructuredProgram> Analyzer::run() {
-  if (failed(mlir::verify(package)) || failed(verifyAttributes(package, {"gfir.contract"})))
+  if (failed(mlir::verify(package)) ||
+      failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
+                                        "gfir.execution_model", "ac.source_units"})))
     return failure();
+  if (Attribute raw = package->getAttr("gfir.profile")) {
+    auto profile = dyn_cast<StringAttr>(raw);
+    if (!profile || profile.getValue() != "pycircuit-v1")
+      return package.emitOpError("unsupported structured GFIR profile");
+  }
+  if (Attribute raw = package->getAttr("ac.source_units")) {
+    auto inventory = dyn_cast<ArrayAttr>(raw);
+    if (!inventory)
+      return package.emitOpError("ac.source_units must be an array");
+    for (Attribute entry : inventory) {
+      auto owner = dyn_cast<DictionaryAttr>(entry);
+      if (!owner)
+        return package.emitOpError("ac.source_units must contain SourceOwners");
+      if (failed(budget.debit(1, package)) ||
+          failed(ac::detail::verifySourceOwner(
+              owner, [&] { return package.emitOpError(); })))
+        return failure();
+    }
+  }
   auto contract = package->getAttrOfType<IntegerAttr>("gfir.contract");
   if (!contract || !contract.getType().isSignlessInteger(64) || contract.getInt() != 1)
     return package.emitOpError("structured GFIR requires gfir.contract = 1 : i64");
@@ -1477,6 +1501,30 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  if (Attribute raw = package->getAttr("gfir.execution_model")) {
+    auto model = dyn_cast<DictionaryAttr>(raw);
+    auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
+    auto stateOutput = model ? model.getAs<IntegerAttr>("state_output")
+                             : IntegerAttr();
+    auto signature = top.getFunctionType();
+    const auto &rootDefinition = result.definitions[result.rootIndex];
+    if (!model || model.size() != 2 || !profile ||
+        profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
+        !stateOutput.getType().isSignlessInteger(64) ||
+        stateOutput.getInt() < 0 || stateOutput.getInt() >= 2 ||
+        result.root.getKind() != "module" ||
+        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked ||
+        signature.getNumInputs() != 1 || signature.getNumResults() != 2)
+      return result.root.emitOpError(
+          "inconsistent clocked fixed-point execution model");
+    const auto &states = rootDefinition.clocked->variables;
+    auto *yield = top.getBody().front().getTerminator();
+    auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
+    if (states.size() != 1 || !read ||
+        read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
+      return top.emitOpError("fixed-point state output must read the sole whole state cell");
+    result.executionModel = model;
+  }
   if (result.root.getFunctionalStepAttr()) {
     auto plan = analyzeAtomicStep(result.root, result.definitions[result.rootIndex], hardware);
     if (failed(plan))

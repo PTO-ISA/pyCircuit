@@ -323,6 +323,7 @@ struct StructuredAtomicStep {
 struct StructuredProgram {
   RootOp root;
   mlir::ArrayAttr samples;
+  mlir::DictionaryAttr executionModel;
   unsigned rootIndex;
   std::optional<StructuredAtomicStep> atomicStep;
   llvm::SmallVector<StructuredDefinition, 0> definitions;

@@ -29,6 +29,22 @@ using namespace mlir;
 namespace acir {
 namespace {
 
+bool supportsAutonomousFifo(gfir::RootOp entry,
+                            const gfir::StructuredDefinition &root) {
+  if (entry.getKind() != "module" || !root.clocked ||
+      !root.clockedCalls.empty() || root.hasChecks())
+    return false;
+  const auto &plan = *root.clocked;
+  if (!plan.variables.empty() || !plan.methods.empty() || !plan.rules.empty() ||
+      !plan.memories.empty() || plan.fifos.size() != 1)
+    return false;
+  // One raw FIFO owns the only state update. Its native edge checks can
+  // reject before commit without coordinating another storage endpoint.
+  const auto &fifo = plan.fifos.front();
+  return fifo.rawInput && fifo.rawOutput && !fifo.producer && !fifo.consumer &&
+         !fifo.localPopCredit;
+}
+
 OwningOpRef<mlir::ModuleOp>
 pruneUnusedAggregates(mlir::ModuleOp package,
                       const gfir::StructuredProgram &program) {
@@ -462,6 +478,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       mlir::ModuleOp::create(package.getLoc());
   OpBuilder builder(package.getContext());
   candidate->getOperation()->setAttr("ac.stage", builder.getStringAttr("final"));
+  if (Attribute inventory = package->getAttr("ac.source_units"))
+    candidate->getOperation()->setAttr("ac.source_units", inventory);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
     if (isa<ac::StructOp, ac::EnumOp>(operation))
@@ -471,6 +489,13 @@ materializeStructuredHardware(mlir::ModuleOp package) {
                    ? materializeStructuredClocked(definition, *program, *candidate)
                    : materializeDefinition(definition, *program, *candidate)))
       return failure();
+  if (auto model = program->executionModel) {
+    auto *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
+    root->setAttr("ac.execution_model", model);
+    candidate->getOperation()->setAttr("ac.execution_protocol", model.get("profile"));
+    candidate->getOperation()->setAttr("ac.execution_selection", builder.getStringAttr("timing"));
+    candidate->getOperation()->setAttr("ac.execution_state_output", model.get("state_output"));
+  }
   if (program->root.getKind() == "system") {
     Operation *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
     root->setAttr("ac.root_kind", builder.getStringAttr("system"));
@@ -487,7 +512,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   if (auto policy = program->root.getExecutionPolicyAttr())
     system.addAttribute("ac.execution_policy", policy);
   const auto &root = program->definitions[program->rootIndex];
-  if (root.clocked || !root.clockedCalls.empty())
+  if ((root.clocked || !root.clockedCalls.empty()) &&
+      !supportsAutonomousFifo(program->root, root))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
   if (failed(verify(*candidate)) || failed(ac::verifyHardwarePackage(*candidate)))
