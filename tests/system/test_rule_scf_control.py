@@ -780,11 +780,10 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     suffix = "@ac.module\ndef Top(value: ac.u8) -> ac.u8:\n    return evaluate(value)\n"
     design.write_text(prefix + "    return value\n" + suffix)
     unit = tmp_path / "unit"
-    ir = "sac" if diagnostic == "while" else None
-    _ok(_compile(source, design.name, unit, ir=ir))
+    _ok(_compile(source, design.name, unit, ir="sac"))
     final = tmp_path / "protected.ac"
-    _ok(_cli("link", *(("--ir", "structured", "--target", "final") if ir else ()), str(unit),
-             "--top", "checks.else_admission.Top", "-o", str(final)))
+    _ok(_cli("link", "--ir", "structured", str(unit), "--top",
+             "checks.else_admission.Top", "--target", "final", "-o", str(final)))
     for target in ("cpp", "verilog"):
         _ok(_cli("emit", str(final), "--target", target, "-o", str(tmp_path / target)))
     protected = [
@@ -797,7 +796,8 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     design.write_text(prefix + body + suffix)
     rejected = _cli(
         "compile",
-        *(("--ir", ir) if ir else ()),
+        "--ir",
+        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -809,7 +809,7 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
         "--replace",
     )
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
-    expected = "source while in for else is unsupported" if ir else diagnostic
+    expected = "source while in for else is unsupported" if diagnostic == "while" else diagnostic
     assert expected in rejected.stderr, rejected.stderr
     if diagnostic in ("after Method/Rule return", "return contract"):
         # These existing contract diagnostics are attached to captured transport.
@@ -848,9 +848,10 @@ def test_conditional_loop_else_reserves_its_branch_occurrence(tmp_path):
     flat_if = "    if True:\n        pass\n"
     design.write_text(prefix + flat_if + finish)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit))
+    _ok(_compile(source, design.name, unit, ir="sac"))
     final = tmp_path / "protected.ac"
-    _ok(_cli("link", str(unit), "--top", "checks.budget_else.Top", "-o", str(final)))
+    _ok(_cli("link", "--ir", "structured", str(unit), "--top",
+             "checks.budget_else.Top", "--target", "final", "-o", str(final)))
     for target in ("cpp", "verilog"):
         _ok(_cli("emit", str(final), "--target", target, "-o", str(tmp_path / target)))
     before = {
@@ -863,6 +864,8 @@ def test_conditional_loop_else_reserves_its_branch_occurrence(tmp_path):
     design.write_text(prefix + flat_if * (occurrence_limit - 1) + finish)
     rejected = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -979,9 +982,11 @@ def test_native_conditional_else_charges_active_branch_nesting(tmp_path):
     )
     captured = _capture_source_file(source, source_root=tmp_path)
     transport = tmp_path / "capture.mlir"
-    outputs = [tmp_path / "body.ac", tmp_path / "interface.ac"]
+    outputs = [tmp_path / "body.sac", tmp_path / "interface.sac"]
     command = [
         os.environ["PYCIRCUIT_SOURCE_COMPILER"],
+        "--ir",
+        "sac",
         "--capture",
         str(transport),
         "--package",

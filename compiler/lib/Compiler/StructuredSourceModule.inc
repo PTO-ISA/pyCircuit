@@ -1680,9 +1680,24 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
       auto emitRuleBranch = [&](Value predicate, const AstNode &site,
                                 OpBuilder &ifAt, RuleValues &ifValues,
-                                RuleLocals &ifLocals, RuleArm lowerArm)
+                                RuleLocals &ifLocals, RuleArm lowerArm,
+                                StringRef phase = "source branch")
           -> LogicalResult {
         Location ifLoc = site.location(b.getContext(), source.path);
+        std::string reason;
+        if (!queryBudget.enter(reason))
+          return mlir::emitError(ifLoc) << phase << ": " << reason;
+        auto leave = llvm::scope_exit([&] { queryBudget.leave(); });
+        TableQueryCharge charge;
+        bool fits = TableQueryBudget::add(charge, TableQueryResource::Occurrences, 1) &&
+                    TableQueryBudget::add(charge, TableQueryResource::Operations, 4) &&
+                    TableQueryBudget::add(charge, TableQueryResource::Slots, 12) &&
+                    TableQueryBudget::addProduct(charge, TableQueryResource::Slots,
+                                                 ifValues.size(), 4) &&
+                    TableQueryBudget::add(charge, TableQueryResource::Work, 4);
+        if (!fits || !queryBudget.reserve(charge, reason))
+          return mlir::emitError(ifLoc) << phase << " construction: "
+               << (fits ? reason : "operation storage counter exhausted");
         Operation *branch = createOp(ifAt, ifLoc, "sac.if", {predicate},
                                      {}, {}, 2);
         branch->getRegion(0).push_back(new Block());
@@ -2534,7 +2549,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     return success();
                   return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals,
                                        false);
-                })))
+                }, "source loop-else branch")))
               return failure();
           }
         }
@@ -2547,7 +2562,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (docstring(statement) || statement.kind() == "Pass")
           continue;
         if (returned)
-          return error() << "SAC Rule return must be the final statement";
+          return error() << "statement after Method/Rule return";
         if (statement.kind() == "Assert") {
           auto condition = expression(statement.child("test"), inside,
                                       decl.symbol, values, instances);
@@ -3118,7 +3133,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(values))
           return failure();
         if (values->size() != decl.outputs.size())
-          return error() << "template Rule result arity differs from Module outputs";
+          return error() << "Rule registration return contract disagrees with Module outputs";
         for (auto [value, output] : llvm::zip(*values, decl.outputs)) {
           auto converted = exactType(value, output.type, result, at);
           if (failed(converted))
