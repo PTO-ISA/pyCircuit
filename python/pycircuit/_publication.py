@@ -27,7 +27,7 @@ _PHASES = {
     "rollback_cleanup",
     "committed",
 }
-_ARTIFACT_KINDS = {"source-unit", "generated", "program", "anchor"}
+_ARTIFACT_KINDS = {"source-unit", "generated", "program", "structured-program", "anchor"}
 
 
 class _PublicationError(RuntimeError):
@@ -713,6 +713,7 @@ def _validate_owner(value: object) -> _Owner:
         "source-unit": {"kind", "source"},
         "generated": {"kind", "source", "definition", "target"},
         "program": {"kind", "source", "definition"},
+        "structured-program": {"kind", "source", "definition"},
         "anchor": {"kind", "source", "definition"},
     }
     if type(kind) is not str or kind not in fields or set(value) != fields[kind]:
@@ -727,7 +728,7 @@ def _validate_owner(value: object) -> _Owner:
     _validate_package(package)
     _validate_source_path(path)
     result: _Owner = {"kind": kind, "source": dict(source)}
-    if kind in {"generated", "program", "anchor"}:
+    if kind in {"generated", "program", "structured-program", "anchor"}:
         definition = value["definition"]
         if type(definition) is not str:
             raise _PublicationError("publication definition is invalid")

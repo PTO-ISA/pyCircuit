@@ -182,6 +182,121 @@ def _validate_published_program(path: Path, owner: Mapping[str, object]) -> None
         raise _PublicationError("published program owner does not match")
 
 
+def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> None:
+    if not path.is_dir() or path.is_symlink():
+        raise _PublicationError("structured program is not a regular directory")
+    if {entry.name for entry in path.iterdir()} != {"design.gfir.mlir", "gfir.json"}:
+        raise _PublicationError("structured program file set is not closed")
+    actual = _native_verify.verify_structured_program_owner(path)
+    if actual != dict(owner):
+        raise _PublicationError("structured program owner does not match")
+
+
+def _link_structured(
+    units: Sequence[str | Path],
+    *,
+    top: str,
+    output: str | Path,
+    reset_semantics: str,
+    replace: bool,
+    filesystem: _PublicationFileSystem | None,
+) -> _PublicationResult:
+    """Publish one closed SAC unit set as a native Structured GFIR directory."""
+
+    if reset_semantics not in ("strict", "if_one"):
+        raise _DriverError("reset semantics must be strict or if_one")
+    fs = filesystem or _PublicationFileSystem()
+    destination = Path(output)
+    inputs: list[_PublicationInput] = []
+    directories: dict[tuple[str, str], Path] = {}
+    owners: dict[tuple[str, str], dict[str, object]] = {}
+    for unit in units:
+        directory = _require_published_unit(unit, role="structured link unit")
+        owner = _discover_source_unit_owner(directory)
+        declared = owner["source"]
+        assert isinstance(declared, dict)
+        key = (str(declared["package"]), str(declared["path"]))
+        if key in directories:
+            raise _DriverError("two structured link units declare the same source")
+        directories[key] = directory
+        owners[key] = owner
+        inputs.append(
+            _PublicationInput(
+                destination=directory,
+                owner=owner,
+                stable_validate=_validate_full_source_unit,
+                recovery_validate=_validate_full_source_unit,
+            )
+        )
+    if not inputs:
+        raise _DriverError("structured link requires at least one unit")
+    if replace and (destination.exists() or destination.is_symlink()):
+        _require_initialized_control(_paths_for(destination, fs), fs)
+
+    scratch = Path(tempfile.mkdtemp(prefix="pycircuit-structured-link-")).resolve()
+    try:
+        with _publication_lock_set(
+            inputs=inputs,
+            outputs=[_PublicationOutput(destination, _validate_structured_program)],
+            filesystem=fs,
+        ) as locks:
+            command = [
+                str(_native_helper("design")),
+                "--ir",
+                "structured",
+                "--reset-semantics",
+                reset_semantics,
+            ]
+            for index, key in enumerate(sorted(directories)):
+                view = locks.snapshot(
+                    directories[key],
+                    functools.partial(
+                        _read_full_source_unit, owner=owners[key], filesystem=fs
+                    ),
+                )
+                body = scratch / f"{index}.body.sac"
+                header = scratch / f"{index}.interface.sac"
+                body.write_text(view.body, encoding="utf-8")
+                header.write_text(view.interface, encoding="utf-8")
+                command += ["--body", str(body), "--header", str(header)]
+            program = scratch / "gfir"
+            command += ["--top", top, "--output", str(program)]
+            completed = subprocess.run(
+                command, text=True, capture_output=True, check=False
+            )
+            if completed.returncode != 0:
+                detail = _native_verify._native_failure_detail(completed)
+                raise _DriverError(
+                    f"native structured link rejected the unit set: {detail}"
+                )
+            if (
+                not (program / "design.gfir.mlir").is_file()
+                or not (program / "gfir.json").is_file()
+            ):
+                raise _DriverError(
+                    "native structured link produced no complete package"
+                )
+            owner = _native_verify.verify_structured_program_owner(program)
+
+            def build(stage: Path) -> None:
+                shutil.copyfile(
+                    program / "design.gfir.mlir", stage / "design.gfir.mlir"
+                )
+                shutil.copyfile(program / "gfir.json", stage / "gfir.json")
+
+            return _publish_directory(
+                destination,
+                owner=owner,
+                build=build,
+                validate=_validate_structured_program,
+                replace=replace,
+                filesystem=fs,
+                locks=locks,
+            )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def link_command(
     *,
     units: Sequence[str | Path] = (),
@@ -191,6 +306,7 @@ def link_command(
     reset_semantics: str | None = None,
     execution: str | None = None,
     target: str | None = None,
+    ir: str = "acir",
     from_anchor: str | Path | None = None,
     verify_only: bool = False,
     replace: bool = False,
@@ -202,6 +318,29 @@ def link_command(
     exactly as the private per-source entry already allows.
     """
 
+    if ir not in ("acir", "structured"):
+        raise _DriverError("IR must be acir or structured")
+    if ir == "structured":
+        if (
+            execution is not None
+            or target is not None
+            or parameters is not None
+            or from_anchor is not None
+            or verify_only
+        ):
+            raise _DriverError(
+                "structured link forbids execution/target/parameters/from-anchor/verify-only"
+            )
+        if top is None or output is None:
+            raise _DriverError("structured link requires --top and -o")
+        return _link_structured(
+            units,
+            top=top,
+            output=output,
+            reset_semantics=reset_semantics or "strict",
+            replace=replace,
+            filesystem=filesystem,
+        )
     if execution not in (None, "timing", "functional"):
         raise _DriverError("execution requires timing or functional")
     if execution is not None and (

@@ -11,7 +11,6 @@
 #include "mlir/Pass/PassInstrumentation.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/AttrTypeSubElements.h"
-#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
@@ -450,25 +449,6 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
     return failure();
   return SourceUnitArtifacts{std::move(body), std::move(*interface),
                              std::nullopt};
-}
-
-LogicalResult verifyStructuredSourceUnit(ModuleOp body, ModuleOp interface,
-                                         ac::detail::EmitError emitError) {
-  if (failed(verify(body)) || failed(verify(interface)) ||
-      failed(verifyStructuredSourceUnit(body, /*interface=*/false, emitError)) ||
-      failed(verifyStructuredSourceUnit(interface, /*interface=*/true,
-                                        emitError)))
-    return failure();
-
-  auto expected = extractStructuredSourceInterface(body);
-  if (failed(expected))
-    return failure();
-  if (!OperationEquivalence::isEquivalentTo(
-          (*expected)->getOperation(), interface.getOperation(),
-          OperationEquivalence::IgnoreLocations))
-    return interface.emitOpError(
-        "SAC interface is stale or differs from the body-derived interface");
-  return success();
 }
 
 } // namespace acir::compiler
