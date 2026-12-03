@@ -665,12 +665,11 @@ LogicalResult CallOp::verify() {
   ArrayRef<Type> payloadInputs = type.getInputs().drop_front(payloadOffset);
   auto payload = [&](unsigned i) { return payloadInputs[i]; };
   if (getPortAttr()) {
-    bool memoryResult = hasReceiver &&
-                        isa<ac::PrimitiveType>(getReceiver().getType());
-    if (!memoryResult || !interface || interface.getValue() != "result" ||
+    bool memory = hasReceiver && isa<ac::PrimitiveType>(getReceiver().getType());
+    if (!memory || !interface ||
+        (interface.getValue() != "request" && interface.getValue() != "result") ||
         getPortAttr().getInt() < 0)
-      return emitOpError(
-          "port requires a nonnegative memory result access");
+      return emitOpError("port requires a nonnegative synchronous Memory read-port index");
   }
   if (self) {
     if (!isOrderedOwner((*this)->getParentOp()))
@@ -727,9 +726,8 @@ LogicalResult CallOp::verify() {
       return emitOpError("memory access requires an interface");
     StringRef name = interface.getValue();
     Type element = memory.getPayload();
-    bool mutating = name == "request" || name == "write";
-    if (mutating && !isOrderedOwner((*this)->getParentOp()))
-      return emitOpError("state-changing memory access requires an ordered body");
+    if (!isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("Memory access requires an ordered body");
     if (name == "request") {
       if (payloadInputs.size() != 1 ||
           !isa<ac::BitsType>(payload(0)) || type.getNumResults() != 0)
@@ -739,7 +737,7 @@ LogicalResult CallOp::verify() {
                  isa<ac::BitsType>(payload(0)) && payload(1) == element;
       bool three = payloadInputs.size() == 3 &&
                    isa<ac::BitsType>(payload(0)) && payload(1) == element &&
-                   payload(2) == element;
+                   isa<ac::BitsType>(payload(2));
       if (type.getNumResults() != 0 || (!two && !three))
         return emitOpError("write requires (address, data) -> () or "
                            "(address, data, mask) -> ()");
@@ -747,6 +745,10 @@ LogicalResult CallOp::verify() {
       if (payloadInputs.size() != 0 || type.getNumResults() != 1 ||
           type.getResult(0) != element)
         return emitOpError("result requires () -> (element)");
+    } else if (name == "read") {
+      if (payloadInputs.size() != 1 || !isa<ac::BitsType>(payload(0)) ||
+          type.getNumResults() != 1 || type.getResult(0) != element)
+        return emitOpError("read requires (address) -> (element)");
     } else {
       return emitOpError() << "unknown memory interface " << name;
     }

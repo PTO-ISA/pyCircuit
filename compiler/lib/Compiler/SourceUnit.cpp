@@ -13,6 +13,7 @@
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -209,6 +210,7 @@ DictionaryAttr exportOccurrence(StringAttr symbol, ArrayAttr exports,
 
 void stripStructuredProvenance(ModuleOp module) {
   AttrTypeReplacer replacer;
+  llvm::DenseSet<DictionaryAttr> sampleSchedules;
   replacer.addReplacement([](ac::BitsType bits) -> std::optional<Type> {
     // Old structured units may still have sourced widths in their signatures.
     if (!isa<ac::MathIntAttr>(bits.getWidthSpec()))
@@ -216,8 +218,12 @@ void stripStructuredProvenance(ModuleOp module) {
         return ac::BitsType::get(bits.getContext(), literal);
     return std::nullopt;
   });
-  replacer.addReplacement([](DictionaryAttr dictionary)
+  replacer.addReplacement([&](DictionaryAttr dictionary)
                              -> std::optional<Attribute> {
+    // The authored System schedule is revalidated on GFIR readback and
+    // forwarded to HWIR, where diagnostics still use its source location.
+    if (sampleSchedules.contains(dictionary))
+      return std::nullopt;
     SmallVector<NamedAttribute> fields;
     for (NamedAttribute field : dictionary) {
       // Custom dictionaries may have similarly named scalar data.
@@ -237,6 +243,9 @@ void stripStructuredProvenance(ModuleOp module) {
   });
   module->walk([&](Operation *operation) {
     operation->removeAttr("ac.origin");
+    for (StringRef name : {"system_samples", "ac.system_samples"})
+      if (auto samples = operation->getAttrOfType<DictionaryAttr>(name))
+        sampleSchedules.insert(samples);
     if (auto constant = dyn_cast<ac::BitsConstantOp>(operation))
       if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
         if (auto integer = ac::directBitsConstantInteger(expression))

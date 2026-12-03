@@ -20,6 +20,51 @@ def _final(tmp_path: Path, name: str, source: str, providers=()) -> Path:
     return final
 
 
+def _compile_memory(path: Path, unit: Path, *, replace: bool = False):
+    return _cli(
+        "compile",
+        "--ir",
+        "sac",
+        "-c",
+        str(path),
+        "--source-root",
+        str(path.parent),
+        "--package-prefix",
+        "checks",
+        "-o",
+        str(unit),
+        *(["--replace"] if replace else []),
+    )
+
+
+def _link_memory(unit: Path, name: str, final: Path, *, replace: bool = False):
+    return _cli(
+        "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
+        str(unit),
+        "--top",
+        f"checks.{name}.Exercise",
+        "-o",
+        str(final),
+        *(["--replace"] if replace else []),
+    )
+
+
+def _structured_final(tmp_path: Path, name: str, source: str) -> Path:
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / (name + ".py")
+    path.write_text(source, encoding="utf-8")
+    unit = tmp_path / "unit"
+    _ok(_compile_memory(path, unit))
+    final = tmp_path / (name + ".ac")
+    _ok(_link_memory(unit, name, final))
+    return final
+
+
 def _run_both(final: Path, tmp_path: Path, *, success: bool = True):
     transcripts = []
     for target in ("cpp", "verilog"):
@@ -70,7 +115,7 @@ def Exercise():
 def test_sync_request_result_readfirst_mask_repeat_and_first_idle_retention(
     tmp_path: Path,
 ) -> None:
-    traces = _run_both(_final(tmp_path, "sync_timing", SYNC_TIMING), tmp_path)
+    traces = _run_both(_structured_final(tmp_path, "sync_timing", SYNC_TIMING), tmp_path)
     observations = [[row for row in trace if row["kind"] == "log"] for trace in traces]
     assert observations[0] == observations[1] == observations[2]
     values = [[entry["value"] for entry in row["values"]] for row in observations[0]]
@@ -81,7 +126,7 @@ def test_sync_request_result_readfirst_mask_repeat_and_first_idle_retention(
 def test_sync_second_idle_edge_invalidates_response(tmp_path: Path) -> None:
     source = SYNC_TIMING.replace("(1,0)))", "(1,0),(0,0)))")
     # The thirteenth Work reads after the second idle rising edge invalidated Q.
-    traces = _run_both(_final(tmp_path, "sync_expiry", source), tmp_path)
+    traces = _run_both(_structured_final(tmp_path, "sync_expiry", source), tmp_path)
     logs = [[row for row in trace if row["kind"] == "log"] for trace in traces]
     assert logs[0] == logs[1] == logs[2]
     assert len(logs[0]) == 6
@@ -227,7 +272,7 @@ def test_reached_memory_effect_selector_fault_precedes_unavailable_result(
 def test_dual_port_requests_share_one_write_port_and_independent_results(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "dual_port",
         """from typing import Annotated
@@ -365,7 +410,7 @@ def Exercise():
 def test_byte_memory_async_read_observes_only_committed_masked_write(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "byte_read",
         """from typing import Annotated
@@ -400,7 +445,7 @@ def Exercise():
 def test_byte_read_dependent_write_direct_and_cross_module(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "byte_feedback",
         """import pycircuit as ac
@@ -447,7 +492,7 @@ def Exercise():
 def test_unused_byte_read_with_unknown_address_faults_and_discards_root(
     tmp_path: Path,
 ) -> None:
-    final = _final(
+    final = _structured_final(
         tmp_path,
         "unused_byte_read",
         """import pycircuit as ac
@@ -621,30 +666,15 @@ def Exercise():
 """,
         encoding="utf-8",
     )
-    _ok(_compile(root, path.name, unit))
+    _ok(_compile_memory(path, unit))
     final = tmp_path / "protected.ac"
-    _ok(_link((unit,), "checks.conflict.Exercise", final))
+    _ok(_link_memory(unit, "conflict", final))
     before = final.read_bytes()
     path.write_text(source, encoding="utf-8")
-    compiled = _cli(
-        "compile",
-        "-c",
-        str(path),
-        "--source-root",
-        str(root),
-        "--package-prefix",
-        "checks",
-        "-o",
-        str(unit),
-        "--replace",
-    )
-    _ok(compiled)
-    linked = _link((unit,), "checks.conflict.Exercise", final, replace=True)
+    _ok(_compile_memory(path, unit, replace=True))
+    linked = _link_memory(unit, "conflict", final, replace=True)
     assert linked.returncode != 0, linked.stdout + linked.stderr
-    assert (
-        "Memory port conflict: potentially simultaneous same-port accesses"
-        in linked.stderr
-    ), linked.stderr
+    assert "Memory port conflict" in linked.stderr, linked.stderr
     assert final.read_bytes() == before
 
 

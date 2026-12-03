@@ -4,7 +4,6 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseSet.h"
-#include <array>
 #include <compare>
 #include <optional>
 
@@ -56,9 +55,6 @@ struct StructuredMemory {
   unsigned maskWidth;
   CallOp raw;
   bool transactional = false;
-  std::array<CallOp, 2> requests{};
-  CallOp writer;
-  CallOp reader;
 
   bool asynchronous() const { return kind == "byte_mem"; }
   unsigned readPorts() const { return kind == "sync_mem_dp" ? 2 : 1; }
@@ -188,7 +184,6 @@ struct StructuredRule {
   llvm::SmallVector<EffectOp> assertions;
   llvm::SmallVector<StructuredObservation> observations;
   bool sampled = false;
-  bool readsByteMemory = false;
   llvm::SmallVector<unsigned> childStates;
   llvm::SmallVector<StructuredCheckSite> checks;
   mlir::Operation *afterSnapshot = nullptr;

@@ -284,10 +284,6 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
     if (inputs.size() != 1 || !bits(0, memory.addressWidth) || outputs.size() != 1 ||
         !ac::areEquivalentHardwareTypes(outputs.front(), memory.element))
       return call.emitOpError("Memory read requires (address) -> element");
-    if (memory.reader)
-      return call.emitOpError("Memory read port has multiple contributors");
-    memory.reader = call;
-    plan.rules[rule].readsByteMemory = true;
   } else if (access == StructuredMemoryAccess::Result) {
     if (!inputs.empty() || outputs.size() != 1 ||
         !ac::areEquivalentHardwareTypes(outputs.front(), memory.element))
@@ -295,17 +291,11 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
   } else if (access == StructuredMemoryAccess::Request) {
     if (inputs.size() != 1 || !outputs.empty() || !bits(0, memory.addressWidth))
       return call.emitOpError("Memory request requires (address) -> ()");
-    if (memory.requests[port])
-      return call.emitOpError("Memory read port has multiple contributors");
-    memory.requests[port] = call;
   } else {
     if (inputs.size() != 3 || !outputs.empty() || !bits(0, memory.addressWidth) ||
         !ac::areEquivalentHardwareTypes(inputs[1], memory.element) ||
         !bits(2, memory.maskWidth))
       return call.emitOpError("Memory write requires (address, element, mask) -> ()");
-    if (memory.writer)
-      return call.emitOpError("Memory write port has multiple contributors");
-    memory.writer = call;
   }
   plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port, rule});
   return success();

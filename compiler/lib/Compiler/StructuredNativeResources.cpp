@@ -70,21 +70,19 @@ FailureOr<StringRef> memoryInterface(sac::CallOp call, sac::MemoryOp memory) {
   auto port = call.getPortAttr();
   auto kind = memory.getKind();
   if (kind == "byte_mem") {
-    if (name == "write")
-      return StringRef("write");
-    return call.emitOpError("byte Memory needs an explicit combinational read address");
+    if (name == "read" || name == "write")
+      return name;
+    return call.emitOpError("byte Memory requires read or write");
   }
-  if (name == "request")
-    return StringRef("request0");
   if (name == "write")
     return StringRef("write");
-  if (name == "result") {
+  if (name == "request" || name == "result") {
     int64_t index = port ? port.getInt() : 0;
     if (index == 0)
-      return StringRef("result0");
+      return name == "request" ? StringRef("request0") : StringRef("result0");
     if (index == 1 && kind == "sync_mem_dp")
-      return StringRef("result1");
-    return call.emitOpError("Memory result references an undeclared read port");
+      return name == "request" ? StringRef("request1") : StringRef("result1");
+    return call.emitOpError("Memory access references an undeclared read port");
   }
   return call.emitOpError() << "unsupported Memory interface " << name;
 }
@@ -164,7 +162,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
   SmallVector<Value> inputs(call.getInputs().begin(), call.getInputs().end());
   SmallVector<Operation *> result;
 
-  if (memory && (*interface == "request0" || *interface == "write")) {
+  if (memory && (interface->starts_with("request") || *interface == "read" ||
+                 *interface == "write")) {
     ac::HardwareAnalysis hardware(memory->getParentOfType<ModuleOp>());
     if (inputs.empty())
       return call.emitOpError("Memory access is missing its address");

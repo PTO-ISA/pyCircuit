@@ -1463,76 +1463,117 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         auto refType =
             dyn_cast<ac::ModuleRefType>(receiverValue.getType());
         if (!refType) {
-          // A memory handle's fixed interfaces: request proposes a read of
-          // the address, write stores the data, result yields the committed
-          // response.
           if (auto memoryType =
                   dyn_cast<ac::PrimitiveType>(receiverValue.getType())) {
-            Type element = memoryType.getPayload();
-            SmallVector<Type> argTypes, resultTypes;
-            if (methodName == "request") {
-              argTypes.push_back(Type());
-            } else if (methodName == "write") {
-              argTypes.push_back(Type());
-              argTypes.push_back(element);
-            } else if (methodName == "result") {
-              resultTypes.push_back(element);
-            } else {
-              return error() << "unknown memory interface '" << methodName
-                             << "'";
-            }
             if (failed(refusePure(/*memory=*/true)))
               return failure();
-            if (!call.array("keywords").empty() ||
-                call.array("args").size() != argTypes.size())
-              return error() << "memory " << methodName
-                             << " takes its positional arguments only";
-            SmallVector<Value> actuals;
-            for (auto [index, expected] : llvm::enumerate(argTypes)) {
-              AstNode actualNode = call.item("args", index);
-              // A null Type is the unconstrained address hint; wrapping it
-              // in an engaged optional would hand expression a null Type to
-              // dereference. The address carries no hint.
-              std::optional<Type> hint;
-              if (expected)
-                hint = expected;
+            Value handle = receiverValue;
+            if (auto argument = dyn_cast<BlockArgument>(receiverValue);
+                argument && argument.getOwner() == block &&
+                argument.getArgNumber() >= callable.inputs.size())
+              handle = captures[argument.getArgNumber() - callable.inputs.size()].second;
+            Operation *allocation = handle.getDefiningOp();
+            if (!allocation || allocation->getName().getStringRef() != "sac.memory")
+              return error() << "Memory receiver requires a statically bound allocation";
+            StringRef kind = allocation->getAttrOfType<StringAttr>("kind").getValue();
+            bool asynchronous = kind == "byte_mem";
+            bool request = methodName == "request", result = methodName == "result";
+            bool read = methodName == "read", write = methodName == "write";
+            if ((!request && !result && !read && !write) ||
+                ((request || result) && asynchronous) || (read && !asynchronous))
+              return error() << "unknown Memory operation '" << methodName
+                             << "' for " << kind;
+
+            SmallVector<StringRef> formals;
+            if (!result)
+              formals.push_back("address");
+            if (write)
+              formals.append({"value", "mask"});
+            else if (!asynchronous)
+              formals.push_back("port");
+            if (call.array("args").size() > (write ? 2u : result ? 0u : 1u))
+              return error() << "Memory port and mask arguments are keyword-only";
+            SmallVector<size_t> order;
+            auto arguments = normalizeCallArguments(
+                call, formals, error, "Memory operation argument arity mismatch",
+                &order, write || !asynchronous ? 1 : 0);
+            if (failed(arguments))
+              return failure();
+
+            unsigned port = 0;
+            if ((request || result) && arguments->back()) {
+              auto expression = staticExpr(arguments->back(), decl.symbol);
+              if (failed(expression))
+                return failure();
+              auto value = ac::HardwareAnalysis(*body).evaluateStatic(
+                  *expression, {}, body->getOperation());
+              auto integer = succeeded(value) ? dyn_cast<ac::MathIntAttr>(*value)
+                                              : ac::MathIntAttr();
+              if (!integer)
+                return error() << "Memory port requires a closed static Integer";
+              llvm::APSInt index(integer.getCanonicalValue());
+              unsigned count = kind == "sync_mem_dp" ? 2 : 1;
+              if (index.isNegative() || index.getActiveBits() > 32 ||
+                  index.getZExtValue() >= count)
+                return error() << "Memory port is outside its physical read-port range";
+              port = index.getZExtValue();
+            }
+
+            Type element = memoryType.getPayload();
+            SmallVector<Type> expectedTypes;
+            if (!result) {
+              auto depth = allocation->getAttrOfType<IntegerAttr>("depth").getInt();
+              unsigned addressWidth = std::max(1u, llvm::Log2_64_Ceil(depth));
+              expectedTypes.push_back(bits(addressWidth, call, decl.symbol));
+            }
+            if (write) {
+              auto width = ac::HardwareAnalysis(*body).getPackedWidth(element, {}, allocation);
+              if (failed(width))
+                return failure();
+              expectedTypes.push_back(element);
+              if (arguments->back())
+                expectedTypes.push_back(bits(llvm::divideCeil(*width, 8), call, decl.symbol));
+            }
+            SmallVector<Value> actuals(expectedTypes.size());
+            for (size_t index : order) {
+              if (index >= expectedTypes.size())
+                continue; // The port was already evaluated as a static Integer.
+              const AstNode &actualNode = (*arguments)[index];
+              Type expected = expectedTypes[index];
               auto value = expression(actualNode, callAt, decl.symbol,
-                                      callValues, instances, hint);
+                                      callValues, instances, expected);
               if (failed(value))
                 return failure();
-              // The address keeps any Bits spelling; the data is the element.
-              if (expected) {
-                auto converted = exactType(*value, expected, actualNode,
-                                           callAt);
-                if (failed(converted))
-                  return failure();
-                value = converted;
-              } else if (!isa<ac::BitsType>(value->getType())) {
-                return error() << "a memory address requires fixed bits";
-              }
-              actuals.push_back(*value);
+              if (index == 0 && fixedValues.contains(*value) &&
+                  !ac::areEquivalentHardwareTypes(value->getType(), expected))
+                return error() << "memory address width disagrees with depth-derived signature";
+              auto converted = index == 1
+                                   ? exactType(*value, expected, actualNode, callAt)
+                                   : unsignedBoundary(*value, expected, actualNode,
+                                                      callAt, decl.symbol, index != 0);
+              if (failed(converted))
+                return failure();
+              actuals[index] = *converted;
             }
-            for (Type &argument : argTypes)
-              if (!argument)
-                argument = actuals[&argument - argTypes.data()].getType();
+            SmallVector<Type> resultTypes;
+            if (read || result)
+              resultTypes.push_back(element);
             SmallVector<Type> callInputs{receiverValue.getType()};
-            llvm::append_range(callInputs, argTypes);
+            llvm::append_range(callInputs, ValueRange(actuals).getTypes());
             FunctionType callType = FunctionType::get(b.getContext(),
                                                       callInputs, resultTypes);
             SmallVector<Value> operands{receiverValue};
             llvm::append_range(operands, actuals);
+            SmallVector<NamedAttribute> attributes{
+                callAt.getNamedAttr("interface", callAt.getStringAttr(methodName)),
+                callAt.getNamedAttr("function_type", TypeAttr::get(callType)),
+                callAt.getNamedAttr("operandSegmentSizes", b.getDenseI32ArrayAttr(
+                    {1, static_cast<int32_t>(actuals.size())}))};
+            if (port)
+              attributes.push_back(callAt.getNamedAttr("port", callAt.getI64IntegerAttr(port)));
             Operation *invocation = createOp(
                 callAt, call.location(b.getContext(), source.path),
-                "sac.call", operands, resultTypes,
-                {callAt.getNamedAttr("interface",
-                                     callAt.getStringAttr(methodName)),
-                 callAt.getNamedAttr("function_type",
-                                     TypeAttr::get(callType)),
-                 callAt.getNamedAttr(
-                     "operandSegmentSizes",
-                     b.getDenseI32ArrayAttr(
-                         {1, static_cast<int32_t>(argTypes.size())}))},
-                0);
+                "sac.call", operands, resultTypes, attributes, 0);
             // A response lane is authoritative, like a queue status lane.
             for (Value result : invocation->getResults())
               if (isa<ac::BitsType>(result.getType()))

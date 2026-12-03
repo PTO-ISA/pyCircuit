@@ -46,6 +46,7 @@ private:
     SmallVector<Value> arguments;
     Value reachedPrefix = {};
     unsigned pathResult = 0;
+    bool covered = false;
   };
 
   struct EffectSnapshot {
@@ -73,7 +74,7 @@ private:
     DictionaryAttr registration;
     ArrayRef<gfir::StructuredCheckSite> plannedChecks;
     SmallVector<Attribute> invocation, controls, checks;
-    SmallVector<Value> predicates, reaches;
+    SmallVector<Value> predicates, reaches, acceptances;
     SmallVector<Attribute> requirements, resources;
     SmallVector<QueueProposal> queueProposals;
     llvm::DenseMap<unsigned, FifoCapture> fifoOutputs;
@@ -184,10 +185,11 @@ private:
   SmallVector<Attribute> transactionWriters;
   SmallVector<Operation *> sampledRules;
   struct MemoryIssue {
+    gfir::StructuredMemoryUse use;
     Value path;
     SmallVector<Value> arguments;
   };
-  llvm::DenseMap<Operation *, MemoryIssue> memoryIssues;
+  SmallVector<SmallVector<MemoryIssue, 0>> memoryIssues;
   SampledContext *sampled = nullptr;
   SmallVector<std::pair<Operation *, Operation *>> graphOperations;
 };
@@ -485,6 +487,7 @@ FailureOr<unsigned> ClockedMaterializer::addControl(StringRef kind, Operation *s
   }
   sampled->predicates.push_back(raw);
   sampled->reaches.push_back(reached);
+  sampled->acceptances.push_back(accepted);
   sampled->prefix = binary("and", sampled->prefix, accepted);
   return ordinal;
 }
@@ -623,6 +626,41 @@ LogicalResult ClockedMaterializer::lowerMemory(
     // The asynchronous address belongs to this reached point, before loaded
     // data can influence a later guard or final atomic write admission.
     proposal.reachedPrefix = sampled->prefix;
+    auto executionPath = [&](unsigned control) {
+      return cast<DictionaryAttr>(sampled->controls[control])
+          .getAs<DictionaryAttr>("path");
+    };
+    auto walkArms = [&](DictionaryAttr path, auto callback) {
+      while (auto selection = path.getAs<IntegerAttr>("selection")) {
+        unsigned branch = selection.getInt();
+        callback(branch, path.getAs<BoolAttr>("when_true").getValue());
+        path = executionPath(branch);
+      }
+    };
+    llvm::SmallDenseMap<unsigned, bool, 4> readArms;
+    walkArms(sampled->pathIdentity, [&](unsigned branch, bool whenTrue) {
+      readArms.try_emplace(branch, whenTrue);
+    });
+    if (!readArms.empty()) {
+      SmallVector<Value> retained;
+      for (auto [index, accepted] : llvm::enumerate(sampled->acceptances)) {
+        bool opposite = false;
+        walkArms(executionPath(index), [&](unsigned branch, bool whenTrue) {
+          auto arm = readArms.find(branch);
+          opposite |= arm != readArms.end() && arm->second != whenTrue;
+        });
+        if (!opposite)
+          retained.push_back(accepted);
+      }
+      if (retained.size() != sampled->acceptances.size()) {
+        // An opposite arm cannot inhibit this address. Its diagnostic
+        // remains on its own reached path, and the common selector's
+        // knownness check stays in the prefix.
+        proposal.reachedPrefix = one;
+        for (Value accepted : retained)
+          proposal.reachedPrefix = binary("and", proposal.reachedPrefix, accepted);
+      }
+    }
     auto outputs = sampled->memoryOutputs.find(use.memory);
     if (outputs == sampled->memoryOutputs.end())
       return call.emitOpError("missing canonical asynchronous Memory data capture");
@@ -824,6 +862,7 @@ LogicalResult ClockedMaterializer::allocate() {
             literal(memory.addressWidth), literal(memory.depth)})),
         builder.getNamedAttr("type_arguments", builder.getArrayAttr({TypeAttr::get(memory.element)}))}));
   }
+  memoryIssues.resize(plan.memories.size());
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
     Type type = var.getInitial().getType();
@@ -2021,12 +2060,89 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     queueWriterProposals.push_back(writer.getDictionary(builder.getContext()));
   }
   SmallVector<Attribute> memoryProposals;
+  auto normalizeReadOperand = [&](Value value) {
+    for (;;) {
+      if (auto argument = dyn_cast<BlockArgument>(value);
+          argument && argument.getOwner() == body) {
+        value = captures[argument.getArgNumber()];
+        continue;
+      }
+      auto extract = value.getDefiningOp<ac::BitsExtractOp>();
+      if (!extract || !ac::areEquivalentHardwareTypes(extract.getInput().getType(),
+                                                       value.getType()))
+        return value;
+      auto low = ac::directBitsConstantInteger(extract.getLow());
+      if (!low || !llvm::APSInt(low.getCanonicalValue()).isZero())
+        return value;
+      value = extract.getInput();
+    }
+  };
+  auto knownLiteral = [&](Value value) -> std::optional<llvm::APSInt> {
+    if (auto constant = value.getDefiningOp<ac::BitsConstantOp>()) {
+      auto evaluated = hardware.evaluateStatic(constant.getValue(), {}, constant);
+      if (succeeded(evaluated))
+        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+          return llvm::APSInt(integer.getCanonicalValue());
+    }
+    return std::nullopt;
+  };
+  struct ReadDemand {
+    llvm::DenseMap<Value, unsigned> factors;
+    bool inactive = false;
+  };
+  auto readDemand = [&](Value path) {
+    ReadDemand demand;
+    llvm::DenseSet<Value> seen;
+    SmallVector<Value> pending{path};
+    while (!pending.empty()) {
+      Value value = normalizeReadOperand(pending.pop_back_val());
+      if (!seen.insert(value).second)
+        continue;
+      if (auto constant = knownLiteral(value)) {
+        demand.inactive |= constant->isZero();
+      } else if (auto andOp = value.getDefiningOp<ac::BitsBinaryOp>();
+                 andOp && andOp.getOpcode() == "and") {
+        pending.append({andOp.getLhs(), andOp.getRhs()});
+      } else if (auto notOp = value.getDefiningOp<ac::BitsUnaryOp>();
+                 notOp && notOp.getOpcode() == "not") {
+        demand.factors[normalizeReadOperand(notOp.getInput())] |= 2;
+      } else {
+        demand.factors[value] |= 1;
+      }
+    }
+    return demand;
+  };
+  struct ReadContribution {
+    Value address;
+    std::optional<llvm::APSInt> literal;
+    ReadDemand demand;
+  };
+  llvm::DenseMap<unsigned, SmallVector<ReadContribution, 0>> earlierReads;
   for (auto &proposal : context.memoryProposals) {
     unsigned rawResult = yielded.size();
     yielded.push_back(proposal.rawPath);
     proposal.pathResult = yielded.size();
     Value prefix = proposal.reachedPrefix ? proposal.reachedPrefix : context.prefix;
-    yielded.push_back(binary("and", prefix, proposal.rawPath));
+    Value path = binary("and", prefix, proposal.rawPath);
+    yielded.push_back(path);
+    if (proposal.use.access == gfir::StructuredMemoryAccess::Read) {
+      // A dominating equal-address read already drives the address. Driving
+      // it again could feed the loaded data back into its own address select.
+      Value address = normalizeReadOperand(proposal.arguments.front());
+      auto literal = knownLiteral(address);
+      auto demand = readDemand(path);
+      auto &earlier = earlierReads[proposal.use.memory];
+      proposal.covered = llvm::any_of(earlier, [&](const ReadContribution &read) {
+        bool equalAddress = read.address == address ||
+            (read.literal && literal && llvm::APSInt::compareValues(*read.literal, *literal) == 0);
+        return equalAddress && (demand.inactive ||
+            (!read.demand.inactive && llvm::all_of(read.demand.factors, [&](const auto &factor) {
+              return (demand.factors.lookup(factor.first) & factor.second) == factor.second;
+            })));
+      });
+      if (!proposal.covered)
+        earlier.push_back({address, std::move(literal), std::move(demand)});
+    }
     SmallVector<Attribute> arguments;
     for (Value argument : proposal.arguments) {
       arguments.push_back(builder.getI64IntegerAttr(yielded.size()));
@@ -2130,11 +2246,12 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("registration", context.registration),
         builder.getNamedAttr("proposals", builder.getArrayAttr(queueWriterProposals))}));
   for (auto &proposal : context.memoryProposals) {
-    MemoryIssue issue;
-    issue.path = lowered->getResult(proposal.pathResult);
+    if (proposal.covered)
+      continue;
+    MemoryIssue issue{proposal.use, lowered->getResult(proposal.pathResult), {}};
     for (unsigned argument = 0; argument < proposal.arguments.size(); ++argument)
       issue.arguments.push_back(lowered->getResult(proposal.pathResult + 1 + argument));
-    memoryIssues.try_emplace(proposal.operation, std::move(issue));
+    memoryIssues[proposal.use.memory].push_back(std::move(issue));
   }
   for (auto result : resultUses)
     graph.map(result.getValue(), lowered->getResult(result.getOrdinalAttr().getInt()));
@@ -2351,31 +2468,30 @@ LogicalResult ClockedMaterializer::bindStorage() {
         return make(ac::BitsSelectOp::getOperationName(), {path, payload, idle},
                     {payload.getType()})->getResult(0);
       };
-      if (memory.asynchronous()) {
-        auto read = memoryIssues.find(memory.reader);
-        inputs.push_back(read == memoryIssues.end() ? addressZero :
-            select(read->second.path, read->second.arguments[0], addressZero));
-      } else {
-        for (unsigned port = 0; port < memory.readPorts(); ++port) {
-          auto issue = memoryIssues.find(memory.requests[port]);
-          if (issue == memoryIssues.end()) {
-            inputs.append({pinZero, addressZero});
-          } else {
-            inputs.append({select(issue->second.path, pinOne, pinZero),
-                           select(issue->second.path, issue->second.arguments[0], addressZero)});
-          }
+      SmallVector<Value> pins;
+      if (memory.asynchronous())
+        pins.push_back(addressZero);
+      else
+        for (unsigned port = 0; port < memory.readPorts(); ++port)
+          pins.append({pinZero, addressZero});
+      pins.append({pinZero, addressZero, dataZero, maskZero});
+      // Keep each actual port's contributors in source order. The common
+      // HWIR verifier proves that active requests or writes are exclusive.
+      for (const auto &issue : memoryIssues[index]) {
+        auto setPin = [&](unsigned pin, Value data) {
+          pins[pin] = select(issue.path, data, pins[pin]);
+        };
+        if (issue.use.access == gfir::StructuredMemoryAccess::Read) {
+          setPin(0, issue.arguments.front());
+        } else {
+          unsigned enable = issue.use.access == gfir::StructuredMemoryAccess::Write
+                                ? memory.writeOffset() : 2 * issue.use.port;
+          setPin(enable, pinOne);
+          for (auto [ordinal, argument] : llvm::enumerate(issue.arguments))
+            setPin(enable + 1 + ordinal, argument);
         }
       }
-      auto writer = memoryIssues.find(memory.writer);
-      if (writer == memoryIssues.end()) {
-        inputs.append({pinZero, addressZero, dataZero, maskZero});
-      } else {
-        const auto &issue = writer->second;
-        inputs.append({select(issue.path, pinOne, pinZero),
-                       select(issue.path, issue.arguments[0], addressZero),
-                       select(issue.path, issue.arguments[1], dataZero),
-                       select(issue.path, issue.arguments[2], maskZero)});
-      }
+      llvm::append_range(inputs, pins);
     }
     memories[index]->setOperands(inputs);
   }
