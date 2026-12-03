@@ -272,53 +272,85 @@ endmodule
 """
 
 
-@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "entry_boundary"])
-def test_native_contract_async_negative_public_consumers(
-    tmp_path, monkeypatch, boundary
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_BOUNDARY_STATE_ANCHOR"
-        if boundary
-        else "PYCIRCUIT_TEST_ASYNC_STATE_ANCHOR"
-    )
-    fixture = (
-        "PublishNativeEntryBoundaryForIndependentConsumers"
-        if boundary
-        else "PublishAsyncNegativeStateForIndependentConsumers"
-    )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                f"--gtest_filter=StateResetValueTest.{fixture}",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    configuration = manifest["configuration"]
-    assert configuration["root"]["definition"] == '@"reset_value.fixture.Held"'
+_ASYNC_NEGATIVE_FINAL = (
+    Path(__file__).parent / "fixtures/state_reset/async_negative_final.mlir"
+)
+
+
+def _native_reset_fixture(tmp_path, *, boundary=False, retained=False):
+    # The native fixture uses a falling-edge Rule with an asynchronous,
+    # active-low reset. The Python Rule surface has no such policy.
+    # Variants exercise a physical hierarchy or add a reset-free candidate.
+    assembly = _ASYNC_NEGATIVE_FINAL.read_text(encoding="utf-8")
     if boundary:
-        assert (
-            configuration["implementation_root"]["definition"]
-            == '@"pycircuit.__link_entry__"'
-        )
-    else:
-        assert "implementation_root" not in configuration
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
+        system = '  "ac.system"() {entry = {callee = @reset_value.fixture.Held,'
+        assembly = assembly[:assembly.index(system)] + """
+  "ac.module"() ({
+  ^bb0(%enable: !bit, %clk: !bit, %rst: !bit):
+    %q = "ac.instance"(%enable, %clk, %rst) {
+      instance_name = "entry", callee = @reset_value.fixture.Held, parameters = [], type_arguments = [],
+      occurrence = {site = {definition = @reset_value.fixture.Entry, ast_path = []}, expansion = []},
+      ac.domain_bindings = {D = "D"}
+    } : (!bit, !bit, !bit) -> !word
+    "ac.yield"(%q) : (!word) -> ()
+  }) {
+    sym_name = "reset_value.fixture.Entry", source_owner = #owner, parameters = [], type_parameters = [],
+    function_type = (!bit, !bit, !bit) -> !word, input_names = ["enable", "pyc_clk", "pyc_rst"], output_names = ["q"],
+    ac.domain_inputs = {clock = 1 : i64, reset = 2 : i64},
+    ac.domain_params = ["D"], ac.default_domain = "D", ac.domain_clock_inputs = {D = 1 : i32}
+  } : () -> ()
+  "ac.system"() {
+    entry = {callee = @reset_value.fixture.Entry, parameters = [], type_arguments = []}, domain = "default"
+  } : () -> ()
+}
+"""
+    if retained:
+        candidate = "{state = #held_state, data = 0 : i64, enable = 1 : i64}"
+        declarations = """
+#retained = {site = {definition = @reset_value.fixture.Held, ast_path = [{kind = "index", value = 7 : i64}]}, expansion = []}
+#retained_state = {owner = {instance_path = []}, declaration = #retained, element = []}
+"""
+        allocation = """
+    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %retained_q = "ac.instance"(%clk, %off, %retained_enabled, %retained_next, %initial, %retained_q) {
+      callee = @pycircuit.__builtins__.dffe_policy, instance_name = "retained", occurrence = #retained,
+      parameters = [], type_arguments = [!word], edge = "negedge", init_kind = "explicit", reset_kind = "none"
+    } : (!bit, !bit, !bit, !word, !word, !word) -> !word
+"""
+        for original, updated in (
+            ("module attributes", declarations + "module attributes"),
+            ('    %next, %enabled, %fire, %raw, %reached = "ac.rule"',
+             allocation + '    %next, %enabled, %retained_next, %retained_enabled, %fire, %raw, %reached = "ac.rule"'),
+            ('"ac.yield"(%sum, %write, %run, %allow, %one) : (!word, !bit, !bit, !bit, !bit)',
+             '"ac.yield"(%sum, %write, %sum, %write, %run, %allow, %one) : (!word, !bit, !word, !bit, !bit, !bit, !bit)'),
+            ('-> (!word, !bit, !bit, !bit, !bit)', '-> (!word, !bit, !word, !bit, !bit, !bit, !bit)'),
+            ("fire_result = 2 : i64", "fire_result = 4 : i64"),
+            ('"ac.yield"(%q) : (!word)', '"ac.yield"(%q, %retained_q) : (!word, !word)'),
+            ('function_type = (!bit, !bit, !bit) -> !word', 'function_type = (!bit, !bit, !bit) -> (!word, !word)'),
+            ('output_names = ["q"],\n    ac.domain_inputs', 'output_names = ["q", "retained"],\n    ac.domain_inputs'),
+            ("states = [#held]", "states = [#held, #retained]"),
+            (candidate, candidate + ", {state = #retained_state, data = 2 : i64, enable = 3 : i64}"),
+        ):
+            assert assembly.count(original) == 1, original
+            assembly = assembly.replace(original, updated)
+    final = tmp_path / "reset.ac"
+    final.write_text(assembly, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    linker = str(_install() / "bin" / f"pycircuit-link{suffix}")
+    owner = tmp_path / "entry-owner.json"
+    _ok(_run([linker, "--design", str(final), "--verify-only", "--require-final",
+              "--entry-owner-out", str(owner)]))
+    return final, json.loads(owner.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "native_wrapper"])
+def test_native_contract_async_negative_public_consumers(tmp_path, boundary):
+    final, owner = _native_reset_fixture(tmp_path, boundary=boundary)
+    root = "Entry" if boundary else "Held"
+    assert owner == {
+        "source": {"package": "reset_value", "path": "fixture.py"},
+        "definition": f'@"reset_value.fixture.{root}"',
     }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
     identity = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"
     _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(cpp)))
@@ -387,9 +419,6 @@ def test_native_contract_async_negative_public_consumers(
         if mode == "physical":
             assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 2
     assert hashlib.sha256(final.read_bytes()).hexdigest() == identity
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
 
 
 def _fifo_rows():
@@ -493,25 +522,8 @@ endmodule
 """
 
 
-def test_mixed_reset_whole_transaction_public_consumers(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_MIXED_STATE_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishMixedResetStateForIndependentConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_MIXED_STATE_ANCHOR")
-    final = tmp_path / "mixed.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def test_mixed_reset_whole_transaction_public_consumers(tmp_path):
+    final, _ = _native_reset_fixture(tmp_path, retained=True)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, MIXED_CPP)
     for mode in ("managed", "physical"):
