@@ -1402,6 +1402,71 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       using RuleLocals = llvm::StringSet<>;
       using RuleArm = llvm::function_ref<LogicalResult(unsigned, OpBuilder &,
                                                       RuleValues &)>;
+      auto bindOrderedFixedResults =
+          [&](const AstNode &statement, OpBuilder &where,
+              llvm::StringMap<Value> &values,
+              llvm::StringSet<> &locals) -> LogicalResult {
+            auto targets = fixedResultTargets(statement);
+            if (failed(targets))
+              return failure();
+            if (!*targets)
+              return error() << "fixed-result producer requires its Tuple of Names";
+            for (StringRef name : **targets)
+              if (values.contains(name) && !locals.contains(name))
+                return error() << "fixed-result producer cannot rebind a captured input";
+            auto bound = bindFixedResults(statement, where, decl.symbol, values,
+                                          instances, nullptr, {}, false);
+            if (failed(bound))
+              return failure();
+            for (StringRef name : **targets)
+              locals.insert(name);
+            return success();
+          };
+      auto lowerOrderedLocal = [&](const AstNode &statement, const AstNode &target,
+                                   OpBuilder &where,
+                                   llvm::StringMap<Value> &values) -> FailureOr<Value> {
+        StringRef name = target.string("id");
+        AstNode rhs = statement.child("value");
+        std::optional<BindingBoundary> boundary;
+        bool annotated = statement.kind() == "AnnAssign";
+        if (annotated) {
+          auto declared = ruleLocalBoundary(statement, name);
+          if (failed(declared))
+            return failure();
+          boundary = *declared;
+        } else if (Value previous = values.lookup(name);
+                   previous && fixedValues.contains(previous)) {
+          // Fixed-bit locals keep their existing representation on rebind.
+          boundary = inferredBoundary(name, previous, statement);
+        }
+        auto finish = [&](Value value) -> FailureOr<Value> {
+          if (!boundary)
+            return value;
+          auto converted = applyBindingBoundary(value, *boundary, rhs, where,
+                                                decl.symbol);
+          if (failed(converted))
+            return failure();
+          return exactType(*converted, boundary->contract().type, rhs, where);
+        };
+        if (rhs.kind() == "Call" && !annotated) {
+          auto invocation = methodCall(rhs, where, values);
+          if (failed(invocation))
+            return failure();
+          if (invocation->has_value()) {
+            if (invocation->value().size() != 1)
+              return error() << "an assigned Method call requires one result";
+            return finish(invocation->value().front());
+          }
+        }
+        std::optional<Type> expected;
+        if (boundary && boundary->contract().type)
+          expected = boundary->contract().type;
+        auto value = expression(rhs, where, decl.symbol, values, instances, expected);
+        if (failed(value))
+          return failure();
+        return finish(*value);
+      };
+
       auto emitRuleBranch = [&](Value predicate, const AstNode &site,
                                 OpBuilder &ifAt, RuleValues &ifValues,
                                 RuleLocals &ifLocals, RuleArm lowerArm)
@@ -1604,6 +1669,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                            : StringRef("?"))
                    << " method=" << armCall.child("func").string("attr");
           }
+          if (!fixedResultCall(armStatement.child("value")).empty()) {
+            if (failed(bindOrderedFixedResults(armStatement, armAt, armValues,
+                                              ifLocals)))
+              return failure();
+            continue;
+          }
           bool annotated = armStatement.kind() == "AnnAssign";
           if ((!annotated && (armStatement.kind() != "Assign" ||
                              armStatement.array("targets").size() != 1)) ||
@@ -1613,6 +1684,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                       "asserts and call effects";
           AstNode armTarget = annotated ? armStatement.child("target")
                                         : armStatement.item("targets", 0);
+          if (annotated && armTarget.kind() != "Name")
+            return error() << "a Rule annotation requires an ordinary Name";
           if (armTarget.kind() != "Name") {
             if (failed(lowerProjection(armTarget, armStatement.child("value"),
                                        armAt, armValues, armStatement)))
@@ -1639,26 +1712,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                      "sac.store", {armValues.lookup(armName), *exact}, {}, {});
             continue;
           }
-          auto armValue = [&]() -> FailureOr<Value> {
-            if (annotated) {
-              auto declared = ruleLocalBoundary(armStatement, armName);
-              if (failed(declared))
-                return failure();
-              return lowerBoundExpression(armRhs, *declared, armAt, decl.symbol,
-                                          armValues, instances);
-            }
-            if (armRhs.kind() == "Call") {
-              auto invocation = methodCall(armRhs, armAt, armValues);
-              if (failed(invocation))
-                return failure();
-              if (invocation->has_value()) {
-                if (invocation->value().size() != 1)
-                  return error() << "an if-arm assignment requires one result";
-                return invocation->value().front();
-              }
-            }
-            return expression(armRhs, armAt, decl.symbol, armValues, instances);
-          }();
+          auto armValue = lowerOrderedLocal(armStatement, armTarget, armAt, armValues);
           if (failed(armValue))
             return failure();
           armValues[armName] = *armValue;
@@ -2083,6 +2137,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return error() << "unsupported SAC Rule statement '"
                          << statement.kind() << "'";
         }
+        if (!fixedResultCall(rhs).empty()) {
+          if (failed(bindOrderedFixedResults(statement, inside, values, locals)))
+            return failure();
+          continue;
+        }
         // A Tuple target unpacks one multi-result call into ordinary locals.
         if (target.kind() == "Tuple" && rhs && rhs.kind() == "Call") {
           auto invocation = methodCall(rhs, inside, values);
@@ -2132,36 +2191,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         if (!locals.contains(name) && values.contains(name))
           return error() << "Rule local cannot rebind a captured input";
-        std::optional<BindingBoundary> declared;
-        if (statement.kind() == "AnnAssign") {
-          auto boundary = ruleLocalBoundary(statement, name);
-          if (failed(boundary))
-            return failure();
-          declared = *boundary;
-        }
-        if (rhs.kind() == "Call" && !declared) {
-          auto invocation = methodCall(rhs, inside, values);
-          if (failed(invocation))
-            return failure();
-          if (invocation->has_value()) {
-            if (invocation->value().size() != 1)
-              return error()
-                     << "an assigned Method call requires one result";
-            if (locals.contains(name) &&
-                values.lookup(name).getType() !=
-                    invocation->value().front().getType())
-              return error()
-                     << "sequential Rule local changed its hardware type";
-            values[name] = invocation->value().front();
-            locals.insert(name);
-            continue;
-          }
-        }
-        auto value = declared
-                         ? lowerBoundExpression(rhs, *declared, inside,
-                                                decl.symbol, values, instances)
-                         : expression(rhs, inside, decl.symbol, values,
-                                      instances);
+        auto value = lowerOrderedLocal(statement, target, inside, values);
         if (failed(value))
           return failure();
         if (locals.contains(name) &&

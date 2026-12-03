@@ -76,10 +76,11 @@ bool isBitOne(const ac::HardwareAnalysis &hardware, Type type, Operation *op) {
 }
 
 LogicalResult verifyValueType(const ac::HardwareAnalysis &hardware, Type type,
-                              Operation *site, bool allowTable = false) {
-  if (auto table = dyn_cast<ac::TableType>(type); allowTable && table) {
-    if (table.getShape().size() != 1)
-      return site->emitOpError("clocked GFIR requires rank-one Tables");
+                              Operation *site, unsigned maxTableRank = 0) {
+  if (auto table = dyn_cast<ac::TableType>(type); maxTableRank && table) {
+    if (table.getShape().empty() || table.getShape().size() > maxTableRank)
+      return site->emitOpError("clocked GFIR Table exceeds supported rank ")
+             << maxTableRank;
     auto size = hardware.getTableSize(table, {}, site);
     if (failed(size) || *size == 0)
       return failure();
@@ -163,7 +164,7 @@ LogicalResult ClockedAnalyzer::collect() {
   for (Operation &op : module.getBody().front()) {
     if (auto var = dyn_cast<VarOp>(op)) {
       if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint"})) ||
-          failed(verifyValueType(hardware, var.getInitial().getType(), var, true)) ||
+          failed(verifyValueType(hardware, var.getInitial().getType(), var, /*maxTableRank=*/1)) ||
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
         return failure();
@@ -495,7 +496,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
     return failure();
   auto &popped = uses.poppedFifos;
   for (BlockArgument argument : block.getArguments().drop_front(isLoop ? 1 : 0))
-    if (failed(verifyValueType(hardware, argument.getType(), owner, isa<MethodOp>(owner))))
+    if (failed(verifyValueType(hardware, argument.getType(), owner,
+                               isa<RuleOp, MethodOp>(owner) ? 1 : 0)))
       return failure();
   for (Operation &op : block) {
     if (inLoop && isa<LoopOp, CallOp, GuardOp, EffectOp>(op))
@@ -631,7 +633,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (!isBitOne(hardware, branch.getPredicate().getType(), branch))
         return branch.emitOpError("condition requires one bit");
       for (Type type : branch.getResultTypes())
-        if (failed(verifyValueType(hardware, type, branch, /*allowTable=*/true)))
+        if (failed(verifyValueType(hardware, type, branch, /*maxTableRank=*/1)))
           return failure();
       unsigned firstWrite = uses.writes.size();
       size_t firstCall = uses.methods.size();
@@ -691,7 +693,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         uses.expandedWork = Budget::add(uses.expandedWork, rowWork);
       }
       for (Type type : op.getResultTypes())
-        if (failed(verifyValueType(hardware, type, &op, /*allowTable=*/true)))
+        if (failed(verifyValueType(hardware, type, &op, /*maxTableRank=*/2)))
           return failure();
     }
   }

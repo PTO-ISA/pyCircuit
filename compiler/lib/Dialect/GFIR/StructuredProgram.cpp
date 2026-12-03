@@ -37,9 +37,10 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                   Operation *op, StringRef scope) {
   if (auto view = dyn_cast<ac::TableViewOp>(op)) {
     auto input = cast<ac::TableType>(view.getInput().getType());
-    if (view.getKind() != "reshape" &&
+    if (view.getKind() != "reshape" && view.getKind() != "slice" &&
         (view.getKind() != "rotate" || input.getShape().size() != 1))
-      return view.emitOpError("structured GFIR supports reshapes and rank-one rotations");
+      return view.emitOpError(
+          "structured GFIR supports reshapes, slices and rank-one rotations");
   } else if (!isCombinational(op) &&
              !isa<ac::TableCreateOp, ac::TableIndexOp, ac::TableReadOp,
                   ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp,
