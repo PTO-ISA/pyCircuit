@@ -1593,29 +1593,26 @@ def _compile_synthesis(generated, binary):
     )
 
 
-def test_table_selected_reset_retains_index_dependency_in_managed_metadata(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_TABLE_RESET_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "PublishTableSelectedResetForManagedMetadata",
-            ]
-        )
+def test_table_selected_reset_retains_index_dependency_in_managed_metadata(tmp_path):
+    # The original negative-edge native Rule samples the same selected reset
+    # as storage. The independent metadata oracle checks that real path.
+    assembly = _ASYNC_NEGATIVE_FINAL.read_text(encoding="utf-8").replace(
+        "!word = !ac.bits<9>",
+        """!word = !ac.bits<9>
+#two = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}}>
+!reset_table = !ac.table<[#two], !bit>""",
+    ).replace(
+        '    %initial =',
+        """    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %on = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+    %levels = "ac.table.create"(%off, %on) : (!bit, !bit) -> !reset_table
+    %selected = "ac.table.read"(%levels, %enable) : (!reset_table, !bit) -> !bit
+    %initial =""",
     )
-    monkeypatch.delenv(variable)
+    for original in ("%clk, %rst,", "%clk, %rst)"):
+        assembly = assembly.replace(original, original.replace("%rst", "%selected"))
     final = tmp_path / "table-reset.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    final.write_text(assembly, encoding="utf-8")
     generated = tmp_path / "managed"
     _ok(
         _cli(
@@ -1832,30 +1829,55 @@ def test_unchecked_reset_free_storage_exports_endpoints(tmp_path):
             _compile_synthesis(generated, tmp_path / "unchecked-storage.vvp")
 
 
-def test_schema6_deep_hardware_path_reaches_native_link(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_DEEP_HIERARCHY_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishDeepHardwareHierarchyForTransport",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    assert (
-        max(
-            len(row["instance_path"])
-            for row in manifest["configuration"]["domain_bindings"]
-        )
-        == 33
-    )
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+def test_saved_gfir_reloads_deep_hardware_hierarchy(tmp_path):
+    # The transport must carry a real instance chain beyond the old manifest's
+    # generic 32-level limit, including a clocked leaf.
+    levels = []
+    for level in range(34):
+        if level < 33:
+            body = (
+                f'    gfir.instance @child of @cdc.deep.N{level + 1} '
+                '{domains = {default = "default"}}\n'
+                "    gfir.call @child() : () -> ()"
+            )
+        else:
+            body = """
+    %initial = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !ac.bits<1>
+    gfir.var @held init %initial : !ac.bits<1>
+    "gfir.rule"() ({
+      %old = gfir.read @held : !ac.bits<1>
+      %next = "ac.bits.unary"(%old) {opcode = "not"} : (!ac.bits<1>) -> !ac.bits<1>
+      "gfir.write"(%next) {state = @held} : (!ac.bits<1>) -> ()
+      gfir.yield
+    }) {sym_name = "toggle", function_type = () -> ()} : () -> ()
+"""
+        levels.append(f"""
+  gfir.module @cdc.deep.N{level}() -> ()
+      attributes {{source_owner = #owner, input_names = [], output_names = [], domains = ["default"]}} {{
+{body}
+    gfir.yield
+  }}
+""")
+    assembly = """
+#owner = {package = "cdc", path = "deep.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+""" + "".join(levels) + """
+  gfir.root @cdc.deep.N0 kind "module" {
+    domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]
+  }
+}
+"""
+    package = tmp_path / "saved-gfir"
+    _portable_gfir(package, assembly, "cdc.deep.N0", "deep.py")
+    original = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "deep.ac"
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final)))
+    hardware = final.read_text(encoding="utf-8")
+    assert hardware.count('instance_name = "child"') == 33
+    for level in range(1, 34):
+        assert f"callee = @cdc.deep.N{level}," in hardware
+    assert _tree(package) == original
 
 
 PORT_DOMAIN_CPP = r"""
@@ -2805,18 +2827,22 @@ SAMPLED_COUNTER_MODULES = r"""
 """
 
 
-def _structured_registered_clock(tmp_path, initial_high, *, hierarchical):
+def _registered_clock_assembly(initial_high, *, hierarchical):
     child = (
         '    gfir.instance @forward of @cdc.divider.Forward {domains = {default = "S"}}\n'
         '    %child = gfir.call @forward(%guard) : (!bit) -> !state'
         if hierarchical
         else REGISTERED_COUNTER_BODY
     )
-    assembly = (
+    return (
         STRUCTURED_DERIVED_CLOCK.replace("@INIT@", "256" if initial_high else "0")
         .replace("@CHILD_DEFINITIONS@", SAMPLED_COUNTER_MODULES if hierarchical else "")
         .replace("@CHILD_CALL@", child)
     )
+
+
+def _structured_registered_clock(tmp_path, initial_high, *, hierarchical):
+    assembly = _registered_clock_assembly(initial_high, hierarchical=hierarchical)
     design = tmp_path / "divider.gfir.mlir"
     design.write_text(assembly, encoding="utf-8")
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -2877,46 +2903,40 @@ def _verify_derived_clock_consumers(final, tmp_path, rows):
 
 
 @pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
-def test_programmable_derived_clock_cascades_and_rolls_back(
-    tmp_path, monkeypatch, initial_high
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    fixture = (
-        "PublishInitiallyHighDerivedClockForConsumers"
-        if initial_high
-        else "PublishDerivedClockDividerForConsumers"
-    )
-    variable = "PYCIRCUIT_TEST_DERIVED_CLOCK_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    configuration = json.loads((anchor / "anchor.json").read_text())["configuration"]
-    parent, derived = configuration["clock_sources"]
-    assert parent["identity"] == {"kind": "root_input", "input": 1}
-    assert derived["parent"] == parent["identity"]
-    assert derived["identity"]["kind"] == "registered"
-    assert derived["initial_level"] == int(initial_high) and derived["bit_offset"] == 8
-    assert {
-        len(row["instance_path"])
-        for row in configuration["domain_bindings"]
-        if row.get("clock_source") == derived["identity"]
-    } == ({0, 1, 2, 3} if initial_high else {0, 1, 2})
+def test_saved_gfir_programmable_derived_clock_cascades_and_rolls_back(tmp_path, initial_high):
+    assembly = _registered_clock_assembly(initial_high, hierarchical=True)
     if initial_high:
-        assert len(derived["identity"]["owner_path"]) == 1
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "divider.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+        begin = assembly.index('    %initial =')
+        end = assembly.index('    %slow =', begin)
+        producer = assembly[begin:end].replace('occurrence = #producer',
+            'occurrence = {site = {definition = @cdc.divider.Producer, ast_path = []}, expansion = []}')
+        declaration = """
+  gfir.module @cdc.divider.Producer(%limit: !count, %clock: !bit, %reset: !bit) -> !state
+      attributes {source_owner = #owner, input_names = ["limit", "clock", "reset"], output_names = ["q"]} {
+""" + producer + """
+    gfir.yield %q : !state
+  }
+"""
+        use = """
+    gfir.instance @producer of @cdc.divider.Producer
+    %q = gfir.call @producer(%limit, %clock, %reset) : (!count, !bit, !bit) -> !state
+    %phase = "ac.bits.extract"(%q) {low = #offset} : (!state) -> !bit
+"""
+        assembly = assembly[:begin] + use + assembly[end:]
+        start = assembly.index("  gfir.module @cdc.divider.Top")
+        assembly = assembly[:start] + declaration + assembly[start:]
+
+    package = tmp_path / "saved-gfir"
+    _portable_gfir(package, assembly, "cdc.divider.Top", "divider.py")
+    original = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "saved-divider.ac"
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final)))
+    hardware = final.read_text(encoding="utf-8")
+    assert '"ac.clock.source"' in hardware
+    if initial_high:
+        assert 'callee = @cdc.divider.Producer' in hardware
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(initial_high))
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(package) == original
