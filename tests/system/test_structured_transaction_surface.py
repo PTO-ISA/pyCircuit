@@ -266,3 +266,32 @@ def test_native_parser_no_longer_registers_the_source_branch(
     )
     assert result.returncode != 0
     assert "unregistered operation 'ac.branch'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "mutation, diagnostic",
+    [
+        ("computed", "initializer requires a closed constant value"),
+        ("cyclic", "initializer requires a closed constant value"),
+        ("wrong-reset-type", "reset value requires the same type as the initializer"),
+    ],
+)
+def test_saved_state_initializer_and_reset_contracts(
+    tmp_path: Path, transaction_packages: dict[str, Path], mutation: str, diagnostic: str
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    state = re.search(r"^(\s*)(gfir\.var @current init (%\w+))", assembly, re.M)
+    port = re.search(r"gfir\.module @surface\.design\.Top\((%\w+): !ac\.bits<1>", assembly)
+    assert state and port
+    if mutation == "wrong-reset-type":
+        replacement = f"{state[0]} reset({port[1]} : !ac.bits<1>)"
+    else:
+        rhs = state[3] if mutation == "computed" else "%computed_initializer"
+        replacement = (
+            f'{state[1]}%computed_initializer = "ac.bits.binary"({state[3]}, {rhs}) '
+            '{opcode = "add"} : (!ac.bits<8>, !ac.bits<8>) -> !ac.bits<8>\n'
+            f'{state[1]}gfir.var @current init %computed_initializer'
+        )
+    assembly = assembly[:state.start()] + replacement + assembly[state.end():]
+    _reject(tmp_path, package, assembly, diagnostic)

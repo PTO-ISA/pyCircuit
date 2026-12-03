@@ -8,7 +8,6 @@
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
-#include "pycircuit/Analysis/LogicalStateValidation.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
@@ -156,18 +155,6 @@ protected:
     });
     return result;
   }
-  // The source ac.state declaration binding moved off the native verifier
-  // into the staged catalog row (B1-boundary); the migrated pins run the
-  // staged source binding over the file's state declarations.
-  mlir::LogicalResult stagedStateBindings(mlir::ModuleOp file) {
-    mlir::LogicalResult result = mlir::success();
-    file.walk([&](ac::SourceStateOp state) {
-      result = ac::verifyLogicalStateSourceBinding(state);
-      return failed(result) ? mlir::WalkResult::interrupt()
-                            : mlir::WalkResult::advance();
-    });
-    return result;
-  }
   mlir::Operation *find(mlir::ModuleOp file, llvm::StringRef name,
                         unsigned ordinal = 0) {
     mlir::Operation *result = nullptr;
@@ -184,11 +171,6 @@ protected:
   }
   void rejectStaged(mlir::ModuleOp file, llvm::StringRef reason) {
     EXPECT_TRUE(mlir::failed(capture([&] { return stagedTransactions(file); })));
-    EXPECT_NE(diagnostics.find(reason.str()), std::string::npos) << diagnostics;
-  }
-  void rejectStateBinding(mlir::ModuleOp file, llvm::StringRef reason) {
-    EXPECT_TRUE(
-        mlir::failed(capture([&] { return stagedStateBindings(file); })));
     EXPECT_NE(diagnostics.find(reason.str()), std::string::npos) << diagnostics;
   }
   mlir::DictionaryAttr changed(mlir::DictionaryAttr dictionary,
@@ -508,64 +490,16 @@ TEST_F(TransactionEffectsTest, PureFinalRuleRejectsTypedStateAccess) {
   reject(*file, "placement");
 }
 
-TEST_F(TransactionEffectsTest, InitializersRequireStaticAcyclicConstructors) {
-  auto runtime = parse();
-  ASSERT_TRUE(runtime);
-  auto *state = find(*runtime, "ac.state");
-  state->setOperand(2, state->getBlock()->getArgument(2));
-  // The closed-initializer binding is the staged source-state catalog row.
-  rejectStateBinding(*runtime, "closed static literal/constructor DAG");
-
-  {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *owner = find(*file, "ac.state");
-    auto initial = owner->getOperand(2);
-    builder.setInsertionPoint(owner);
-    mlir::OperationState computation(owner->getLoc(), "ac.bits.binary");
-    computation.addOperands({initial, initial});
-    computation.addTypes(initial.getType());
-    computation.addAttribute("opcode", builder.getStringAttr("add"));
-    auto *op = builder.create(computation);
-    owner->setOperand(2, op->getResult(0));
-    rejectStateBinding(*file, "closed static literal/constructor DAG");
-  }
-  auto cycle = parse();
-  ASSERT_TRUE(cycle);
-  auto *packet = find(*cycle, "ac.state", 1);
-  auto *constructor = packet->getOperand(2).getDefiningOp();
-  builder.setInsertionPoint(packet);
-  mlir::OperationState get(packet->getLoc(), "ac.struct.get");
-  get.addOperands(constructor->getResult(0));
-  get.addTypes(constructor->getOperand(0).getType());
-  get.addAttribute("field", builder.getStringAttr("lanes"));
-  auto *projection = builder.create(get);
-  constructor->setOperand(0, projection->getResult(0));
-  rejectStateBinding(*cycle, "cyclic");
-}
-
-TEST_F(TransactionEffectsTest, ControlWidthsAndStatePayloadCannotBeInferred) {
-  for (llvm::StringRef name : {"ac.state", "ac.state.read", "ac.state.write",
-                               "ac.method.call", "ac.transaction"}) {
+TEST_F(TransactionEffectsTest, TransactionControlPredicatesRequireOneBit) {
+  for (llvm::StringRef name :
+       {"ac.state.read", "ac.state.write", "ac.method.call", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *op = find(*file, name);
-    auto replacement = name == "ac.state" || name == "ac.transaction"
-                           ? op->getBlock()->getArgument(2)
-                           : op->getBlock()->getArgument(0);
+    auto replacement = op->getBlock()->getArgument(name == "ac.transaction" ? 2 : 0);
     op->setOperand(0, replacement);
-    // The state declaration controls are the staged source-state catalog
-    // row; the effect control predicates are the staged transaction entry.
-    if (name == "ac.state")
-      rejectStateBinding(*file, "width-one Bits");
-    else
-      rejectStaged(*file, "width-one Bits");
+    rejectStaged(*file, "width-one Bits");
   }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *state = find(*file, "ac.state");
-  state->setOperand(2, state->getOperand(1));
-  rejectStateBinding(*file, "initial value and old-Q payload types must match");
 }
 
 TEST_F(TransactionEffectsTest, CallsAndOrdinaryReturnsKeepExactSignature) {

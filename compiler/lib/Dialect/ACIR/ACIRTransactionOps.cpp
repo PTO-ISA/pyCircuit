@@ -138,11 +138,6 @@ LogicalResult SourceStateOp::verify() {
       return emitOpError() << "state declarations require distinct occurrence "
                               "identities within their module";
   }
-  // The declaration binding (width-one controls, initial/Q payload
-  // equivalence, payload constraint and the closed static initializer) is
-  // the staged tier's verifyLogicalStateSourceBinding, owned by the
-  // source-check catalog declaration row (B1-boundary.md); the native
-  // verifier keeps the declaration grammar.
   return success();
 }
 
