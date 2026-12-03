@@ -214,14 +214,14 @@ FailureOr<SourceUnitStructure> verifyInterface(mlir::ModuleOp unit,
         static_cast<uint64_t>(ordinal.getInt()) >= result.importBindings.size() ||
         entry.size() != (module ? 3 : 2))
       return emitError() << "external SAC export requires an explicit nominal "
-                            "import, constant import or Module import binding";
+                            "import, constant import, pure helper import or Module import binding";
     auto binding = dyn_cast<DictionaryAttr>(result.importBindings[ordinal.getInt()]);
     auto target = binding ? binding.getAs<FlatSymbolRefAttr>("target")
                           : FlatSymbolRefAttr();
     auto site = binding ? binding.getAs<DictionaryAttr>("site") : DictionaryAttr();
     if (!target || !site)
       return emitError() << "external SAC export requires an explicit nominal "
-                            "import, constant import or Module import with a target and source site";
+                            "import, constant import, pure helper import or Module import with a target and source site";
     raw = builder.getDictionaryAttr({builder.getNamedAttr("name", name),
                                      builder.getNamedAttr("target", target),
                                      builder.getNamedAttr("site", site)});
@@ -300,10 +300,10 @@ FailureOr<SourceUnitStructure> verifyInterface(mlir::ModuleOp unit,
     auto target = binding.getAs<FlatSymbolRefAttr>("target");
     Operation *declaration = result.declarations.lookup(target.getValue());
     if (detail::declarationSourceOwner(declaration) != result.owner &&
-        (!isa<StructOp, EnumOp, ConstantOp>(declaration) ||
+        (!isa<StructOp, EnumOp, ConstantOp, func::FuncOp>(declaration) ||
          !importedSites.contains({target, binding.get("site")})))
       return emitError() << "external SAC export requires an explicit nominal "
-                            "import or constant import at the same source site: "
+                            "import, constant import or pure helper import at the same source site: "
                          << target;
   }
   return result;

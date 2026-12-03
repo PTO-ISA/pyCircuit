@@ -123,8 +123,11 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
     auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");
     if (kind && kind.getValue() == "value") {
       auto visibility = helper->getAttrOfType<StringAttr>("sym_visibility");
+      auto role = helper->getAttrOfType<StringAttr>("ac.declaration_role");
+      bool importDeclaration = helper.isExternal() && role &&
+                               role.getValue() == "import_snapshot";
       if (helper->hasAttr("ac.lexical_owner") ||
-          (visibility && visibility.getValue() == "private"))
+          (visibility && visibility.getValue() == "private" && !importDeclaration))
         return emitError() << "private lexical helpers cannot be namespace exports";
       return success();
     }

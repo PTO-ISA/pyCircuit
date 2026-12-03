@@ -5795,8 +5795,8 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     // literal re-exports also retain the declaration needed by source analysis.
     if (item.declaration &&
         ((item.provider &&
-          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp, sac::ModuleImportOp>(
-              item.declaration)) ||
+          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp,
+               sac::ModuleImportOp>(item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
                               dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;
