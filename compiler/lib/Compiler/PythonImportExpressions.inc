@@ -73,13 +73,20 @@ if (memoryBase.kind() == "Name") {
 auto queueRaw = queueRawExpression(node, at, ownerSymbol, values, instances);
 if (failed(queueRaw)) return failure();
 if (*queueRaw) return **queueRaw;
-if (activeSourceEffects &&
-    (node.kind() == "Name" || node.kind() == "Call")) {
-  auto effect = sourceEffectExpression(node, at, ownerSymbol, values, instances);
-  if (failed(effect))
-    return failure();
-  if (*effect)
-    return **effect;
+if (node.kind() == "Name" && activeSourceEffects &&
+    !queryBound(node.string("id"))) {
+  auto &states = *activeSourceEffects->states;
+  auto state = states.find(node.string("id"));
+  if (state != states.end()) {
+    Value handle = values.lookup(node.string("id"));
+    if (!handle || !isa<ac::StateType>(handle.getType()))
+      handle = state->second.op->getResult(0);
+    auto read = createOp(at, node.location(b.getContext(), source.path),
+                         "sac.load", {handle}, {state->second.type}, {})
+                    ->getResult(0);
+    rememberState(read, state->second);
+    return read;
+  }
 }
 if (node.kind() == "Call" && node.child("func").kind() == "Attribute" &&
     llvm::is_contained(
@@ -195,7 +202,7 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
   StringRef root = assignmentRoot(node);
   // A structured ordered body binds state names to their !ac.state handles.
   // Route those roots through the ordinary attribute descent instead: the
-  // base name resolves through sourceEffectExpression to a sac.load payload,
+  // base name resolves to a sac.load payload,
   // and the field projection applies to that payload struct.
   if (!queryBound(root) && values.contains(root) &&
       !(structuredSource &&

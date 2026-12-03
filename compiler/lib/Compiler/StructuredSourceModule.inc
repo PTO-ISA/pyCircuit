@@ -1123,26 +1123,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
       }
       OpBuilder inside = OpBuilder::atBlockEnd(block);
-      SourceEffectContext context{&decl,   &callable, &ruleStates,
-                                  &instances, &methods, guard};
+      SourceEffectContext context{&decl, &callable, &ruleStates};
       auto *previousEffects = activeSourceEffects;
       activeSourceEffects = &context;
       auto restoreEffects = llvm::scope_exit(
           [&] { activeSourceEffects = previousEffects; });
-
-      if (guard) {
-        AstNode predicateNode = callable.syntax.guard.child("body");
-        auto value = expression(predicateNode, inside, decl.symbol, values,
-                                instances);
-        if (failed(value))
-          return failure();
-        auto predicate = predicateView(*value, predicateNode, decl.symbol);
-        if (failed(predicate))
-          return failure();
-        createOp(inside, predicateNode.location(b.getContext(), source.path),
-                 "sac.yield", {predicate->value}, {}, {});
-        return success();
-      }
 
       // A Method call on a captured module-reference handle evaluates to
       // its results; a void Method call is an effect statement with no
@@ -1156,13 +1141,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // is nested in a branch test or a conditional expression is refused
         // at the call, whichever entry resolved it.
         auto refusePure = [&](bool memory) -> LogicalResult {
-          if (!activeSourceEffects || !activeSourceEffects->pureExpression)
+          if (!guard && !context.pureExpression)
             return success();
           auto diagnostic =
               mlir::emitError(call.location(b.getContext(), source.path));
           if (memory)
             return diagnostic << "Memory operations require a Rule body, "
                                  "not a guard or selector";
+          if (guard)
+            return diagnostic << "guard cannot call a Method";
           return diagnostic << "Method calls are forbidden in branch tests "
                                "and conditional expressions";
         };
@@ -1564,6 +1551,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         structuredCallResolver = std::move(previousResolver);
       });
       structuredCallResolver = methodCall;
+
+      if (guard) {
+        AstNode predicateNode = callable.syntax.guard.child("body");
+        auto value = expression(predicateNode, inside, decl.symbol, values,
+                                instances);
+        if (failed(value))
+          return failure();
+        auto predicate = predicateView(*value, predicateNode, decl.symbol);
+        if (failed(predicate))
+          return failure();
+        createOp(inside, predicateNode.location(b.getContext(), source.path),
+                 "sac.yield", {predicate->value}, {}, {});
+        return success();
+      }
 
       SmallVector<Value> yielded;
       bool returned = false;

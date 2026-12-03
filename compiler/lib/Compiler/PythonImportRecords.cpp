@@ -163,14 +163,10 @@ struct Instance {
   std::optional<unsigned> clockInput, resetInput;
 };
 struct SourceEffectContext {
-  ModuleDecl *module = nullptr;
-  SourceCallableDecl *callable = nullptr;
-  llvm::StringMap<StateOwner> *states = nullptr;
-  llvm::StringMap<Instance *> *instances = nullptr;
-  llvm::StringMap<SourceCallableDecl> *methods = nullptr;
-  bool guard = false;
+  ModuleDecl *module;
+  SourceCallableDecl *callable;
+  llvm::StringMap<StateOwner> *states;
   bool pureExpression = false;
-  std::function<FailureOr<std::string>(StringRef, const SourceCallableDecl &)> *specialize = nullptr;
 };
 struct SliceShape {
   Type type;
@@ -724,10 +720,6 @@ private:
                                     llvm::StringMap<Instance *> &instances,
                                     SmallVectorImpl<Instance> &instanceStorage);
   Instance *memoryInstance(Instance *instance) const;
-  FailureOr<SmallVector<Value>> memoryMethodCall(
-      const AstNode &node, Instance &receiver, OpBuilder &at,
-      FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances, std::optional<bool> tupleCall);
   llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
   FailureOr<Value> forwardModuleValue(StringRef name, FlatSymbolRefAttr symbol);
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
@@ -811,14 +803,6 @@ private:
                  llvm::StringMap<Value> &values, ArrayRef<StateOwner> states,
                  bool statementCall = false, bool tupleCall = false);
   LogicalResult emitStructuredModule(ModuleDecl &decl);
-  FailureOr<std::optional<Value>> sourceEffectExpression(
-      const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
-      llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances);
-  FailureOr<SmallVector<Value>> sourceMethodCall(
-      const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
-      llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances,
-      std::optional<bool> tupleCall = false);
   ac::StaticExprAttr literal(uint64_t value, const AstNode &node,
                              FlatSymbolRefAttr owner);
   ac::StaticExprAttr literal(ac::MathIntAttr value, const AstNode &node,
