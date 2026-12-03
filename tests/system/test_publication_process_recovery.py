@@ -1,4 +1,4 @@
-"""Process-level publication recovery through the public compiler driver."""
+"""Process-level publication recovery through the public Structured chain."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ def _environment() -> dict[str, str]:
             "PYCIRCUIT_SOURCE_COMPILER": str(native / "bin/pycircuit-source-unit"),
             "PYCIRCUIT_LINKER": str(native / "bin/pycircuit-link"),
             "PYCIRCUIT_EMITTER": str(native / "bin/pycircuit-emit"),
+            "PYCIRCUIT_OPT": str(native / "bin/pycircuit-opt"),
         }
     )
     package_root = str(ROOT / "python")
@@ -52,6 +53,7 @@ def _environment() -> dict[str, str]:
     for variable, path in (
         ("PYCIRCUIT_SOURCE_COMPILER", native / "bin/pycircuit-source-unit"),
         ("PYCIRCUIT_LINKER", native / "bin/pycircuit-link"),
+        ("PYCIRCUIT_OPT", native / "bin/pycircuit-opt"),
         (
             "PYCIRCUIT_EMITTER",
             native / "bin/pycircuit-emit",
@@ -105,6 +107,8 @@ def _compile(source: Path, destination: Path, *, replace: bool = False) -> list[
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(source / "root.py"),
         "--source-root",
@@ -122,6 +126,10 @@ def _link(unit: Path, destination: Path, *, replace: bool = False) -> list[str]:
     command = _cli(
         "link",
         str(unit),
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         "--top",
         "measurement.root.Root",
         "-o",
