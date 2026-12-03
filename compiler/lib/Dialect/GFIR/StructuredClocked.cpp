@@ -111,7 +111,8 @@ LogicalResult verifyInitializer(Value root, Operation *site,
       continue;
     auto *op = current.getDefiningOp();
     if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op, ac::EnumCreateOp,
-                         ac::StructCreateOp, ac::TableSplatOp>(op))
+                         ac::StructCreateOp, ac::TableCreateOp,
+                         ac::TableSplatOp>(op))
       return site->emitOpError("initializer requires a closed constant value");
     if (failed(budget.debit(1 + op->getNumOperands(), site)))
       return failure();
