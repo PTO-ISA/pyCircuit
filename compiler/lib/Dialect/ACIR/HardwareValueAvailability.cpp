@@ -1314,6 +1314,46 @@ class AvailabilityProof {
     return success();
   }
 
+  LogicalResult verifyFifoPinAvailability(InstanceOp fifo) {
+    auto inputs = fifo.getInputs();
+    if (inputs.size() != 5)
+      return fifo.emitOpError("FIFO availability requires its five native pins");
+    auto verifyControl = [&](Value control, Value data) -> LogicalResult {
+      SmallVector<Value, 2> witnessed;
+      while (auto gate = control.getDefiningOp<BitsSelectOp>()) {
+        auto require = rawFifoAvailabilityGate(gate);
+        if (!require)
+          break;
+        if (!charge(1, fifo))
+          return failure();
+        auto path = knownGuard(require.getPath());
+        auto idle = knownGuard(gate.getFalseValue());
+        if (failed(path) || failed(idle))
+          return failure();
+        if (*path != std::optional<bool>(true) || *idle != std::optional<bool>(false))
+          break;
+        witnessed.push_back(require.getPayload());
+        control = gate.getTrueValue();
+      }
+      StringRef pin = data ? "push" : "pop";
+      if (llvm::any_of(witnessed, [&](Value value) {
+            return value != control && value != data;
+          }))
+        return fifo.emitOpError() << "FIFO " << pin
+                                  << " gate must protect its actual control or payload";
+      if (availability(control) != 1 && !llvm::is_contained(witnessed, control))
+        return fifo.emitOpError() << "FIFO " << pin
+                                  << " control is missing its availability gate";
+      if (data && availability(data) != 1 && !llvm::is_contained(witnessed, data))
+        return fifo.emitOpError("FIFO payload is missing its push availability gate");
+      return success();
+    };
+    if (failed(verifyControl(inputs[2], inputs[3])) ||
+        failed(verifyControl(inputs[4], {})))
+      return failure();
+    return success();
+  }
+
 public:
   explicit AvailabilityProof(
       const HardwareAnalysis &analysis,
@@ -1410,8 +1450,13 @@ public:
         auto *target = analysis.lookupDefinition(instance.getCallee());
         if (!target)
           return WalkResult::interrupt();
-        if (!analysis.getPrimitiveKind(target).empty())
+        if (!analysis.getPrimitiveKind(target).empty()) {
+          if (isQueueInstance(instance) &&
+              !analysis.getPackage()->hasAttr("ac.routed_contract") &&
+              failed(verifyFifoPinAvailability(instance)))
+            return WalkResult::interrupt();
           return WalkResult::advance();
+        }
         if (isa<ModuleImportOp>(target) && target->hasAttr("ac.external_contract")) {
           // An extern accepts partial inputs. Its outputs derive their own
           // all-input availability, including dead outputs and cycles.

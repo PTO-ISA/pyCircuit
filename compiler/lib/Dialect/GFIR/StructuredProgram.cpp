@@ -1253,6 +1253,10 @@ LogicalResult Analyzer::analyzeAvailability(
       continue;
     }
     auto *site = wire.endpoint.value.getDefiningOp();
+    // FIFO outputs are native values. The downstream readiness edge still
+    // participates in scheduling; admission is consumed at the raw pins.
+    if (wire.fifoQuery)
+      continue;
     if (auto select = dyn_cast_or_null<ac::BitsSelectOp>(site)) {
       auto condition = findWire(definition, {select.getCondition(), {}}, select);
       auto yes = findWire(definition, {select.getTrueValue(), {}}, select);
@@ -1330,6 +1334,13 @@ LogicalResult Analyzer::analyzeAvailability(
       return failure();
   for (auto call : body.getOps<CallOp>()) {
     if (call.getInterfaceAttr()) {
+      if (clocked) {
+        auto fifoUse = clocked->fifoCalls.find(call);
+        if (fifoUse != clocked->fifoCalls.end() &&
+            (fifoUse->second.access == StructuredFifoAccess::RawIn ||
+             fifoUse->second.access == StructuredFifoAccess::RawOut))
+          continue;
+      }
       if (failed(checkInputs(call, call.getInputs())))
         return failure();
       continue;

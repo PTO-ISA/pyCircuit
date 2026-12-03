@@ -176,6 +176,9 @@ private:
   resolveReceiver(ArrayRef<gfir::InstanceOp> route);
   DictionaryAttr localStateID(Operation *storage);
   FailureOr<Value> availability(const gfir::StructuredAvailability &sources);
+  FailureOr<Value> admitRawFifoPin(gfir::CallOp call, unsigned input,
+                                  Value control, unsigned fifo);
+  FailureOr<Value> rawFifoOutputReady(unsigned fifo);
   FailureOr<Value> projectField(Value value, ArrayRef<StringAttr> path);
 
   const gfir::StructuredDefinition &definition;
@@ -212,6 +215,7 @@ private:
   llvm::DenseMap<unsigned, Value> inputCompanions;
   llvm::DenseMap<unsigned, Value> fieldInputCompanions;
   llvm::DenseMap<std::pair<Operation *, unsigned>, Value> pureCompanions;
+  llvm::DenseMap<unsigned, Value> admittedRawFifoReady;
   bool sampledQueues = false;
   SmallVector<Value> sampledEnables;
   SmallVector<unsigned> stateWriterCounts;
@@ -1538,6 +1542,61 @@ FailureOr<Value> ClockedMaterializer::availability(
   return result ? result : one;
 }
 
+FailureOr<Value> ClockedMaterializer::admitRawFifoPin(
+    gfir::CallOp call, unsigned input, Value control, unsigned fifo) {
+  if (definition.wireAvailability.empty())
+    return control;
+  Value authored = call.getInputs()[input];
+  auto wires = definition.valueWires.find(authored);
+  if (wires == definition.valueWires.end())
+    return call.emitOpError("missing verified raw FIFO pin dependency");
+  gfir::StructuredAvailability sources;
+  for (unsigned wire : wires->second)
+    llvm::append_range(sources, definition.wireAvailability[wire]);
+  if (sources.empty())
+    return control;
+  llvm::sort(sources);
+  sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+  auto available = availability(sources);
+  if (failed(available))
+    return failure();
+
+  auto loc = dyn_cast<FileLineColLoc>(call.getLoc());
+  auto path = source.getSourceOwner().getAs<StringAttr>("path");
+  // Parsed anchors may point at the generated GFIR text. Such coordinates
+  // are not source positions for an internal availability witness.
+  const bool sourcePosition = loc && loc.getFilename() == path;
+  auto line = builder.getI64IntegerAttr(sourcePosition ? loc.getLine() : 1);
+  auto column = builder.getI64IntegerAttr(sourcePosition ? loc.getColumn() : 1);
+  auto span = builder.getDictionaryAttr({
+      builder.getNamedAttr("path", path), builder.getNamedAttr("line", line),
+      builder.getNamedAttr("column", column), builder.getNamedAttr("end_line", line),
+      builder.getNamedAttr("end_column", column)});
+  StringRef kind = "fifo_ready";
+  if (input == 1)
+    kind = "fifo_payload";
+  else if (call.getInterfaceAttr().getValue() == "raw_in")
+    kind = "fifo_valid";
+  Value required = make(ac::ValueRequireOp::getOperationName(),
+      {graph.lookup(authored), *available, one}, {bit}, {
+      builder.getNamedAttr("occurrence", occurrence(kind, fifo)),
+      builder.getNamedAttr("source_location", span)})->getResult(0);
+  // Availability controls whether a transfer is attempted. The authored
+  // four-state control and payload are unchanged on the available path.
+  return make(ac::BitsSelectOp::getOperationName(), {required, control, none},
+              {bit})->getResult(0);
+}
+
+FailureOr<Value> ClockedMaterializer::rawFifoOutputReady(unsigned fifo) {
+  if (auto existing = admittedRawFifoReady.lookup(fifo))
+    return existing;
+  auto raw = plan.fifos[fifo].rawOutput;
+  auto ready = admitRawFifoPin(raw, 0, graph.lookup(raw.getInputs().front()), fifo);
+  if (succeeded(ready))
+    admittedRawFifoReady.try_emplace(fifo, *ready);
+  return ready;
+}
+
 FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringAttr> path) {
   for (auto name : path) {
     auto declaration = hardware.lookupStruct(cast<ac::StructType>(value.getType()));
@@ -2047,7 +2106,10 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         external = fifoPopUnions[fifo];
       }
     } else if (raw) {
-      external = graph.lookup(raw.getInputs().front());
+      auto ready = rawFifoOutputReady(fifo);
+      if (failed(ready))
+        return WalkResult::interrupt();
+      external = *ready;
     }
     if (!external) {
       rule.emitOpError("downstream FIFO in requires authored raw output");
@@ -2749,11 +2811,21 @@ LogicalResult ClockedMaterializer::bindStorage() {
     auto rawInput = fifo.rawInput;
     auto rawOutput = fifo.rawOutput;
     if (rawInput) {
-      inputValid = graph.lookup(rawInput.getInputs()[0]);
+      auto valid = admitRawFifoPin(rawInput, 0, graph.lookup(rawInput.getInputs()[0]), index);
+      if (failed(valid))
+        return failure();
+      auto withPayload = admitRawFifoPin(rawInput, 1, *valid, index);
+      if (failed(withPayload))
+        return failure();
+      inputValid = *withPayload;
       inputData = graph.lookup(rawInput.getInputs()[1]);
     }
-    if (rawOutput)
-      outputReady = graph.lookup(rawOutput.getInputs()[0]);
+    if (rawOutput) {
+      auto ready = rawFifoOutputReady(index);
+      if (failed(ready))
+        return failure();
+      outputReady = *ready;
+    }
     if (!inputData) {
       auto value = idlePayload(fifo.element);
       if (failed(value))

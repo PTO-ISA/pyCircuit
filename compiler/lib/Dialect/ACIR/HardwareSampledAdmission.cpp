@@ -4697,7 +4697,36 @@ private:
             pending.emplace_back(*at.parent, at.allocation->getResult(operand), path);
           }
           provedUse = true;
+        } else if (auto require = dyn_cast<ValueRequireOp>(owner);
+                   require && operand == 0 && require->getParentOp() == module) {
+          // This payload association is a proof edge, not a live data use.
+          // Every actual consumer is visited separately.
+          continue;
         } else if (auto instance = dyn_cast<InstanceOp>(owner)) {
+          if (isQueueInstance(instance) && operand >= 2 && operand <= 4 &&
+              !analysis.getPackage()->hasAttr("ac.routed_contract") &&
+              instance.getInputs().size() == 5) {
+            // The availability verifier authenticates every gate and its
+            // actual pin. Payload must be covered by a gate on write-valid.
+            Value control = instance.getInputs()[operand == 4 ? 4 : 2];
+            bool protectedPin = false;
+            while (auto selection = control.getDefiningOp<BitsSelectOp>()) {
+              auto require = rawFifoAvailabilityGate(selection);
+              if (!require)
+                break;
+              if (failed(budget.debit(1, instance)))
+                return failure();
+              if (operand != 3 || require.getPayload() == value) {
+                protectedPin = true;
+                break;
+              }
+              control = selection.getTrueValue();
+            }
+            if (!protectedPin)
+              return false;
+            provedUse = true;
+            continue;
+          }
           auto target = dyn_cast_or_null<ModuleOp>(analysis.resolveCallee(instance));
           if (!target || !target.getBody().hasOneBlock()) return false;
           auto ports = getModulePortLayout(target);
