@@ -29,11 +29,15 @@ nightly_python_tests=(
   tests/system/test_driver_compile_link.py
   tests/system/test_source_compile_publication.py
   tests/system/test_source_assertion_controls.py
+  tests/system/test_source_numeric_expressions.py
+  tests/system/test_source_numeric_next.py
+  tests/system/test_masked_next_register.py
   tests/system/test_scalar_generic_modules.py
   tests/system/test_generic_assignment_roundtrip.py
   tests/system/test_stateful_static_parameters.py
   tests/system/test_physical_rtl_export.py
   tests/system/test_physical_projection_rejections.py
+  tests/system/test_final_hwir_stage.py
   tests/system/test_source_system_execution.py
   tests/system/test_bound_method_control.py
   tests/system/test_structured_transaction_surface.py
@@ -70,6 +74,15 @@ nightly_python_tests=(
   tests/system/test_source_captured_validity.py
   tests/system/test_unannotated_rule_execution.py
   tests/system/test_source_map.py
+  tests/system/test_source_preview_workflow.py
+  tests/system/test_source_unit_packet.py
+  tests/system/test_source_transport_mlir.py
+  tests/system/test_cpp_source_parts.py
+  tests/system/test_model_abi.py
+  tests/system/test_source_rtl.py
+  tests/system/test_enum_source_units.py
+  tests/system/test_final_record_declarations.py
+  tests/system/test_final_value_declarations.py
   tests/system/test_source_unit_pair_verification.py
   tests/system/test_source_unit_cmake_build.py
   tests/system/test_example_build.py
