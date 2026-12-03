@@ -147,6 +147,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
            intrinsic(rhs.child("func").child("value"), "table");
   };
 
+  // Helpers are already checked as pure functions in SAC, and their explicit
+  // operands include every captured value. Check closure here. GFIR linking
+  // checks the actual constant initializer after inlining those functions.
+  llvm::DenseSet<Value> closedInitializers;
+  auto verifyInitializerClosure = [&](Value initial, Operation *state)
+      -> LogicalResult {
+    SmallVector<Value> pending{initial};
+    while (!pending.empty()) {
+      Value value = pending.pop_back_val();
+      if (!closedInitializers.insert(value).second)
+        continue;
+      Operation *producer = value.getDefiningOp();
+      if (!producer || producer->getParentOp() != module ||
+          (!isa<func::CallOp>(producer) && !isMemoryEffectFree(producer)))
+        return state->emitOpError("state initializer requires a closed static expression");
+      llvm::append_range(pending, producer->getOperands());
+    }
+    return success();
+  };
+
   // State declarations are graph children.  Rule bodies capture their handles,
   // not clock/reset pins or a compiler-generated DFF/DFFE instance.
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
@@ -248,10 +268,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("source_kind",
                          at.getStringAttr(table ? "table" : "nominal"))});
     recordSourceSite("ac.instance", decl.symbol, statement, at.getStringAttr(name));
-    ac::HardwareBindings bindings;
-    bindings.owner = module;
-    if (failed(ac::detail::verifyClosedStateInitializer(
-            analysis, *exactInitial, bindings, state)))
+    if (failed(verifyInitializerClosure(*exactInitial, state)))
       return failure();
     states[name] = {name.str(), *type, *exactInitial, state, statement};
     stateHandles[name] = state->getResult(0);
