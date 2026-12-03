@@ -125,7 +125,6 @@ add_acir_library(ACIRAnalysis SOURCES
   EntryBoundaryEnvelope.cpp
   SourceUnitValidation.cpp
   FinalSourceUnitValidation.cpp
-  SourceRegistrationEntry.cpp
   HardwareGrantProof.cpp
   "${PYCIRCUIT_SOURCE_DIR}/lib/Analysis/LogicalStateValidation.cpp"
 )

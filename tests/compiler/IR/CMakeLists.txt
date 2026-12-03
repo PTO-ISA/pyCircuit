@@ -82,8 +82,7 @@ target_link_libraries(ACIRFixedUnsignedDivRemLoweringTests PRIVATE ACIRSourceCom
 add_acir_api_test(ACIRSourceContractsTests TableQuerySourceTest.cpp
   SourceHelperAuthorityTest.cpp)
 target_link_libraries(ACIRSourceContractsTests PRIVATE ACIRSourceCompiler)
-add_acir_api_test(ACIRTransactionEffectsTests TransactionEffectsTest.cpp
-  SourceRegistrationEntryTest.cpp)
+add_acir_api_test(ACIRTransactionEffectsTests TransactionEffectsTest.cpp)
 target_link_libraries(ACIRTransactionEffectsTests PRIVATE
   ACIRSourceCompiler MLIRPass)
 add_acir_api_test(ACIRSourceSymbolicBoundaryTests SourceSymbolicBoundaryTest.cpp)

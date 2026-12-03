@@ -64,6 +64,42 @@ def Top():
     ]
 
 
+def test_bound_rule_keeps_repeated_actuals_and_lexical_captures(tmp_path: Path) -> None:
+    final, _units, gfir = _build_saved(
+        tmp_path,
+        [
+            ("top", """\
+import pycircuit as ac
+
+@ac.module
+def Owner(seed: ac.u8, offset: ac.u8) -> tuple[ac.u8, ac.u8]:
+    @ac.rule
+    def sample(first=seed, second=seed) -> tuple[ac.u8, ac.u8]:
+        local = first + 1
+        return local, second + offset
+    return sample
+
+@ac.system
+def Top():
+    phase: ac.u8 = 0
+    left, right = Owner(phase, 10)
+    @ac.rule
+    def tick() -> None:
+        phase = phase + 1
+    @ac.rule
+    def observe() -> None:
+        ac.log("info", "repeated actual", left, right)
+""", ()),
+        ],
+    )
+    assert gfir.count("gfir.rule @sample(") == 1
+    rows = _dual_trace(final, tmp_path, 3)
+    assert [
+        tuple(int(value["value"]) for value in row["values"])
+        for row in rows if row["kind"] == "log"
+    ] == [(1, 10), (1, 10), (2, 11), (2, 11), (3, 12), (3, 12)]
+
+
 def test_child_placement_and_ordinary_queue_names_keep_lexical_identity(
     tmp_path: Path,
 ) -> None:

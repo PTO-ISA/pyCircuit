@@ -265,6 +265,28 @@ def test_final_rule_does_not_admit_a_structured_state_write(
     assert "requires an ordered Rule or Method body" in rejected.stderr
 
 
+def test_retired_transaction_registration_marker_rejects_saved_programs(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    entry = "module attributes {"
+    assert assembly.startswith(entry)
+    marker = entry + "ac.registration_entry, "
+    _reject(tmp_path, package, assembly.replace(entry, marker, 1), "ac.registration_entry")
+
+    final = package.parent / "Top.ac"
+    assembly = final.read_text(encoding="utf-8")
+    assert assembly.startswith(entry)
+    invalid = tmp_path / "forged-registration.ac"
+    invalid.write_text(assembly.replace(entry, marker, 1), encoding="utf-8")
+    rejected = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", invalid, "--ac-verify-hardware"],
+        capture_output=True, text=True, check=False, env=_environment(),
+    )
+    assert rejected.returncode != 0
+    assert "ac.registration_entry" in rejected.stderr
+
 @pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
 def test_branch_yields_match_the_structured_result_contract(
     tmp_path: Path, transaction_packages: dict[str, Path], result: str

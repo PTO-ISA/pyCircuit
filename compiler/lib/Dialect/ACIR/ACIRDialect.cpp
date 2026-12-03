@@ -161,17 +161,8 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
              << "ac.managed_sampling is a final HWIR root marker";
     return success();
   }
-  if (name == "ac.registration_entry") {
-    auto package = operation->getParentOfType<mlir::ModuleOp>();
-    auto stage = package ? package->getAttrOfType<StringAttr>("ac.stage")
-                         : StringAttr();
-    if (!isa<SourceTransactionOp>(operation) ||
-        !isa<UnitAttr>(attribute.getValue()) ||
-        (stage && stage.getValue() == "final"))
-      return operation->emitOpError()
-             << "ac.registration_entry is a source transaction unit marker";
-    return success();
-  }
+  if (name == "ac.registration_entry")
+    return operation->emitOpError("ac.registration_entry is a retired Source ACIR marker");
   bool arrayLayout = name == "ac.input_validity" ||
                      name == "ac.output_validity" ||
                      name == "ac.routed_output_validity";

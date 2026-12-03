@@ -374,17 +374,6 @@ mlir::FailureOr<ResolvedSourceMethod> resolveSourceMethodCall(
     mlir::Operation *diagnosticSite,
     const SourceReceiverProofFees *fees = nullptr);
 
-/// A source-only transparent registration of a shared Method body. The checked
-/// capture ordinals bind explicit Method inputs; lexical captures remain owned
-/// by the Method declaration. An absent marker preserves direct-body semantics.
-struct SourceRegistrationEntryView {
-  SourceMethodOp method;
-  SourceMethodCallOp call;
-  llvm::SmallVector<unsigned> argumentCaptureOrdinals;
-};
-mlir::FailureOr<std::optional<SourceRegistrationEntryView>>
-getSourceRegistrationEntry(SourceTransactionOp transaction);
-
 /// Check closed schema and local scope without consulting provider bodies.
 mlir::LogicalResult
 verifySourceTransactionSummary(mlir::Operation *moduleDeclaration,

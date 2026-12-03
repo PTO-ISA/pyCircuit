@@ -279,9 +279,6 @@ LogicalResult SourceTransactionOp::verifyRegions() {
     return failure();
   if (failed(region(*this, 1, getCaptures().getTypes(), getResultTypes())))
     return failure();
-  // The registration-entry structure (one local transparent Method call)
-  // requires the staged Method resolution cluster and runs from the staged
-  // transaction-surface row (B2 step-2 design r7 diagnostic-site move).
   return success();
 }
 

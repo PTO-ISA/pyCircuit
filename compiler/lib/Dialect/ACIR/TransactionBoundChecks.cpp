@@ -581,13 +581,6 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
         failed(predicate(*this, transaction.getRst(), scope, transaction,
                          "transaction reset", requireResolved)))
       return failure();
-    // The registration-entry structure left the native region verifier at
-    // IX (it requires the staged Method resolution cluster); the staged
-    // surface row owns it so a direct staged call stays safe on mutated IR.
-    // Transactions without the marker resolve to an empty entry, exactly as
-    // the native verifier saw.
-    if (failed(getSourceRegistrationEntry(transaction)))
-      return failure();
     return guardYieldPredicate(*this, scope, transaction, requireResolved);
   }
   return operation->emitOpError()

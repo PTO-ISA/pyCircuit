@@ -1010,27 +1010,6 @@ FailureOr<ResolvedSourceMethod> resolve(Operation *caller, SymbolRefAttr symbol,
       (owner != caller || reference || !path.empty()))
     return site->emitOpError()
            << "private Method requires a local lexical self call";
-  // Declaration-based registration owns its transparent body exclusively.
-  // A source-global template registration has a distinct Call occurrence and
-  // remains callable from an enclosing transaction.
-  if (auto body = dyn_cast<ModuleOp>(owner)) {
-    for (auto transaction : body.getBody().front().getOps<SourceTransactionOp>()) {
-      if (++work > 1024 * 1024)
-        return site->emitOpError() << "autonomous Rule registration work budget exceeded";
-      if (context && failed(fees->workStorage(site, 1, 0))) return failure();
-      if (transaction.getOccurrence() != transaction.getDeclaration() ||
-          transaction.getDeclaration() != method.getDeclaration()) continue;
-      if (context && failed(fees->workStorage(site,
-            8 + transaction.getCaptures().size() +
-                method.getFunctionType().getNumInputs() +
-                method.getFunctionType().getNumResults(), 0))) return failure();
-      auto entry = getSourceRegistrationEntry(transaction);
-      if (failed(entry)) return failure();
-      if (!*entry || (**entry).method != method.definition ||
-          (**entry).call.getOperation() != site)
-        return site->emitOpError() << "autonomous Rule body is private to its declaration registration";
-    }
-  }
   auto receiver = DictionaryAttr::get(
       site->getContext(),
       {NamedAttribute(StringAttr::get(site->getContext(), "instance_path"),
