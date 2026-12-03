@@ -14,17 +14,17 @@ while an external consumer retains scheduling and architectural state ownership.
 ## Publishing final HWIR from SAC
 
 ```sh
-pycircuit compile --ir sac -c counter.py --source-root src --package-prefix demo -o units/counter
-pycircuit link --ir structured units/counter --top demo.counter.Counter --target final -o counter.ac
+pycircuit compile -c src/counter.py --source-root src --package-prefix demo -o units/counter
+pycircuit link units/counter --top demo.counter.Counter -o counter.ac
 pycircuit emit counter.ac --target cpp -o cpp
 pycircuit emit counter.ac --target verilog -o rtl
 ```
 
-Structured final linking verifies the GFIR package and its design digest, lowers
-that design to HWIR, and atomically publishes the verified final file with the
-same logical root owner. Use `--target gfir` to retain `gfir.json` and
-`design.gfir.mlir` for inspection. Structured linking defaults to the GFIR
-directory when `--target` is omitted. The default compile and link IR is ACIR.
+The compiler publishes the source body as `.sac`, its interface as
+`.interface.sac` and the unit receipt as `unit.json`. Link verifies the explicit
+SAC closure, builds Structured GFIR, refines it to HWIR and atomically publishes
+the final file. To publish Structured GFIR itself, use `--target gfir` and a
+directory output containing `gfir.json` and `design.gfir.mlir`.
 
 ```sh
 pycircuit link --from-gfir gfir --verify-only
@@ -70,28 +70,24 @@ Python or infers a different hardware meaning.
 The separately versioned [transactional resource IR](transactional-resource-ir.md)
 currently supports structural verification through `pycircuit-opt` only. Its
 `unlinked`/`linked` stages are not source units or executable hardware; the
-existing publication, link, saved-anchor and emit boundaries reject them.
+SAC, Structured GFIR and final HWIR publication boundaries reject them.
 
 | Stage | Existing owner | Responsibility |
 | --- | --- | --- |
 | Capture | `_source_capture.py`, `_source_transport.py` | Read a stable source snapshot, parse Python syntax and serialize the existing private AST transport. Design functions are never executed. |
 | Compile and publish | `_source_compile.py`, `SourceUnit.cpp` | Invoke native source lowering, verify the resulting body/interface pair and atomically publish the unit, interfaces and dependency metadata. |
-| Resolve and lower | `AnalyzeRuleWrites`, `InferSourceBindings`, `LowerPythonSource` | Resolve actual providers and bindings; infer hardware types, storage ownership, effects and rule dependencies; lower to existing common operations. |
-| Inspect typed calls | `SourceMethodSummariesAnalysis`, `AnalyzeSourceMethods` | Check the complete Method call closure and recursion, then prove conservative total admission for reachable guards and effect-branch selections. These IR-only facts live in ACIRAnalysis; the pass lives in ACIRTransforms. |
-| Normalize reused entries with parameterized state | `SourceEntryBoundary`, `EntryBoundary` | Establish one stateless bound root instance and independently prove its public interface, actuals and provenance before transaction planning. Preserve ordinary retained-definition checks and logical top identity. |
-| Inspect transaction state | `SourceTransactionStateAnalysis`, `AnalyzeTransactionStateSSA` | Build a read-only plan of whole-Bits candidate data/write-intent pairs, bounded branch joins, scalar and admitted nominal local joins, invocation snapshots, source-path availability and ordered guard/selection controls. Link uses this before lowering packages containing source transaction operations. |
-| Route transactions | `ACIRToGFIR`, `ac-route-transactions` | Normalize source calls/candidates into typed hierarchy routes, logical state/update pairs and sampled/effect metadata. Authenticate against original source, then independently verify the GFIR routed anchor before atomic replacement. |
-| Refine storage | `GFIRToHWIR`, `ac-lower-transactions` | Convert verified logical state to physical storage; independently check SSA/pin correspondence and strict HWIR final legality before atomic replacement. Hardware-only graphs retain their normal verification limits. |
-| Simplify and describe | `SimplifyRecordWires`, `ExtractSourceInterface` | Simplify immutable record wiring and derive the public interface from verified hardware. Preserve nominal identity, dependencies and source ownership. |
-| Verify published authority | `SourceHeaderRegistry`, `SourceBodySnapshots` | Check provider declarations, imports and body/interface agreement. An imported declaration does not acquire a caller's defaults or type authority. |
-| Link | `_driver.py`, `SourceLink.cpp` | Consume the complete explicit unit closure, resolve imports to definitions, construct the selected root and verify the final hardware package. |
-| Common analysis | `ACIRAnalysis`, including `HardwareAnalysis` and its dependency, source-check and Work-partition owners | Share packed widths, nominal field layouts, dependency/effect checks and scheduling facts between targets. GFIRValidation and HWIRValidation own the stage-specific package entrypoints. |
+| Type source | `PythonImportRecords.cpp`, `StructuredSourceModule.inc` | Resolve providers and bindings, infer hardware types, and construct SAC Rules, Methods, state and control. |
+| Verify source ownership | `SourceHeaderRegistry`, `StructuredLink.cpp` | Check provider declarations, imports and body/interface agreement. |
+| Link | `_driver.py`, `linkStructuredUnits` | Verify the explicit SAC closure, resolve actual instances and parameter bindings, and select the root in Structured GFIR. |
+| Verify GFIR | `GFIRStructured` | Check types, instance identity, state ownership, ordered control and value availability. |
+| Refine hardware | `GFIRToHWIR`, `gfir-to-hwir` | Materialize physical state, pins and check witnesses, then verify the detached final. |
+| Common analysis | `ACIRAnalysis`, `HWIRValidation` | Share packed widths, field layouts, dependency and scheduling facts across both backends. |
 | Emit | `_emit.py`, `compiler/tools/emit.cpp`, existing target definition emitters | Consume the same verified final snapshot and realize C++ field planes or packed Verilog values. Retain source-owned output inventories and generated CMake metadata. |
 | Execute | `pyc6_runtime`, `SystemRunner`, `SimSystem` | Work observes old state. Complete whole-system Precheck/Precommit before any root Xfer; failure discards proposals. |
 
 The [compiler pipeline](../architecture/compiler-pipeline.md#ir-stages-and-library-boundaries)
-maps source ACIR, routed GFIR and final HWIR to their library boundaries.
-Public `anchor` and `final` targets select GFIR and HWIR respectively.
+maps SAC, Structured GFIR and final HWIR to their libraries.
+Public `gfir` and `final` targets select Structured GFIR and HWIR respectively.
 
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
@@ -142,7 +138,8 @@ parameters retain provider defaults, including defaults referring to earlier
 parameters. A required parameter without a binding fails. Duplicate JSON keys,
 extra fields, unknown names and noncanonical decimals fail before publication.
 The driver snapshots the input once and forwards only that snapshot to the
-native linker; final IR records the selected actual bindings.
+native linker. The specialized hardware types and state encode the selected
+actuals.
 
 Method argument/result contracts are instantiated using the receiver's Module
 bindings, including independently compiled providers and forwarded parameters.
@@ -183,6 +180,14 @@ use that operation's checked region and field-sensitive emission. TableMatch
 retains its scalar predicate boundary until equivalent target support is
 implemented and independently verified. Backend failures must not become a
 fallback implementation or a second semantic path.
+
+## Historical routed compiler notes
+
+This section records the retired compiler and its legacy diagnostic options.
+The active workflow and its supported entrypoints are above. The final HWIR
+and runtime contracts are described in the
+[language reference](../reference/language.md) and
+[simulation architecture](../architecture/simulation.md).
 
 The [serial Rule/Method extension](../rfcs/serial-rule-method/README.md) has
 a bounded source-to-typed-effects producer and shared native call/state analyses.
@@ -570,16 +575,13 @@ pycircuit emit .pycircuit_out/design_top.ac --target verilog \
   -o .pycircuit_out/verilog
 ```
 
-To preserve the routed boundary before physical refinement, use the same explicit
-unit closure with `--target anchor -o ANCHOR_DIR`. The resulting
-[saved anchor](../architecture/saved-anchor.md) contains a versioned graph,
-separate exact definition specs/bodies and retained source interfaces. After the
-original sources and units are removed, `pycircuit link --from-anchor ANCHOR_DIR
---verify-only` checks it without routing or refinement. `pycircuit link
---from-anchor ANCHOR_DIR --target final -o FINAL.ac` explicitly refines that
-verified graph. Reload cannot override its root, parameters or reset policy.
-It reuses the existing publisher for outputs and accepts portable artifact-only
-copies through a bounded stable snapshot.
+Use `--target gfir -o GFIR_DIR` to save the linked program before physical
+refinement. After removing the original sources and SAC units, check the
+directory with `pycircuit link --from-gfir GFIR_DIR --verify-only` or refine it
+with `pycircuit link --from-gfir GFIR_DIR --target final -o FINAL.ac`.
+The manifest, exact design digest and source-owner inventory are checked on
+reload. See the [legacy migration notes](../architecture/saved-anchor.md#legacy-artifact-migration)
+for existing Source ACIR and Routed GFIR files.
 
 Generated CMake builds source-owned `pycircuit_modules` against the Runtime
 component. Host drivers use the typed `pyc_dut` and shared SystemRunner, supply
@@ -606,19 +608,9 @@ through existing manifests when running compiler validation. Long oracle,
 coverage and platform matrices are scheduled separately; omitted runs must be
 reported as not run.
 
-For retained gate evidence, the native source-unit harness accepts an optional
-`--source-import-out PATH`. It saves the complete hardware IR after source
-lowering and before record-wire simplification from that same successful
-pipeline run. The destination must be fresh; existing files and aliases to
-inputs or other outputs are rejected. A failed compilation or output write does
-not keep this invocation's diagnostic file. Ordinary native outputs retain
-their sequential write behavior; this is not a multi-file transaction.
-
-Keep this diagnostic file outside the published source-unit directory. It
-carries no interface or provider authority. When generated through a native reproduction
-for evidence, bind its capture, headers, owner, tool and command, and compare
-the reproduced body/interface with the public compilation before associating
-its stages. The public compile/link/emit route is unchanged.
+Use the published SAC body, the optional Structured GFIR directory and the
+verified final file to compare stages. Retain the selected top, root actuals
+and source-unit receipts with the comparison.
 
 ## Stateless numeric provider composition
 

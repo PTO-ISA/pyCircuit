@@ -24,41 +24,31 @@ LLVM/MLIR 22.1.8.
 
 ## IR stages and library boundaries
 
-The compiler separates its existing source, routed and final stages into
-ACIR → GFIR (General Flow IR) → HWIR:
+The compiler uses three IR stages.
 
 | Layer | Artifact stage | Information and consumers |
 | --- | --- | --- |
-| ACIR | Source unit | Declarations, typed hierarchy, state accesses, Methods and transactions for source analysis and routing. |
-| GFIR | Routed anchor | Resolved hierarchy and SSA, normalized Rules, logical state/candidate updates, and checked routing, availability and effect records. Saved anchors can be reloaded and verified independently. |
+| SAC | Source unit | A typed body, interface and receipt for one source. The body preserves module definitions, instances, Rules, Methods, state effects and ordered control. |
+| Structured GFIR | Linked package | A selected root and resolved definitions. Shared Methods, state and resource semantics remain structured until hardware refinement. An explicit `--target gfir` publishes `gfir.json` and `design.gfir.mlir` for independent verification and reload. |
 | HWIR | Final hardware | Physical storage instances and verified pins after logical-state refinement; the common input to the current C++ and Verilog backends. |
 
 Layer names do not require distinct spellings for every operation. Shared
-structure, values and types retain `ac.*` / `!ac.*`. Source `ac.state`
-declarations become `gfir.state` / `gfir.state.update` in GFIR. HWIR names the
+structure, values and types retain `ac.*` / `!ac.*`. Source `sac.state`
+declarations become `gfir.var` in Structured GFIR. HWIR names the
 final stage using the existing hardware operations; it does not introduce a
 complete `hwir.*` dialect.
 
-`ACIRCore` owns shared types, attributes and grammar contracts. `ACIRDialect`
-owns source/shared operations and local verification; `GFIRDialect` owns the
-routed logical-state operations and depends on the core and
-`PycircuitStateInterfaces`. Shared binding analysis, budgets and proofs remain
-in `ACIRAnalysis`, which consumes logical states through those interfaces.
+`ACIRCore` owns shared types, attributes and grammar. `SACDialect`,
+`GFIRDialect` and `ACIRDialect` define source, Structured GFIR and shared
+hardware operations. `ACIRSourceCompiler` constructs and checks SAC and resolves
+its explicit closure through `linkStructuredUnits`. `GFIRStructured` verifies
+the linked program, including type, actual-instance, candidate and control
+relationships. `GFIRToHWIR` provides `pycircuit-opt --gfir-to-hwir` and uses that
+verified program to build hardware. `HWIRValidation` provides
+`verifyHardwarePackage` and `pycircuit-opt --ac-verify-hardware`.
 
-`GFIRValidation` owns routed package verification (`verifyRoutedPackage`,
-`pycircuit-opt --ac-verify-routed`); `HWIRValidation` owns final verification
-(`verifyHardwarePackage`, `pycircuit-opt --ac-verify-hardware`). Both reuse
-`ACIRAnalysis` and have no dependency on each other. Configure-time dependency
-checks and standalone consumers enforce these library boundaries.
-
-`ACIRToGFIR` owns `ac-route-transactions` and source-to-routed authentication;
-`GFIRToHWIR` owns `ac-lower-transactions` and logical-to-physical correspondence.
-Their implementations live in `lib/Conversion/ACIRToGFIR/` and
-`lib/Conversion/GFIRToHWIR/`, sharing facilities through `ACIRConversionCommon`.
-The conversion targets have no dependency on each other or on the emitters;
-tools assemble the required pass registrations explicitly.
-
-GFIR-to-high-level-C++ and GFIR-to-DOT consumers remain future work. The current
-C++ and Verilog backends continue to consume the same verified HWIR artifact.
+The [source-unit workflow](../development/source-unit-workflow.md) shows
+publication and saved GFIR reload. For older artifacts, see the
+[format migration notes](saved-anchor.md#legacy-artifact-migration).
 Unsupported source or backend capabilities fail before output publication; see
 [known limitations](../development/known-limitations.md).

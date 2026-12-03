@@ -87,10 +87,10 @@ CompilerDev exports the following stage libraries in the `pycircuit::` namespace
 | Target | Responsibility |
 | --- | --- |
 | `ACIRCore`, `PycircuitStateInterfaces` | Shared types, attributes, grammar contracts and logical-state/child-declaration interfaces. |
-| `ACIRDialect`, `GFIRDialect` | Source/shared operations and routed logical-state operations respectively. |
+| `SACDialect`, `GFIRDialect`, `ACIRDialect` | Source, Structured GFIR and shared hardware operations. |
 | `ACIRAnalysis` | Shared binding analysis and proof implementation. |
-| `GFIRValidation`, `HWIRValidation` | Routed and final package verification respectively. |
-| `ACIRToGFIR`, `GFIRToHWIR` | Transaction routing and logical-state refinement; shared facilities are exported as `ACIRConversionCommon`. |
+| `ACIRSourceCompiler`, `GFIRStructured` | Source publication, structured linking and GFIR program verification. |
+| `GFIRToHWIR`, `HWIRValidation` | Hardware refinement and final package verification. |
 
 A consumer of GFIR-specific operations can link the dialect on its own:
 
@@ -101,9 +101,8 @@ target_compile_features(gfir_tool PRIVATE cxx_std_20)
 target_link_libraries(gfir_tool PRIVATE pycircuit::GFIRDialect)
 ```
 
-Consumers of complete routed packages also load the shared ACIR operations;
-package validation uses `pycircuit::GFIRValidation`. The dialect-only target
-does not supply package verification. Libraries carry their declared transitive
+Consumers of complete Structured GFIR packages also load the shared ACIR
+operations. `pycircuit::GFIRStructured` provides program verification. Libraries carry their declared transitive
 link dependencies through the installed targets. See the
 [IR stage map](../architecture/compiler-pipeline.md#ir-stages-and-library-boundaries)
 for stage ownership; Runtime-only consumers continue to use `pyc6_runtime`.
