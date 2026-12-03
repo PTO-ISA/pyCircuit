@@ -44,6 +44,7 @@ nightly_python_tests=(
   tests/system/test_structured_historical_graph.py
   tests/system/test_shared_execution_models.py
   tests/system/test_clocked_fixedpoint.py
+  tests/system/test_structured_dff_storage.py
   tests/system/test_installed_model_project.py
   tests/system/test_boolean_record_fields.py
   tests/system/test_source_literal_constants.py
@@ -76,6 +77,12 @@ nightly_python_tests=(
   tests/system/test_source_map.py
   tests/system/test_source_preview_workflow.py
   tests/system/test_source_unit_packet.py
+  tests/system/test_source_module_units.py
+  tests/system/test_source_design_bridge.py
+  tests/system/test_source_namespace_bindings.py
+  tests/system/test_lexical_module_units.py
+  tests/system/test_control_flow_source_fixtures.py
+  tests/system/test_cross_scope_partial.py
   tests/system/test_source_transport_mlir.py
   tests/system/test_cpp_source_parts.py
   tests/system/test_model_abi.py
