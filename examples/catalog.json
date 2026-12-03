@@ -374,12 +374,12 @@
     },
     {
       "name": "routed_dependency_pipeline",
-      "owner": "tests/compiler/lit/Source/source-historical-routed.test",
+      "owner": "tests/system/test_structured_historical_graph.py",
       "root": "history_routed.routed_dependency_pipeline.pipeline",
-      "root_source": "tests/compiler/lit/Source/Inputs/history-routed/routed_dependency_pipeline.py",
+      "root_source": "tests/system/fixtures/history_routed/routed_dependency_pipeline.py",
       "root_scope": "Complete fourteen-queue, four-route, 106-bit graph; eleven independent module histories totaling 1792 attempts per native workers 1/2 and RTL, complete 21934-bit before/after states and actual transfer/observer ledgers, protected failures and explicit host reset. Historical full-root assets were topology/artifact/build tests; runtime vectors are new independent coverage. Selected native/spec policy; retired PYC first-slot/u8-key equivalence unclaimed.",
       "system": "history_routed.routed_systems.routed_dependency_pipeline",
-      "system_source": "tests/compiler/lit/Source/Inputs/history-routed/routed_systems.py",
+      "system_source": "tests/system/fixtures/history_routed/routed_systems.py",
       "system_cycles": 81,
       "system_scope": "Both genuine roots passed native workers 1/2 and RTL: history_routed.routed_systems.routed_dependency_pipeline (81 cycles) and history_routed.routed_systems.routed_full_topology_backpressure (727 cycles). Full literal histories, 36 bench assertions plus 10 reachable child checks, ordered low/high logs. Other nine histories and host reset recovery are module coverage. Four seeded/overflow/clock-control references remain nonexecutable; no complete X/Z or physical clock-control matrix claim."
     }

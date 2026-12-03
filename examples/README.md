@@ -67,7 +67,7 @@ These cases are covered by their current compiler test owners.
 | scalar_parameterized_types | [test](../tests/compiler/lit/Source/source-historical-scalar-parameterized.test) | [history_scalar_parameterized.bench.ScalarParameterizedTypesSystem](../tests/compiler/lit/Source/Inputs/history-scalar-parameterized-types/bench.py) |
 | slot_rule_mailbox | [test](../tests/compiler/lit/Source/source-historical-slot-issue.test) | [history_slot_issue.systems.slot_rule_mailbox](../tests/compiler/lit/Source/Inputs/history-slot-issue/systems.py) |
 | issue | [test](../tests/compiler/lit/Source/source-historical-slot-issue.test) | [history_slot_issue.systems.resident_issue](../tests/compiler/lit/Source/Inputs/history-slot-issue/systems.py) |
-| routed_dependency_pipeline | [test](../tests/compiler/lit/Source/source-historical-routed.test) | [history_routed.routed_systems.routed_dependency_pipeline](../tests/compiler/lit/Source/Inputs/history-routed/routed_systems.py) |
+| routed_dependency_pipeline | [test](../tests/system/test_structured_historical_graph.py) | [history_routed.routed_systems.routed_dependency_pipeline](../tests/system/fixtures/history_routed/routed_systems.py) |
 
 ## Build and run
 

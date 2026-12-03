@@ -47,6 +47,14 @@ def case(tmp_path: Path) -> dict[str, Path]:
     (source / "rtl_tb.sv").write_text("module tb; endmodule\n")
     (include / "verilog" / "primitive.v").write_text("module primitive; endmodule\n")
     (build / "model.ac").write_text("candidate hardware artifact\n")
+    unit = build / "units/model"
+    unit.mkdir(parents=True)
+    (unit / "model.sac").write_text("captured source body\n")
+    (unit / "model.interface.sac").write_text("captured source interface\n")
+    package = build / "structured"
+    package.mkdir()
+    (package / "gfir.json").write_text("{}\n")
+    (package / "design.gfir.mlir").write_text("structured candidate design\n")
     for target, name, role in (
         ("cpp", "model.cpp", "implementation"),
         ("verilog", "design_top.sv", "rtl"),
@@ -132,6 +140,8 @@ def test_success_preserves_trace_contract_and_uses_configured_timeout(
     assert "source/model.py" in result["inputs"]
     assert "build/cpp/model.cpp" in result["inputs"]
     assert "build/verilog/design_top.sv" in result["inputs"]
+    assert "build/units/model/model.sac" in result["inputs"]
+    assert "build/structured/design.gfir.mlir" in result["inputs"]
     assert result["execution_sha256"] == helper.digest(case["build"] / "execution.json")
     for record in records(case):
         assert record["exit_status"] == 0 and record["timed_out"] is False

@@ -153,6 +153,7 @@ def test_model_selection_cannot_leak_into_a_system_run(project):
     cache.write_text(
         f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n"
         "PYC_EXAMPLE_RUN_TARGET:STRING=cpp\n"
+        "PYC_EXAMPLE_IR:STRING=structured\n"
         "PYC_EXAMPLE_EXECUTION:STRING=functional\n"
         "PYC_EXAMPLE_MODEL_TOP:STRING=demo.Model\n"
     )
@@ -188,6 +189,7 @@ def test_same_role_retry_failure_invalidates_previous_execution_success(
     (build / "CMakeCache.txt").write_text(
         f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n"
         "PYC_EXAMPLE_RUN_TARGET:STRING=cpp\n"
+        "PYC_EXAMPLE_IR:STRING=structured\n"
     )
     execution = build / "run-execution.json"
     execution.write_text('{"status":"success","stale":true}\n')
@@ -212,7 +214,15 @@ def test_same_role_retry_failure_invalidates_previous_execution_success(
     )
 
 
+def _write_structured_stage(directory):
+    package = directory / "structured"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "gfir.json").write_text("{}\n")
+    (package / "design.gfir.mlir").write_text("linked candidate program\n")
+
+
 def _write_generated_bundle(directory, target):
+    _write_structured_stage(directory)
     generated = directory / target
     generated.mkdir(parents=True, exist_ok=True)
     harness = "simulation_main.cpp" if target == "cpp" else "simulation_top.sv"
@@ -289,6 +299,8 @@ def test_parallel_backends_do_not_reconfigure_each_others_default_build(
         assert receipt["inputs"] == receipt["inputs_after"]
         assert set(receipt["inputs"]) == {
             receipt["command"][0],
+            str(directory / "structured/gfir.json"),
+            str(directory / "structured/design.gfir.mlir"),
             str(directory / configured[directory] / "generated.json"),
             str(
                 directory
@@ -366,6 +378,7 @@ def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
 
 def test_module_only_bundle_is_not_executed(project):
     source, prefix, build, calls = project
+    _write_structured_stage(build)
     generated = build / "cpp"
     generated.mkdir(parents=True)
     (generated / "generated.json").write_text('{"files":[{"path":"dut.hpp"}]}')
