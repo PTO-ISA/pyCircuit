@@ -729,7 +729,6 @@ private:
       FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
       llvm::StringMap<Instance *> &instances, std::optional<bool> tupleCall);
   llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
-  LogicalResult predeclareDirectCalls(ModuleDecl &decl, OpBuilder &at);
   FailureOr<Value> forwardModuleValue(StringRef name, FlatSymbolRefAttr symbol);
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
@@ -811,17 +810,6 @@ private:
   behavioralCall(ModuleDecl &decl, const AstNode &call, OpBuilder &at,
                  llvm::StringMap<Value> &values, ArrayRef<StateOwner> states,
                  bool statementCall = false, bool tupleCall = false);
-  LogicalResult bindProposals(ArrayRef<StateOwner> states, OpBuilder &at,
-                              llvm::StringMap<Value> &values,
-                              FlatSymbolRefAttr symbol);
-  LogicalResult preflightProposals(const AstNode &module);
-  void bindState(const StateOwner &state, Value next, Value en, OpBuilder &at,
-                 llvm::StringMap<Value> &values);
-  LogicalResult predeclareStructuralInstances(
-      ModuleDecl &decl, OpBuilder &at, SmallVectorImpl<Instance> &storage,
-      llvm::StringMap<Instance *> &instances);
-  LogicalResult emitBehavioral(ModuleDecl &decl);
-  LogicalResult emitSourceTransactions(ModuleDecl &decl);
   LogicalResult emitStructuredModule(ModuleDecl &decl);
   FailureOr<std::optional<Value>> sourceEffectExpression(
       const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
@@ -1218,7 +1206,6 @@ private:
       return llvm::is_contained(frame, name);
     });
   }
-  llvm::DenseSet<size_t> dischargedPairs;
   SmallVector<MemoryCallPlan, 0> memoryPlans;
   SmallVector<ModuleDomainPlan, 0> domainPlans;
   llvm::StringSet<> memoryResultNames;
@@ -5247,709 +5234,7 @@ LogicalResult Importer::emitModule(ModuleDecl &decl) {
             declaration, NestedRulePhase::Future, false, behavioralRules.contains(name)}).second)
       return error() << "duplicate nested Rule declaration";
   }
-  if (structuredSource)
-    return emitStructuredModule(decl);
-  if (decl.transactionEffects)
-    return emitSourceTransactions(decl);
-  if (decl.behavioral)
-    return emitBehavioral(decl);
-  SmallVector<Attribute> params;
-  for (const Parameter &p : decl.parameters) {
-    ac::StaticExprAttr defaultValue;
-    if (p.value) {
-      auto value = staticExpr(*p.value, decl.symbol);
-      if (failed(value))
-        return failure();
-      defaultValue = *value;
-    }
-    params.push_back(ac::getStaticParameterAttr(b, p.name, defaultValue));
-  }
-  b.setInsertionPointToEnd(body->getBody());
-  Operation *module = createOp(
-      b, decl.node.location(b.getContext(), source.path),
-      ac::ModuleOp::getOperationName(), {}, {},
-      {b.getNamedAttr(SymbolTable::getSymbolAttrName(),
-                      b.getStringAttr(decl.symbol.getValue())),
-       b.getNamedAttr("source_owner", owner),
-       b.getNamedAttr("parameters", b.getArrayAttr(params)),
-       b.getNamedAttr("function_type", TypeAttr::get(decl.type)),
-       b.getNamedAttr("type_parameters", b.getArrayAttr({})),
-       b.getNamedAttr("input_names", portNames(b, decl.inputs)),
-       b.getNamedAttr("output_names", portNames(b, decl.outputs)),
-       b.getNamedAttr("ac.declaration_role", b.getStringAttr("definition")),
-       b.getNamedAttr("ac.origin",
-                      sourceOccurrence(b, decl.symbol, decl.node))},
-      1);
-  if (decl.references && !decl.references.empty())
-    module->setAttr("ac.reference_parameters", decl.references);
-  if (decl.executionModel)
-    module->setAttr("ac.execution_model", decl.executionModel);
-  if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
-    return failure();
-  if (decl.system)
-    module->setAttr("ac.root_kind", b.getStringAttr("system"));
-  if (decl.systemSamples)
-    module->setAttr("ac.system_samples", decl.systemSamples);
-  for (NamedAttribute attr : decl.sourceCallAttrs)
-    module->setAttr(attr.getName(), attr.getValue());
-  if (failed(ac::detail::verifyModuleSourceCallContract(module)))
-    return failure();
-  Block *graph = new Block();
-  module->getRegion(0).push_back(graph);
-  llvm::StringMap<Value> values;
-  for (const Port &input : decl.inputs) {
-    Value argument = graph->addArgument(input.type, module->getLoc());
-    values[input.name] = argument;
-    remember(argument, input.sourceKind);
-    if (input.fixedBits)
-      fixedValues.insert(argument);
-  }
-  OpBuilder at = OpBuilder::atBlockEnd(graph);
-  SmallVector<Instance, 0> storage;
-  size_t instanceCount = 0;
-  llvm::StringSet<> ruleNames, parameterNames, localBindings;
-  for (const Parameter &parameter : decl.parameters)
-    parameterNames.insert(parameter.name);
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    AstNode statement = decl.node.item("body", i);
-    if (statement.kind() == "Assign" &&
-        statement.child("value").kind() == "Call")
-      ++instanceCount;
-    if (statement.kind() == "FunctionDef")
-      ruleNames.insert(statement.string("name"));
-  }
-  storage.reserve(instanceCount);
-  llvm::StringMap<Instance *> instances;
-  llvm::StringMap<AstNode> rules;
-  llvm::StringSet<> tupleForbidden;
-  for (const Port &input : decl.inputs)
-    tupleForbidden.insert(input.name);
-  for (const auto &name : parameterNames)
-    tupleForbidden.insert(name.getKey());
-  for (const auto &name : ruleNames)
-    tupleForbidden.insert(name.getKey());
-  SmallVector<AstNode> registrations;
-  AstNode returned;
-
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    AstNode stmt = decl.node.item("body", i);
-    if (staticReferenceAssignments.contains(namespaceSite(stmt)))
-      continue;
-    if (docstring(stmt))
-      continue;
-    if (stmt.kind() == "FunctionDef") {
-      if (stmt.array("decorator_list").empty()) {
-        if (failed(declareValueHelper(stmt, decl.symbol, values))) return failure();
-        continue;
-      }
-      if (!hasDecorator(stmt, "rule") || rules.contains(stmt.string("name")))
-        return error() << "nested functions require unique @rule names";
-      rules[stmt.string("name")] = stmt;
-      if (failed(noteNestedRuleDeclaration(stmt))) return failure();
-      continue;
-    }
-    AstNode statementCall = llvm::is_contained(
-        ArrayRef<StringRef>{"Assign", "AnnAssign", "Expr", "Return"}, stmt.kind())
-        ? stmt.child("value") : AstNode();
-    if (statementCall.kind() == "Call" && statementCall.child("func").kind() == "Name" &&
-        rules.contains(statementCall.child("func").string("id"))) {
-      auto checked = checkedRuleRegistration(statementCall,
-          rules[statementCall.child("func").string("id")]);
-      if (failed(checked) || failed(noteNestedRuleRegistration(statementCall))) return failure();
-    }
-    if (stmt.kind() == "Assign") {
-      auto declarationError = [&] {
-        return mlir::emitError(stmt.location(b.getContext(), source.path));
-      };
-      auto fixedTargets = fixedResultTargets(stmt);
-      if (failed(fixedTargets))
-        return failure();
-      if (*fixedTargets) {
-        if (returned)
-          return declarationError()
-                 << "pure module local declaration after Return is unsupported";
-        auto bound = bindFixedResults(stmt, at, decl.symbol, values, instances,
-                                      nullptr, tupleForbidden, true);
-        if (failed(bound))
-          return failure();
-        for (StringRef name : **fixedTargets)
-          localBindings.insert(name);
-        continue;
-      }
-      if (stmt.array("targets").size() != 1 ||
-          stmt.item("targets", 0).kind() != "Name")
-        return declarationError()
-               << "module assignment requires one immutable Name target";
-      StringRef instanceName = stmt.item("targets", 0).string("id");
-      if (localBindings.contains(instanceName))
-        return declarationError()
-               << "module local cannot be rebound or shadowed: '"
-               << instanceName << "'";
-      AstNode rhs = stmt.child("value");
-      StringRef calleeName =
-          rhs.kind() == "Call" && rhs.child("func").kind() == "Name"
-              ? rhs.child("func").string("id")
-              : StringRef();
-      auto binding = names.find(calleeName);
-      if (binding != names.end() &&
-          binding->second.category == BindingCategory::Enum)
-        return declarationError()
-               << "Enum declarations do not have source constructors";
-      if (binding == names.end() ||
-          binding->second.category != BindingCategory::Module) {
-        if (returned)
-          return declarationError()
-                 << "pure module local declaration after Return is unsupported";
-        bool intrinsic = llvm::is_contained(
-            ArrayRef<StringRef>{"module", "rule", "system", "log", "report",
-                                "bool", "int", "range", "Annotated"},
-            instanceName);
-        if (values.contains(instanceName) || instances.contains(instanceName) ||
-            parameterNames.contains(instanceName) ||
-            (ruleNames.contains(instanceName) && !nestedRuleBinding(instanceName)) || names.contains(instanceName) ||
-            names.contains(instanceName) || intrinsic)
-          return declarationError()
-                 << "module local shadows an existing binding: '"
-                 << instanceName << "'";
-        if (failed(requireNestedRuleDataTarget(instanceName, stmt))) return failure();
-        auto value = expression(rhs, at, decl.symbol, values, instances);
-        if (failed(value))
-          return failure();
-        // Naming a wire neither changes its SSA identity/facts nor creates a
-        // declaration boundary at which to narrow the value.
-        values[instanceName] = *value;
-        localBindings.insert(instanceName);
-        noteNestedRuleDataBinding(instanceName);
-        continue;
-      }
-      if (values.contains(calleeName) || parameterNames.contains(calleeName) ||
-          instances.contains(calleeName) || ruleNames.contains(calleeName))
-        return declarationError()
-               << "module constructor is shadowed by a lexical binding: '"
-               << calleeName << "'";
-      if (nestedRuleBinding(instanceName))
-        return declarationError() << "module instance conflicts with nested Rule";
-      if (names.contains(instanceName))
-        return declarationError()
-               << "module instance shadows a source binding: '" << instanceName
-               << "'";
-      if (instances.contains(instanceName))
-        return error() << "unknown callee or duplicate instance";
-      DictionaryAttr calleeAttrs =
-          binding->second.declaration
-              ? binding->second.declaration->getAttrDictionary()
-              : DictionaryAttr();
-      bool systemCallee =
-          calleeAttrs ? bool(calleeAttrs.getAs<StringAttr>("ac.root_kind"))
-                      : modules[local[calleeName]].system;
-      if (systemCallee)
-        return declarationError()
-               << "@system is root-only and cannot be instantiated as a child";
-      if (!calleeAttrs) {
-        ModuleDecl &target = modules[local[calleeName]];
-        if (target.persistent || target.behavioral)
-          return error() << "persistent child instantiation is unsupported";
-        auto attrs = moduleSignatureAttrs(target);
-        if (failed(attrs))
-          return failure();
-        calleeAttrs = *attrs;
-      }
-      auto actuals = bindParameters(calleeAttrs, stmt.child("value"), decl.symbol);
-      auto typeActuals =
-          bindTypeArguments(calleeAttrs, stmt.child("value"), decl.symbol);
-      if (failed(actuals) || failed(typeActuals))
-        return failure();
-      Instance instance;
-      instance.name = instanceName.str();
-      instance.node = stmt;
-      instance.callee = binding->second.symbol;
-      instance.declaration = binding->second.declaration;
-      instance.parameters = std::move(*actuals);
-      instance.typeArguments = std::move(*typeActuals);
-      if (auto domain =
-              calleeAttrs.getAs<DictionaryAttr>("ac.domain_inputs")) {
-        auto clock = domain.getAs<IntegerAttr>("clock");
-        auto reset = domain.getAs<IntegerAttr>("reset");
-        if (!clock || !reset || clock.getValue().isNegative() ||
-            reset.getValue().isNegative() ||
-            clock.getValue().getActiveBits() > 32 ||
-            reset.getValue().getActiveBits() > 32)
-          return error() << "callee has invalid inferred domain metadata";
-        instance.clockInput = clock.getValue().getZExtValue();
-        instance.resetInput = reset.getValue().getZExtValue();
-      }
-      auto signature = cast<FunctionType>(
-          calleeAttrs.getAs<TypeAttr>("function_type").getValue());
-      auto appendPorts = [&](StringRef namesAttribute, TypeRange types,
-                             SmallVectorImpl<Port> &ports) -> LogicalResult {
-        auto names = calleeAttrs.getAs<ArrayAttr>(namesAttribute);
-        if (!names || names.size() != types.size())
-          return error() << "callee port names do not match signature";
-        for (auto [index, pair] : llvm::enumerate(llvm::zip(names, types))) {
-          auto [name, formalType] = pair;
-          auto type = substitute(formalType, calleeAttrs, instance.parameters,
-                                 instance.typeArguments);
-          if (failed(type))
-            return failure();
-          std::optional<ac::detail::ValueKind> kind;
-          bool fixed = false;
-          if (!binding->second.declaration) {
-            const auto &target = modules[local[calleeName]];
-            const auto &declared = namesAttribute == "input_names"
-                                       ? target.inputs
-                                       : target.outputs;
-            kind = declared[index].sourceKind;
-            fixed = declared[index].fixedBits;
-          } else if (binding->second.builtin &&
-                     headers.isTrustedBuiltin(dyn_cast<ac::ModuleImportOp>(
-                         binding->second.declaration)) &&
-                     (binding->second.remote == "dff" ||
-                      binding->second.remote == "dffe")) {
-            if (auto formal = dyn_cast<ac::TypeParamType>(formalType)) {
-              const auto call = stmt.child("value");
-              for (size_t i = 0; i < call.array("keywords").size(); ++i) {
-                auto keyword = call.item("keywords", i);
-                auto actualName =
-                    dyn_cast_or_null<StringAttr>(keyword.get("arg"));
-                if (actualName == formal.getName()) {
-                  kind = annotationKind(keyword.child("value"));
-                  fixed = fixedAnnotation(keyword.child("value"));
-                }
-              }
-            } else {
-              // The trusted DFF/DFFE catalog declares only Boolean controls
-              // beside its T payload. This is a leaf contract, not width
-              // inference.
-              kind = ac::detail::ValueKind::Boolean;
-            }
-          }
-          ports.push_back(
-              {cast<StringAttr>(name).getValue().str(), *type, stmt, kind, fixed});
-        }
-        return success();
-      };
-      if (failed(appendPorts("input_names", signature.getInputs(),
-                             instance.inputs)) ||
-          failed(appendPorts("output_names", signature.getResults(),
-                             instance.outputs)))
-        return failure();
-      SmallVector<Type> resultTypes;
-      for (const Port &p : instance.outputs)
-        resultTypes.push_back(p.type);
-      instance.op = createOp(
-          at, stmt.location(b.getContext(), source.path),
-          ac::InstanceOp::getOperationName(), {}, resultTypes,
-          {at.getNamedAttr("instance_name", at.getStringAttr(instance.name)),
-           at.getNamedAttr("callee", instance.callee),
-           at.getNamedAttr("parameters", at.getArrayAttr(instance.parameters)),
-           at.getNamedAttr("type_arguments",
-                           at.getArrayAttr(instance.typeArguments)),
-           at.getNamedAttr("occurrence",
-                           sourceOccurrence(at, decl.symbol, stmt))});
-      for (auto [output, port] :
-           llvm::zip(instance.op->getResults(), instance.outputs)) {
-        remember(output, port.sourceKind);
-        if (port.fixedBits) fixedValues.insert(output);
-      }
-      storage.push_back(std::move(instance));
-      instances[instanceName] = &storage.back();
-      continue;
-    }
-    if (stmt.kind() == "Expr") {
-      AstNode call = stmt.child("value");
-      auto bound = moduleInstanceBinding(call, at, decl.symbol, values, instances);
-      if (failed(bound)) return failure();
-      if (*bound) continue;
-      if (call.kind() == "Call") {
-        auto helper = resolveValueHelper(call.child("func"), decl.symbol);
-        if (failed(helper)) return failure();
-        if (*helper) {
-          if (failed(valueHelperCall(call, at, decl.symbol, values, instances))) return failure();
-          continue;
-        }
-      }
-      if (call.kind() != "Call" || call.child("func").kind() != "Name" ||
-          !call.array("args").empty() || !call.array("keywords").empty() ||
-          !rules.contains(call.child("func").string("id")))
-        return error() << "module expression must register @rule";
-      registrations.push_back(call);
-      continue;
-    }
-    if (stmt.kind() == "Return") {
-      if (failed(fixedResultTargets(stmt)))
-        return failure();
-      if (returned)
-        return error() << "multiple module returns";
-      returned = stmt;
-      continue;
-    }
-    if (stmt.kind() == "Nonlocal")
-      return error() << "nonlocal persistent state is forbidden";
-    return error() << "unsupported structural module statement '" << stmt.kind()
-                   << "'";
-  }
-
-  for (const AstNode &registration : registrations) {
-    StringRef ruleName = registration.child("func").string("id");
-    AstNode rule = rules[ruleName];
-    Instance *target = nullptr;
-    AstNode call;
-    unsigned observationCount = 0;
-    // Structural rules publish their observations through the module-level
-    // instrumentation pass below, so the rule result suffix reserves slots for
-    // source assertions only.
-    size_t checkCount = countSourceAssertions(rule, "body");
-    for (size_t i = 0; i < rule.array("body").size(); ++i) {
-      AstNode stmt = rule.item("body", i);
-      if (docstring(stmt))
-        continue;
-      if (stmt.kind() == "Nonlocal")
-        return error() << "nonlocal writes are forbidden";
-      if (stmt.kind() == "Return" && !stmt.child("value"))
-        continue;
-      if (stmt.kind() == "Assert" ||
-          (checkCount && (stmt.kind() == "If" || stmt.kind() == "Match")))
-        continue;
-      if (stmt.kind() != "Expr")
-        return error()
-               << "pure rules support instance binding, assert, log, and "
-                  "report statements";
-      AstNode candidate = stmt.child("value");
-      if (candidate.kind() == "Call" &&
-          (intrinsic(candidate.child("func"), "log") ||
-           intrinsic(candidate.child("func"), "report"))) {
-        ++observationCount;
-        continue;
-      }
-      if (candidate.kind() == "Call" &&
-          candidate.child("func").kind() == "Name") {
-        StringRef callee = candidate.child("func").string("id");
-        auto found = instances.find(callee);
-        if (found != instances.end()) {
-          if (target)
-            return error() << "one rule binds one instance";
-          target = found->second;
-          call = candidate;
-          continue;
-        }
-      }
-      return error() << "unsupported expression statement in pure rule";
-    }
-    if (!target && !checkCount && !observationCount)
-      return error() << "registered rule has no hardware behavior";
-    if (target && target->bound)
-      return error() << "each instance requires one complete binding rule";
-    // Declared before the binding block because the module-level
-    // instrumentation pass below must still see which observation sites the
-    // rule-body walker deferred to it.
-    RuleEvaluation evaluation;
-    if (target || checkCount) {
-      SmallVector<Value> captures;
-      for (const auto &item : values)
-        captures.push_back(item.second);
-      for (const Instance &item : storage)
-        llvm::append_range(captures, item.op->getResults());
-      SmallVector<Type> resultTypes;
-      if (target)
-        for (const Port &port : target->inputs)
-          resultTypes.push_back(port.type);
-      for (size_t i = 0; i < 2 * checkCount; ++i)
-        resultTypes.push_back(bits(1, rule, decl.symbol));
-      Operation *ruleOp = createOp(
-          at, rule.location(b.getContext(), source.path),
-          ac::RuleOp::getOperationName(), captures, resultTypes,
-          {at.getNamedAttr("name", at.getStringAttr(ruleName)),
-           at.getNamedAttr("occurrence",
-                           sourceOccurrence(at, decl.symbol, registration))},
-          1);
-      Block *block = new Block();
-      ruleOp->getRegion(0).push_back(block);
-      BranchEnvironment environment;
-      unsigned ordinal = 0;
-      auto captureArgument = [&]() {
-        return captureValue(block, captures[ordinal++], ruleOp->getLoc());
-      };
-      for (const auto &item : values)
-        environment.values[item.first()] = captureArgument();
-      llvm::StringMap<SmallVector<Value>> capturedOutputs;
-      for (const Instance &item : storage)
-        for (const Port &port : item.outputs) {
-          (void)port;
-          capturedOutputs[item.name].push_back(captureArgument());
-        }
-      OpBuilder inRule = OpBuilder::atBlockEnd(block);
-      evaluation.structural = true;
-      evaluation.instances = &instances;
-      evaluation.outputs = &capturedOutputs;
-      evaluation.target = target;
-      evaluation.binding = call;
-      {
-        auto previousRule = std::exchange(activeRule, &evaluation);
-        auto restoreRule = llvm::scope_exit([&] { activeRule = previousRule; });
-        if (checkCount) {
-          auto one = constant(bits(1, rule, decl.symbol), 1, rule, inRule,
-                              decl.symbol);
-          if (failed(one))
-            return failure();
-          environment.ambient = environment.continuation = *one;
-        }
-        llvm::StringSet<> noOwners;
-        AstNode ruleReturn;
-        if (failed(statements(rule, "body", inRule, decl.symbol, environment,
-                              noOwners, ruleReturn)))
-          return failure();
-        SmallVector<Value> yields = evaluation.bindingValues;
-        // The declared dependent width may still be a closed expression while
-        // the bound value carries the concrete instantiated type. Republish the
-        // resolved binding prefix on the rule results so the yield signature
-        // matches, leaving the source-check suffix positions and types
-        // untouched.
-        for (size_t i = 0; i < yields.size(); ++i)
-          ruleOp->getResult(i).setType(yields[i].getType());
-        for (const auto &check : evaluation.checks) {
-          yields.push_back(check.condition);
-          yields.push_back(check.path);
-        }
-        if (evaluation.checks.size() != checkCount)
-          return error()
-                 << "source assertion capture count differs from rule suffix";
-        createOp(inRule, rule.location(b.getContext(), source.path),
-                 ac::YieldOp::getOperationName(), yields, {}, {});
-      }
-      if (failed(publishSourceChecks(ruleOp, evaluation, at, decl.symbol)))
-        return failure();
-      if (target) {
-        target->op->setOperands(
-            ruleOp->getResults().take_front(target->inputs.size()));
-        target->bound = true;
-      }
-    }
-    unsigned instrumentationOrdinal = 0;
-    // Every observation site the rule-body walker deferred must be published
-    // here. The walker and this pass are two independent readings of the same
-    // rule body; docs/reference/language.md:842 requires source observations to
-    // diagnose rather than disappear, so a divergence between the two must be a
-    // named error and never a silent drop.
-    SmallVector<std::pair<AstNode, AstNode>, 0> deferred =
-        std::move(evaluation.deferredObservations);
-    for (size_t i = 0; i < rule.array("body").size(); ++i) {
-      AstNode statement = rule.item("body", i);
-      AstNode value =
-          statement.kind() == "Expr" ? statement.child("value") : AstNode();
-      if (statement.kind() == "Assert") {
-        ++instrumentationOrdinal;
-        continue;
-      }
-      if (value.kind() != "Call" || (!intrinsic(value.child("func"), "log") &&
-                                     !intrinsic(value.child("func"), "report")))
-        continue;
-      if (failed(emitInstrumentation(decl, rule, statement,
-                                     instrumentationOrdinal++, at, values,
-                                     instances)))
-        return failure();
-      llvm::erase_if(deferred, [&](const std::pair<AstNode, AstNode> &site) {
-        return sameSourceSite(site.second, statement);
-      });
-    }
-    if (!deferred.empty())
-      return mlir::emitError(
-                 deferred.front().second.location(b.getContext(), source.path))
-             << "'log'/'report' observation in a pure rule was not published";
-  }
-  for (const Instance &item : storage)
-    if (!item.bound)
-      return error() << "unbound instance '" << item.name << "'";
-  if (decl.system) {
-    if (returned)
-      return error() << "@system cannot return a value";
-    createOp(at, module->getLoc(), ac::YieldOp::getOperationName(), {}, {}, {});
-    return success();
-  }
-  if (!returned || returned.child("value").kind() != "Dict")
-    return error() << "module requires named output mapping";
-  AstNode mapping = returned.child("value");
-  if (mapping.array("keys").size() != decl.outputs.size())
-    return error() << "module output arity mismatch";
-  SmallVector<Value> outputs;
-  for (size_t i = 0; i < decl.outputs.size(); ++i) {
-    auto key =
-        dyn_cast_or_null<StringAttr>(mapping.item("keys", i).get("value"));
-    if (!key || key.getValue() != decl.outputs[i].name)
-      return error() << "module output key/order mismatch";
-    AstNode outputExpression = mapping.item("values", i);
-    auto value = expression(outputExpression, at, decl.symbol, values,
-                            instances, decl.outputs[i].type);
-    if (failed(value))
-      return failure();
-    auto converted =
-        boundary(*value, decl.outputs[i], outputExpression, at, decl.symbol);
-    if (failed(converted))
-      return failure();
-    outputs.push_back(*converted);
-  }
-  createOp(at, returned.location(b.getContext(), source.path),
-           ac::YieldOp::getOperationName(), outputs, {}, {});
-  return success();
-}
-
-LogicalResult Importer::preflightProposals(const AstNode &module) {
-  // Index exact registration/owner occurrences once. A large shared grant DAG
-  // must not pay a full proposal scan for every pair.
-  llvm::DenseMap<DictionaryAttr,
-                 llvm::DenseMap<DictionaryAttr, const OwnerProposal *>>
-      endpoints;
-  auto site = [&](const AstNode &node) -> DictionaryAttr {
-    if (!grantProof->charge(1 + node.path.size()))
-      return {};
-    return sourceOccurrence(b, activeBehavioralDecl->symbol, node);
-  };
-  auto witnessFor = [&](const OwnerProposal &proposal,
-                        size_t pathIndex) -> const AddressWitness * {
-    const AddressWitness *found = nullptr;
-    const auto &path = proposal.write->paths[pathIndex];
-    for (const auto &witness : proposal.domains) {
-      if (!grantProof->charge(1 + witness.assignment.path.size() +
-                              witness.occurrence.path.size()))
-        return nullptr;
-      if (witness.pathIndex != pathIndex)
-        continue;
-      if (found || witness.ownerIndex != proposal.ownerIndex ||
-          witness.formal != proposal.write->formal || !witness.index ||
-          !witness.mask || !isa<ac::BitsType>(witness.index.getType()) ||
-          witness.mask.getType() != witness.maskType ||
-          !sameSourceSite(witness.assignment, path.assignment) ||
-          path.selectors.empty() ||
-          path.selectors.front().kind != SourceWriteSelector::Kind::Index ||
-          !sameSourceSite(witness.occurrence,
-                          path.selectors.front().occurrence))
-        return nullptr;
-      found = &witness;
-    }
-    return found;
-  };
-  for (const auto &proposal : ownerProposals) {
-    size_t indexedPaths = 0;
-    for (auto [pathIndex, path] : llvm::enumerate(proposal.write->paths)) {
-      if (!grantProof->charge())
-        return error() << grantProof->failureReason();
-      if (!path.selectors.empty() &&
-          path.selectors.front().kind == SourceWriteSelector::Kind::Index) {
-        ++indexedPaths;
-        if (!witnessFor(proposal, pathIndex)) {
-          if (!grantProof->failureReason().empty())
-            return error() << grantProof->failureReason();
-          return error()
-                 << "missing or invalid exact assignment-time address witness";
-        }
-      }
-    }
-    if (proposal.domains.size() != indexedPaths)
-      return error()
-             << "address witness count differs from retained indexed paths";
-    auto call = site(proposal.callPlan->occurrence),
-         owner = site(proposal.write->owner);
-    if (!call || !owner)
-      return error() << grantProof->failureReason();
-    if (!grantProof->charge())
-      return error() << grantProof->failureReason();
-    if (!endpoints[call].try_emplace(owner, &proposal).second)
-      return error()
-             << "owner-enable proof has duplicate exact proposal endpoints";
-  }
-  for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
-    if (!grantProof->charge(1 + pair.module.path.size() + module.path.size()))
-      return error() << grantProof->failureReason();
-    if (!sameSourceSite(pair.module, module))
-      continue;
-    auto endpoint = [&](const AstNode &call) -> const OwnerProposal * {
-      auto callSite = site(call), ownerSite = site(pair.owner);
-      if (!callSite || !ownerSite || !grantProof->charge())
-        return nullptr;
-      auto foundCall = endpoints.find(callSite);
-      if (foundCall == endpoints.end())
-        return nullptr;
-      if (!grantProof->charge())
-        return nullptr;
-      auto foundOwner = foundCall->second.find(ownerSite);
-      return foundOwner == foundCall->second.end() ? nullptr
-                                                   : foundOwner->second;
-    };
-    auto first = endpoint(pair.firstCall), second = endpoint(pair.secondCall);
-    if (!first || !second) {
-      if (!grantProof->failureReason().empty())
-        return error() << grantProof->failureReason();
-      return error() << "pending owner-enable proof is missing an exact "
-                        "proposal endpoint";
-    }
-    auto proof = grantProof->disjoint(first->enable, second->enable);
-    if (failed(proof))
-      return error() << grantProof->failureReason();
-    if (!*proof) {
-      // Source Phase A already removed structurally/static-disjoint owner
-      // pairs. Recheck its path relation here for each pair, including all
-      // later writes.
-      if (!grantProof->chargeProduct(first->write->paths.size(),
-                                     second->write->paths.size()))
-        return error() << grantProof->failureReason();
-      for (auto [firstIndex, left] : llvm::enumerate(first->write->paths))
-        for (auto [secondIndex, right] :
-             llvm::enumerate(second->write->paths)) {
-          if (!grantProof->charge(left.selectors.size()) ||
-              !grantProof->charge(right.selectors.size()))
-            return error() << grantProof->failureReason();
-          bool overlap = true;
-          for (auto [a, c] : llvm::zip(left.selectors, right.selectors)) {
-            if (a.kind != c.kind)
-              break;
-            if ((a.kind == SourceWriteSelector::Kind::Field &&
-                 a.field != c.field) ||
-                (a.kind == SourceWriteSelector::Kind::Index &&
-                 a.directConstantInteger && c.directConstantInteger &&
-                 a.directConstantInteger != c.directConstantInteger)) {
-              overlap = false;
-              break;
-            }
-          }
-          if (!overlap)
-            continue;
-          const auto *a = witnessFor(*first, firstIndex);
-          const auto *c = witnessFor(*second, secondIndex);
-          bool separated = false;
-          if (a && c) {
-            auto addressProof = grantProof->disjointAtAddress(
-                first->enable, second->enable, a->index, c->index);
-            if (failed(addressProof))
-              return error() << grantProof->failureReason();
-            separated = *addressProof;
-          } else if (!grantProof->failureReason().empty())
-            return error() << grantProof->failureReason();
-          if (separated)
-            continue;
-          auto diagnostic = mlir::emitError(
-              right.assignment.location(b.getContext(), source.path));
-          diagnostic
-              << "overlapping state writes across rule registrations: owner "
-                 "enables are not proven mutually exclusive and addresses "
-                 "are not proven separated";
-          diagnostic.attachNote(
-              left.assignment.location(b.getContext(), source.path))
-              << "previous overlapping write is here";
-          diagnostic.attachNote(
-              pair.firstCall.location(b.getContext(), source.path))
-              << "previous rule registration is here";
-          diagnostic.attachNote(
-              pair.secondCall.location(b.getContext(), source.path))
-              << "conflicting rule registration is here";
-          return failure();
-        }
-    }
-    if (!grantProof->charge())
-      return error() << grantProof->failureReason();
-    if (!dischargedPairs.insert(index).second)
-      return error()
-             << "pending owner-enable proof was discharged more than once";
-  }
-  return success();
+  return emitStructuredModule(decl);
 }
 
 LogicalResult Importer::preflightQueryCallback(
@@ -6566,18 +5851,18 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
-  if (structuredSource) {
-    SmallVector<Attribute> imports;
-    if (auto interfaces = (*body)->getAttrOfType<ArrayAttr>("ac.interfaces"))
-      for (Attribute raw : interfaces)
-        if (raw != owner)
-          imports.push_back(raw);
-    (*body)->setAttr("sac.stage", b.getStringAttr("source"));
-    (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
-    (*body)->removeAttr("ac.unit_kind");
-    (*body)->removeAttr("ac.stage");
-    (*body)->removeAttr("ac.interfaces");
-  }
+  if (!structuredSource)
+    return error() << "Python source lowering requires a Structured ACIR request";
+  SmallVector<Attribute> importOwners;
+  if (auto interfaces = (*body)->getAttrOfType<ArrayAttr>("ac.interfaces"))
+    for (Attribute raw : interfaces)
+      if (raw != owner)
+        importOwners.push_back(raw);
+  (*body)->setAttr("sac.stage", b.getStringAttr("source"));
+  (*body)->setAttr("sac.imports", b.getArrayAttr(importOwners));
+  (*body)->removeAttr("ac.unit_kind");
+  (*body)->removeAttr("ac.stage");
+  (*body)->removeAttr("ac.interfaces");
   grantProof =
       std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)
@@ -6588,17 +5873,6 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     if (entry.second->state == 0) pendingHelpers.push_back(entry.second.get());
   for (auto *helper : pendingHelpers)
     if (failed(lowerValueHelper(*helper))) return failure();
-  if (!structuredSource)
-    for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
-    if (dischargedPairs.contains(index)) continue;
-    // Typed effects transfer these ownership obligations to state/call analysis
-    // and independent final transaction verification. Only ordinary Rule pairs
-    // are discharged by the legacy combinational owner-enable proof here.
-    bool typed = llvm::any_of(modules, [&](const ModuleDecl &decl) {
-      return decl.transactionEffects && sameSourceSite(decl.node, pair.module);
-    });
-    if (!typed) return error() << "pending owner-enable proof ledger is incomplete";
-  }
   SmallVector<StringRef> ordered;
   for (const auto &item : names)
     ordered.push_back(item.first());
@@ -6614,7 +5888,7 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
       continue;
     // Structured interfaces can re-export a retained nominal or literal
     // declaration under the local name and record its provider binding.
-    if (structuredSource && item.declaration &&
+    if (item.declaration &&
         ((item.provider &&
           !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp>(item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
@@ -6664,37 +5938,32 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     return ac::detail::compareClosedSourceStructure(left.get("target"),
                                                     right.get("target")) < 0;
   });
-  if (structuredSource) {
-    llvm::DenseMap<std::pair<Attribute, Attribute>, unsigned> importOrdinals;
-    for (auto [ordinal, raw] : llvm::enumerate(imports)) {
-      auto binding = cast<DictionaryAttr>(raw);
-      importOrdinals.try_emplace({binding.get("target"), binding.get("site")},
-                                ordinal);
-    }
-    for (Attribute &raw : exports) {
-      auto binding = cast<DictionaryAttr>(raw);
-      auto imported =
-          importOrdinals.find({binding.get("target"), binding.get("site")});
-      if (imported != importOrdinals.end())
-        raw = b.getDictionaryAttr({
-            b.getNamedAttr("name", binding.get("name")),
-            b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))});
-    }
-    (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
-    (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
-    for (Operation &declaration : *body->getBody())
-      if (isa<ac::StructOp, ac::EnumOp>(declaration) &&
-          declaration.getAttr("ac.source_owner") == owner)
-        if (auto origin = declaration.getAttrOfType<DictionaryAttr>("ac.origin"))
-          authoredSites.push_back({declaration.getName().getIdentifier(),
-                                   origin, declaration.getLoc(), {}});
-    if (!authoredSites.empty())
-      (*body)->setAttr(ac::detail::sourceSitesAttr,
-                      ac::detail::encodeAuthoredSites(owner, authoredSites));
-  } else {
-    (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
-    (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
+  llvm::DenseMap<std::pair<Attribute, Attribute>, unsigned> importOrdinals;
+  for (auto [ordinal, raw] : llvm::enumerate(imports)) {
+    auto binding = cast<DictionaryAttr>(raw);
+    importOrdinals.try_emplace({binding.get("target"), binding.get("site")},
+                              ordinal);
   }
+  for (Attribute &raw : exports) {
+    auto binding = cast<DictionaryAttr>(raw);
+    auto imported =
+        importOrdinals.find({binding.get("target"), binding.get("site")});
+    if (imported != importOrdinals.end())
+      raw = b.getDictionaryAttr({
+          b.getNamedAttr("name", binding.get("name")),
+          b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))});
+  }
+  (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
+  (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
+  for (Operation &declaration : *body->getBody())
+    if (isa<ac::StructOp, ac::EnumOp>(declaration) &&
+        declaration.getAttr("ac.source_owner") == owner)
+      if (auto origin = declaration.getAttrOfType<DictionaryAttr>("ac.origin"))
+        authoredSites.push_back({declaration.getName().getIdentifier(),
+                                 origin, declaration.getLoc(), {}});
+  if (!authoredSites.empty())
+    (*body)->setAttr(ac::detail::sourceSitesAttr,
+                    ac::detail::encodeAuthoredSites(owner, authoredSites));
   return std::move(body);
 }
 
