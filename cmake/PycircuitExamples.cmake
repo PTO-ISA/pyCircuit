@@ -38,6 +38,23 @@ endfunction()
 function(pycircuit_add_example name)
   cmake_language(DEFER CALL pycircuit_label_example_tests)
   cmake_parse_arguments(EX "" "TOP;PACKAGE;ENTRY_SOURCE;DRIVER;RUNNER;TIMEOUT_SECONDS;CYCLES;SYSTEM_TOP;SYSTEM_ENTRY_SOURCE;SYSTEM_CYCLES;SYSTEM_TIMEOUT_SECONDS" "SOURCES;MODEL_SOURCES;SYSTEM_SOURCES;PROVIDER_UNITS" ${ARGN})
+  if(NOT PYC_EXAMPLE_IR)
+    set(PYC_EXAMPLE_IR acir)
+  endif()
+  set(_body_extension ac)
+  set(_interface_extension interface.ac)
+  set(_source_ir_args)
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    if(NOT PYC_EXAMPLE_RUN_TARGET STREQUAL "cpp" OR
+       NOT PYC_EXAMPLE_EXECUTION STREQUAL "timing" OR NOT PYC_EXAMPLE_MODEL_TOP)
+      message(FATAL_ERROR "Structured IR requires a C++ timing execution model")
+    endif()
+    set(_body_extension sac)
+    set(_interface_extension interface.sac)
+    set(_source_ir_args --ir sac)
+  elseif(NOT PYC_EXAMPLE_IR STREQUAL "acir")
+    message(FATAL_ERROR "PYC_EXAMPLE_IR must be acir or structured")
+  endif()
   foreach(_required TOP PACKAGE ENTRY_SOURCE SOURCES)
     if(NOT EX_${_required})
       message(FATAL_ERROR "pycircuit_add_example requires ${_required}")
@@ -168,22 +185,22 @@ function(pycircuit_add_example name)
       list(APPEND _provider_imports -I "${_prior}")
     endforeach()
     add_custom_command(
-      OUTPUT "${_provider_unit}/${_provider_stem}.ac"
-        "${_provider_unit}/${_provider_stem}.interface.ac"
+      OUTPUT "${_provider_unit}/${_provider_stem}.${_body_extension}"
+        "${_provider_unit}/${_provider_stem}.${_interface_extension}"
         "${_provider_unit}/unit.json"
       BYPRODUCTS "${_provider_unit}/${_provider_stem}.d"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_provider_unit}"
       COMMAND "${PYC_DRIVER}" compile -c "${_provider_root}/${_provider_file}"
         --source-root "${_provider_root}" --package-prefix "${_provider_package}"
-        ${_provider_imports} -o "${_provider_unit}" --replace
+        ${_provider_imports} ${_source_ir_args} -o "${_provider_unit}" --replace
       DEPFILE "${_provider_unit}/${_provider_stem}.d"
       DEPENDS ${_provider_depends} VERBATIM)
     list(APPEND _unit_dirs "${_provider_unit}")
-    list(APPEND _interfaces "${_provider_unit}/${_provider_stem}.interface.ac"
+    list(APPEND _interfaces "${_provider_unit}/${_provider_stem}.${_interface_extension}"
       "${_provider_unit}/unit.json")
-    list(APPEND _link_inputs "${_provider_unit}/${_provider_stem}.ac"
-      "${_provider_unit}/${_provider_stem}.interface.ac"
+    list(APPEND _link_inputs "${_provider_unit}/${_provider_stem}.${_body_extension}"
+      "${_provider_unit}/${_provider_stem}.${_interface_extension}"
       "${_provider_unit}/unit.json")
     list(APPEND _provider_source_records
       "${_provider_package}|${_provider_stem}")
@@ -205,15 +222,15 @@ function(pycircuit_add_example name)
       list(APPEND _imports -I "${_prior}")
     endforeach()
     list(APPEND _dependencies ${_interfaces})
-    add_custom_command(OUTPUT "${_units}/${_stem}/${_source}.ac" "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json"
+    add_custom_command(OUTPUT "${_units}/${_stem}/${_source}.${_body_extension}" "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json"
       BYPRODUCTS "${_units}/${_stem}/${_source}.d"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_units}/${_stem}"
-      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} -o "${_units}/${_stem}" --replace
+      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} ${_source_ir_args} -o "${_units}/${_stem}" --replace
       DEPFILE "${_units}/${_stem}/${_source}.d" DEPENDS ${_dependencies} VERBATIM)
     list(APPEND _unit_dirs "${_units}/${_stem}")
-    list(APPEND _interfaces "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json")
-    list(APPEND _link_inputs "${_units}/${_stem}/${_source}.ac" "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json")
+    list(APPEND _interfaces "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json")
+    list(APPEND _link_inputs "${_units}/${_stem}/${_source}.${_body_extension}" "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json")
   endforeach()
   set(_final "${CMAKE_CURRENT_BINARY_DIR}/${EX_ENTRY_SOURCE}.ac")
   set(_execution_args)
@@ -226,13 +243,32 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_MODEL_TOP)
     set(EX_TOP "${PYC_EXAMPLE_MODEL_TOP}")
   endif()
-  add_custom_command(OUTPUT "${_final}"
-    COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
-    DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
+    set(_structured_ir "${_structured}/design.gfir.mlir")
+    set(_opt "${PYCIRCUIT_TOOLCHAIN_ROOT}/bin/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
+    if(NOT EXISTS "${_opt}")
+      message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
+    endif()
+    add_custom_command(OUTPUT "${_structured}/gfir.json"
+      BYPRODUCTS "${_structured_ir}"
+      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured -o "${_structured}" --replace
+      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+    add_custom_command(OUTPUT "${_final}"
+      COMMAND "${_opt}" "${_structured_ir}" --gfir-to-hwir --ac-verify-hardware -o "${_final}"
+      DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}" VERBATIM)
+    set(_hardware_targets cpp)
+  else()
+    add_custom_command(OUTPUT "${_final}"
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
+      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+    set(_hardware_targets cpp verilog)
+  endif()
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()
-  foreach(_target cpp verilog)
+  foreach(_target IN LISTS _hardware_targets)
     set(_rtl_mode_args)
     if(_target STREQUAL "verilog" AND PYC_EXAMPLE_RTL_MODE)
       list(APPEND _rtl_mode_args --rtl-mode "${PYC_EXAMPLE_RTL_MODE}")

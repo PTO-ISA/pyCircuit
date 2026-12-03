@@ -111,6 +111,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     try:
         run_command(
             source=args.source,
+            ir=args.ir,
             target=args.target,
             build_dir=args.build_dir,
             toolchain=args.toolchain,
@@ -304,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser(
         "run", help="Build and simulate a closed source system.", allow_abbrev=False
     )
+    run.add_argument("--ir", choices=("acir", "structured"), default="acir")
     run.add_argument("--execution", choices=("functional", "timing"))
     run.add_argument("--model", help="Declared model entry for a typed request stream")
     run.add_argument(

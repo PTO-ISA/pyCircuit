@@ -352,6 +352,8 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
       "#include <bit>\n#include <type_traits>\n#include <utility>\n"
       "#include <cstddef>\n#include <cstdint>\n";
   parts.supportHeader += cppWorkRuntimeSupport().str();
+  if (isSystemRoot(*root) && context.sourceChecks().managedSampling)
+    parts.supportHeader += cppSystemClockSupport().str();
   if (observes)
     parts.supportHeader +=
         "#include <gfsim/ObservationSlot.h>\n"

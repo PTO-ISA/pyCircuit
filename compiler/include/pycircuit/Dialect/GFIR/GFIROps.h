@@ -14,9 +14,4 @@
 #define GET_OP_CLASSES
 #include "pycircuit/Dialect/GFIR/GFIROps.h.inc"
 
-namespace acir::gfir {
-RuleOp findRule(ModuleOp module, mlir::FlatSymbolRefAttr name);
-MethodOp findMethod(ModuleOp module, mlir::StringAttr name);
-} // namespace acir::gfir
-
 #endif // ACIR_DIALECT_GFIR_GFIROPS_H
