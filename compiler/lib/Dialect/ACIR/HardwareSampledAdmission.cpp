@@ -4460,7 +4460,7 @@ private:
         continue;
       auto kind = requirement.kind.getValue();
       if (kind != "state_write" && kind != "return" && kind != "log" &&
-          kind != "branch")
+          kind != "assert" && kind != "branch")
         continue;
       if (failed(budget.debit(1, consumer))) return failure();
       const auto &control = view.controls[requirement.control];
@@ -4505,6 +4505,19 @@ private:
         if (matched) {
           dataSlots.insert(selection.rawResult);
           branchAvailable = true;
+        }
+      } else if (kind == "assert") {
+        if (requirement.operand != 0)
+          return false;
+        for (const auto &check : view.bodyChecks) {
+          if (failed(budget.debit(1, consumer)))
+            return failure();
+          if (check.id.get("check") != requirement.occurrence ||
+              !samePath(check.executionPath, control.executionPath) ||
+              !check.invocation.empty() || check.condition != requiredPayload)
+            continue;
+          dataSlots.insert(check.conditionResult);
+          matched = true;
         }
       } else if (kind == "log") {
         for (const auto &observation : view.observations) {

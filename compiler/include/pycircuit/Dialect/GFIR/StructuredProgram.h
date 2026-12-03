@@ -173,7 +173,7 @@ struct StructuredGuardCapture {
 struct StructuredDataCaptureUse {
   llvm::SmallVector<unsigned> captures;
   unsigned operand;
-  enum class Kind { StateWrite, Return, Observation, Branch } kind;
+  enum class Kind { StateWrite, Return, Observation, Assertion, Branch } kind;
 };
 
 struct StructuredRule {

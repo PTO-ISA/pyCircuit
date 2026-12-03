@@ -2711,13 +2711,21 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "callable provider"
     consumer = tmp_path / "callable consumer"
-    _ok(_compile(source, "callable_outputs_provider.py", provider))
+    _ok(_compile(source, "callable_outputs_provider.py", provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     interface = provider / receipt["files"]["interface"]
     text = interface.read_text()
-    assert 'name = "advance"' in text
-    assert 'name = "singleton"' in text
-    assert text.count('ac.return_form = "tuple"') >= 2
+    assert 'name = "advance", result_kinds = {"2" = "boolean"}' in text
+    assert (
+        'type = (!ac.bits<8>, !ac.bits<1>) -> '
+        '(!ac.bits<8>, !ac.struct<"checks.callable_outputs_provider.Packet">, !ac.bits<1>)'
+        in text
+    )
+    assert (
+        'name = "singleton", type = (!ac.struct<"checks.callable_outputs_provider.Packet">) '
+        '-> !ac.struct<"checks.callable_outputs_provider.Packet">'
+        in text
+    )
 
     # The consumer must derive every ordered result contract from the header.
     # Neither Python execution nor a provider body is available at this stage.
@@ -2726,13 +2734,17 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
     hidden = tmp_path / "unavailable callable body.ac"
     body.rename(hidden)
     try:
-        _ok(_compile(source, "callable_outputs_bench.py", consumer, [provider]))
+        _ok(_compile(source, "callable_outputs_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
     final = tmp_path / "callable-system.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",

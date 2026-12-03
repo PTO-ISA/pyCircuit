@@ -224,14 +224,50 @@ void eraseUnusedStructuredGraphValues(Block &graph) {
 }
 
 LogicalResult pruneRuleCaptures(Block &graph, Builder &builder) {
+  DenseMap<std::pair<Value, StringAttr>, Value> graphProjections;
+  for (auto projection : graph.getOps<ac::StructGetOp>())
+    graphProjections.try_emplace({projection.getValue(), projection.getFieldAttr()},
+                                 projection.getResult());
   for (auto rule : graph.getOps<gfir::RuleOp>()) {
     if (!rule.getBody().hasOneBlock()) {
       return rule.emitOpError("expected a single Rule body when pruning captures");
     }
     Block &body = rule.getBody().front();
-    auto captures = rule.getCaptures();
+    SmallVector<Value> captures(rule.getCaptures());
     if (captures.size() != body.getNumArguments()) {
       return rule.emitOpError("Rule capture count differs from its body arguments");
+    }
+    llvm::SmallDenseMap<Value, unsigned> arguments;
+    for (auto [index, captured] : llvm::enumerate(captures))
+      arguments.try_emplace(captured, index);
+    OpBuilder at(rule);
+    // Field-only captures can use the same logical endpoints as other graph
+    // consumers. Moving the projections preserves conditional demand in the
+    // body and lets each used field carry its own availability into HWIR.
+    for (unsigned index = 0; index < captures.size(); ++index) {
+      auto argument = body.getArgument(index);
+      if (!isa<ac::StructType>(argument.getType()) || argument.use_empty() ||
+          !llvm::all_of(argument.getUsers(), [](Operation *op) {
+            return isa<ac::StructGetOp>(op);
+          }))
+        continue;
+      while (!argument.use_empty()) {
+        auto get = cast<ac::StructGetOp>(*argument.getUsers().begin());
+        auto key = std::make_pair(captures[index], get.getFieldAttr());
+        auto [projection, inserted] = graphProjections.try_emplace(key, Value{});
+        if (inserted)
+          projection->second = make(at, get.getLoc(), ac::StructGetOp::getOperationName(),
+              {key.first}, {get.getResult().getType()},
+              {at.getNamedAttr("field", key.second)})->getResult(0);
+        Value captured = projection->second;
+        auto [binding, added] = arguments.try_emplace(captured, captures.size());
+        if (added) {
+          captures.push_back(captured);
+          body.addArgument(captured.getType(), get.getLoc());
+        }
+        get.getResult().replaceAllUsesWith(body.getArgument(binding->second));
+        get.erase();
+      }
     }
     llvm::BitVector unused(captures.size());
     for (auto [ordinal, argument] : llvm::enumerate(body.getArguments()))

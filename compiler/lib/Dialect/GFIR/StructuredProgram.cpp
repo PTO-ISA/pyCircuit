@@ -1262,9 +1262,8 @@ LogicalResult Analyzer::analyzeAvailability(
           // Demand is registered at the consuming statement below.
         } else if (auto yield = dyn_cast<YieldOp>(user); yield && yield->getParentOp() == rule) {
           // A pure computation before this return does not demand the value.
-        } else if (auto effect = dyn_cast<EffectOp>(user);
-                   effect && effect.getKind() != "assert") {
-          // Observation payloads are demanded only at this reached statement.
+        } else if (isa<EffectOp>(user)) {
+          // Effect operands are demanded only at this reached statement.
         } else if (isa<IfOp>(user) || ac::detail::isStrictBitsOperation(user)) {
         } else {
           return user->emitOpError("capture availability requires a supported ordered use");
@@ -1333,11 +1332,14 @@ LogicalResult Analyzer::analyzeAvailability(
         for (auto [ordinal, value] : llvm::enumerate(yield.getValues()))
           if (!required[value].empty())
             clocked->dataCaptureUses[yield].push_back({required[value], unsigned(ordinal), StructuredDataCaptureUse::Kind::Return});
-      } else if (auto effect = dyn_cast<EffectOp>(op); effect && effect.getKind() != "assert") {
+      } else if (auto effect = dyn_cast<EffectOp>(op)) {
+        auto kind = effect.getKind() == "assert"
+                        ? StructuredDataCaptureUse::Kind::Assertion
+                        : StructuredDataCaptureUse::Kind::Observation;
         for (auto [ordinal, value] : llvm::enumerate(effect.getValues()))
           if (!required[value].empty())
             clocked->dataCaptureUses[effect].push_back(
-                {required[value], unsigned(ordinal), StructuredDataCaptureUse::Kind::Observation});
+                {required[value], unsigned(ordinal), kind});
       } else if (!inputs.empty() && !clocked->guardedCaptureUses.contains(&op)) {
         return op.emitOpError("available local values require a strict computation, whole state write or return");
       }

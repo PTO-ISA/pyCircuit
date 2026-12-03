@@ -1679,6 +1679,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
           case Kind::StateWrite: break;
           case Kind::Return: kind = "return"; break;
           case Kind::Observation: kind = "log"; break;
+          case Kind::Assertion: kind = "assert"; break;
           case Kind::Branch: kind = "branch"; break;
           }
           sampled->requirements.push_back(builder.getDictionaryAttr({
