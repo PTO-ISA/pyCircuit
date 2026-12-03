@@ -14,9 +14,6 @@ mlir::FailureOr<mlir::DictionaryAttr> getEntryBoundaryDomainBindings(
     ModuleOp logical,
     const std::function<mlir::LogicalResult(uint64_t, mlir::Operation *)> &debit);
 mlir::LogicalResult verifyEntryBoundary(
-    const HardwareAnalysis &analysis, bool normalizedInput,
-    const std::function<mlir::LogicalResult(uint64_t, mlir::Operation *)> &debit);
-mlir::FailureOr<bool> needsEntryBoundary(
     const HardwareAnalysis &analysis,
     const std::function<mlir::LogicalResult(uint64_t, mlir::Operation *)> &debit);
 }

@@ -67,7 +67,7 @@ FailureOr<ModulePortLayout> getModulePortLayout(Operation *declaration) {
   auto stage =
       package ? package->getAttrOfType<StringAttr>("ac.stage") : StringAttr();
   if (!isa<ModuleOp>(declaration) || !stage ||
-      (stage.getValue() != "routed" && stage.getValue() != "final") ||
+      stage.getValue() != "final" ||
       package->hasAttr("ac.unit_kind"))
     return error() << "ac.internal_ports is permitted only on a real module "
                       "in a routed or final package";

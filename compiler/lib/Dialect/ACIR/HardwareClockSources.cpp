@@ -390,9 +390,9 @@ public:
     auto package = analysis.getPackage();
     auto stage = package->getAttrOfType<StringAttr>("ac.stage");
     if (!usesNamedHardwareDomains(package) || !stage ||
-        (stage.getValue() != "routed" && stage.getValue() != "final"))
+        stage.getValue() != "final")
       return package.emitOpError()
-             << "clock source planning requires a named routed or final clock graph";
+             << "clock source planning requires a named final clock graph";
     auto bindings = detail::resolveHardwareRootBindings(analysis);
     if (failed(bindings))
       return failure();

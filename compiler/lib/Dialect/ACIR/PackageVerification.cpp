@@ -35,7 +35,7 @@ LogicalResult detail::verifyHardwarePackageStage(
   if (package->hasAttr("ac.unit_kind") ||
       (rawStage && (!stage || stage.getValue() != "final"))) {
     return package.emitOpError()
-           << "executable hardware verification requires final hardware; routed packages require state refinement";
+           << "executable hardware verification requires final HWIR";
   }
   // Final packages with an entry boundary or a retained routed-contract
   // marker must pass marker validation on load.
@@ -132,7 +132,7 @@ LogicalResult detail::verifyHardwarePackageEnvelope(
   auto package = analysis.getPackage();
   if (!package)
     return failure();
-  if (failed(verifyEntryBoundary(analysis, false, debit)) ||
+  if (failed(verifyEntryBoundary(analysis, debit)) ||
       failed(verifyHardwareDomains(package)))
     return failure();
   auto registrations = package.walk([&](Operation *operation) {

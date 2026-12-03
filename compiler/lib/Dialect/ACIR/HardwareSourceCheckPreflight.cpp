@@ -1199,8 +1199,8 @@ private:
           auto package = analysis.getPackage();
           auto stage = package->getAttrOfType<StringAttr>("ac.stage");
           if (op != definition || !stage ||
-              (stage.getValue() != "final" && stage.getValue() != "routed")) {
-            op->emitOpError() << "ac.queue_wiring requires its owning module in a routed or final package";
+              stage.getValue() != "final") {
+            op->emitOpError() << "ac.queue_wiring requires its owning module in a final HWIR package";
             return WalkResult::interrupt();
           }
           auto schema = queueWiringSchemaCost(attribute, op);
