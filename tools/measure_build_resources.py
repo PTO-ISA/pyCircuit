@@ -160,8 +160,8 @@ def _validate_source_units(build: Path, stems: list[str]) -> dict[str, Any]:
     rows = []
     for stem in stems:
         unit = build / "units" / stem
-        body = unit / f"{stem}.ac"
-        interface = unit / f"{stem}.interface.ac"
+        body = unit / f"{stem}.sac"
+        interface = unit / f"{stem}.interface.sac"
         receipt = unit / "unit.json"
         if not all(path.is_file() for path in (body, interface, receipt)):
             raise RuntimeError(f"incomplete per-source unit for {stem}: {unit}")
@@ -179,11 +179,11 @@ def _validate_source_units(build: Path, stems: list[str]) -> dict[str, Any]:
                 "definition_count": 0 if stem == "types" else 1,
             }
         )
-    outputs = sorted((build / "units").glob("*/*.ac"))
+    outputs = sorted((build / "units").glob("*/*.sac"))
     expected_count = len(stems) * 2
     if len(outputs) != expected_count:
         raise RuntimeError(
-            f"per-source AC inventory mismatch: expected {expected_count} AC files, got {len(outputs)}"
+            f"per-source SAC inventory mismatch: expected {expected_count} SAC files, got {len(outputs)}"
         )
     final = build / "design_top.ac"
     if not final.is_file():

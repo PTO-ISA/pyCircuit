@@ -733,6 +733,366 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return outputs;
   };
 
+  auto templateRule = [&](AstNode call) -> SourceCallableDecl * {
+    AstNode callee = call.child("func");
+    if (call.kind() != "Call" || callee.kind() != "Name")
+      return nullptr;
+    auto found = rules.find(callee.string("id"));
+    return found != rules.end() && !found->second.lexical ? &found->second
+                                                          : nullptr;
+  };
+  auto emitTemplateRule = [&](AstNode call, SourceCallableDecl &callable,
+                              bool useResults) -> FailureOr<SmallVector<Value>> {
+    StringRef calleeName = call.child("func").string("id");
+    SmallVector<StringRef> formalNames;
+    for (const Port &formal : callable.inputs)
+      formalNames.push_back(formal.name);
+    auto actuals = normalizeCallArguments(
+        call, formalNames, error,
+        "rule template call arguments differ from its declaration");
+    if (failed(actuals))
+      return failure();
+    auto callValues = expressionValues();
+    SmallVector<std::pair<std::string, Value>> captures;
+    llvm::StringMap<StateOwner> templateStates;
+    for (size_t index = 0; index < actuals->size(); ++index) {
+      AstNode actualNode = (*actuals)[index];
+      StringRef formalName = callable.inputs[index].name;
+      Value capture = nullptr;
+      if (actualNode.kind() == "Name" &&
+          states.contains(actualNode.string("id"))) {
+        capture = stateHandles.lookup(actualNode.string("id"));
+        templateStates[formalName] =
+            states.lookup(actualNode.string("id"));
+      } else {
+        auto value = expression(actualNode, at, decl.symbol,
+                                callValues, instances);
+        if (failed(value))
+          return failure();
+        capture = *value;
+      }
+      captures.push_back({formalName.str(), capture});
+    }
+    std::string instanceName = calleeName.str();
+    for (unsigned suffix = 1; declaredNames.contains(instanceName);
+         ++suffix)
+      instanceName = (Twine(calleeName) + "__" + Twine(suffix)).str();
+    declaredNames.insert(instanceName);
+    SmallVector<Type> captureTypes;
+    for (const auto &capture : captures)
+      captureTypes.push_back(capture.second.getType());
+    FunctionType ruleType = FunctionType::get(b.getContext(),
+                                              captureTypes,
+                                              callable.results);
+    Operation *rule = createOp(
+        at, call.location(b.getContext(), source.path), "sac.rule",
+        llvm::map_to_vector(
+            captures, [](const auto &c) { return c.second; }),
+        {},
+        {at.getNamedAttr("sym_name", at.getStringAttr(instanceName)),
+         at.getNamedAttr("function_type", TypeAttr::get(ruleType)),
+         at.getNamedAttr(
+             "template",
+             at.getDictionaryAttr({
+                 at.getNamedAttr(
+                     "callee",
+                     at.getStringAttr(calleeName)),
+                 at.getNamedAttr(
+                     "site",
+                     sourceOccurrence(at, decl.symbol, call))}))},
+        1);
+
+    // Lower the template body into the rule's region.
+    Block *ruleBlock = new Block();
+    rule->getRegion(0).push_back(ruleBlock);
+    llvm::StringMap<Value> ruleValues;
+    llvm::StringSet<> ruleLocals;
+    for (auto [index, capture] : llvm::enumerate(captures)) {
+      Value argument = ruleBlock->addArgument(
+          capture.second.getType(), capture.second.getLoc());
+      ruleValues[capture.first] = argument;
+      if (!templateStates.contains(capture.first)) {
+        auto facts = valueInfo(capture.second);
+        facts.value = argument;
+        recordValueInfo(std::move(facts));
+        if (fixedValues.contains(capture.second))
+          fixedValues.insert(argument);
+      }
+    }
+    OpBuilder ruleAt = OpBuilder::atBlockEnd(ruleBlock);
+    auto &methodsMap = sourceMethods[decl.node.string("name")];
+    SourceEffectContext ruleContext{
+        &decl, &callable, &templateStates, &instances, &methodsMap,
+        false};
+    auto *previousEffects = activeSourceEffects;
+    activeSourceEffects = &ruleContext;
+    auto restoreEffects = llvm::scope_exit(
+        [&] { activeSourceEffects = previousEffects; });
+
+    // Simplified ordered-body processor for template rules.
+    // The template's if runs both arms in program order; assigned
+    // locals become the arm results, and a nested if recurses.
+    std::function<LogicalResult(const AstNode &, OpBuilder &,
+                                llvm::StringMap<Value> &)>
+        lowerTemplateIf = [&](const AstNode &ifStatement,
+                              OpBuilder &ifAt,
+                              llvm::StringMap<Value> &ifValues)
+        -> LogicalResult {
+      auto guardValue = pureTest(ifStatement.child("test"), ifAt,
+                                    decl.symbol, ifValues, instances);
+      if (failed(guardValue))
+        return failure();
+      auto guard = predicateView(*guardValue,
+                                 ifStatement.child("test"), decl.symbol);
+      if (failed(guard))
+        return failure();
+      Location ifLoc = ifStatement.location(b.getContext(), source.path);
+      Operation *ifBranch =
+          createOp(ifAt, ifLoc, "sac.if", {guard->value}, {}, {}, 2);
+      ifBranch->getRegion(0).push_back(new Block());
+      ifBranch->getRegion(1).push_back(new Block());
+      auto lowerArm = [&](Region &region, StringRef field,
+                          llvm::StringMap<Value> &armValues)
+          -> LogicalResult {
+        OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
+        for (size_t k = 0; k < ifStatement.array(field).size(); ++k) {
+          AstNode armStmt = ifStatement.item(field, k);
+          if (armStmt.kind() == "Pass" || docstring(armStmt))
+            continue;
+          if (armStmt.kind() == "If") {
+            if (failed(lowerTemplateIf(armStmt, armAt, armValues)))
+              return failure();
+            continue;
+          }
+          if (armStmt.kind() != "Assign" ||
+              armStmt.array("targets").size() != 1 ||
+              armStmt.item("targets", 0).kind() != "Name" ||
+              !armStmt.child("value"))
+            return error() << "template if arms support ordinary "
+                            "Name assignments only";
+          StringRef armName = armStmt.item("targets", 0).string("id");
+          AstNode armRhs = armStmt.child("value");
+          if (templateStates.contains(armName)) {
+            auto converted = lowerBoundExpression(
+                armRhs, ownerBoundary(templateStates.lookup(armName)),
+                armAt, decl.symbol, armValues, instances);
+            if (failed(converted))
+              return failure();
+            auto exact = exactType(
+                *converted,
+                ownerBoundary(templateStates.lookup(armName))
+                    .contract()
+                    .type,
+                armRhs, armAt);
+            if (failed(exact))
+              return failure();
+            createOp(armAt, armStmt.location(b.getContext(), source.path),
+                     "sac.store",
+                     {armValues.lookup(armName), *exact}, {}, {});
+            continue;
+          }
+          auto value = expression(armRhs, armAt, decl.symbol, armValues,
+                                  instances);
+          if (failed(value))
+            return failure();
+          armValues[armName] = *value;
+        }
+        return success();
+      };
+      llvm::StringMap<Value> yesValues(ifValues);
+      llvm::StringMap<Value> noValues(ifValues);
+      if (failed(lowerArm(ifBranch->getRegion(0), "body", yesValues)))
+        return failure();
+      if (failed(lowerArm(ifBranch->getRegion(1), "orelse", noValues)))
+        return failure();
+      SmallVector<StringRef> merged;
+      for (const auto &entry : yesValues) {
+        StringRef name = entry.first();
+        Value incoming = ifValues.lookup(name);
+        auto opposite = noValues.find(name);
+        if (opposite == noValues.end())
+          continue;
+        if (entry.second == incoming && opposite->second == incoming)
+          continue;
+        if (entry.second == opposite->second)
+          continue;
+        if (entry.second.getType() != opposite->second.getType())
+          return error() << "template if branch local '" << name
+                         << "' changes its hardware type";
+        merged.push_back(name);
+      }
+      llvm::sort(merged);
+      SmallVector<Value> trueValues, falseValues;
+      SmallVector<Type> resultTypes;
+      for (StringRef name : merged) {
+        trueValues.push_back(yesValues.lookup(name));
+        falseValues.push_back(noValues.lookup(name));
+        resultTypes.push_back(yesValues.lookup(name).getType());
+      }
+      // One authoritative arm makes the other pass the same boundary,
+      // so the join is authoritative like either arm.
+      for (auto [index, name] : llvm::enumerate(merged)) {
+        Value &yes = trueValues[index], &no = falseValues[index];
+        bool yesFixed = fixedValues.contains(yes);
+        if (yesFixed == fixedValues.contains(no))
+          continue;
+        OpBuilder armAt = OpBuilder::atBlockEnd(
+            &ifBranch->getRegion(yesFixed ? 1 : 0).front());
+        Value &arm = yesFixed ? no : yes;
+        auto fixed = unsignedBoundary(arm, arm.getType(), ifStatement,
+                                      armAt, decl.symbol);
+        if (failed(fixed))
+          return failure();
+        arm = *fixed;
+      }
+      {
+        OpBuilder thenAt = OpBuilder::atBlockEnd(
+            &ifBranch->getRegion(0).front());
+        OpBuilder elseAt = OpBuilder::atBlockEnd(
+            &ifBranch->getRegion(1).front());
+        createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
+        createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
+      }
+      OperationState complete(ifLoc, "sac.if");
+      complete.addOperands(guard->value);
+      complete.addTypes(resultTypes);
+      complete.addRegion()->takeBody(ifBranch->getRegion(0));
+      complete.addRegion()->takeBody(ifBranch->getRegion(1));
+      Operation *done = ifAt.create(complete);
+      ifBranch->erase();
+      for (auto [index, name] : llvm::enumerate(merged)) {
+        Value joined = done->getResult(index);
+        Value yes = trueValues[index], no = falseValues[index];
+        auto kind = valueInfo(yes).sourceKind;
+        if (fixedValues.contains(yes) && fixedValues.contains(no))
+          fixedValues.insert(joined);
+        else if (kind && valueInfo(no).sourceKind == kind)
+          remember(joined, kind);
+        ifValues[name] = joined;
+      }
+      return success();
+    };
+    SmallVector<Value> yielded;
+    bool returned = false;
+    std::function<LogicalResult(const AstNode &, OpBuilder &,
+                                llvm::StringMap<Value> &,
+                                llvm::StringSet<>)>
+        lowerTemplateBody = [&](const AstNode &bodyNode, OpBuilder &bodyAt,
+                                llvm::StringMap<Value> &bodyValues,
+                                llvm::StringSet<> bodyLocals)
+            -> LogicalResult {
+      for (size_t j = 0; j < bodyNode.array("body").size(); ++j) {
+        AstNode bodyStatement = bodyNode.item("body", j);
+        if (docstring(bodyStatement) ||
+            bodyStatement.kind() == "Pass")
+          continue;
+        if (returned)
+          return error() << "template Rule return must be its final statement";
+        if (bodyStatement.kind() == "Return") {
+          returned = true;
+          AstNode result = bodyStatement.child("value");
+          if (callable.results.empty()) {
+            if (result && !(result.kind() == "Constant" &&
+                            isa<UnitAttr>(result.get("value"))))
+              return error() << "a value-returning template Rule requires a result contract";
+            continue;
+          }
+          if (callable.results.size() != callable.resultContracts.size())
+            return error() << "template Rule result contracts differ in count";
+          SmallVector<AstNode> expressions;
+          if (callable.results.size() == 1) {
+            expressions.push_back(result);
+          } else {
+            if (result.kind() != "Tuple" ||
+                result.array("elts").size() != callable.results.size())
+              return error() << "template Rule must return its declared Tuple results";
+            for (size_t index = 0; index < callable.results.size(); ++index)
+              expressions.push_back(result.item("elts", index));
+          }
+          for (auto [index, valueNode] : llvm::enumerate(expressions)) {
+            auto value = lowerBoundExpression(
+                valueNode, BindingBoundary{callable.resultContracts[index], true},
+                bodyAt, decl.symbol, bodyValues, instances);
+            if (failed(value))
+              return failure();
+            auto exact = exactType(*value, callable.results[index], valueNode, bodyAt);
+            if (failed(exact))
+              return failure();
+            yielded.push_back(*exact);
+          }
+          continue;
+        }
+        if (bodyStatement.kind() == "If") {
+          if (failed(lowerTemplateIf(bodyStatement, bodyAt, bodyValues)))
+            return failure();
+          continue;
+        }
+        if (bodyStatement.kind() != "Assign" ||
+            bodyStatement.array("targets").size() != 1 ||
+            bodyStatement.item("targets", 0).kind() != "Name" ||
+            !bodyStatement.child("value"))
+          return error() << "template rule body supports ordinary Name "
+                            "assignments only";
+        StringRef targetName =
+            bodyStatement.item("targets", 0).string("id");
+        AstNode rhs = bodyStatement.child("value");
+        if (templateStates.contains(targetName)) {
+          auto converted = lowerBoundExpression(
+              rhs,
+              ownerBoundary(templateStates.lookup(targetName)),
+              bodyAt, decl.symbol, bodyValues, instances);
+          if (failed(converted))
+            return failure();
+          auto exact = exactType(
+              *converted,
+              ownerBoundary(templateStates.lookup(targetName))
+                  .contract()
+                  .type,
+              rhs, bodyAt);
+          if (failed(exact))
+            return failure();
+          createOp(bodyAt,
+                   bodyStatement.location(b.getContext(), source.path),
+                   "sac.store",
+                   {bodyValues.lookup(targetName), *exact}, {}, {});
+          continue;
+        }
+        auto value = expression(rhs, bodyAt, decl.symbol, bodyValues,
+                                instances);
+        if (failed(value))
+          return failure();
+        bodyValues[targetName] = *value;
+        bodyLocals.insert(targetName);
+      }
+      return success();
+    };
+    if (failed(lowerTemplateBody(callable.declaration, ruleAt,
+                                 ruleValues, ruleLocals)))
+      return failure();
+    if (yielded.size() != callable.results.size())
+      return error() << "template Rule requires its declared results";
+    createOp(ruleAt, call.location(b.getContext(), source.path),
+             "sac.yield", yielded, {}, {});
+    SmallVector<Value> results;
+    if (useResults) {
+      for (auto [ordinal, type] : llvm::enumerate(callable.results)) {
+        auto read = createOp(
+            at, call.location(b.getContext(), source.path), "sac.result", {},
+            TypeRange{type},
+            {at.getNamedAttr("rule",
+                             FlatSymbolRefAttr::get(b.getContext(), instanceName)),
+             at.getNamedAttr("ordinal", b.getI64IntegerAttr(ordinal))});
+        Value value = read->getResult(0);
+        const Port &output = callable.resultContracts[ordinal];
+        remember(value, output.sourceKind);
+        if (output.fixedBits)
+          fixedValues.insert(value);
+        results.push_back(value);
+      }
+    }
+    return results;
+  };
+
   SmallVector<Value> moduleOutputs;
   bool moduleReturned = false;
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
@@ -745,8 +1105,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return error() << "SAC module return must be the final statement";
     if (statement.kind() == "Return") {
       moduleReturned = true;
+      AstNode result = statement.child("value");
+      if (auto *callable = templateRule(result)) {
+        auto values = emitTemplateRule(result, *callable, /*useResults=*/true);
+        if (failed(values))
+          return failure();
+        if (values->size() != decl.outputs.size())
+          return error() << "template Rule result arity differs from Module outputs";
+        for (auto [value, output] : llvm::zip(*values, decl.outputs)) {
+          auto converted = exactType(value, output.type, result, at);
+          if (failed(converted))
+            return failure();
+          moduleOutputs.push_back(*converted);
+        }
+        continue;
+      }
       auto values = expressionValues();
-      auto outputs = lowerStructuredReturn(statement.child("value"), values);
+      auto outputs = lowerStructuredReturn(result, values);
       if (failed(outputs))
         return failure();
       moduleOutputs.assign(outputs->begin(), outputs->end());
@@ -773,6 +1148,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return error()
                  << "SAC module locals require fresh Names or rebound locals";
       AstNode rhs = statement.child("value");
+      if (auto *callable = templateRule(rhs)) {
+        auto results = emitTemplateRule(rhs, *callable, /*useResults=*/true);
+        if (failed(results))
+          return failure();
+        if (results->size() != targets.size())
+          return error() << "template Rule results must match assignment targets";
+        for (auto [leaf, value] : llvm::zip(targets, *results)) {
+          StringRef name = leaf.string("id");
+          moduleValues[name] = value;
+          moduleLocals.insert(name);
+        }
+        continue;
+      }
       if (auto callee = registerCallee(rhs)) {
         if (target.kind() != "Name")
           return error() << "explicit register allocation requires one Name";
@@ -879,301 +1267,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failure();
         continue;
       }
-      if (call.kind() == "Call" && call.child("func").kind() == "Name") {
-        StringRef calleeName = call.child("func").string("id");
-        auto ruleFound = rules.find(calleeName);
-        if (ruleFound != rules.end() && !ruleFound->second.lexical) {
-          SourceCallableDecl &callable = ruleFound->second;
-          size_t actualCount = call.array("args").size();
-          if (actualCount != callable.inputs.size())
-            return error()
-                   << "rule template call argument count differs from its "
-                      "declaration";
-          auto callValues = expressionValues();
-          SmallVector<std::pair<std::string, Value>> captures;
-          llvm::StringMap<StateOwner> templateStates;
-          for (size_t index = 0; index < actualCount; ++index) {
-            AstNode actualNode = call.item("args", index);
-            StringRef formalName = callable.inputs[index].name;
-            Value capture = nullptr;
-            if (actualNode.kind() == "Name" &&
-                states.contains(actualNode.string("id"))) {
-              capture = stateHandles.lookup(actualNode.string("id"));
-              templateStates[formalName] =
-                  states.lookup(actualNode.string("id"));
-            } else {
-              auto value = expression(actualNode, at, decl.symbol,
-                                      callValues, instances);
-              if (failed(value))
-                return failure();
-              capture = *value;
-            }
-            captures.push_back({formalName.str(), capture});
-          }
-          std::string instanceName = calleeName.str();
-          for (unsigned suffix = 1; declaredNames.contains(instanceName);
-               ++suffix)
-            instanceName = (Twine(calleeName) + "__" + Twine(suffix)).str();
-          declaredNames.insert(instanceName);
-          SmallVector<Type> captureTypes;
-          for (const auto &capture : captures)
-            captureTypes.push_back(capture.second.getType());
-          FunctionType ruleType = FunctionType::get(b.getContext(),
-                                                    captureTypes,
-                                                    callable.results);
-          Operation *rule = createOp(
-              at, call.location(b.getContext(), source.path), "sac.rule",
-              llvm::map_to_vector(
-                  captures, [](const auto &c) { return c.second; }),
-              {},
-              {at.getNamedAttr("sym_name", at.getStringAttr(instanceName)),
-               at.getNamedAttr("function_type", TypeAttr::get(ruleType)),
-               at.getNamedAttr(
-                   "template",
-                   at.getDictionaryAttr({
-                       at.getNamedAttr(
-                           "callee",
-                           at.getStringAttr(calleeName)),
-                       at.getNamedAttr(
-                           "site",
-                           sourceOccurrence(at, decl.symbol, call))}))},
-              1);
-
-          // Lower the template body into the rule's region.
-          Block *ruleBlock = new Block();
-          rule->getRegion(0).push_back(ruleBlock);
-          llvm::StringMap<Value> ruleValues;
-          llvm::StringSet<> ruleLocals;
-          for (auto [index, capture] : llvm::enumerate(captures)) {
-            Value argument = ruleBlock->addArgument(
-                capture.second.getType(), capture.second.getLoc());
-            ruleValues[capture.first] = argument;
-            if (!templateStates.contains(capture.first)) {
-              auto facts = valueInfo(capture.second);
-              facts.value = argument;
-              recordValueInfo(std::move(facts));
-              if (fixedValues.contains(capture.second))
-                fixedValues.insert(argument);
-            }
-          }
-          OpBuilder ruleAt = OpBuilder::atBlockEnd(ruleBlock);
-          auto &methodsMap = sourceMethods[decl.node.string("name")];
-          SourceEffectContext ruleContext{
-              &decl, &callable, &templateStates, &instances, &methodsMap,
-              false};
-          auto *previousEffects = activeSourceEffects;
-          activeSourceEffects = &ruleContext;
-          auto restoreEffects = llvm::scope_exit(
-              [&] { activeSourceEffects = previousEffects; });
-
-          // Simplified ordered-body processor for template rules.
-          // The template's if runs both arms in program order; assigned
-          // locals become the arm results, and a nested if recurses.
-          std::function<LogicalResult(const AstNode &, OpBuilder &,
-                                      llvm::StringMap<Value> &)>
-              lowerTemplateIf = [&](const AstNode &ifStatement,
-                                    OpBuilder &ifAt,
-                                    llvm::StringMap<Value> &ifValues)
-              -> LogicalResult {
-            auto guardValue = pureTest(ifStatement.child("test"), ifAt,
-                                          decl.symbol, ifValues, instances);
-            if (failed(guardValue))
-              return failure();
-            auto guard = predicateView(*guardValue,
-                                       ifStatement.child("test"), decl.symbol);
-            if (failed(guard))
-              return failure();
-            Location ifLoc = ifStatement.location(b.getContext(), source.path);
-            Operation *ifBranch =
-                createOp(ifAt, ifLoc, "sac.if", {guard->value}, {}, {}, 2);
-            ifBranch->getRegion(0).push_back(new Block());
-            ifBranch->getRegion(1).push_back(new Block());
-            auto lowerArm = [&](Region &region, StringRef field,
-                                llvm::StringMap<Value> &armValues)
-                -> LogicalResult {
-              OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
-              for (size_t k = 0; k < ifStatement.array(field).size(); ++k) {
-                AstNode armStmt = ifStatement.item(field, k);
-                if (armStmt.kind() == "Pass" || docstring(armStmt))
-                  continue;
-                if (armStmt.kind() == "If") {
-                  if (failed(lowerTemplateIf(armStmt, armAt, armValues)))
-                    return failure();
-                  continue;
-                }
-                if (armStmt.kind() != "Assign" ||
-                    armStmt.array("targets").size() != 1 ||
-                    armStmt.item("targets", 0).kind() != "Name" ||
-                    !armStmt.child("value"))
-                  return error() << "template if arms support ordinary "
-                                  "Name assignments only";
-                StringRef armName = armStmt.item("targets", 0).string("id");
-                AstNode armRhs = armStmt.child("value");
-                if (templateStates.contains(armName)) {
-                  auto converted = lowerBoundExpression(
-                      armRhs, ownerBoundary(templateStates.lookup(armName)),
-                      armAt, decl.symbol, armValues, instances);
-                  if (failed(converted))
-                    return failure();
-                  auto exact = exactType(
-                      *converted,
-                      ownerBoundary(templateStates.lookup(armName))
-                          .contract()
-                          .type,
-                      armRhs, armAt);
-                  if (failed(exact))
-                    return failure();
-                  createOp(armAt, armStmt.location(b.getContext(), source.path),
-                           "sac.store",
-                           {armValues.lookup(armName), *exact}, {}, {});
-                  continue;
-                }
-                auto value = expression(armRhs, armAt, decl.symbol, armValues,
-                                        instances);
-                if (failed(value))
-                  return failure();
-                armValues[armName] = *value;
-              }
-              return success();
-            };
-            llvm::StringMap<Value> yesValues(ifValues);
-            llvm::StringMap<Value> noValues(ifValues);
-            if (failed(lowerArm(ifBranch->getRegion(0), "body", yesValues)))
-              return failure();
-            if (failed(lowerArm(ifBranch->getRegion(1), "orelse", noValues)))
-              return failure();
-            SmallVector<StringRef> merged;
-            for (const auto &entry : yesValues) {
-              StringRef name = entry.first();
-              Value incoming = ifValues.lookup(name);
-              auto opposite = noValues.find(name);
-              if (opposite == noValues.end())
-                continue;
-              if (entry.second == incoming && opposite->second == incoming)
-                continue;
-              if (entry.second == opposite->second)
-                continue;
-              if (entry.second.getType() != opposite->second.getType())
-                return error() << "template if branch local '" << name
-                               << "' changes its hardware type";
-              merged.push_back(name);
-            }
-            llvm::sort(merged);
-            SmallVector<Value> trueValues, falseValues;
-            SmallVector<Type> resultTypes;
-            for (StringRef name : merged) {
-              trueValues.push_back(yesValues.lookup(name));
-              falseValues.push_back(noValues.lookup(name));
-              resultTypes.push_back(yesValues.lookup(name).getType());
-            }
-            // One authoritative arm makes the other pass the same boundary,
-            // so the join is authoritative like either arm.
-            for (auto [index, name] : llvm::enumerate(merged)) {
-              Value &yes = trueValues[index], &no = falseValues[index];
-              bool yesFixed = fixedValues.contains(yes);
-              if (yesFixed == fixedValues.contains(no))
-                continue;
-              OpBuilder armAt = OpBuilder::atBlockEnd(
-                  &ifBranch->getRegion(yesFixed ? 1 : 0).front());
-              Value &arm = yesFixed ? no : yes;
-              auto fixed = unsignedBoundary(arm, arm.getType(), ifStatement,
-                                            armAt, decl.symbol);
-              if (failed(fixed))
-                return failure();
-              arm = *fixed;
-            }
-            {
-              OpBuilder thenAt = OpBuilder::atBlockEnd(
-                  &ifBranch->getRegion(0).front());
-              OpBuilder elseAt = OpBuilder::atBlockEnd(
-                  &ifBranch->getRegion(1).front());
-              createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
-              createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
-            }
-            OperationState complete(ifLoc, "sac.if");
-            complete.addOperands(guard->value);
-            complete.addTypes(resultTypes);
-            complete.addRegion()->takeBody(ifBranch->getRegion(0));
-            complete.addRegion()->takeBody(ifBranch->getRegion(1));
-            Operation *done = ifAt.create(complete);
-            ifBranch->erase();
-            for (auto [index, name] : llvm::enumerate(merged)) {
-              Value joined = done->getResult(index);
-              Value yes = trueValues[index], no = falseValues[index];
-              auto kind = valueInfo(yes).sourceKind;
-              if (fixedValues.contains(yes) && fixedValues.contains(no))
-                fixedValues.insert(joined);
-              else if (kind && valueInfo(no).sourceKind == kind)
-                remember(joined, kind);
-              ifValues[name] = joined;
-            }
-            return success();
-          };
-          std::function<LogicalResult(const AstNode &, OpBuilder &,
-                                      llvm::StringMap<Value> &,
-                                      llvm::StringSet<>)>
-              lowerTemplateBody = [&](const AstNode &bodyNode, OpBuilder &bodyAt,
-                                      llvm::StringMap<Value> &bodyValues,
-                                      llvm::StringSet<> bodyLocals)
-                  -> LogicalResult {
-            for (size_t j = 0; j < bodyNode.array("body").size(); ++j) {
-              AstNode bodyStatement = bodyNode.item("body", j);
-              if (docstring(bodyStatement) ||
-                  bodyStatement.kind() == "Pass")
-                continue;
-              if (bodyStatement.kind() == "Return")
-                break;  // template results are not yet supported
-              if (bodyStatement.kind() == "If") {
-                if (failed(lowerTemplateIf(bodyStatement, bodyAt, bodyValues)))
-                  return failure();
-                continue;
-              }
-              if (bodyStatement.kind() != "Assign" ||
-                  bodyStatement.array("targets").size() != 1 ||
-                  bodyStatement.item("targets", 0).kind() != "Name" ||
-                  !bodyStatement.child("value"))
-                return error() << "template rule body supports ordinary Name "
-                                  "assignments only";
-              StringRef targetName =
-                  bodyStatement.item("targets", 0).string("id");
-              AstNode rhs = bodyStatement.child("value");
-              if (templateStates.contains(targetName)) {
-                auto converted = lowerBoundExpression(
-                    rhs,
-                    ownerBoundary(templateStates.lookup(targetName)),
-                    bodyAt, decl.symbol, bodyValues, instances);
-                if (failed(converted))
-                  return failure();
-                auto exact = exactType(
-                    *converted,
-                    ownerBoundary(templateStates.lookup(targetName))
-                        .contract()
-                        .type,
-                    rhs, bodyAt);
-                if (failed(exact))
-                  return failure();
-                createOp(bodyAt,
-                         bodyStatement.location(b.getContext(), source.path),
-                         "sac.store",
-                         {bodyValues.lookup(targetName), *exact}, {}, {});
-                continue;
-              }
-              auto value = expression(rhs, bodyAt, decl.symbol, bodyValues,
-                                      instances);
-              if (failed(value))
-                return failure();
-              bodyValues[targetName] = *value;
-              bodyLocals.insert(targetName);
-            }
-            return success();
-          };
-          if (failed(lowerTemplateBody(callable.declaration, ruleAt,
-                                       ruleValues, ruleLocals)))
-            return failure();
-          createOp(ruleAt, call.location(b.getContext(), source.path),
-                   "sac.yield", llvm::SmallVector<Value>{}, {}, {});
-          continue;
-        }
+      if (auto *callable = templateRule(call)) {
+        if (failed(emitTemplateRule(call, *callable, /*useResults=*/false)))
+          return failure();
+        continue;
       }
       return error() << "directly nested SAC Rules register automatically; "
                         "other module expression statements are not in the "
