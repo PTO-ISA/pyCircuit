@@ -1375,33 +1375,58 @@ LogicalResult Analyzer::analyzeAvailability(
     auto &ordered = rule.getBody().front();
     for (auto [index, capture] : llvm::enumerate(rule.getCaptures())) {
       const auto &leaves = definition.valueWires.find(capture)->second;
-      if (llvm::none_of(leaves, [&](unsigned wire) { return !wireSources[wire].empty(); }))
-        continue;
-      if (leaves.size() != 1 || !isa<ac::BitsType>(capture.getType()))
-        return rule.emitOpError("available capture currently requires scalar Bits");
       if (ordered.getArgument(index).use_empty())
         continue;
-      const auto &sources = wireSources[leaves.front()];
-      if (failed(budget.debit(sources.size(), rule)))
-        return failure();
-      consumer.guardCaptures.push_back({unsigned(index), sources});
+      for (unsigned leaf : leaves) {
+        const auto &sources = wireSources[leaf];
+        if (sources.empty())
+          continue;
+        const auto &field = definition.wires[leaf];
+        if (!isa<ac::BitsType>(field.type) ||
+            !isa<ac::BitsType, ac::StructType>(capture.getType()))
+          return rule.emitOpError("available captures require Bits or a Struct of Bits fields");
+        if (failed(budget.debit(sources.size() + field.endpoint.path.size(), rule)))
+          return failure();
+        consumer.guardCaptures.push_back({unsigned(index), sources,
+            {field.endpoint.path.begin(), field.endpoint.path.end()}});
+      }
     }
     if (consumer.guardCaptures.empty())
       continue;
 
     using Dependencies = SmallVector<unsigned>;
-    using ValueDependencies = llvm::DenseMap<Value, Dependencies>;
+    struct LeafDependency {
+      SmallVector<StringAttr, 2> fields;
+      unsigned availability;
+      bool operator==(const LeafDependency &) const = default;
+    };
+    using LeafDependencies = SmallVector<LeafDependency>;
+    using ValueDependencies = llvm::DenseMap<Value, LeafDependencies>;
     using CandidateDependencies = llvm::DenseMap<unsigned, Dependencies>;
     ValueDependencies required;
     CandidateDependencies candidateRequired;
-    for (const auto &capture : consumer.guardCaptures)
-      required[ordered.getArgument(capture.capture)].push_back(capture.capture);
+    for (auto [index, capture] : llvm::enumerate(consumer.guardCaptures))
+      required[ordered.getArgument(capture.capture)].push_back(
+          {capture.fields, unsigned(index)});
     using UseKind = StructuredDataCaptureUse::Kind;
     SmallVector<Operation *, 2> calls;
     SmallVector<IfOp> arms;
     auto unique = [](Dependencies &sources) {
       llvm::sort(sources);
       sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+    };
+    auto allLeaves = [&](ArrayRef<LeafDependency> leaves) {
+      Dependencies result;
+      for (const auto &leaf : leaves)
+        result.push_back(leaf.availability);
+      unique(result);
+      return result;
+    };
+    auto scalar = [](ArrayRef<unsigned> sources) {
+      LeafDependencies result;
+      for (unsigned id : sources)
+        result.push_back({{}, id});
+      return result;
     };
     auto demand = [&](Operation *use, unsigned operand, UseKind kind,
                       const Dependencies &sources) {
@@ -1414,22 +1439,50 @@ LogicalResult Analyzer::analyzeAvailability(
     };
     auto transfer = [&](auto &&self, Block &block, ValueDependencies &values,
                         CandidateDependencies &candidates)
-        -> FailureOr<SmallVector<Dependencies>> {
+        -> FailureOr<SmallVector<LeafDependencies>> {
       for (Operation &op : block) {
         if (failed(budget.debit(1, &op)))
           return failure();
-        auto deps = [&](Value operand) { return values.lookup(operand); };
+        auto projected = [&](Value operand) { return values.lookup(operand); };
+        auto deps = [&](Value operand) { return allLeaves(projected(operand)); };
         if (auto yield = dyn_cast<YieldOp>(op)) {
-          SmallVector<Dependencies> outputs;
+          SmallVector<LeafDependencies> outputs;
           for (auto [ordinal, value] : llvm::enumerate(yield.getValues())) {
-            outputs.push_back(deps(value));
+            outputs.push_back(projected(value));
             if (!isa<IfOp>(block.getParentOp()))
-              demand(yield, ordinal, UseKind::Return, outputs.back());
+              demand(yield, ordinal, UseKind::Return, allLeaves(outputs.back()));
           }
           return outputs;
         }
         if (auto read = dyn_cast<ReadOp>(op)) {
-          values[read.getValue()] = candidates.lookup(clocked->stateAccesses.lookup(read));
+          values[read.getValue()] =
+              scalar(candidates.lookup(clocked->stateAccesses.lookup(read)));
+          continue;
+        }
+        if (auto get = dyn_cast<ac::StructGetOp>(op)) {
+          auto dependencies = projected(get.getValue());
+          auto &result = values[get.getResult()];
+          for (auto &leaf : dependencies) {
+            if (!leaf.fields.empty()) {
+              if (leaf.fields.front() != get.getFieldAttr())
+                continue;
+              leaf.fields.erase(leaf.fields.begin());
+            }
+            result.push_back(std::move(leaf));
+          }
+          continue;
+        }
+        if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
+          auto shape = hardware.lookupStruct(cast<ac::StructType>(create.getResult().getType()));
+          if (!shape)
+            return create.emitOpError("availability requires a declared Struct");
+          auto &result = values[create.getResult()];
+          for (auto [field, value] : llvm::zip_equal(shape.getFields(), create.getValues()))
+            for (auto &leaf : projected(value)) {
+              leaf.fields.insert(leaf.fields.begin(),
+                                 cast<DictionaryAttr>(field).getAs<StringAttr>("name"));
+              result.push_back(std::move(leaf));
+            }
           continue;
         }
         if (auto branch = dyn_cast<IfOp>(op)) {
@@ -1458,6 +1511,14 @@ LogicalResult Analyzer::analyzeAvailability(
           continue;
         }
         if (auto call = dyn_cast<CallOp>(op)) {
+          if (clocked->childMethodCalls.contains(call)) {
+            for (auto [ordinal, argument] : llvm::enumerate(call.getInputs()))
+              demand(call, ordinal, UseKind::CallArgument, deps(argument));
+            // The verified invocation consumes complete actuals before any
+            // callee guard or state effect. The resulting candidate or
+            // return is consequently covered by its transaction prefix.
+            continue;
+          }
           auto local = clocked->methodCalls.find(call);
           if (local == clocked->methodCalls.end())
             return call.emitOpError("available captures through a bound call are not supported");
@@ -1465,7 +1526,7 @@ LogicalResult Analyzer::analyzeAvailability(
           auto &body = method.getBody().front();
           ValueDependencies arguments;
           for (auto [formal, actual] : llvm::zip_equal(body.getArguments(), call.getInputs()))
-            arguments[formal] = deps(actual);
+            arguments[formal] = projected(actual);
           calls.push_back(call);
           auto results = self(self, body, arguments, candidates);
           calls.pop_back();
@@ -1501,12 +1562,13 @@ LogicalResult Analyzer::analyzeAvailability(
           continue;
         }
         if (auto guard = dyn_cast<GuardOp>(op)) {
-          if (deps(guard.getPredicate()).empty())
+          auto ids = deps(guard.getPredicate());
+          if (ids.empty())
             continue;
           auto argument = dyn_cast<BlockArgument>(guard.getPredicate());
           if (!argument || argument.getOwner() != &ordered || &block != &ordered)
             return guard.emitOpError("an available guard requires a direct Rule input");
-          clocked->guardedCaptureUses.try_emplace(guard, argument.getArgNumber());
+          clocked->guardedCaptureUses.try_emplace(guard, ids.front());
           consumer.sampled = true;
           continue;
         }
@@ -1523,7 +1585,7 @@ LogicalResult Analyzer::analyzeAvailability(
           return op.emitOpError("capture availability requires a strict computation or ordered use");
         unique(inputs);
         for (Value value : op.getResults())
-          values[value] = inputs;
+          values[value] = scalar(inputs);
       }
       return block.getParentOp()->emitOpError("availability analysis requires an ordered terminator");
     };

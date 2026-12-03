@@ -907,6 +907,52 @@ parseSampledAdmission(RuleOp rule, const HardwareAnalysis &analysis,
   }
   if (requirements && nextRequirement != requirements.size())
     return rule->emitOpError() << "unlisted or duplicate sampled value requirement";
+  if (!analysis.getPackage()->hasAttr("ac.routed_contract")) {
+    // Argument admission is a prefix of the actual invocation. Authenticate
+    // its caller, receiver frame and selected path instead of accepting an
+    // unrelated value witness elsewhere in the Rule.
+    for (size_t i = 0; i < result.requirements.size();) {
+      const auto &first = result.requirements[i];
+      if (first.kind.getValue() != "call_argument") {
+        ++i;
+        continue;
+      }
+      const auto &caller = result.controls[first.control];
+      auto samePath = [](SampledPathRef left, SampledPathRef right) {
+        return left.selectionControl == right.selectionControl &&
+               (!left.selectionControl || left.whenTrue == right.whenTrue);
+      };
+      size_t control = first.control;
+      std::optional<uint64_t> prior;
+      for (; i < result.requirements.size(); ++i, ++control) {
+        const auto &argument = result.requirements[i];
+        if (argument.control != control || argument.kind.getValue() != "call_argument" ||
+            argument.occurrence != first.occurrence)
+          break;
+        if (failed(budget.debit(1, rule)))
+          return failure();
+        const auto &site = result.controls[control];
+        if ((prior && *prior >= argument.operand) || site.invocation != caller.invocation ||
+            !samePath(site.executionPath, caller.executionPath))
+          return rule->emitOpError("call argument admission differs from ordered actuals");
+        prior = argument.operand;
+      }
+      if (control >= result.controls.size())
+        return rule->emitOpError("call argument admission lacks its actual invocation");
+      const auto &callee = result.controls[control];
+      auto frame = callee.invocation.size() == caller.invocation.size() + 1
+                       ? dyn_cast<DictionaryAttr>(callee.invocation.getValue().back())
+                       : DictionaryAttr{};
+      if (failed(budget.debit(caller.invocation.size() + 1, rule)))
+        return failure();
+      if (callee.kind != SampledControlKind::CallableGuard || !frame ||
+          frame.get("call") != first.occurrence ||
+          !llvm::equal(caller.invocation,
+                       callee.invocation.getValue().take_front(caller.invocation.size())) ||
+          !samePath(callee.executionPath, caller.executionPath))
+        return rule->emitOpError("call argument admission lacks its actual invocation");
+    }
+  }
   uint64_t nextResource = 0;
   if (resources && failed(charge(budget, rule, resources.size(),
                                  sizeof(SampledResourceView)))) return failure();
@@ -4320,7 +4366,7 @@ private:
   }
   FailureOr<bool> guardedResultCapture(const Occurrence &entry,
       const TransactionWriterView &producer, size_t producerOccurrence,
-      RuleOp consumer, unsigned capture) {
+      RuleOp consumer, unsigned capture, ArrayRef<StringAttr> captureFields) {
     if ((consumer == producer.rule &&
          size_t(&entry - occurrences.data()) == producerOccurrence) ||
         consumer->getParentOp() != entry.module ||
@@ -4440,17 +4486,53 @@ private:
     llvm::DenseSet<unsigned> dataSlots;
     llvm::DenseSet<Value> dataValues;
     llvm::DenseSet<Operation *> computations;
-    SmallVector<Value> work{payload};
+    DenseMap<Value, SmallVector<FieldPath>> propagated;
+    SmallVector<std::pair<Value, FieldPath>> work;
+    work.emplace_back(payload, FieldPath(captureFields.begin(), captureFields.end()));
     dataValues.insert(payload);
     while (!work.empty()) {
-      Value value = work.pop_back_val();
-      for (Operation *user : value.getUsers()) {
+      auto [value, path] = work.pop_back_val();
+      auto &paths = propagated[value];
+      if (failed(budget.debit(1 + path.size() * (1 + paths.size()) + paths.size(), consumer)))
+        return failure();
+      if (llvm::is_contained(paths, path))
+        continue;
+      paths.push_back(path);
+      for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
         if (failed(budget.debit(1, user))) return failure();
-        if (user->getParentOp() != consumer ||
-            (!isStrictBitsOperation(user) && !prefixSelects.contains(user))) continue;
+        if (user->getParentOp() != consumer)
+          continue;
+        if (auto get = dyn_cast<StructGetOp>(user)) {
+          computations.insert(user);
+          if (path.empty() || path.front() == get.getFieldAttr()) {
+            auto rest = ArrayRef<StringAttr>(path).drop_front(path.empty() ? 0 : 1);
+            dataValues.insert(get.getResult());
+            work.emplace_back(get.getResult(), FieldPath(rest.begin(), rest.end()));
+          }
+          continue;
+        }
+        if (auto create = dyn_cast<StructCreateOp>(user)) {
+          auto shape = analysis.lookupStruct(create.getResult().getType());
+          if (!shape || use.getOperandNumber() >= shape.getFields().size())
+            return false;
+          auto field = cast<DictionaryAttr>(shape.getFields()[use.getOperandNumber()])
+                           .getAs<StringAttr>("name");
+          FieldPath fieldPath{field};
+          fieldPath.append(path);
+          computations.insert(user);
+          dataValues.insert(create.getResult());
+          work.emplace_back(create.getResult(), std::move(fieldPath));
+          continue;
+        }
+        if (!path.empty() ||
+            (!isStrictBitsOperation(user) && !prefixSelects.contains(user)))
+          continue;
         computations.insert(user);
-        for (Value result : user->getResults())
-          if (dataValues.insert(result).second) work.push_back(result);
+        for (Value result : user->getResults()) {
+          dataValues.insert(result);
+          work.emplace_back(result, FieldPath{});
+        }
       }
     }
     auto *terminator = body.getTerminator();
@@ -4461,7 +4543,7 @@ private:
       if (!dataValues.contains(requiredPayload))
         continue;
       auto kind = requirement.kind.getValue();
-      if (kind != "state_write" && kind != "return" && kind != "log" &&
+      if (kind != "state_write" && kind != "call_argument" && kind != "return" && kind != "log" &&
           kind != "assert" && kind != "branch")
         continue;
       if (failed(budget.debit(1, consumer))) return failure();
@@ -4470,11 +4552,13 @@ private:
       auto reached = matchesPath(operation.getPath(), control.executionPath);
       if (failed(reached) || failed(available)) return failure();
       if (!*reached || !*available ||
-          (kind != "state_write" && !control.invocation.empty()) ||
+          (kind != "state_write" && kind != "call_argument" && !control.invocation.empty()) ||
           (kind == "return" && control.executionPath.selectionControl))
         return false;
       bool matched = false;
-      if (kind == "state_write" && requirement.operand == 1 && writer) {
+      if (kind == "call_argument" && !analysis.getPackage()->hasAttr("ac.routed_contract")) {
+        matched = true; // The admission parser has checked the actual entry.
+      } else if (kind == "state_write" && requirement.operand == 1 && writer) {
         // A reached write retains its demand after a later write replaces D.
         // A surviving output must still be the exact demanded payload.
         for (const auto &candidate : writer->candidates) {
@@ -4543,6 +4627,26 @@ private:
       if (!matched) return false;
       dataRequirements.insert(requirement.operation);
     }
+    DenseMap<Value, SmallVector<const SampledValueRequirement *>> callCoverage;
+    for (const auto &requirement : view.requirements) {
+      if (requirement.kind.getValue() != "call_argument" ||
+          !dataRequirements.contains(requirement.operation))
+        continue;
+      auto operation = requirement.operation;
+      SmallVector<Value> pending{operation.getPayload()};
+      DenseSet<Value> visited;
+      while (!pending.empty()) {
+        Value value = pending.pop_back_val();
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        if (!dataValues.contains(value) || !visited.insert(value).second)
+          continue;
+        callCoverage[value].push_back(&requirement);
+        for (Operation *user : value.getUsers())
+          if (computations.contains(user))
+            llvm::append_range(pending, user->getResults());
+      }
+    }
     // Table updates and candidate merges carry the scalar through an
     // aggregate. Follow the actual candidate expression before permitting
     // a capture use at a row update. Every path that can publish that value
@@ -4550,6 +4654,24 @@ private:
     llvm::DenseSet<OpOperand *> candidateUses;
     SmallVector<std::pair<Value, bool>> selected;
     auto covers = [&](Value value) -> FailureOr<bool> {
+      auto pathCovered = [&](const SampledValueRequirement &requirement)
+          -> FailureOr<bool> {
+        auto path = view.controls[requirement.control].executionPath;
+        while (path.selectionControl) {
+          if (failed(budget.debit(selected.size() + 1, consumer)))
+            return failure();
+          const auto &selection = view.controls[*path.selectionControl];
+          if (!llvm::is_contained(selected, std::pair{selection.raw, path.whenTrue}))
+            return false;
+          path = selection.executionPath;
+        }
+        return true;
+      };
+      for (const auto *entry : callCoverage.lookup(value)) {
+        auto covered = pathCovered(*entry);
+        if (failed(covered) || *covered)
+          return covered;
+      }
       for (const auto &requirement : view.requirements) {
         if (failed(budget.debit(1, consumer)))
           return failure();
@@ -4558,17 +4680,9 @@ private:
             requirement.kind.getValue() != "state_write" ||
             requirement.operand != 1 || operation.getPayload() != value)
           continue;
-        auto path = view.controls[requirement.control].executionPath;
-        while (path.selectionControl) {
-          if (failed(budget.debit(selected.size() + 1, consumer)))
-            return failure();
-          const auto &selection = view.controls[*path.selectionControl];
-          if (!llvm::is_contained(selected, std::pair{selection.raw, path.whenTrue}))
-            break;
-          path = selection.executionPath;
-        }
-        if (!path.selectionControl)
-          return true;
+        auto covered = pathCovered(requirement);
+        if (failed(covered) || *covered)
+          return covered;
       }
       return false;
     };
@@ -4626,7 +4740,7 @@ private:
     if (writer && !dataRequirements.empty())
       for (const auto &candidate : writer->candidates) {
         auto &edge = terminator->getOpOperand(candidate.dataIndex);
-        if (!isa<TableType>(edge.get().getType()) &&
+        if (!dataValues.contains(edge.get()) && !isa<TableType>(edge.get().getType()) &&
             !edge.get().getDefiningOp<ValueMergeOp>())
           continue;
         auto accepted = candidateData(candidateData, edge);
@@ -4841,8 +4955,7 @@ private:
           if (!child || operand >= target.getBody().front().getNumArguments()) return false;
           pending.emplace_back(*child, target.getBody().front().getArgument(operand), path);
         } else if (auto consumer = dyn_cast<RuleOp>(owner)) {
-          if (!path.empty()) return false;
-          auto guarded = guardedResultCapture(at, writer, root, consumer, operand);
+          auto guarded = guardedResultCapture(at, writer, root, consumer, operand, path);
           if (failed(guarded)) return failure();
           if (!*guarded) return false;
           provedUse = true;

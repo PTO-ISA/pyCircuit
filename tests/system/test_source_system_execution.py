@@ -2888,24 +2888,28 @@ def test_compiler_output_validity_gates_only_reached_consumers(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "output validity provider"
     consumer = tmp_path / "output validity consumer"
-    _ok(_compile(source, "output_validity_provider.py", provider))
+    _ok(_compile(source, "output_validity_provider.py", provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "unavailable validity body.ac"
     (source / "output_validity_provider.py").unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, "output_validity_bench.py", consumer, [provider]))
+        _ok(_compile(source, "output_validity_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
     final = tmp_path / "output-validity-system.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(provider),
             str(consumer),
             "--top",
             "checks.output_validity_bench.ExerciseOutputValidity",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -2964,6 +2968,98 @@ def test_compiler_output_validity_gates_only_reached_consumers(tmp_path):
             transcripts.append([row for row in records if row["kind"] != "result"])
     assert transcripts[0] == transcripts[1] == transcripts[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+    # Reordering the packed argument's witness relative to the scalar one
+    # must fail independently when final is read back.
+    altered, replacements = re.subn(
+        r'(kind = "call_argument", [^\n]*?operand = )0 : i64',
+        r"\g<1>2 : i64",
+        final.read_text(encoding="utf-8"),
+        count=1,
+    )
+    assert replacements == 1
+    invalid = tmp_path / "bad-call-argument.ac"
+    invalid.write_text(altered, encoding="utf-8")
+    checked = _run([
+        str(_install() / "bin/pycircuit-opt"), str(invalid), "--ac-verify-hardware",
+    ])
+    assert checked.returncode != 0
+    assert "call argument admission differs from ordered actuals" in checked.stderr
+
+    invalid.write_text(
+        final.read_text(encoding="utf-8").replace(
+            'kind = "call_argument"', 'kind = "return"', 1,
+        ),
+        encoding="utf-8",
+    )
+    checked = _run([
+        str(_install() / "bin/pycircuit-opt"), str(invalid), "--ac-verify-hardware",
+    ])
+    assert checked.returncode != 0
+    assert "ordinary transaction results require structured final admission" in checked.stderr
+
+
+def test_structured_call_requires_an_unread_argument_field(tmp_path):
+    filename = "whole_argument.py"
+    (tmp_path / filename).write_text(
+        """import pycircuit as ac
+@ac.struct
+class Packet:
+    data: ac.u8
+    spare: ac.u8
+@ac.module
+def OptionalWord(word: ac.u8, enabled: ac.u1) -> ac.u8:
+    @ac.rule(guard=lambda: enabled)
+    def produce() -> ac.u8:
+        return word
+    return produce
+@ac.module
+def Destination():
+    saved: ac.u8 = 0
+    @ac.method
+    def store(packet: Packet) -> None:
+        saved = packet.data
+    @ac.method
+    def read() -> ac.u8:
+        return saved
+@ac.system
+def Exercise():
+    phase: ac.u8 = 0
+    spare = OptionalWord(phase, phase != 1)
+    packet = Packet(data=phase + 7, spare=spare)
+    target = Destination()
+    @ac.rule
+    def consume() -> None:
+        target.store(packet)
+    @ac.rule
+    def observe() -> None:
+        ac.log("info", "whole argument", target.read())
+    @ac.rule
+    def tick() -> None:
+        phase = phase + 1
+""",
+        encoding="utf-8",
+    )
+    unit, final = tmp_path / "unit", tmp_path / "final.ac"
+    _ok(_compile(tmp_path, filename, unit, ir="sac"))
+    _ok(
+        _cli(
+            "link", "--ir", "structured", str(unit), "--top",
+            "checks.whole_argument.Exercise", "--target", "final", "-o", str(final),
+        )
+    )
+    for target in ("cpp", "verilog"):
+        root = tmp_path / target
+        root.mkdir()
+        binary = _bundle(final, root, target)
+        args = ["--cycles", "4", "--workers", "1"] if target == "cpp" else ["+cycles=4"]
+        records = _records(_ok(_run([str(binary), *args], timeout=30)))
+        observed = [
+            int(row["values"][0]["value"])
+            for row in records
+            if row["kind"] == "log" and row["spec"]["event"] == "whole argument"
+        ]
+        assert observed == [0, 0, 7, 7, 7, 7, 9, 9]
 
 
 @pytest.mark.parametrize("with_while", [False, True], ids=["for", "for-while"])

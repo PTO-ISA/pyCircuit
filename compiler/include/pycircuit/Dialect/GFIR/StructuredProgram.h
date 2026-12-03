@@ -169,12 +169,13 @@ struct StructuredInputAvailability {
 struct StructuredGuardCapture {
   unsigned capture;
   StructuredAvailability sources;
+  llvm::SmallVector<mlir::StringAttr, 2> fields;
 };
 
 struct StructuredDataCaptureUse {
   llvm::SmallVector<unsigned> captures;
   unsigned operand;
-  enum class Kind { StateWrite, Return, Observation, Assertion, Branch } kind;
+  enum class Kind { StateWrite, Return, Observation, Assertion, Branch, CallArgument } kind;
   /// Local Method call sites from the consuming Rule to this operation.
   llvm::SmallVector<mlir::Operation *, 2> calls;
 };

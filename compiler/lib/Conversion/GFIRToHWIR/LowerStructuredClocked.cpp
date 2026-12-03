@@ -1886,6 +1886,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
           case Kind::Observation: kind = "log"; break;
           case Kind::Assertion: kind = "assert"; break;
           case Kind::Branch: kind = "branch"; break;
+          case Kind::CallArgument: kind = "call_argument"; break;
           }
           sampled->requirements.push_back(builder.getDictionaryAttr({
               builder.getNamedAttr("control", builder.getI64IntegerAttr(control)),
@@ -2072,10 +2073,11 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     captures.push_back(q);
   }
   SmallVector<std::pair<unsigned, unsigned>> guardCaptures;
-  for (const auto &capture : plan.rules[index].guardCaptures) {
+  for (auto [availabilityIndex, capture] :
+       llvm::enumerate(plan.rules[index].guardCaptures)) {
     auto available = availability(capture.sources);
     if (failed(available)) return failure();
-    guardCaptures.emplace_back(capture.capture, captures.size());
+    guardCaptures.emplace_back(availabilityIndex, captures.size());
     captures.push_back(*available);
   }
   SmallVector<std::pair<unsigned, unsigned>> memoryCaptures;
