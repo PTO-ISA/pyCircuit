@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "HardwareSourceCheckPreflight.h"
+#include "SourceProvenance.h"
 #include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
@@ -642,8 +643,28 @@ FailureOr<detail::ResolvedSourceEffectOwner> detail::resolveSourceEffectOwner(
       failed(verifySourceOwner(sourceOwner,
                                [&] { return diagnosticSite->emitOpError(); })))
     return failure();
-  if (location.getAs<StringAttr>("path") !=
-      sourceOwner.getAs<StringAttr>("path"))
+  if (auto reference = diagnosticSite->getAttr("ac.source_site")) {
+    auto observation = dyn_cast<SourceObserveOp>(diagnosticSite);
+    auto identity = observation ? observation->getAttrOfType<DictionaryAttr>("ac.observation_id")
+                                : DictionaryAttr();
+    if (!identity || !identity.get("flattened_owner") || !invocation.empty() ||
+        !isa<DenseI32ArrayAttr>(reference) || failed(metadata(reference)))
+      return error() << "authored source reference requires a flattened observation";
+    auto package = analysis.getPackage();
+    auto records = package->getAttrOfType<ArrayAttr>(sourceSitesAttr);
+    auto index = cast<DenseI32ArrayAttr>(reference);
+    auto authored = lookupAuthoredSiteLocation(records, index, "ac.observe");
+    if (!authored || authoredSiteSpan(authored) != location)
+      return error() << "flattened observation span must equal its authored source reference";
+    auto row = cast<ArrayAttr>(records[index[0]]);
+    auto lexicalOwner = cast<DictionaryAttr>(row[0]);
+    auto owners = package->getAttrOfType<ArrayAttr>("ac.source_units");
+    if (!owners || failed(pay(owners.size(), observation)) ||
+        !llvm::is_contained(owners, lexicalOwner) ||
+        failed(verifySourceOwner(lexicalOwner, error)))
+      return error() << "flattened observation requires an admitted lexical SourceOwner";
+  } else if (location.getAs<StringAttr>("path") !=
+             sourceOwner.getAs<StringAttr>("path"))
     return diagnosticSite->emitOpError()
            << "source effect span must match logical owner SourceOwner";
   return std::move(result);

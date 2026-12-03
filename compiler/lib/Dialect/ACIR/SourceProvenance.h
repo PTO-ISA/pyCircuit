@@ -67,6 +67,25 @@ inline mlir::LocationAttr lookupAuthoredSiteLocation(
   return decodeAuthoredLocation(path, row[2]);
 }
 
+inline mlir::DictionaryAttr authoredSiteSpan(mlir::LocationAttr source) {
+  auto range = mlir::dyn_cast_if_present<mlir::FileLineColRange>(source);
+  if (!range)
+    return {};
+  mlir::Builder b(range.getContext());
+  uint64_t line = range.getStartLine(), column = range.getStartColumn();
+  uint64_t endLine = range.getEndLine(), endColumn = range.getEndColumn();
+  if (std::pair(endLine, endColumn) <= std::pair(line, column)) {
+    endLine = line;
+    endColumn = column + 1;
+  }
+  return b.getDictionaryAttr({
+      b.getNamedAttr("path", range.getFilename()),
+      b.getNamedAttr("line", b.getI64IntegerAttr(line)),
+      b.getNamedAttr("column", b.getI64IntegerAttr(column)),
+      b.getNamedAttr("end_line", b.getI64IntegerAttr(endLine)),
+      b.getNamedAttr("end_column", b.getI64IntegerAttr(endColumn))});
+}
+
 // A file owns one table. Each definition stores its common AST path prefix;
 // each row stores the remainder and the line/column relative to that file.
 inline mlir::ArrayAttr encodeAuthoredSites(mlir::DictionaryAttr owner,

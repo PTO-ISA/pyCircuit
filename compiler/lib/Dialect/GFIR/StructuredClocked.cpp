@@ -1093,20 +1093,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
       auto source = ac::detail::lookupAuthoredSiteLocation(
           package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
           effect.getSourceSiteAttr(), effect.getKind() == "assert" ? "ac.expect" : "ac.observe");
-      if (auto range = dyn_cast_if_present<FileLineColRange>(source)) {
-        uint64_t line = range.getStartLine(), column = range.getStartColumn();
-        uint64_t endLine = range.getEndLine(), endColumn = range.getEndColumn();
-        if (std::pair(endLine, endColumn) <= std::pair(line, column)) {
-          endLine = line;
-          endColumn = column + 1;
-        }
-        return builder.getDictionaryAttr({
-            builder.getNamedAttr("path", range.getFilename()),
-            builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
-            builder.getNamedAttr("column", builder.getI64IntegerAttr(column)),
-            builder.getNamedAttr("end_line", builder.getI64IntegerAttr(endLine)),
-            builder.getNamedAttr("end_column", builder.getI64IntegerAttr(endColumn))});
-      }
+      if (auto span = ac::detail::authoredSiteSpan(source))
+        return span;
     }
     auto loc = dyn_cast<FileLineColLoc>(op->getLoc());
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;

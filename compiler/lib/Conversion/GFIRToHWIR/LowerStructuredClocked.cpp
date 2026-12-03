@@ -2866,6 +2866,9 @@ LogicalResult ClockedMaterializer::bindObservations() {
           builder.getNamedAttr("spec", effect.getSpecAttr()),
           builder.getNamedAttr("ac.location", observation.location),
           builder.getNamedAttr("ac.observation_id", id)});
+      if (id.get("flattened_owner"))
+        if (auto reference = effect.getSourceSiteAttr())
+          terminal->setAttr("ac.source_site", reference);
       terminal->setLoc(effect.getLoc());
     }
   }
