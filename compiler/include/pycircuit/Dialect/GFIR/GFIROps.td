@@ -119,9 +119,15 @@ def GFIR_PrimitiveOp : GFIR_Op<"primitive", [Symbol]> {
 def GFIR_VarOp : GFIR_Op<"var", [Symbol,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Declare persistent state owned by this module instance";
-  let arguments = (ins SymbolNameAttr:$sym_name, AnyType:$initial);
+  let description = [{
+    Initialization and reset may use different closed values. When a
+    reset value is absent, reset restores the initializer.
+  }];
+  let arguments = (ins SymbolNameAttr:$sym_name, AnyType:$initial,
+      Optional<AnyType>:$reset_value);
   let assemblyFormat =
-      "$sym_name `init` $initial attr-dict `:` type($initial)";
+      "$sym_name `init` $initial (`reset` `(` $reset_value^ `:` type($reset_value) `)`)?"
+      " attr-dict `:` type($initial)";
   let hasVerifier = 1;
 }
 

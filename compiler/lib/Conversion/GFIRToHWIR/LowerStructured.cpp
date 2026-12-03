@@ -215,9 +215,7 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   ac::HardwareAnalysis inputAnalysis(package);
   if (failed(inputLayout.mapInputs(*block, builder, inputAnalysis, mapping)))
     return failure();
-  if (!source.getBody().front().getOps<gfir::AsyncRegOp>().empty() ||
-      !source.getBody().front().getOps<gfir::AsyncFifoOp>().empty() ||
-      !source.getBody().front().getOps<gfir::ClockSourceOp>().empty()) {
+  if (facts.explicitDomains) {
     auto domains = program.root->getAttrOfType<ArrayAttr>("domains");
     SmallVector<Attribute> names;
     SmallVector<NamedAttribute> clocks;
@@ -241,7 +239,7 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     module->setAttr("ac.domain_clock_inputs", builder.getDictionaryAttr(clocks));
     if (Attribute ports = source->getAttr("ac.port_domains"))
       module->setAttr("ac.port_domains", ports);
-  } else if (program.registeredClocks) {
+  } else if (program.namedClockDomains) {
     module->setAttr("ac.domain_params", builder.getArrayAttr({}));
   }
   llvm::DenseMap<unsigned, Value> inputCompanions;
@@ -312,7 +310,7 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addAttribute("occurrence",
                          instanceOccurrence(source, instance,
                                             found->second.ordinal, builder));
-      if (program.registeredClocks && child->clocked)
+      if (program.namedClockDomains && child->clocked)
         state.addAttribute("ac.domain_bindings", instance->getAttr("domains"));
     } else {
       state.addTypes(operation.getResultTypes());

@@ -322,7 +322,7 @@ struct StructuredProgram {
   mlir::ArrayAttr samples;
   mlir::DictionaryAttr executionModel;
   unsigned rootIndex;
-  bool registeredClocks = false;
+  bool namedClockDomains = false;
   std::optional<StructuredAtomicStep> atomicStep;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
 };

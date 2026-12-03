@@ -431,9 +431,9 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     return failure();
   if (Attribute raw = module->getAttr("reset_kind")) {
     auto kind = dyn_cast<StringAttr>(raw);
-    if (!clocked || !result.registeredClocks || !kind ||
+    if (!clocked || !result.namedClockDomains || !kind ||
         (kind.getValue() != "sync" && kind.getValue() != "async"))
-      return module.emitOpError("reset_kind requires a clocked Module in a derived clock graph");
+      return module.emitOpError("reset_kind requires a clocked Module in a named clock graph");
   }
   Attribute rawDomains = module->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
@@ -450,10 +450,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     derivedInputs.try_emplace(clock.getDomain(), clock);
   }
   if (module->hasAttr("ac.port_domains") &&
-      (!explicitRoot || (body->getOps<AsyncRegOp>().empty() &&
-                         body->getOps<AsyncFifoOp>().empty() && derivedDomains.empty()) ||
-       !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
-    return module.emitOpError("port domains require an explicit root with CDC or derived clocks");
+      (!explicitRoot || !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
+    return module.emitOpError("port domains require an explicit named root");
   if (explicitRoot) {
     if (!domains || domains.size() != explicitInputs.size() + derivedDomains.size())
       return module.emitOpError("formal domains must match external and derived clock names");
@@ -1830,7 +1828,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
     clockedModules.erase(top);
   if (clockedModules.contains(top) != detail::hasGeneratedDomain(result.root))
     return result.root.emitOpError("generated domain must match the selected Module's domains");
-  result.registeredClocks = !top.getBody().front().getOps<ClockSourceOp>().empty();
+  result.namedClockDomains = !explicitInputs.empty();
   for (auto module : modules)
     if (failed(verifyDefinition(module, clockedModules.contains(module))))
       return failure();

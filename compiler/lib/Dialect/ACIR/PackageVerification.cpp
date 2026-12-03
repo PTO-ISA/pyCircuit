@@ -76,8 +76,7 @@ LogicalResult detail::verifyHardwarePackageStage(
       bool structuredDomains = module && !marker && stage &&
                            stage.getValue() == "final" &&
                            !module.getBody().empty() &&
-                           (!module.getBody().front().getOps<CDCRefinementOp>().empty() ||
-                            !module.getBody().front().getOps<ClockSourceOp>().empty());
+                           module->hasAttr("ac.domain_clock_inputs");
       if (!module || (!domainProfile && !structuredDomains)) {
         operation->emitOpError("ac.port_domains requires a contract-7 Module "
                                "or a final Structured Module with named clocks");

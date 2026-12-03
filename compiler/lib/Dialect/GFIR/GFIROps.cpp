@@ -489,6 +489,10 @@ LogicalResult PrimitiveOp::verify() {
 LogicalResult VarOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct gfir.module placement");
+  if (Value reset = getResetValue();
+      reset && !ac::areEquivalentHardwareTypes(getInitial().getType(),
+                                                reset.getType()))
+    return emitOpError("reset value requires the same type as the initializer");
   return success();
 }
 

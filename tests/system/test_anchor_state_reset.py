@@ -1036,6 +1036,10 @@ def test_two_domain_event_batch_has_one_commit_barrier(tmp_path, monkeypatch):
             "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
         )
     )
+    _verify_two_domain_event_consumers(final, tmp_path)
+
+
+def _verify_two_domain_event_consumers(final, tmp_path):
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, BARRIER_CPP)
     for mode, source, top, marker in (
@@ -1072,6 +1076,74 @@ def test_two_domain_event_batch_has_one_commit_barrier(tmp_path, monkeypatch):
         if mode == "physical":
             assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 3
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
+STRUCTURED_BARRIER_LANE = r"""
+  gfir.module @cdc.barrier.@LANE@() -> (!word)
+      attributes {source_owner = #owner, input_names = [], output_names = ["q"], domains = ["default"]} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %reset_value = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    gfir.var @count init %initial reset(%reset_value : !word) : !word
+    "gfir.rule"() ({
+      %old = gfir.read @count : !word
+      %limit = "ac.bits.constant"() {value = #ac.math_int<7>} : () -> !word
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+      %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+      %poison = "ac.bits.constant4"() {pattern = "@POISON@"} : () -> !bit
+      %at_limit = "ac.bits.compare"(%old, %limit) {predicate = "case_eq"} : (!word, !word) -> !bit
+      %enable = "ac.bits.select"(%at_limit, %poison, %yes) : (!bit, !bit, !bit) -> !bit
+      gfir.guard %enable : !bit
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!word, !word) -> !word
+      "gfir.write"(%next) {state = @count} : (!word) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = () -> ()} : () -> ()
+    %q = gfir.read @count : !word
+    gfir.yield %q : !word
+  }
+"""
+
+
+STRUCTURED_TWO_DOMAIN_BARRIER = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+#owner = {package = "cdc", path = "barrier.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+@LANES@
+  gfir.module @cdc.barrier.Top(%fast: !bit, %slow: !bit, %reset: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["write_clock", "pyc_clk", "pyc_rst"], output_names = [], domains = ["W", "R"]} {
+    gfir.instance @fast of @cdc.barrier.Fast {domains = {default = "W"}}
+    gfir.instance @slow of @cdc.barrier.Slow {domains = {default = "R"}}
+    %fast_q = gfir.call @fast() : () -> !word
+    %slow_q = gfir.call @slow() : () -> !word
+    gfir.yield
+  }
+  gfir.root @cdc.barrier.Top kind "module" {domains = [{name = "R", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}, {name = "W", edge = "rising", clock = {input = 0 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+def test_structured_two_domain_event_batch_has_one_commit_barrier(tmp_path):
+    lanes = [
+        STRUCTURED_BARRIER_LANE.replace("@LANE@", name).replace("@POISON@", guard)
+        for name, guard in (("Fast", "1"), ("Slow", "x"))
+    ]
+    design = tmp_path / "barrier.gfir.mlir"
+    design.write_text(
+        STRUCTURED_TWO_DOMAIN_BARRIER.replace("@LANES@", "".join(lanes)),
+        encoding="utf-8",
+    )
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "barrier.ac"
+    _ok(
+        _run(
+            [optimizer, str(design), "--gfir-to-hwir", "--ac-verify-hardware",
+             "-o", str(final)]
+        )
+    )
+    assert "ac.routed_contract" not in final.read_text(encoding="utf-8")
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    _verify_two_domain_event_consumers(final, tmp_path)
 
 
 def test_ir_anchor_reset_value_public_consumers(tmp_path, monkeypatch):

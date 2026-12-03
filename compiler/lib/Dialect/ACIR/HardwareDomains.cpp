@@ -21,13 +21,20 @@ bool usesNamedHardwareDomains(mlir::ModuleOp package) {
   if (contract && contract.getInt() == 7)
     return true;
   auto stage = package->getAttrOfType<StringAttr>("ac.stage");
-  return stage && stage.getValue() == "final" &&
-         package.walk([](Operation *op) {
-           return isa<CDCRefinementOp, ClockSourceOp>(op)
-                      ? WalkResult::interrupt()
-                      : WalkResult::advance();
-         })
-             .wasInterrupted();
+  if (!stage || stage.getValue() != "final")
+    return false;
+  auto modules = package.getOps<ModuleOp>();
+  if (llvm::any_of(modules, [](ModuleOp module) {
+        return module->hasAttr("ac.domain_clock_inputs");
+      }))
+    return true;
+  return llvm::any_of(modules, [](ModuleOp module) {
+    if (module.getBody().empty())
+      return false;
+    auto &body = module.getBody().front();
+    return !body.getOps<CDCRefinementOp>().empty() ||
+           !body.getOps<ClockSourceOp>().empty();
+  });
 }
 
 FailureOr<bool> isKnownInRangeTableSelection(

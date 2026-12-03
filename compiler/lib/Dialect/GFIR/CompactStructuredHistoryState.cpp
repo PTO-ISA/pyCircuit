@@ -67,7 +67,7 @@ std::optional<HistoryPlan> planHistory(const StructuredDefinition &definition,
     Type type = variable.getInitial().getType();
     auto width = hardware.getPackedWidth(type, {}, variable);
     if (!isa<ac::BitsType>(type) || failed(width) || !*width || *width > 64 ||
-        hasOtherAttributes(variable, {"sym_name"}))
+        variable.getResetValue() || hasOtherAttributes(variable, {"sym_name"}))
       return std::nullopt;
     stateNames.try_emplace(variable.getSymNameAttr(), index);
     plan.updates.push_back({variable, {}, {}, {}, {}});

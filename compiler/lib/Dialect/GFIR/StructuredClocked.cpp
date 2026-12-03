@@ -167,6 +167,9 @@ LogicalResult ClockedAnalyzer::collect() {
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
         return failure();
+      if (Value reset = var.getResetValue();
+          reset && failed(verifyInitializer(reset, var, budget)))
+        return failure();
       variables.try_emplace(var.getSymName(), plan.variables.size());
       plan.variables.push_back(var);
     } else if (auto instance = dyn_cast<InstanceOp>(op)) {
