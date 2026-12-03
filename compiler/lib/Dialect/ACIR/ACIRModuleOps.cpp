@@ -212,10 +212,10 @@ LogicalResult YieldOp::verify() {
   for (Type type : getOperandTypes())
     if (!hardware(type)) return emitOpError("legacy yield requires hardware payloads");
   if (!isa_and_nonnull<ModuleOp, RuleOp, TableMapOp, TableMatchOp,
-                       SourceMethodOp, SourceTransactionOp, SourceBranchOp>(
+                       SourceMethodOp, SourceTransactionOp>(
           (*this)->getParentOp()))
     return emitOpError() << "must terminate a module, rule, table region, "
-                            "Method, transaction or source branch";
+                            "Method or transaction";
   return success();
 }
 LogicalResult ModuleImportOp::verify() {
@@ -310,19 +310,9 @@ DictionaryAttr declarationSourceOwner(Operation *operation) {
 // from the staged dispatcher row and the check-plan tier after the ops
 // archive stopped referencing the analysis target.
 namespace detail {
-// Only statement arms extend a callable body. Other region owners (including
-// guards and pure helpers) never acquire source-effect placement by ancestry.
 Operation *sourceEffectCallable(Operation *operation) {
   Region *region = operation->getParentRegion();
   Operation *parent = operation->getParentOp();
-  while (auto branch = dyn_cast_or_null<SourceBranchOp>(parent)) {
-    if (branch->getNumRegions() != 2)
-      return nullptr;
-    if (region != &branch.getThenRegion() && region != &branch.getElseRegion())
-      return nullptr;
-    region = branch->getParentRegion();
-    parent = branch->getParentOp();
-  }
   return isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent) &&
                  parent->getNumRegions() == 2 && region == &parent->getRegion(1)
              ? parent

@@ -778,42 +778,6 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
         },
         call);
   }
-  if (auto branch = dyn_cast<SourceBranchOp>(operation)) {
-    if (failed(predicate(*this, branch.getCondition(), scope, branch,
-                         "source branch condition", requireResolved)))
-      return failure();
-    uint64_t work = 0;
-    for (Region *arm : {&branch.getThenRegion(), &branch.getElseRegion()}) {
-      if (!arm->hasOneBlock() || arm->front().empty() ||
-          arm->front().getNumArguments() || !isa<YieldOp>(arm->front().back()))
-        return branch.emitOpError() << "source branch arm requires one block, no "
-                                      "arguments and final ac.yield";
-      auto &yield = arm->front().back();
-      if (yield.getNumOperands() != branch.getNumResults())
-        return yield.emitOpError()
-               << "source branch yield arity must match results";
-      for (auto [actual, expected] :
-           llvm::zip(yield.getOperandTypes(), branch.getResultTypes())) {
-        auto charge = [&](uint64_t units, uint64_t bytes) -> LogicalResult {
-          uint64_t slots = bytes / 8 + (bytes % 8 != 0);
-          if (units > 1024 * 1024 - work || slots > 1024 * 1024 - work - units)
-            return mlir::emitError(UnknownLoc::get(branch->getContext()))
-                   << "source branch verification budget exceeded";
-          work += units + slots;
-          return success();
-        };
-        auto left = detail::resolveSourceBranchResultType(actual, *this, scope, &yield, charge);
-        auto right = detail::resolveSourceBranchResultType(expected, *this, scope, branch, charge);
-        if (failed(left) || failed(right))
-          return failure();
-        if (!areEquivalentHardwareTypes(*left, *right))
-          return yield.emitOpError()
-                 << "source branch yields require matching nominal or Bits results";
-      }
-    }
-    // The arm payload-effect allowlist remains the native region grammar.
-    return success();
-  }
   if (auto transaction = dyn_cast<SourceTransactionOp>(operation)) {
     if (failed(predicate(*this, transaction.getClk(), scope, transaction,
                          "transaction clock", requireResolved)) ||

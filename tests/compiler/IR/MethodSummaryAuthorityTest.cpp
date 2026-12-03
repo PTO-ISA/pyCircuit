@@ -157,7 +157,7 @@ protected:
     file.walk([&](mlir::Operation *op) {
       if (isa<ac::SourceStateReadOp, ac::SourceStateWriteOp,
               ac::SourceFormalWriteOp, ac::SourceMethodOp,
-              ac::SourceMethodCallOp, ac::SourceBranchOp,
+              ac::SourceMethodCallOp,
               ac::SourceTransactionOp>(op)) {
         result = analysis.verifyTransactionSurfaceOperation(op, {}, true);
         return failed(result) ? mlir::WalkResult::interrupt()
@@ -528,33 +528,6 @@ protected:
     auto declaration = mlir::cast<ModuleImportOp>(builder.create(state));
     definition->erase();
     return declaration;
-  }
-
-  SourceBranchOp branch(SourceMethodOp callable, mlir::Block::iterator where,
-                        mlir::Value condition, mlir::Value whenTrue,
-                        mlir::Value whenFalse, unsigned ordinal) {
-    mlir::OperationState state(callable.getLoc(),
-                               SourceBranchOp::getOperationName());
-    state.addOperands(condition);
-    state.addTypes(whenTrue.getType());
-    state.addAttribute("occurrence", occurrence("Child", ordinal));
-    state.addAttribute("ac.condition_location",
-                       callable->getAttr("ac.guard_location"));
-    state.addRegion();
-    state.addRegion();
-    builder.setInsertionPoint(&callable.getBody().front(), where);
-    auto split = mlir::cast<SourceBranchOp>(builder.create(state));
-    for (auto [region, value] :
-         llvm::zip(split->getRegions(),
-                   std::array<mlir::Value, 2>{whenTrue, whenFalse})) {
-      auto *arm = new mlir::Block;
-      region.push_back(arm);
-      builder.setInsertionPointToEnd(arm);
-      mlir::OperationState yield(split.getLoc(), YieldOp::getOperationName());
-      yield.addOperands(value);
-      builder.create(yield);
-    }
-    return split;
   }
 };
 
@@ -1700,299 +1673,6 @@ TEST_F(MethodSummaryAuthorityTest,
             builder.getStringAttr("T")))})
     budgetRejects(
         dict(replace(published, observedTypePath, mlir::TypeAttr::get(type))));
-}
-
-TEST_F(MethodSummaryAuthorityTest,
-       BranchRowsHaveSevenFieldsOrderedArmsAndAuthenticatedResults) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto child = module(*file, "Child");
-  auto act = named<SourceMethodOp>(child, "act");
-  auto &body = act.getBody().front();
-  auto split =
-      branch(act, body.getTerminator()->getIterator(), body.getArgument(5),
-             body.getArgument(1), body.getArgument(6), 19);
-  auto originalWrite = *body.getOps<SourceStateWriteOp>().begin();
-  for (auto [arm, value, ordinal] :
-       {std::tuple<mlir::Region *, mlir::Value, unsigned>(
-            &split.getThenRegion(), body.getArgument(1), 20),
-        std::tuple<mlir::Region *, mlir::Value, unsigned>(
-            &split.getElseRegion(), body.getArgument(6), 21)}) {
-    auto *copy = originalWrite->clone();
-    copy->setOperand(0, body.getArgument(0));
-    copy->setOperand(1, value);
-    copy->setAttr("occurrence", occurrence("Child", ordinal));
-    arm->front().getOperations().insert(
-        arm->front().getTerminator()->getIterator(), copy);
-  }
-  ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-
-  SourceMethodSummariesAnalysis analysis(file->getOperation());
-  ASSERT_TRUE(analysis.isValid()) << diagnostics;
-  auto published = summary(analysis, child);
-  ASSERT_TRUE(published);
-  auto methodRow = namedRow(published, "methods", "act");
-  auto effects = array(methodRow, "body_effects");
-  ASSERT_FALSE(effects.empty());
-  unsigned branchIndex = effects.size() - 1;
-  auto row = dict(effects[branchIndex]);
-  EXPECT_EQ(kind(row), "branch");
-  EXPECT_EQ(row.size(), 7u);
-  EXPECT_FALSE(row.get("path"));
-  EXPECT_EQ(row.get("occurrence"), split.getOccurrence());
-  EXPECT_EQ(row.get("condition_location"), split.getConditionLocation());
-  ASSERT_EQ(array(row, "then_effects").size(), 1u);
-  ASSERT_EQ(array(row, "else_effects").size(), 1u);
-  EXPECT_EQ(kind(dict(array(row, "then_effects")[0])), "write");
-  EXPECT_EQ(kind(dict(array(row, "else_effects")[0])), "write");
-  EXPECT_EQ(dict(array(row, "then_effects")[0]).get("occurrence"),
-            occurrence("Child", 20));
-  EXPECT_EQ(dict(array(row, "else_effects")[0]).get("occurrence"),
-            occurrence("Child", 21));
-  auto results = array(row, "results");
-  ASSERT_EQ(results.size(), 1u);
-  auto result = dict(results[0]);
-  EXPECT_EQ(result.size(), 3u);
-  EXPECT_TRUE(result.get("type"));
-  EXPECT_TRUE(result.get("when_true"));
-  EXPECT_TRUE(result.get("when_false"));
-  structureAccepts(child, published);
-
-  auto branchPath = Path{std::string("methods"), 0u,
-                         std::string("body_effects"), branchIndex};
-  for (llvm::StringRef field :
-       {"kind", "occurrence", "condition_location", "condition", "then_effects",
-        "else_effects", "results"})
-    structureRejects(
-        child, dict(replace(published, branchPath, changed(row, field, {}))));
-  structureRejects(child,
-                   dict(replace(published, branchPath,
-                                changed(row, "path", constantFact(true)))));
-
-  auto swapped = changed(changed(row, "then_effects", row.get("else_effects")),
-                         "else_effects", row.get("then_effects"));
-  bodyRejects(child, dict(replace(published, branchPath, swapped)), analysis);
-  auto changedResult = changed(result, "when_true", result.get("when_false"));
-  bodyRejects(
-      child,
-      dict(replace(published,
-                   {std::string("methods"), 0u, std::string("body_effects"),
-                    branchIndex, std::string("results"), 0u},
-                   changedResult)),
-      analysis);
-}
-
-TEST_F(MethodSummaryAuthorityTest,
-       NominalBranchSummaryRetainsOneTypedSlotAndProviderAuthority) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto child = module(*file, "Child");
-  auto act = named<SourceMethodOp>(child, "act");
-  auto &body = act.getBody().front();
-  auto byte = body.getArgument(1).getType();
-  auto packet = StructType::get(&context, builder.getStringAttr("LocalPacket"));
-  auto foreign =
-      StructType::get(&context, builder.getStringAttr("ForeignPacket"));
-  builder.setInsertionPointToStart(file->getBody());
-  for (auto name : {"LocalPacket", "ForeignPacket"}) {
-    mlir::OperationState declaration(act.getLoc(),
-                                     StructOp::getOperationName());
-    declaration.addAttribute("sym_name", builder.getStringAttr(name));
-    declaration.addAttribute(
-        "fields",
-        builder.getArrayAttr({builder.getDictionaryAttr(
-            {builder.getNamedAttr("name", builder.getStringAttr("payload")),
-             builder.getNamedAttr("type", mlir::TypeAttr::get(byte))})}));
-    builder.create(declaration);
-  }
-  builder.setInsertionPoint(body.getTerminator());
-  mlir::OperationState make(act.getLoc(), StructCreateOp::getOperationName());
-  make.addOperands(body.getArgument(1));
-  make.addTypes(packet);
-  auto left = builder.create(make)->getResult(0);
-  mlir::OperationState other(act.getLoc(), StructCreateOp::getOperationName());
-  other.addOperands(body.getArgument(6));
-  other.addTypes(packet);
-  auto right = builder.create(other)->getResult(0);
-  auto split = branch(act, body.getTerminator()->getIterator(),
-                      body.getArgument(5), left, right, 19);
-  ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  SourceMethodSummariesAnalysis analysis(file->getOperation());
-  ASSERT_TRUE(analysis.isValid()) << diagnostics;
-  auto published = summary(analysis, child);
-  ASSERT_TRUE(published);
-  auto effects = array(namedRow(published, "methods", "act"), "body_effects");
-  auto ordinal = effects.size() - 1;
-  auto row = dict(effects[ordinal]);
-  EXPECT_EQ(row.size(), 7u);
-  auto results = array(row, "results");
-  ASSERT_EQ(results.size(), 1u);
-  auto result = dict(results[0]);
-  EXPECT_EQ(result.size(), 3u);
-  EXPECT_EQ(result.getAs<mlir::TypeAttr>("type").getValue(),
-            split.getResult(0).getType());
-  structureAccepts(child, published);
-  // A coherent same-layout nominal substitution still fails against the body.
-  auto changedResult = changed(result, "type", mlir::TypeAttr::get(foreign));
-  bodyRejects(
-      child,
-      dict(replace(published,
-                   {std::string("methods"), 0u, std::string("body_effects"),
-                    static_cast<unsigned>(ordinal), std::string("results"), 0u},
-                   changedResult)),
-      analysis);
-  auto tablePacket = StructType::get(
-      &context, builder.getStringAttr(
-                    "Packet")); // Existing declaration contains a Table.
-  auto tableSummary = dict(replace(
-      published,
-      {std::string("methods"), 0u, std::string("body_effects"),
-       static_cast<unsigned>(ordinal), std::string("results"), 0u},
-      changed(result, "type", mlir::TypeAttr::get(tablePacket))));
-  // A finite Table field is a legal structural payload, but substituting its
-  // nominal root still cannot alter the provider body's authoritative type.
-  bodyRejects(child, tableSummary, analysis);
-
-  StructOp tableDeclaration;
-  file->walk([&](StructOp declaration) {
-    if (declaration->getAttrOfType<mlir::StringAttr>("sym_name").getValue() ==
-        "Packet")
-      tableDeclaration = declaration;
-  });
-  ASSERT_TRUE(tableDeclaration);
-  auto originalFields = tableDeclaration.getFields();
-  auto field = dict(originalFields[0]);
-  auto lanes = mlir::cast<TableType>(field.getAs<mlir::TypeAttr>("type").getValue());
-  auto missing = StructType::get(&context, builder.getStringAttr("MissingCell"));
-  auto invalidLanes = TableType::get(&context, lanes.getShape(), missing);
-  // Accepting Tables must continue resolving their nominal cell declarations;
-  // an unknown foreign cell cannot hide behind a known Table-containing root.
-  tableDeclaration->setAttr("fields", builder.getArrayAttr({changed(
-      field, "type", mlir::TypeAttr::get(invalidLanes))}));
-  structureRejects(child, tableSummary);
-  tableDeclaration->setAttr("fields", originalFields);
-  structureAccepts(child, tableSummary);
-}
-
-TEST_F(MethodSummaryAuthorityTest,
-       DeadArmDynamicCallsRemainInNativeAndPublishedTotalityInventories) {
-  for (bool nested : {false, true}) {
-    for (unsigned selector : {0u, 1u, 2u}) {
-      SCOPED_TRACE(nested);
-      SCOPED_TRACE(selector);
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto child = module(*file, "Child");
-      auto act = named<SourceMethodOp>(child, "act");
-      auto relay = named<SourceMethodOp>(child, "relay");
-      auto *dynamic = relay->clone();
-      dynamic->setAttr("sym_name", builder.getStringAttr("dynamic"));
-      dynamic->setAttr("occurrence", occurrence("Child", 19));
-      dynamic->setOperand(0, child.getBody().front().getArgument(2));
-      child.getBody().front().getOperations().insert(relay->getIterator(),
-                                                     dynamic);
-      auto &body = act.getBody().front();
-      auto exemplar = *body.getOps<SourceMethodCallOp>().begin();
-      auto target = llvm::StringRef("dynamic");
-      if (nested) {
-        auto *outer = relay->clone();
-        outer->setAttr("sym_name", builder.getStringAttr("nested"));
-        outer->setAttr("occurrence", occurrence("Child", 20));
-        auto &nestedBody = outer->getRegion(1).front();
-        auto *call = exemplar->clone();
-        call->setOperands(
-            {nestedBody.getArgument(1), nestedBody.getArgument(0)});
-        call->setAttr("callee",
-                      mlir::SymbolRefAttr::get(
-                          &context, "Child",
-                          {mlir::FlatSymbolRefAttr::get(&context, "dynamic")}));
-        call->setAttr("occurrence", occurrence("Child", 21));
-        nestedBody.getOperations().insert(
-            nestedBody.getTerminator()->getIterator(), call);
-        child.getBody().front().getOperations().insert(relay->getIterator(),
-                                                       outer);
-        target = "nested";
-      }
-      auto zero = *body.getOps<BitsConstantOp>().begin();
-      mlir::Value condition = selector == 0   ? mlir::Value(zero.getResult())
-                              : selector == 1 ? body.getArgument(4)
-                                              : body.getArgument(5);
-      auto split = branch(act, body.getTerminator()->getIterator(), condition,
-                          body.getArgument(1), body.getArgument(1), 22);
-      // Zero selects else, One selects then. Dynamic is reached and cannot
-      // prove a total transaction, even when its result is unused.
-      auto &arm = selector == 1 ? split.getElseRegion().front()
-                                : split.getThenRegion().front();
-      auto *call = exemplar->clone();
-      call->setAttr("callee",
-                    mlir::SymbolRefAttr::get(
-                        &context, "Child",
-                        {mlir::FlatSymbolRefAttr::get(&context, target)}));
-      call->setAttr("occurrence", occurrence("Child", 23));
-      arm.getOperations().insert(arm.getTerminator()->getIterator(), call);
-      ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-          << diagnostics;
-      auto analysis = capture([&] {
-        return std::make_unique<SourceMethodSummariesAnalysis>(
-            file->getOperation());
-      });
-      if (selector == 2) {
-        EXPECT_FALSE(analysis->isValid());
-        EXPECT_NE(diagnostics.find("total"), std::string::npos) << diagnostics;
-        continue;
-      }
-      ASSERT_TRUE(analysis->isValid()) << diagnostics;
-      auto run = named<SourceTransactionOp>(module(*file, "Root"), "run");
-      EXPECT_TRUE(analysis->isTotal(run));
-      auto published = summary(*analysis, child);
-      ASSERT_TRUE(published);
-      auto effects =
-          array(namedRow(published, "methods", "act"), "body_effects");
-      auto row = dict(effects[effects.size() - 1]);
-      EXPECT_EQ(kind(row), "branch");
-      EXPECT_EQ(row.size(), 7u);
-      auto armRows =
-          array(row, selector == 1 ? "else_effects" : "then_effects");
-      ASSERT_EQ(armRows.size(), 1u);
-      EXPECT_EQ(kind(dict(armRows[0])), "call");
-      structureAccepts(child, published);
-      replaceDefinition(child, published);
-      auto consumer = capture([&] {
-        return std::make_unique<SourceMethodSummariesAnalysis>(
-            file->getOperation());
-      });
-      ASSERT_TRUE(consumer->isValid()) << diagnostics;
-      EXPECT_TRUE(consumer->isTotal(run));
-    }
-  }
-}
-
-TEST_F(MethodSummaryAuthorityTest,
-       DeclarationOnlyImportCarriesClosedBranchRowsWithoutBodyAuthority) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto child = module(*file, "Child");
-  auto act = named<SourceMethodOp>(child, "act");
-  auto &body = act.getBody().front();
-  branch(act, body.getTerminator()->getIterator(), body.getArgument(5),
-         body.getArgument(1), body.getArgument(6), 19);
-  ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  SourceMethodSummariesAnalysis provider(file->getOperation());
-  ASSERT_TRUE(provider.isValid());
-  auto published = summary(provider, child);
-  ASSERT_TRUE(published);
-  auto declaration = replaceDefinition(child, published);
-  structureAccepts(declaration, published);
-  EXPECT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  SourceMethodSummariesAnalysis consumer(file->getOperation());
-  EXPECT_TRUE(consumer.isValid()) << diagnostics;
-  // A declaration supplies its closed header. It cannot be passed to the
-  // provider-body rederivation API, whose type requires an actual ModuleOp.
-  EXPECT_EQ(declaration->getAttr("transaction_summary"), published);
 }
 
 TEST_F(MethodSummaryAuthorityTest,
@@ -3552,18 +3232,13 @@ TEST_F(MethodSummaryAuthorityTest,
 }
 
 TEST_F(MethodSummaryAuthorityTest,
-       NestedRelativeCallRequiresSchemaThreeAndCanonicalPublication) {
+       RelativeCallRequiresSchemaThreeAndCanonicalPublication) {
   auto file = parse();
   ASSERT_TRUE(file);
   auto child = module(*file, "Child");
   auto act = named<SourceMethodOp>(child, "act");
   auto &body = act.getBody().front();
   auto call = *body.getOps<SourceMethodCallOp>().begin();
-  auto split =
-      branch(act, body.getTerminator()->getIterator(), body.getArgument(4),
-             body.getArgument(1), body.getArgument(1), 19);
-  // The call is unused. Moving it introduces no hidden result forwarding.
-  call->moveBefore(split.getThenRegion().front().getTerminator());
   call->setAttr("receiver_kind", builder.getStringAttr("reference"));
   call->setAttr("ancestor_depth", builder.getI64IntegerAttr(0));
   ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
@@ -3578,11 +3253,17 @@ TEST_F(MethodSummaryAuthorityTest,
   structureRejects(child,
                    changed(published, "schema", builder.getI64IntegerAttr(2)));
   auto methodRow = namedRow(published, "methods", "act");
-  auto branchRow = dict(array(methodRow, "body_effects").getValue().back());
-  ASSERT_EQ(kind(branchRow), "branch");
-  auto nested = row(branchRow, "then_effects");
+  mlir::DictionaryAttr relative;
+  for (mlir::Attribute raw : array(methodRow, "body_effects")) {
+    auto effect = dict(raw);
+    if (kind(effect) == "call" && effect.get("occurrence") == call.getOccurrence()) {
+      relative = effect;
+      break;
+    }
+  }
+  ASSERT_TRUE(relative);
   EXPECT_EQ(
-      dict(nested.get("receiver")),
+      dict(relative.get("receiver")),
       builder.getDictionaryAttr(
           {builder.getNamedAttr("receiver_kind",
                                 builder.getStringAttr("reference")),

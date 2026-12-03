@@ -571,14 +571,6 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
         if (failed(select.verifyInvariantsImpl()) || failed(select.verify()) || failed(validate(select, node.context))) return failure();
         return selectRange(select.getCondition(), select.getTrueValue(), select.getFalseValue());
       }
-      if (auto branch = dyn_cast_or_null<SourceBranchOp>(operation)) {
-        if (!branch.getThenRegion().hasOneBlock() || !branch.getElseRegion().hasOneBlock() ||
-            branch.getThenRegion().front().empty() || branch.getElseRegion().front().empty()) return failure();
-        auto yes = dyn_cast<YieldOp>(branch.getThenRegion().front().back()), no = dyn_cast<YieldOp>(branch.getElseRegion().front().back());
-        unsigned ordinal = cast<OpResult>(node.value).getResultNumber();
-        if (!yes || !no || ordinal >= yes.getNumOperands() || ordinal >= no.getNumOperands()) return failure();
-        return selectRange(branch.getCondition(), yes.getOperand(ordinal), no.getOperand(ordinal));
-      }
       if (auto binary = dyn_cast_or_null<BitsBinaryOp>(operation)) {
         if (failed(binary.verifyInvariantsImpl()) || failed(binary.verify()) || failed(validate(binary, node.context))) return failure();
         auto residual = remainder(binary, node.context, depth + 1);
@@ -644,8 +636,7 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
   if (isa<SourceStateReadOp, SourceStateWriteOp, SourceFormalWriteOp,
-          SourceMethodOp, SourceMethodCallOp, SourceBranchOp,
-          SourceTransactionOp>(op) &&
+          SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
       failed(verifyTransactionSurfaceOperation(op, bindings, true)))
     return failure();
   if (auto observe = dyn_cast<SourceObserveOp>(op);

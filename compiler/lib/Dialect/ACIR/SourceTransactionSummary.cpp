@@ -680,82 +680,13 @@ private:
       return failure();
     return resolved->receiver;
   }
-  FailureOr<DictionaryAttr> branchEffect(SourceBranchOp branch,
-                                         Operation *scope, unsigned depth) {
-    if (!budget.depth(depth) || failed(metadata(branch.getOccurrence())) ||
-        failed(metadata(branch.getConditionLocation())))
-      return failure();
-    auto condition = value(branch.getCondition(), scope);
-    if (!condition)
-      return failure();
-    auto whenTrue = effects(branch.getThenRegion(), scope, depth + 1, true);
-    if (failed(whenTrue))
-      return failure();
-    auto whenFalse = effects(branch.getElseRegion(), scope, depth + 1, true);
-    if (failed(whenFalse))
-      return failure();
-    SmallVector<Attribute> results;
-    auto trueValues =
-        cast<YieldOp>(branch.getThenRegion().front().back()).getValues();
-    auto falseValues =
-        cast<YieldOp>(branch.getElseRegion().front().back()).getValues();
-    uint64_t count = branch.getNumResults();
-    if (count > results.max_size() || !budget.storage(count, sizeof(Attribute)))
-      return failure();
-    results.reserve(count);
-    for (auto [type, left, right] :
-         llvm::zip(branch.getResultTypes(), trueValues, falseValues)) {
-      HardwareBindings bindings;
-      bindings.owner = definition;
-      if (!budget.charge()) return failure();
-      // One publication request has one fixed lexical Module binding. Reuse
-      // its admission of an identical type instead of rewalking the same
-      // source width and nominal declarations for every loop join result.
-      if (!admittedBranchTypes.contains(type)) {
-        auto admitted = detail::resolveSourceBranchResultType(
-            type, hardware, bindings, branch,
-            [&](uint64_t work, uint64_t bytes) {
-              return success(budget.charge(work) && budget.storage(1, bytes));
-            });
-        if (failed(admitted) || !budget.storage(1, 3 * sizeof(Type)))
-          return failure();
-        admittedBranchTypes.insert(type);
-      }
-      auto physical = TypeAttr::get(type);
-      if (failed(metadata(physical)))
-        return failure();
-      auto item = dict({{"type", physical},
-                        {"when_true", value(left, scope)},
-                        {"when_false", value(right, scope)}});
-      if (!item)
-        return failure();
-      results.push_back(item);
-    }
-    auto row = dict({{"kind", str("branch")},
-                     {"occurrence", branch.getOccurrence()},
-                     {"condition_location", branch.getConditionLocation()},
-                     {"condition", condition},
-                     {"then_effects", *whenTrue},
-                     {"else_effects", *whenFalse},
-                     {"results", array(results)}});
-    if (row && branch->hasAttr("ac.loop_continuation")) {
-      NamedAttrList marked(row);
-      marked.append("loop_continuation", builder.getBoolAttr(true));
-      row = marked.getDictionary(builder.getContext());
-    }
-    return row ? FailureOr<DictionaryAttr>(row)
-               : FailureOr<DictionaryAttr>(failure());
-  }
-  FailureOr<ArrayAttr> effects(Region &region, Operation *scope,
-                               unsigned depth = 0, bool arm = false) {
-    if (!budget.depth(depth))
-      return failure();
+  FailureOr<ArrayAttr> effects(Region &region, Operation *scope) {
     SmallVector<Attribute> result;
     uint64_t count = 0;
     for (Operation &operation : region.front().without_terminator()) {
       if (!budget.charge())
         return failure();
-      if (isa<SourceBranchOp, SourceFormalWriteOp, SourceMethodCallOp,
+      if (isa<SourceFormalWriteOp, SourceMethodCallOp,
               SourceExpectOp, SourceObserveOp, SourceStateReadOp,
               SourceStateWriteOp>(operation))
         ++count;
@@ -767,15 +698,7 @@ private:
       if (!budget.charge(1 + operation.getNumOperands() +
                          operation.getNumResults()))
         return failure();
-      if (auto branch = dyn_cast<SourceBranchOp>(operation)) {
-        if (&region == &scope->getRegion(0))
-          return branch.emitOpError()
-                 << "source branches are forbidden in guards";
-        auto row = branchEffect(branch, scope, depth + 1);
-        if (failed(row))
-          return failure();
-        result.push_back(*row);
-      } else if (auto call = dyn_cast<SourceMethodCallOp>(operation)) {
+      if (auto call = dyn_cast<SourceMethodCallOp>(operation)) {
         auto actuals = values(call.getArguments(), scope);
         auto owner = receiver(call);
         if (failed(actuals) || failed(owner))
@@ -899,10 +822,6 @@ private:
           return operation.emitOpError()
                  << "publication requires an actual local state";
         bool write = isa<SourceStateWriteOp>(operation);
-        if (arm && !isa<BitsType, EnumType, StructType, TableType>(
-                       state.getQ().getType()))
-          return operation.emitOpError()
-                 << "source branch arms require selected finite state accesses";
         ValueRange indices = operation.getOperands().drop_front(write ? 2 : 1);
         auto selected = selectors(
             operation.getAttrOfType<ArrayAttr>("selectors"), indices, scope);
@@ -928,7 +847,7 @@ private:
       } else if (!detail::isCombinationalHardwareOperation(&operation)) {
         return operation.emitOpError()
                << "transaction publication cannot omit this callable operation";
-      } else if (failed(scanPure(&operation, depth)))
+      } else if (failed(scanPure(&operation, /*depth=*/0)))
         return failure();
       if (invalid || !budget.ok())
         return failure();
@@ -1018,7 +937,6 @@ private:
   PublicationBudget budget;
   llvm::DenseSet<Operation *> visiting, visited;
   llvm::DenseMap<std::pair<Value, Operation *>, DictionaryAttr> dependencyCache;
-  llvm::DenseSet<Type> admittedBranchTypes;
   bool invalid = false;
 };
 

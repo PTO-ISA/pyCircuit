@@ -229,3 +229,40 @@ def test_final_receipts_reject_retired_source_ir(
         )
         assert result.returncode != 0
         assert "retired Source ACIR operation cannot enter final hardware" in result.stderr
+
+
+@pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
+def test_branch_yields_match_the_structured_result_contract(
+    tmp_path: Path, transaction_packages: dict[str, Path], result: str
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    pattern = (
+        r"(?P<branch>gfir\.if %\w+ : !ac\.bits<1> -> )\(\)(?P<arm> \{\n"
+        r"\s*gfir\.write @current, (?P<data>%\w+) : !ac\.bits<8>\n"
+        r"\s*gfir\.yield)(?P<otherwise>\n\s*\} else \{\n\s*gfir\.yield)"
+    )
+    name = "%unused_branch_result = " if result != "()" else ""
+    assembly, count = re.subn(
+        pattern, name + r"\g<branch>" + result
+        + r"\g<arm> \g<data> : !ac.bits<8>\g<otherwise> \g<data> : !ac.bits<8>",
+        assembly,
+    )
+    assert count == 1
+    _reject(tmp_path, package, assembly, "values must match the conditional results")
+
+
+def test_native_parser_no_longer_registers_the_source_branch(
+    tmp_path: Path,
+) -> None:
+    old = tmp_path / "retired-branch.ac"
+    old.write_text('module { "ac.branch"() : () -> () }\n', encoding="utf-8")
+    result = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", old],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_environment(),
+    )
+    assert result.returncode != 0
+    assert "unregistered operation 'ac.branch'" in result.stderr

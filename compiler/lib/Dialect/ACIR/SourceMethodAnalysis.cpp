@@ -446,43 +446,24 @@ private:
     if (callable.symbol)
       methods.try_emplace(callable.symbol);
     if (callable.definition) {
-      // Classification is structural: every call counts, including empty or
-      // read-only Methods and effects nested below a statically dead selector.
       auto visit = [&](auto &&visit, Operation *operation,
-                       unsigned depth) -> FailureOr<bool> {
+                       unsigned depth) -> LogicalResult {
         if (!charge(operation))
           return failure();
         if (depth > maxDepth)
           return operation->emitOpError()
                  << "source Method callable traversal depth exceeded";
         if (auto call = dyn_cast<SourceMethodCallOp>(operation)) {
-          Operation *parent = operation->getParentOp();
-          while (isa_and_nonnull<SourceBranchOp>(parent)) {
-            if (!charge(operation))
-              return failure();
-            parent = parent->getParentOp();
-          }
-          if (parent != callable.definition)
-            return call.emitOpError() << "Method calls require callable body "
-                                         "or branch arm placement";
-          if (failed(add(call, {})))
-            return failure();
-          return true;
+          if (operation->getParentOp() != callable.definition)
+            return call.emitOpError() << "Method calls require callable body placement";
+          return add(call, {});
         }
-        bool effectful = isa<SourceExpectOp, SourceObserveOp>(operation);
         for (Region &region : operation->getRegions())
           for (Block &block : region)
-            for (Operation &child : block) {
-              auto nested = visit(visit, &child, depth + 1);
-              if (failed(nested))
+            for (Operation &child : block)
+              if (failed(visit(visit, &child, depth + 1)))
                 return failure();
-              effectful |= *nested;
-            }
-        if (effectful && isa<SourceBranchOp>(operation)) {
-          if (!append(nativeEffectfulBranches, operation, operation))
-            return failure();
-        }
-        return effectful;
+        return success();
       };
       for (unsigned region : {0u, 1u})
         for (Operation &operation :
@@ -815,50 +796,17 @@ private:
       return proof;
     };
     if (callable.definition) {
-      auto visit = [&](auto &&visit, Region &region, bool reachable,
-                       unsigned nesting) -> Totality {
-        if (!charge(callable.module))
+      for (Operation &operation :
+           callable.definition->getRegion(1).front().without_terminator()) {
+        if (!charge(&operation))
           return {};
-        if (nesting > maxDepth) {
-          callable.module->emitOpError()
-              << "source Method summary proof depth exceeded";
-          exhausted = true;
-          return {};
+        if (isa<SourceMethodCallOp>(operation)) {
+          auto proof = callProof(true);
+          if (!proof.total)
+            return proof;
         }
-        for (Operation &operation : region.front().without_terminator()) {
-          if (!charge(&operation))
-            return {};
-          if (isa<SourceMethodCallOp>(operation)) {
-            auto proof = callProof(reachable);
-            if (!proof.total)
-              return proof;
-          } else if (auto branch = dyn_cast<SourceBranchOp>(operation)) {
-            if (!contains<Operation *>(nativeEffectfulBranches, branch,
-                                       callable.module)) {
-              if (exhausted)
-                return {};
-              continue;
-            }
-            auto selected =
-                reachable ? fact(branch.getCondition(), callable, arguments, 0)
-                          : PredicateFact::Unknown;
-            if (reachable && selected == PredicateFact::Unknown)
-              return {false, nullptr, nullptr, branch};
-            for (auto [arm, whenTrue] :
-                 {std::make_pair(&branch.getThenRegion(), true),
-                  std::make_pair(&branch.getElseRegion(), false)}) {
-              auto proof = visit(
-                  visit, *arm,
-                  reachable && (selected == PredicateFact::True) == whenTrue,
-                  nesting + 1);
-              if (!proof.total)
-                return proof;
-            }
-          }
-        }
-        return {true, nullptr, nullptr};
-      };
-      return visit(visit, callable.definition->getRegion(1), true, 0);
+      }
+      return {true, nullptr, nullptr};
     }
     auto visit = [&](auto &&visit, ArrayAttr rows, bool reachable,
                      unsigned nesting) -> Totality {
@@ -918,7 +866,6 @@ private:
   llvm::DenseMap<Attribute, SmallVector<Call, 0>> rowCalls;
   llvm::DenseMap<Operation *, unsigned> instanceMarks;
   llvm::DenseMap<Operation *, SmallVector<HardwareBindings, 0>> completedInstances;
-  SmallVector<Operation *, 0> nativeEffectfulBranches;
   SmallVector<Attribute, 0> rowEffectfulBranches;
   SmallVector<Callable> declarations, registrations;
   uint64_t work = 0;

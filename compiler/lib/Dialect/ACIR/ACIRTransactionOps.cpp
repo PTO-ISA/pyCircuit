@@ -48,19 +48,12 @@ bool equivalentTypes(TypeRange left, TypeRange right) {
   return true;
 }
 
-LogicalResult transactionPlacement(Operation *operation, bool allowGuard,
-                                   bool allowBranch = false) {
-  auto *placed = operation;
-  auto *parent = placed->getParentOp();
-  while (allowBranch && isa_and_nonnull<SourceBranchOp>(parent)) {
-    placed = parent;
-    parent = placed->getParentOp();
-  }
+LogicalResult transactionPlacement(Operation *operation, bool allowGuard) {
+  Operation *parent = operation->getParentOp();
   if (!isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent))
-    return operation->emitOpError() << "requires direct method or transaction "
-                                       "region placement, or legal branch arms";
-  if ((!allowGuard || placed != operation) &&
-      placed->getParentRegion() != &parent->getRegion(1))
+    return operation->emitOpError()
+           << "requires direct method or transaction region placement";
+  if (!allowGuard && operation->getParentRegion() != &parent->getRegion(1))
     return operation->emitOpError()
            << "state writes and method calls are forbidden in guards";
   return occurrence(operation);
@@ -89,7 +82,7 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
       continue;
     if (!guard &&
         isa<SourceStateWriteOp, SourceFormalWriteOp, SourceMethodCallOp,
-            SourceExpectOp, SourceObserveOp, SourceBranchOp>(nested))
+            SourceExpectOp, SourceObserveOp>(nested))
       continue;
     if (!detail::isCombinationalHardwareOperation(&nested))
       return nested.emitOpError()
@@ -112,52 +105,6 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
     if (walk.wasInterrupted())
       return failure();
   }
-  return success();
-}
-
-// Structured arms are the only nested regions that can carry transaction
-// effects. Pure collection regions remain closed even when enclosed by a
-// branch.
-LogicalResult branchPayload(Operation *operation, bool arm, unsigned depth,
-                            uint64_t &work) {
-  if (depth > 128 || ++work > 1024 * 1024)
-    return operation->emitOpError()
-           << "source branch verification budget exceeded";
-  if (arm && isa<SourceBranchOp>(operation)) {
-    for (Region &nested : operation->getRegions())
-      for (Block &block : nested)
-        for (Operation &child : block)
-          if (failed(branchPayload(&child, true, depth + 1, work)))
-            return failure();
-    return success();
-  }
-  if (arm && isa<SourceStateReadOp, SourceStateWriteOp>(operation)) {
-    auto selectors = operation->getAttrOfType<ArrayAttr>("selectors");
-    Value payload = isa<SourceStateReadOp>(operation)
-                        ? operation->getResult(0)
-                        : operation->getOperand(1);
-    if (!selectors ||
-        !isa<BitsType, EnumType, StructType, TableType>(payload.getType()))
-      return operation->emitOpError()
-             << "source branch arms require selected finite state accesses";
-    return success();
-  }
-  if (arm &&
-      isa<SourceFormalWriteOp, SourceMethodCallOp, SourceExpectOp,
-          SourceObserveOp>(operation))
-    return success();
-  if (!isa<YieldOp>(operation) &&
-      !detail::isCombinationalHardwareOperation(operation))
-    return operation->emitOpError()
-           << "source branch arms accept only closed pure payload operations, "
-              "selected finite state accesses, Method calls, checks, "
-              "observations "
-              "and nested branches";
-  for (Region &nested : operation->getRegions())
-    for (Block &block : nested)
-      for (Operation &child : block)
-        if (failed(branchPayload(&child, false, depth + 1, work)))
-          return failure();
   return success();
 }
 
@@ -200,11 +147,11 @@ LogicalResult SourceStateOp::verify() {
 }
 
 LogicalResult SourceStateReadOp::verify() {
-  return transactionPlacement(*this, true, true);
+  return transactionPlacement(*this, true);
 }
 
 LogicalResult SourceStateWriteOp::verify() {
-  return transactionPlacement(*this, false, true);
+  return transactionPlacement(*this, false);
 }
 
 LogicalResult SourceFormalWriteOp::verify() {
@@ -214,7 +161,7 @@ LogicalResult SourceFormalWriteOp::verify() {
                                                 "occurrence", "ac.location"},
                             attr.getName().getValue()))
       return emitOpError() << "unknown formal write attribute";
-  if (failed(transactionPlacement(*this, false, true)))
+  if (failed(transactionPlacement(*this, false)))
     return failure();
   auto method = (*this)->getParentOfType<SourceMethodOp>();
   if (!method)
@@ -249,43 +196,6 @@ LogicalResult SourceFormalWriteOp::verify() {
       failed(detail::verifyHardwareTypeScope(getPayload().getType(), owner)) ||
       failed(detail::verifyHardwareTypeScope(getCandidate().getType(), owner)))
     return failure();
-  return success();
-}
-
-LogicalResult SourceBranchOp::verify() {
-  if (failed(transactionPlacement(*this, false, true)))
-    return failure();
-  auto owner = (*this)->getParentOfType<ModuleOp>();
-  if (failed(detail::verifySourceEffectMetadata(getOccurrence(),
-                                                getConditionLocation(), owner,
-                                                [&] { return emitOpError(); })))
-    return failure();
-  if (Attribute raw = (*this)->getAttr("ac.loop_continuation")) {
-    auto continuation = dyn_cast<BoolAttr>(raw);
-    if (!continuation || !continuation.getValue())
-      return emitOpError() << "ac.loop_continuation requires BoolAttr true";
-  }
-  // The control predicate is the staged transaction-surface entry.
-  return success();
-}
-
-LogicalResult SourceBranchOp::verifyRegions() {
-  uint64_t work = 0;
-  for (Region *arm : {&getThenRegion(), &getElseRegion()}) {
-    if (!arm->hasOneBlock() || arm->front().empty() ||
-        arm->front().getNumArguments() || !isa<YieldOp>(arm->front().back()))
-      return emitOpError() << "source branch arm requires one block, no "
-                              "arguments and final ac.yield";
-    auto &yield = arm->front().back();
-    if (yield.getNumOperands() != getNumResults())
-      return yield.emitOpError()
-             << "source branch yield arity must match results";
-    // The bounded nominal/Bits result agreement is the staged
-    // transaction-surface entry.
-    for (Operation &operation : arm->front().without_terminator())
-      if (failed(branchPayload(&operation, true, 0, work)))
-        return failure();
-  }
   return success();
 }
 
@@ -374,7 +284,7 @@ LogicalResult SourceMethodCallOp::verify() {
     if (failed(verifySourceRelativeReceiver(receiver.getDictionary(getContext()), *this)))
       return failure();
   }
-  if (failed(transactionPlacement(*this, false, true)))
+  if (failed(transactionPlacement(*this, false)))
     return failure();
   if (Attribute raw = (*this)->getAttr("ac.reference")) {
     auto reference = dyn_cast<StringAttr>(raw);
@@ -475,7 +385,7 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     Operation *operation = pending.pop_back_val();
     if (isa<SourceStateOp, SourceStateReadOp, SourceStateWriteOp,
             SourceFormalWriteOp, SourceMethodOp, SourceMethodCallOp, SourceTransactionOp,
-            SourceBranchOp, SourceQueuePopOp, SourceQueuePeekOp,
+            SourceQueuePopOp, SourceQueuePeekOp,
             SourceQueuePushOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||
