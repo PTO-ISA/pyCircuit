@@ -63,6 +63,25 @@ def GFIR_AsyncRegOp : GFIR_Op<"async_reg"> {
   let hasVerifier = 1;
 }
 
+def GFIR_AsyncFifoOp : GFIR_Op<"async_fifo"> {
+  let summary = "Transfer ordered values between independently reset domains";
+  let description = [{
+    Either reset flushes the FIFO. Each side releases in its own clock domain
+    and waits for the peer before resuming transfers. Requests are sampled in
+    their respective domains, subject to the FIFO's local availability.
+  }];
+  let arguments = (ins StrAttr:$instance_name, DictionaryAttr:$occurrence,
+      I64Attr:$depth, StrAttr:$write_domain, StrAttr:$read_domain,
+      StrAttr:$write_edge, StrAttr:$read_edge,
+      StrAttr:$write_reset_polarity, StrAttr:$read_reset_polarity,
+      ACIR_BitsType:$write_clock, ACIR_BitsType:$read_clock,
+      ACIR_BitsType:$write_reset, ACIR_BitsType:$read_reset,
+      ACIR_BitsType:$input, ACIR_BitsType:$push, ACIR_BitsType:$pop);
+  let results = (outs ACIR_BitsType:$head, ACIR_BitsType:$write_available,
+      ACIR_BitsType:$read_available);
+  let hasVerifier = 1;
+}
+
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";

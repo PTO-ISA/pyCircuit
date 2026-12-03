@@ -6,6 +6,7 @@
 
 // Conversion-common helpers shared with the ACIRToGFIR routing stage.
 #include "../Common/ConversionCommon.h"
+#include "SampledResetMasks.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -33,10 +34,14 @@ using ac::detail::SourceCheckBudget;
 // Conversion-common helpers shared with the ACIRToGFIR routing stage;
 // refinement call sites keep their original spelling.
 using detail::acceptTransactionCandidate;
+using detail::addSampledResetMask;
 using detail::bitsLiteralAttribute;
 using detail::charge;
+using detail::hasResetMask;
 using detail::knownTrue;
 using detail::prepayClone;
+using detail::resetMaskCandidateOutput;
+using detail::resetMaskOutputs;
 
 #include "TransactionResetMasks.inc"
 #include "TransactionHardwareState.inc"

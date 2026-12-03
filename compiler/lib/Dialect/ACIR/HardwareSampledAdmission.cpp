@@ -488,8 +488,9 @@ parseSampledAdmission(RuleOp rule, const HardwareAnalysis &analysis,
   bool eventPolicy = row && row.get("resets");
   if (masked && !eventPolicy) return rule.emitOpError("reset masks require the current event-context schema");
   auto packageContract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  if (eventPolicy != bool(packageContract && packageContract.getInt() == 7))
-    return rule.emitOpError("sampled event schema must match routed contract");
+  if (packageContract ? eventPolicy != (packageContract.getInt() == 7)
+                      : eventPolicy && !usesNamedHardwareDomains(analysis.getPackage()))
+    return rule.emitOpError("sampled event schema must match the hardware clock model");
   SmallVector<StringRef, 7> fields{"clock_capture", "fire_result", "controls",
                                     "body_checks", "observations"};
   if (eventPolicy)
@@ -3470,6 +3471,8 @@ struct BoundWriterAdmission {
   SampledAdmissionView sampled;
 };
 struct EffectProofCache {
+  explicit EffectProofCache(bool namedDomains) : namedDomains(namedDomains) {}
+  bool namedDomains;
   SmallVector<EffectTerminalIndex, 0> terminals;
   SmallVector<EffectOwnerProof, 0> owners;
   // Complete definition/binding admission proofs belong to this one immutable
@@ -3856,8 +3859,7 @@ private:
   LogicalResult equalClocks(const HardwareIdentityEndpoint &left,
                             const HardwareIdentityEndpoint &right) {
     if (sameEndpoint(left, right)) return success();
-    auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (!contract || contract.getInt() != 7 || left.scope.root != right.scope.root)
+    if (!effectProofCache.namedDomains || left.scope.root != right.scope.root)
       return failure();
     if (!domainPlan) {
       auto plan = getHardwareDomainPlan(analysis.getPackage());
@@ -3912,8 +3914,7 @@ private:
                                           sizeof(InstanceOp))))
       return failure();
     receiver->path.append(logical.path.begin(), logical.path.end());
-    auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (contract && contract.getInt() == 7) {
+    if (effectProofCache.namedDomains) {
       if (!domainPlan) {
         auto plan = getHardwareDomainPlan(analysis.getPackage());
         if (failed(plan)) return failure();
@@ -6092,7 +6093,7 @@ verifyTransactionWiring(const HardwareAnalysis &analysis,
                 "descendant writer";
   }
   SmallVector<const std::pair<ModuleOp, HardwareBindings> *, 0> verifiedRoots;
-  EffectProofCache effectProofCache;
+  EffectProofCache effectProofCache(usesNamedHardwareDomains(analysis.getPackage()));
   bool provedAvailability = false;
   for (const auto &entry : scopes) {
     const auto &[module, bindings] = entry;

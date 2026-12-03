@@ -10,6 +10,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 
@@ -207,6 +208,35 @@ LogicalResult AsyncRegOp::verify() {
                     getOutput()})
     if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
       return failure();
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
+LogicalResult AsyncFifoOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  if (getWriteDomain().empty() || getReadDomain().empty() ||
+      getWriteDomain() == getReadDomain() || getWriteClock() == getReadClock())
+    return emitOpError("requires distinct write and read clock domains");
+  if (getWriteReset() == getReadReset())
+    return emitOpError("requires independent write and read reset signals");
+  for (StringRef edge : {getWriteEdge(), getReadEdge()})
+    if (edge != "posedge" && edge != "negedge")
+      return emitOpError("requires explicit write and read edges");
+  for (StringRef polarity : {getWriteResetPolarity(), getReadResetPolarity()})
+    if (polarity != "high" && polarity != "low")
+      return emitOpError("requires explicit write and read reset polarities");
+  auto depth = getDepthAttr().getInt();
+  if (depth < 2 || !llvm::isPowerOf2_64(depth))
+    return emitOpError("depth must be a power of two at least two");
+  for (Value pin : {getWriteClock(), getReadClock(), getWriteReset(),
+                    getReadReset(), getPush(), getPop(), getWriteAvailable(),
+                    getReadAvailable()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
+      return failure();
+  if (getHead().getType() != getInput().getType())
+    return emitOpError("head and input must have the same payload type");
   return ac::detail::verifyOccurrence(getOccurrence(),
                                      [&] { return emitOpError(); });
 }

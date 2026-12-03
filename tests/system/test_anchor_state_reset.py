@@ -1935,32 +1935,7 @@ endmodule
 """
 
 
-def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_INDEPENDENT_RESET_FIFO_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishIndependentResetFIFOForConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def _verify_independent_reset_fifo_consumers(final, tmp_path):
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     rows = _independent_reset_fifo_rows()
     cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
@@ -1996,9 +1971,90 @@ def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
         if mode == "physical":
             assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 1
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
+def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
+    tmp_path, monkeypatch
+):
+    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
+    anchor = tmp_path / "anchor"
+    variable = "PYCIRCUIT_TEST_INDEPENDENT_RESET_FIFO_ANCHOR"
+    monkeypatch.setenv(variable, str(anchor))
+    _ok(
+        _run(
+            [
+                str(producer),
+                "--gtest_filter=StateResetValueTest.PublishIndependentResetFIFOForConsumers",
+            ]
+        )
+    )
+    monkeypatch.delenv(variable)
+    original = {
+        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
+    }
+    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    final = tmp_path / "fifo.ac"
+    _ok(
+        _cli(
+            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+        )
+    )
+    _verify_independent_reset_fifo_consumers(final, tmp_path)
     assert original == {
         p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
     }
+
+
+STRUCTURED_ASYNC_FIFO = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+#owner = {package = "cdc", path = "fifo.py"}
+#site = {site = {definition = @cdc.fifo.Buffer, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @cdc.fifo.Buffer(%data: !word, %push: !bit, %pop: !bit, %wclk: !bit, %rclk: !bit, %wrst: !bit, %rrst: !bit) -> (!word, !bit, !bit)
+      attributes {source_owner = #owner, input_names = ["data", "push", "pop", "wclk", "rclk", "wrst", "rrst"], output_names = ["head", "write_available", "read_available"], domains = ["W", "R"], ac.port_domains = {inputs = {pop = "R"}, outputs = {head = "R", read_available = "R"}}} {
+    %head, %write_ready, %read_ready = "gfir.async_fifo"(%wclk, %rclk, %wrst, %rrst, %data, %push, %pop)
+        {instance_name = "requests", occurrence = #site, depth = 4 : i64, write_domain = "W", read_domain = "R", write_edge = "posedge", read_edge = "posedge", write_reset_polarity = "high", read_reset_polarity = "high"} : (!bit, !bit, !bit, !bit, !word, !bit, !bit) -> (!word, !bit, !bit)
+    gfir.yield %head, %write_ready, %read_ready : !word, !bit, !bit
+  }
+  gfir.root @cdc.fifo.Buffer kind "module" {domains = [{name = "W", edge = "rising", clock = {input = 3 : i64}, reset = {input = 5 : i64}}, {name = "R", edge = "rising", clock = {input = 4 : i64}, reset = {input = 6 : i64}}]}
+}
+"""
+
+
+def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
+    design = tmp_path / "fifo.gfir.mlir"
+    design.write_text(STRUCTURED_ASYNC_FIFO, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "fifo.ac"
+    _ok(
+        _run(
+            [
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
+        )
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert "ac.cdc.refinement" in hardware
+    assert hardware.count('"ac.rule"') == 2
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+
+    wrong = tmp_path / "invalid-depth.gfir.mlir"
+    wrong.write_text(
+        STRUCTURED_ASYNC_FIFO.replace("depth = 4", "depth = 3", 1),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(wrong), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "depth must be a power of two at least two" in rejected.stderr
+    _verify_independent_reset_fifo_consumers(final, tmp_path)
 
 
 def _derived_clock_rows(initial_high):

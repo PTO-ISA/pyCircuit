@@ -432,7 +432,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   bool explicitRoot = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
   if (module->hasAttr("ac.port_domains") &&
-      (!explicitRoot || body->getOps<AsyncRegOp>().empty() ||
+      (!explicitRoot || (body->getOps<AsyncRegOp>().empty() &&
+                         body->getOps<AsyncFifoOp>().empty()) ||
        !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
     return module.emitOpError("port domains require an explicit root with CDC");
   if (explicitRoot) {
@@ -504,6 +505,12 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     instances.try_emplace(instance.getSymName(), instance);
   }
   llvm::StringSet<> registers;
+  auto matchesDomainInputs = [&](StringRef domain, Value clock, Value reset = {}) {
+    auto pins = explicitInputs.find(domain);
+    return pins != explicitInputs.end() &&
+           clock == body->getArgument(pins->second.first) &&
+           (!reset || reset == body->getArgument(pins->second.second));
+  };
   for (Operation &op : *body) {
     if (isa<InstanceOp>(op) ||
         (clocked && isa<VarOp, MethodOp, RuleOp, ReadOp>(op)))
@@ -528,13 +535,28 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
       if (!registers.insert(async.getInstanceName()).second ||
           instances.contains(async.getInstanceName()))
         return async.emitOpError("CDC instance name is repeated");
-      auto source = explicitInputs.find(async.getSourceDomain());
-      auto target = explicitInputs.find(async.getTargetDomain());
-      if (source == explicitInputs.end() || target == explicitInputs.end() ||
-          async.getSourceClock() != body->getArgument(source->second.first) ||
-          async.getTargetClock() != body->getArgument(target->second.first) ||
-          async.getReset() != body->getArgument(target->second.second))
+      if (!matchesDomainInputs(async.getSourceDomain(), async.getSourceClock()) ||
+          !matchesDomainInputs(async.getTargetDomain(), async.getTargetClock(),
+                               async.getReset()))
         return async.emitOpError("pins must match their declared domain inputs");
+      continue;
+    }
+    if (auto fifo = dyn_cast<AsyncFifoOp>(op)) {
+      if (failed(verifyAttributes(fifo, {"instance_name", "occurrence", "depth",
+                                         "write_domain", "read_domain", "write_edge",
+                                         "read_edge", "write_reset_polarity",
+                                         "read_reset_polarity"})))
+        return failure();
+      if (!explicitRoot)
+        return fifo.emitOpError("requires explicit clock domains on the root");
+      if (!registers.insert(fifo.getInstanceName()).second ||
+          instances.contains(fifo.getInstanceName()))
+        return fifo.emitOpError("CDC instance name is repeated");
+      if (!matchesDomainInputs(fifo.getWriteDomain(), fifo.getWriteClock(),
+                               fifo.getWriteReset()) ||
+          !matchesDomainInputs(fifo.getReadDomain(), fifo.getReadClock(),
+                               fifo.getReadReset()))
+        return fifo.emitOpError("pins must match their declared domain inputs");
       continue;
     }
     if (auto reg = dyn_cast<RegisterOp>(op)) {
@@ -1505,7 +1527,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       unsigned rule = rules.lookup(output.getRuleAttr().getValue());
       wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
       wire.dependencies.push_back(definition.wires.size() + rule);
-    } else if (op && !isa<RegisterOp, AsyncRegOp>(op)) {
+    } else if (op && !isa<RegisterOp, AsyncRegOp, AsyncFifoOp>(op)) {
       auto computed = dependencies(endpoint);
       if (failed(computed))
         return failure();

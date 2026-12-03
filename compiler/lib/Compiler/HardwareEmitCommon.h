@@ -41,6 +41,7 @@ public:
   bool isSystem();
   bool managesChecks();
   bool isPhysical() const { return physical_; }
+  bool usesNamedDomains() const { return namedDomains_; }
   bool batchesPhysicalEvents() const;
   const ac::HardwareClockSourcePlan *causalClocks() const {
     return clockSources_ ? &*clockSources_ : nullptr;

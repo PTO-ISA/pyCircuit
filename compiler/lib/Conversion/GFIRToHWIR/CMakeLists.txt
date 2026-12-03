@@ -11,6 +11,7 @@ add_acir_library(GFIRToHWIR SOURCES
   LowerTransactions.cpp
   LowerStructured.cpp
   LowerStructuredClocked.cpp
+  SampledResetMasks.cpp
   PassRegistration.cpp
   LINK_LIBRARIES
     ACIRConversionCommon

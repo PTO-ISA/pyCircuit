@@ -215,7 +215,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   ac::HardwareAnalysis inputAnalysis(package);
   if (failed(inputLayout.mapInputs(*block, builder, inputAnalysis, mapping)))
     return failure();
-  if (!source.getBody().front().getOps<gfir::AsyncRegOp>().empty()) {
+  if (!source.getBody().front().getOps<gfir::AsyncRegOp>().empty() ||
+      !source.getBody().front().getOps<gfir::AsyncFifoOp>().empty()) {
     auto domains = program.root->getAttrOfType<ArrayAttr>("domains");
     SmallVector<Attribute> names;
     SmallVector<NamedAttribute> clocks;

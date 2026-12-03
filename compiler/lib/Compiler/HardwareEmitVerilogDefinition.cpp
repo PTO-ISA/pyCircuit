@@ -287,14 +287,13 @@ public:
             << "    endcase\n"
             << "  end\n"
             << "  wire " << name << " = ";
-        auto contract = context.package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-        if (contract && contract.getInt() == 7)
+        if (context.usesNamedDomains())
           out << sampling << "_rising && !" << sampling << "_reset_active && (";
         out << "$isunknown(" << name << "_path) || ("
             << sampling << "_rising && !" << sampling << "_reset_active && ("
             << name << "_path === 1'b1) && "
             << "$isunknown(" << name << "_condition))";
-        if (contract && contract.getInt() == 7)
+        if (context.usesNamedDomains())
           out << ")";
         out << ";\n"
             << "`else\n"
