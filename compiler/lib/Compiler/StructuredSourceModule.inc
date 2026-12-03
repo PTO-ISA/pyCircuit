@@ -309,6 +309,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // states, a local may be rebound by a later module call result; the graph
   // keeps both SSA values.
   llvm::StringSet<> moduleLocals;
+  llvm::StringSet<> queueOutputs;
   // Every named child instance keeps its handle here, even when the Name
   // itself binds the child's outputs: the Name still names the child for
   // method calls.
@@ -629,21 +630,32 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // A queue allocation declares one sac.queue resource with its raw sides
   // bound to module inputs: ac.queue[T](depth=, latency=, ready_policy=,
   // in_valid=, in_data=, out_ready=).
-  auto structuredQueue = [&](const AstNode &call, StringRef name,
-                             llvm::StringMap<Value> &callValues)
+  auto structuredQueue = [&](const AstNode &call, StringRef name, bool named)
       -> FailureOr<Value> {
     AstNode function = call.child("func");
     AstNode annotation = function.child("slice");
+    if (!named && !fixedAnnotation(annotation) && !nominalAnnotation(annotation) &&
+        !(annotation.kind() == "Subscript" &&
+          intrinsic(annotation.child("value"), "table")))
+      return error() << "queue payload requires fixed bits, a nominal type or an admitted table";
     auto payload = portType(annotation, decl.symbol);
     if (failed(payload))
       return failure();
     ac::StaticExprAttr depthExpr, latencyExpr;
-    StringRef policy = "downstream_pop";
-    std::optional<AstNode> inValidNode, inDataNode, outReadyNode;
+    StringRef policy = named ? "downstream_pop" : "local_occupancy";
+    static constexpr StringRef pins[] = {"in_valid", "in_data", "out_ready"};
+    SmallVector<std::optional<AstNode>, 3> sides(3);
     llvm::StringSet<> seen;
-    if (!call.array("args").empty())
-      return error()
-             << "queue bindings and configuration are keyword-only";
+    size_t positionals = call.array("args").size();
+    if (positionals > (named ? 0u : std::size(pins)))
+      return error() << "named queue bindings and queue configuration are keyword-only";
+    for (size_t index = 0; index < positionals; ++index) {
+      AstNode actual = call.item("args", index);
+      if (actual.kind() == "Starred")
+        return error() << "queue does not admit *args";
+      seen.insert(pins[index]);
+      sides[index] = actual;
+    }
     for (size_t i = 0; i < call.array("keywords").size(); ++i) {
       auto keyword = call.item("keywords", i);
       auto key = dyn_cast_or_null<StringAttr>(keyword.get("arg"));
@@ -666,16 +678,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (!text)
           return error() << "queue ready_policy requires a static string";
         policy = text.getValue();
-      } else if (field == "in_valid") {
-        inValidNode = keyword.child("value");
-      } else if (field == "in_data") {
-        inDataNode = keyword.child("value");
-      } else if (field == "out_ready") {
-        outReadyNode = keyword.child("value");
       } else {
-        return error() << "unknown queue argument '" << field << "'";
+        auto pin = llvm::find(pins, field);
+        if (pin == std::end(pins))
+          return error() << "unknown queue argument '" << field << "'";
+        sides[pin - std::begin(pins)] = keyword.child("value");
       }
     }
+    if (!named)
+      for (auto [pin, actual] : llvm::zip_equal(pins, sides))
+        if (!actual)
+          return error() << "missing queue input '" << pin << "'";
+    if (sides[0].has_value() != sides[1].has_value())
+      return error() << "queue raw input requires in_valid and in_data together";
     if (policy != "local_occupancy" && policy != "downstream_pop")
       return error() << "queue ready_policy requires 'local_occupancy' or "
                         "'downstream_pop'";
@@ -701,8 +716,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(depth) || failed(latency))
       return failure();
     SmallVector<int32_t> segments;
-    SmallVector<std::optional<AstNode>, 3> sides{inValidNode, inDataNode,
-                                                 outReadyNode};
     for (const auto &side : sides)
       segments.push_back(side ? 1 : 0);
     Operation *queue = createOp(
@@ -2638,6 +2651,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       protectedNames.insert(input.name);
     for (const auto &state : states)
       protectedNames.insert(state.first());
+    for (const auto &output : queueOutputs)
+      protectedNames.insert(output.first());
     for (const auto &instance : instanceHandles)
       protectedNames.insert(instance.first());
     for (const auto &binding : moduleValues)
@@ -2775,15 +2790,52 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       // A queue allocation declares a module resource:
       // ac.queue[T](depth=, latency=, ready_policy=, in_valid=, in_data=,
       // out_ready=) binds its raw sides to module inputs.
-      if (target.kind() == "Name" && rhs.kind() == "Call" &&
-          rhs.child("func").kind() == "Subscript" &&
-          intrinsic(rhs.child("func").child("value"), "queue")) {
-        if (targets.size() != 1)
-          return error() << "a queue allocation binds one Name";
-        auto queue = structuredQueue(rhs, target.string("id"), values);
+      if (queueCall(rhs)) {
+        if (rhs.child("func").kind() != "Subscript")
+          return error() << "queue requires an explicit payload type";
+        auto names = queueTargets(statement);
+        if (failed(names))
+          return failure();
+        for (StringRef name : *names)
+          if (moduleValues.contains(name) || enums.contains(name) ||
+              sourceMethods[decl.node.string("name")].contains(name) ||
+              rules.contains(name))
+            return mlir::emitError(target.location(b.getContext(), source.path))
+                   << "queue target cannot shadow an existing binding: '" << name << "'";
+        bool named = names->size() == 1;
+        StringRef stem = named ? names->front() : StringRef("queue");
+        std::string name = stem.str();
+        for (unsigned suffix = 1; declaredNames.contains(name); ++suffix)
+          name = (Twine(stem) + "__" + Twine(suffix)).str();
+        declaredNames.insert(name);
+        auto queue = structuredQueue(rhs, name, named);
         if (failed(queue))
           return failure();
-        moduleValues[target.string("id")] = *queue;
+        if (named) {
+          moduleValues[names->front()] = *queue;
+          continue;
+        }
+        Type control = bits(1, rhs, decl.symbol);
+        Type payload = cast<ac::QueueType>(queue->getType()).getPayload();
+        SmallVector<Type> resultTypes{control, control, payload};
+        auto signature =
+            FunctionType::get(b.getContext(), {queue->getType()}, resultTypes);
+        auto *status = createOp(
+            at, rhs.location(b.getContext(), source.path), "sac.call", {*queue},
+            resultTypes,
+            {at.getNamedAttr("interface", at.getStringAttr("status")),
+             at.getNamedAttr("function_type", TypeAttr::get(signature)),
+             at.getNamedAttr("operandSegmentSizes",
+                             at.getDenseI32ArrayAttr({1, 0}))});
+        auto annotation = rhs.child("func").child("slice");
+        for (auto [index, output] : llvm::enumerate(status->getResults())) {
+          queueOutputs.insert((*names)[index]);
+          moduleValues[(*names)[index]] = output;
+          if (index < 2 || fixedAnnotation(annotation))
+            fixedValues.insert(output);
+          else
+            remember(output, annotationKind(annotation));
+        }
         continue;
       }
       // A storage memory allocation likewise declares one module resource:
