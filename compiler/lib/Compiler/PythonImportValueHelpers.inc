@@ -213,6 +213,9 @@ LogicalResult Importer::preflightValueHelper(const AstNode &node,
 LogicalResult Importer::declareValueHelper(const AstNode &node,
                                            FlatSymbolRefAttr lexicalOwner,
                                            const llvm::StringMap<Value> &values) {
+  if (!node.array("type_params").empty())
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "pure value helpers do not support Python type parameters";
   std::string key = lexicalOwner ? (Twine(lexicalOwner.getValue()) + "." + node.string("name")).str()
                                 : qualify(node.string("name"));
   if (valueHelpers.contains(key))
