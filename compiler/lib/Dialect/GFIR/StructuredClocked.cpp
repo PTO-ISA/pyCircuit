@@ -360,7 +360,8 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     ac::HardwareBindings bindings;
     bindings.owner = op->getParentOfType<ModuleOp>();
     if (failed(hardware.verifySourceIndex(index, table, bindings, op,
-                                          resolveRuleCapture)))
+                                          resolveRuleCapture,
+                                          loopOrdinalLimit)))
       return failure();
     type = table.getElementType();
     if (rowFields) {

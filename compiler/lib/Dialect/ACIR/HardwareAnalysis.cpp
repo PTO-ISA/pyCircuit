@@ -288,7 +288,8 @@ HardwareAnalysis::verifyOccurrence(Operation *instance,
 namespace acir::ac {
 LogicalResult HardwareAnalysis::verifySourceIndex(
     Value index, TableType table, const HardwareBindings &bindings,
-    Operation *site, llvm::function_ref<Value(BlockArgument)> additionalCapture) const {
+    Operation *site, llvm::function_ref<Value(BlockArgument)> additionalCapture,
+    llvm::function_ref<std::optional<uint64_t>(Value)> ordinalLimit) const {
   using Range = llvm::ConstantRange;
   using Pred = llvm::CmpInst::Predicate;
   auto extent = getTableSize(table, bindings, site);
@@ -535,6 +536,13 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
         if (failed(range)) return failure();
         return range->zextOrTrunc(width);
       }
+      if (ordinalLimit)
+        if (auto limit = ordinalLimit(node.value);
+            limit && *limit != 0 && (width >= 64 || ((*limit - 1) >> width) == 0)) {
+          llvm::APInt upper(width, *limit);
+          return upper.isZero() ? Range::getFull(width)
+                                : Range(llvm::APInt(width, 0), upper);
+        }
       auto *operation = node.value.getDefiningOp();
       if (auto constant = dyn_cast_or_null<BitsConstantOp>(operation)) {
         if (failed(constant.verifyInvariantsImpl()) || failed(constant.verify()) || failed(validate(constant, node.context))) return failure();

@@ -41,6 +41,21 @@ Value resolveRuleCapture(BlockArgument argument) {
   return rule.getCaptures()[ordinal];
 }
 
+std::optional<uint64_t> loopOrdinalLimit(Value value) {
+  auto conversion = value.getDefiningOp<OrdinalBitsOp>();
+  if (!conversion)
+    return std::nullopt;
+  auto loop = dyn_cast<LoopOp>(conversion->getParentOp());
+  auto ordinal = dyn_cast<BlockArgument>(conversion.getOrdinal());
+  if (!loop || !ordinal || ordinal.getOwner() != conversion->getBlock() ||
+      ordinal.getArgNumber() != 0)
+    return std::nullopt;
+  auto count = loop.getTripCountAttr().getValue();
+  if (count.isNegative())
+    return std::nullopt;
+  return count.getZExtValue();
+}
+
 LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                   Operation *op, StringRef scope) {
   if (auto view = dyn_cast<ac::TableViewOp>(op)) {
@@ -59,7 +74,8 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
   bindings.owner = op->getParentOfType<ModuleOp>();
   if (isa<ac::TableReadOp>(op))
     return hardware.verifyCollectionOperation(op, bindings, true,
-                                              resolveRuleCapture);
+                                              resolveRuleCapture,
+                                              loopOrdinalLimit);
   if (failed(hardware.verifyResolvedOperation(op, bindings)))
     return failure();
   if (isa<ac::TableMapOp, ac::TableMatchOp>(op))
@@ -820,7 +836,8 @@ LogicalResult Analyzer::bindMethodFormals(StructuredDefinition &caller,
       indexBindings.owner = caller.module;
       if (failed(hardware.verifySourceIndex(call.getInputs()[*bound.indexOperand],
                                             table, indexBindings, call,
-                                            detail::resolveRuleCapture)))
+                                            detail::resolveRuleCapture,
+                                            detail::loopOrdinalLimit)))
         return failure();
       bound.table = table;
       actual = table.getElementType();

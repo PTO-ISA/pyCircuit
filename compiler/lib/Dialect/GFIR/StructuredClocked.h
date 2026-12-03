@@ -11,6 +11,7 @@ mlir::LogicalResult verifyAttributes(mlir::Operation *op,
                                      llvm::ArrayRef<llvm::StringRef> allowed);
 bool isCombinational(mlir::Operation *op);
 mlir::Value resolveRuleCapture(mlir::BlockArgument argument);
+std::optional<uint64_t> loopOrdinalLimit(mlir::Value value);
 mlir::LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                          mlir::Operation *op,
                                          llvm::StringRef scope);

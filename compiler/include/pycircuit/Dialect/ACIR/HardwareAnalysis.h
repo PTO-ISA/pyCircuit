@@ -324,7 +324,8 @@ public:
   /// original SSA. Raw TableGet membership semantics do not use this query.
   mlir::LogicalResult verifySourceIndex(mlir::Value index, TableType table,
       const HardwareBindings &bindings, mlir::Operation *site,
-      llvm::function_ref<mlir::Value(mlir::BlockArgument)> additionalCapture = {}) const;
+      llvm::function_ref<mlir::Value(mlir::BlockArgument)> additionalCapture = {},
+      llvm::function_ref<std::optional<uint64_t>(mlir::Value)> ordinalLimit = {}) const;
   mlir::LogicalResult
   verifyResolvedOperation(mlir::Operation *operation,
                           const HardwareBindings &bindings) const;
@@ -347,7 +348,9 @@ public:
                             const HardwareBindings &bindings,
                             bool requireResolved = false,
                             llvm::function_ref<mlir::Value(mlir::BlockArgument)>
-                                additionalCapture = {}) const;
+                                additionalCapture = {},
+                            llvm::function_ref<std::optional<uint64_t>(mlir::Value)>
+                                ordinalLimit = {}) const;
   mlir::LogicalResult
   verifyStructOperation(mlir::Operation *operation,
                         const HardwareBindings &bindings,
