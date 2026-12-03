@@ -4,6 +4,7 @@
 #include "pycircuit/Interfaces/ModuleChildInterfaces.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
 #include "IR/StateDeclarationContracts.h"
+#include "IR/LoopStepAssembly.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/SymbolTable.h"
@@ -748,6 +749,14 @@ LogicalResult LoopOp::verifyRegions() {
   if (body.empty() || !isa<StepOp>(body.back()))
     return emitOpError("body must end with gfir.step");
   return success();
+}
+
+ParseResult StepOp::parse(OpAsmParser &parser, OperationState &result) {
+  return acir::detail::parseLoopStep(parser, result);
+}
+
+void StepOp::print(OpAsmPrinter &printer) {
+  acir::detail::printLoopStep(printer, getOperation(), getValues(), getBreakIf());
 }
 
 LogicalResult StepOp::verify() {

@@ -8,6 +8,7 @@ import os
 import shutil
 
 import pytest
+from test_anchor_state_reset import _build_native_probe, _simulate_rtl
 from test_source_system_execution import (
     FIXTURE,
     _assert_closed_observation_identities,
@@ -22,6 +23,173 @@ from test_source_system_execution import (
 )
 
 pytestmark = pytest.mark.system
+
+
+FIXED_RANGE_CONTROL = """\
+import pycircuit as ac
+
+@ac.module
+def Counter(stop: ac.u3) -> ac.u8:
+    total: ac.u8 = 3
+
+    @ac.rule
+    def advance() -> None:
+        for index in range(6):
+            total = total + 2
+            if index == stop:
+                break
+            if index == 1:
+                continue
+            if index == 5:
+                continue
+            total = total + 1
+        else:
+            total = total + 40
+        for unused in range(0):
+            total = total + 100
+        else:
+            total = total + 2
+    return total
+"""
+
+
+FIXED_RANGE_CPP = r"""
+#include "pycircuit_system.hpp"
+#include <stdexcept>
+#include <string>
+using Bit = gfsim::wire<gfsim::Bits<1>>;
+using Stop = gfsim::wire<gfsim::Bits<3>>;
+static Bit bit(unsigned value) { return Bit::known(gfsim::Bits<1>{value}); }
+int main() {
+  const unsigned rows[][2] = {@ROWS@};
+  for (unsigned workers : {1u, 2u}) {
+    pyc_dut dut(workers);
+    auto drive = [&](unsigned stop, unsigned clock, unsigned reset) {
+      dut.drive({Stop::known(gfsim::Bits<3>{stop}), bit(clock), bit(reset)});
+    };
+    auto step = [&] {
+      if (dut.system().Step() != gfsim::SimStepResult::Running)
+        throw std::runtime_error("fixed range step failed");
+    };
+    drive(0, 0, 1);
+    dut.system().Build();
+    dut.system().Reset();
+    drive(0, 1, 1);
+    step();
+    for (const auto &row : rows) {
+      drive(row[0], 0, 0);
+      step();
+      drive(row[0], 1, 0);
+      step();
+      // Evaluate the published Q after the rising edge has committed.
+      drive(row[0], 0, 0);
+      step();
+      auto q = dut.sample().@OUTPUT@;
+      if (!q.packed().isFullyKnown() || q.value().value() != row[1])
+        throw std::runtime_error("fixed range stop " + std::to_string(row[0]) +
+                                 " expected " + std::to_string(row[1]) +
+                                 " got " + std::to_string(q.value().value()));
+    }
+    auto unknown = Stop::fromPacked(gfsim::FourState<3>::unknown());
+    dut.drive({unknown, bit(0), bit(0)});
+    step();
+    auto cycle = dut.system().cycle();
+    dut.drive({unknown, bit(1), bit(0)});
+    if (dut.system().Step() != gfsim::SimStepResult::Failed ||
+        dut.system().cycle() != cycle)
+      throw std::runtime_error("unknown reached break condition committed a candidate");
+  }
+}
+"""
+
+
+def test_structured_fixed_range_controls_use_same_cycle_candidates(tmp_path):
+    source = tmp_path / "counter.py"
+    source.write_text(FIXED_RANGE_CONTROL, encoding="utf-8")
+    unit = tmp_path / "unit"
+    _ok(
+        _cli(
+            "compile", "--ir", "sac", "-c", str(source), "--source-root",
+            str(tmp_path), "--package-prefix", "checks", "-o", str(unit),
+        )
+    )
+    gfir = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link", "--ir", "structured", str(unit), "--top", "checks.counter.Counter",
+            "--target", "gfir", "-o", str(gfir),
+        )
+    )
+    assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert "gfir.loop" in assembly and "break_if" in assembly
+    final = tmp_path / "counter.ac"
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+
+    total = 3
+    rows = []
+    for stop in (0, 1, 2, 6, 5, 7, 4, 3, 0, 7):
+        for index in range(6):
+            total += 2
+            if index == stop:
+                break
+            if index in (1, 5):
+                continue
+            total += 1
+        else:
+            total += 40
+        total = (total + 2) & 255
+        rows.append((stop, total))
+    cpp_rows = ",".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+
+    def probe(ports):
+        return FIXED_RANGE_CPP.replace("@ROWS@", cpp_rows).replace(
+            "@OUTPUT@", ports["outputs"][0]["wire"]
+        )
+
+    _build_native_probe(final, tmp_path, probe)
+    rtl = tmp_path / "physical"
+    _ok(_cli("emit", str(final), "--target", "verilog", "--rtl-mode", "physical",
+             "-o", str(rtl)))
+    ports = json.loads((rtl / "ports.json").read_text(encoding="utf-8"))
+    wires = {row["name"]: row["wire"] for row in ports["inputs"]}
+    output = ports["outputs"][0]["wire"]
+    steps = "\n".join(
+        f"    clock=0; stop=3'd{stop}; #2; clock=1; #2; "
+        f'if (q !== 8\'d{value}) $fatal(1, "fixed range stop {stop}");'
+        for stop, value in rows
+    )
+    bench = tmp_path / "probe.sv"
+    bench.write_text(
+        f"""
+module fixed_range_probe;
+  logic clock=0, reset=1;
+  logic [2:0] stop=0;
+  wire [7:0] q;
+  pyc_root dut(.{wires["stop"]}(stop), .{wires["pyc_clk"]}(clock),
+    .{wires["pyc_rst"]}(reset), .{output}(q));
+  initial begin
+    #2; clock=1; #2; clock=0; reset=0; #2;
+{steps}
+    clock=0; stop=3'bxxx; #2; clock=1; #2;
+    if (q !== 8'd{rows[-1][1]}) $fatal(1, "failed range committed a candidate");
+    $finish;
+  end
+endmodule
+""",
+        encoding="utf-8",
+    )
+    transcript = _simulate_rtl(rtl, bench, tmp_path / "probe.vvp", "fixed_range_probe")
+    prefix = "PYCIRCUIT_FAULT_DETAIL "
+    assert transcript.splitlines().count("PYCIRCUIT_PHYSICAL_FAULT") == 1
+    details = [
+        json.loads(line[len(prefix) :])
+        for line in transcript.splitlines()
+        if line.startswith(prefix)
+    ]
+    assert any(
+        detail["kind"] == "source_check" and detail["reason"] == "predicate_unknown"
+        for detail in details
+    )
 
 
 def test_break_continue_and_loop_else_preserve_same_cycle_state(tmp_path):

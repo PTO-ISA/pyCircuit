@@ -485,6 +485,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                          std::optional<unsigned> rule) {
   bool isArm = isa<IfOp>(owner);
   bool isLoop = isa<LoopOp>(owner);
+  bool inLoop = isLoop || bool(owner->getParentOfType<LoopOp>());
   if (isLoop && failed(verifyAttributes(owner, {"trip_count"})))
     return failure();
   if (isa<MethodOp>(owner) &&
@@ -497,8 +498,10 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
     if (failed(verifyValueType(hardware, argument.getType(), owner, isa<MethodOp>(owner))))
       return failure();
   for (Operation &op : block) {
-    if (isLoop && isa<LoopOp, IfOp, CallOp, GuardOp, YieldOp>(op))
-      return op.emitOpError("fixed-range body supports values and state accesses only");
+    if (inLoop && isa<LoopOp, CallOp, GuardOp, EffectOp>(op))
+      return op.emitOpError("fixed-range body supports conditionals, values and state accesses");
+    if (isLoop && isa<YieldOp>(op))
+      return op.emitOpError("fixed-range body requires a step terminator");
     auto work = 1 + uint64_t(op.getNumOperands()) + op.getNumResults();
     if (failed(budget.debit(work, &op)))
       return failure();
@@ -649,7 +652,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       for (unsigned fifo : afterThen)
         if (afterElse.contains(fifo))
           popped.insert(fifo);
-      if (uses.methods.size() != firstCall || uses.sampledControls != earlierControls ||
+      if (inLoop || uses.methods.size() != firstCall || uses.sampledControls != earlierControls ||
           (rule && (plan.rules[*rule].observations.size() != firstObservation ||
                     plan.rules[*rule].assertions.size() != firstAssertion ||
                     plan.rules[*rule].requirements.size() != firstResource))) {
@@ -995,15 +998,12 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         recurse(recurse, branch.getThenBody().front(), onCheck, onCall);
         recurse(recurse, branch.getElseBody().front(), onCheck, onCall);
       } else if (auto loop = dyn_cast<LoopOp>(op)) {
-        auto step = cast<StepOp>(loop.getBody().front().getTerminator());
-        if (step.getBreakIf()) {
-          auto saved = activeIteration;
-          for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
-            activeIteration = std::pair{loop, i};
-            recurse(recurse, loop.getBody().front(), onCheck, onCall);
-          }
-          activeIteration = saved;
+        auto saved = activeIteration;
+        for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
+          activeIteration = std::pair{loop, i};
+          recurse(recurse, loop.getBody().front(), onCheck, onCall);
         }
+        activeIteration = saved;
       }
     }
   };

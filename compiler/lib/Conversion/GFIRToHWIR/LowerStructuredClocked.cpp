@@ -1578,21 +1578,30 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         for (auto [argument, value] :
              llvm::zip(body.getArguments().drop_front(), carried))
           nested.map(argument, value);
-        SmallVector<Value> previous;
-        if (step.getBreakIf() && iteration)
+        SmallVector<Value> previous, previousIntents;
+        if (step.getBreakIf() && iteration) {
           previous.assign(local.begin(), local.end());
+          previousIntents.assign(localIntents.begin(), localIntents.end());
+          sampled->rawAncestors.push_back(continuation);
+        }
         auto next = lowerBody(body, {}, local, localIntents, nested, iteration);
+        if (step.getBreakIf() && iteration)
+          sampled->rawAncestors.pop_back();
         if (failed(next))
           return failure();
         if (step.getBreakIf()) {
           // Later unrolled bodies still have immutable SSA definitions, but
-          // only iterations reached before a stop may replace candidates or
-          // carried values. Every body write is direct in this bounded profile,
-          // so its intent is already present after the first reached iteration.
+          // only reached iterations may update candidates, carried values
+          // and the write intents of conditional stores.
           if (iteration) {
-            for (unsigned state = 0; state < local.size(); ++state)
+            for (unsigned state = 0; state < local.size(); ++state) {
               if (local[state] && local[state] != previous[state])
                 local[state] = merge(previous[state], continuation, local[state]);
+              if (localIntents[state] != previousIntents[state])
+                localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
+                    {continuation, localIntents[state], previousIntents[state]},
+                    {bit})->getResult(0);
+            }
             for (auto [value, old] : llvm::zip(*next, carried))
               value = merge(old, continuation, value);
           }

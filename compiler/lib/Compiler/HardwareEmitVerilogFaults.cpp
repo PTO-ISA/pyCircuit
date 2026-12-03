@@ -33,14 +33,23 @@ struct MetadataPool {
 // Metadata is escaped before adding format slots: authored '%' is literal.
 struct Record {
   MetadataPool &pool;
-  std::string format, arguments;
+  SmallVector<std::string, 1> format{1};
+  std::string arguments;
   explicit Record(MetadataPool &pool) : pool(pool) {
     literal("{\"schema_version\":1,\"event\":\"physical_fault\"");
   }
-  void literal(StringRef text) { format += displayLiteral(text); }
+  void appendFormat(StringRef escaped) {
+    // Keep individual string tokens small on simulators with a lexer limit.
+    // Append whole escaped fragments, so neither an escape nor a format
+    // specifier is split between literals.
+    if (!format.back().empty() && format.back().size() + escaped.size() > 512)
+      format.emplace_back();
+    format.back() += escaped.str();
+  }
+  void literal(StringRef text) { appendFormat(displayLiteral(text)); }
   void slot(StringRef spec, StringRef expression) {
-    format += spec.str();
-    arguments += ", " + expression.str();
+    appendFormat(spec);
+    arguments += ",\n        " + expression.str();
   }
   void key(StringRef name) { literal("," + jsonString(name) + ":"); }
   void json(StringRef value) {
@@ -63,8 +72,16 @@ struct Record {
   }
   void emit(raw_ostream &out) {
     literal("}");
-    out << "      $display(\"PYCIRCUIT_FAULT_DETAIL " << format << "\""
-        << arguments << ");\n      pyc_details = pyc_details + 1;\n";
+    out << "      $display(";
+    bool multiple = format.size() > 1;
+    if (multiple)
+      out << '{';
+    out << "\"PYCIRCUIT_FAULT_DETAIL " << format.front() << '"';
+    for (StringRef part : llvm::drop_begin(format))
+      out << ",\n        \"" << part << '"';
+    if (multiple)
+      out << '}';
+    out << arguments << ");\n      pyc_details = pyc_details + 1;\n";
   }
 };
 std::string sourceJson(MetadataPool &pool, Operation *op) {

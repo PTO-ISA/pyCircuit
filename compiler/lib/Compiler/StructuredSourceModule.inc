@@ -1363,241 +1363,281 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          occurrence, location, {}});
   };
 
-std::function<LogicalResult(const AstNode &, OpBuilder &,
-                            llvm::StringMap<Value> &,
-                            llvm::StringSet<> &)>
-    emitRuleIf = [&](const AstNode &ifStatement, OpBuilder &ifAt,
-                     llvm::StringMap<Value> &ifValues,
-                     llvm::StringSet<> &ifLocals) -> LogicalResult {
-  auto guardValue = pureTest(ifStatement.child("test"), ifAt, decl.symbol,
-                               ifValues, instances);
-  if (failed(guardValue))
-    return failure();
-  auto guard = predicateView(*guardValue, ifStatement.child("test"),
-                             decl.symbol);
-  if (failed(guard))
-    return failure();
-  Location ifLoc = ifStatement.location(b.getContext(), source.path);
-  Operation *branch =
-      createOp(ifAt, ifLoc, "sac.if", {guard->value}, {}, {}, 2);
-  branch->getRegion(0).push_back(new Block());
-  branch->getRegion(1).push_back(new Block());
-  auto lowerArm = [&](Region &region, StringRef field,
-                      llvm::StringMap<Value> &armValues) -> LogicalResult {
-    OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
-    for (size_t j = 0; j < ifStatement.array(field).size(); ++j) {
-      AstNode armStatement = ifStatement.item(field, j);
-      if (armStatement.kind() == "Pass" || docstring(armStatement))
-        continue;
-      if (armStatement.kind() == "If") {
-        if (failed(emitRuleIf(armStatement, armAt, armValues, ifLocals)))
+      using RuleValues = llvm::StringMap<Value>;
+      using RuleLocals = llvm::StringSet<>;
+      using RuleArm = llvm::function_ref<LogicalResult(unsigned, OpBuilder &,
+                                                      RuleValues &)>;
+      auto emitRuleBranch = [&](Value predicate, const AstNode &site,
+                                OpBuilder &ifAt, RuleValues &ifValues,
+                                RuleLocals &ifLocals, RuleArm lowerArm)
+          -> LogicalResult {
+        Location ifLoc = site.location(b.getContext(), source.path);
+        Operation *branch = createOp(ifAt, ifLoc, "sac.if", {predicate},
+                                     {}, {}, 2);
+        branch->getRegion(0).push_back(new Block());
+        branch->getRegion(1).push_back(new Block());
+        llvm::StringMap<Value> yesValues(ifValues);
+        llvm::StringMap<Value> noValues(ifValues);
+        OpBuilder thenAt = OpBuilder::atBlockEnd(&branch->getRegion(0).front());
+        OpBuilder elseAt = OpBuilder::atBlockEnd(&branch->getRegion(1).front());
+        if (failed(lowerArm(0, thenAt, yesValues)) ||
+            failed(lowerArm(1, elseAt, noValues)))
           return failure();
-        continue;
-      }
-      if (armStatement.kind() == "Assert") {
-        auto condition = expression(armStatement.child("test"), armAt,
-                                    decl.symbol, armValues, instances);
-        if (failed(condition))
-          return failure();
-        auto predicate = predicateView(*condition,
-                                       armStatement.child("test"),
-                                       decl.symbol);
-        if (failed(predicate))
-          return failure();
-        auto message = sourceAssertMessage(armStatement);
-        if (failed(message))
-          return failure();
-        SmallVector<NamedAttribute> assertAttrs;
-        if (*message)
-          assertAttrs.push_back(armAt.getNamedAttr("message", *message));
-        emitSourceEffect(armAt, armStatement, "assert", {predicate->value},
-                         assertAttrs);
-        continue;
-      }
-      if (armStatement.kind() == "Expr") {
-        AstNode armCall = armStatement.child("value");
-        if (armCall.kind() == "Call" &&
-            (intrinsic(armCall.child("func"), "log") ||
-             intrinsic(armCall.child("func"), "report"))) {
-          SmallVector<AstNode, 4> items;
-          DictionaryAttr spec;
-          StringRef kind;
-          if (failed(buildObservation(armStatement, items, spec, kind)))
+        SmallVector<StringRef> merged;
+        for (const auto &entry : yesValues) {
+          StringRef name = entry.first();
+          Value incoming = ifValues.lookup(name);
+          auto opposite = noValues.find(name);
+          if (opposite == noValues.end())
+            continue;
+          if (entry.second == incoming && opposite->second == incoming)
+            continue;
+          if (entry.second == opposite->second)
+            continue;
+          if (entry.second.getType() != opposite->second.getType())
+            return error() << "structured Rule branch local '" << name
+                           << "' changes its hardware type";
+          merged.push_back(name);
+        }
+        llvm::sort(merged);
+        SmallVector<Value> trueValues, falseValues;
+        SmallVector<Type> resultTypes;
+        for (StringRef name : merged) {
+          trueValues.push_back(yesValues.lookup(name));
+          falseValues.push_back(noValues.lookup(name));
+          resultTypes.push_back(yesValues.lookup(name).getType());
+          if (!name.starts_with("$"))
+            ifLocals.insert(name);
+        }
+        // The arms of a merged local share one provenance: when one is already
+        // authoritative fixed bits, the other passes the same boundary, so the
+        // join is authoritative too and a later boundary accepts it.
+        for (auto [index, name] : llvm::enumerate(merged)) {
+          Value &yes = trueValues[index], &no = falseValues[index];
+          bool yesFixed = fixedValues.contains(yes);
+          if (yesFixed == fixedValues.contains(no))
+            continue;
+          OpBuilder armAt = OpBuilder::atBlockEnd(
+              &branch->getRegion(yesFixed ? 1 : 0).front());
+          Value &arm = yesFixed ? no : yes;
+          auto fixed = unsignedBoundary(arm, arm.getType(), site, armAt,
+                                        decl.symbol);
+          if (failed(fixed))
             return failure();
-          SmallVector<Value> observed;
-          for (AstNode item : items) {
-            auto observedValue = [&]() -> FailureOr<Value> {
-              if (item.kind() == "Call") {
-                auto invocation = methodCall(item, armAt, armValues);
-                if (failed(invocation))
-                  return failure();
-                if (invocation->has_value()) {
-                  if (invocation->value().size() != 1)
-                    return error()
-                           << "an observed Method call requires one result";
-                  return invocation->value().front();
-                }
-              }
-              return lowerObservationValue(item, armAt, decl.symbol,
-                                           armValues, instances);
-            }();
-            if (failed(observedValue))
+          arm = *fixed;
+        }
+        createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
+        createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
+        OperationState complete(ifLoc, "sac.if");
+        complete.addOperands(predicate);
+        complete.addTypes(resultTypes);
+        complete.addRegion()->takeBody(branch->getRegion(0));
+        complete.addRegion()->takeBody(branch->getRegion(1));
+        Operation *done = ifAt.create(complete);
+        branch->erase();
+        for (auto [index, name] : llvm::enumerate(merged)) {
+          Value joined = done->getResult(index);
+          Value yes = trueValues[index], no = falseValues[index];
+          auto kind = valueInfo(yes).sourceKind;
+          if (fixedValues.contains(yes) && fixedValues.contains(no))
+            fixedValues.insert(joined);
+          else if (kind && valueInfo(no).sourceKind == kind)
+            remember(joined, kind);
+          ifValues[name] = joined;
+        }
+        return success();
+      };
+
+      // These internal entries carry lexical control through the same
+      // branch merge as ordinary locals. The keys are not Python Names.
+      constexpr StringRef loopLive = "$loop.live";
+      constexpr StringRef loopBreak = "$loop.break";
+      struct LoopMarkers {
+        Value yes;
+        Value no;
+      };
+      std::optional<LoopMarkers> loopMarkers;
+      std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
+                                  RuleLocals &)> emitRuleIf;
+      std::function<LogicalResult(const AstNode &, StringRef, size_t, OpBuilder &,
+                                  RuleValues &, RuleLocals &)> emitRuleSuite;
+      emitRuleSuite = [&](const AstNode &suite, StringRef field, size_t begin,
+                          OpBuilder &armAt, RuleValues &armValues,
+                          RuleLocals &ifLocals) -> LogicalResult {
+        for (size_t j = begin; j < suite.array(field).size(); ++j) {
+          AstNode armStatement = suite.item(field, j);
+          if (armStatement.kind() == "Pass" || docstring(armStatement))
+            continue;
+          if (loopMarkers) {
+            Value live = armValues.lookup(loopLive);
+            if (live != loopMarkers->yes) {
+              if (live == loopMarkers->no)
+                return success();
+              return emitRuleBranch(live, armStatement, armAt, armValues,
+                                    ifLocals,
+                                    [&](unsigned arm, OpBuilder &at, RuleValues &scope) {
+                if (arm)
+                  return success();
+                scope[loopLive] = loopMarkers->yes;
+                return emitRuleSuite(suite, field, j, at, scope, ifLocals);
+              });
+            }
+            if (armStatement.kind() == "Break" || armStatement.kind() == "Continue") {
+              armValues[loopLive] = loopMarkers->no;
+              if (armStatement.kind() == "Break")
+                armValues[loopBreak] = loopMarkers->yes;
+              return success();
+            }
+          }
+          if (armStatement.kind() == "If") {
+            if (failed(emitRuleIf(armStatement, armAt, armValues, ifLocals)))
               return failure();
-            observed.push_back(*observedValue);
+            continue;
           }
-          emitSourceEffect(armAt, armStatement, kind, observed,
-                           {armAt.getNamedAttr("spec", spec)});
-          continue;
-        }
-        if (armCall.kind() != "Call")
-          return mlir::emitError(armStatement.location(b.getContext(), source.path))
-                 << "structured Rule if arms support assignments, "
-                    "asserts and call effects";
-        auto invocation = methodCall(armCall, armAt, armValues);
-        if (failed(invocation))
-          return failure();
-        if (invocation->has_value()) {
-          // A call statement discards its results; its effects remain.
-          continue;
-        }
-        return mlir::emitError(armStatement.location(b.getContext(), source.path))
-               << "structured Rule if arms support call effects only, got '"
-               << armCall.child("func").kind() << "' " << armStatement.kind()
-               << " receiver="
-               << (armCall.child("func").child("value").kind() == "Name"
-                       ? armCall.child("func").child("value").string("id")
-                       : StringRef("?"))
-               << " method=" << armCall.child("func").string("attr");
-      }
-      if (armStatement.kind() != "Assign" ||
-          armStatement.array("targets").size() != 1 ||
-          !armStatement.child("value"))
-        return mlir::emitError(armStatement.location(b.getContext(), source.path))
-               << "structured Rule if arms support assignments, "
-                  "asserts and call effects";
-      AstNode armTarget = armStatement.item("targets", 0);
-      if (armTarget.kind() != "Name") {
-        if (failed(lowerProjection(armTarget, armStatement.child("value"),
-                                   armAt, armValues, armStatement)))
-          return failure();
-        continue;
-      }
-      StringRef armName = armTarget.string("id");
-      AstNode armRhs = armStatement.child("value");
-      if (ruleStates.contains(armName)) {
-        auto converted = lowerBoundExpression(
-            armRhs, ownerBoundary(ruleStates.lookup(armName)), armAt, decl.symbol,
-            armValues, instances);
-        if (failed(converted))
-          return failure();
-        auto exact = exactType(
-            *converted,
-            ownerBoundary(ruleStates.lookup(armName)).contract().type, armRhs,
-            armAt);
-        if (failed(exact))
-          return failure();
-        createOp(armAt, armStatement.location(b.getContext(), source.path),
-                 "sac.store", {armValues.lookup(armName), *exact}, {}, {});
-        continue;
-      }
-      auto armValue = [&]() -> FailureOr<Value> {
-        if (armRhs.kind() == "Call") {
-          auto invocation = methodCall(armRhs, armAt, armValues);
-          if (failed(invocation))
+          if (armStatement.kind() == "Assert") {
+            auto condition = expression(armStatement.child("test"), armAt,
+                                        decl.symbol, armValues, instances);
+            if (failed(condition))
+              return failure();
+            auto predicate = predicateView(*condition,
+                                           armStatement.child("test"),
+                                           decl.symbol);
+            if (failed(predicate))
+              return failure();
+            auto message = sourceAssertMessage(armStatement);
+            if (failed(message))
+              return failure();
+            SmallVector<NamedAttribute> assertAttrs;
+            if (*message)
+              assertAttrs.push_back(armAt.getNamedAttr("message", *message));
+            emitSourceEffect(armAt, armStatement, "assert", {predicate->value},
+                             assertAttrs);
+            continue;
+          }
+          if (armStatement.kind() == "Expr") {
+            AstNode armCall = armStatement.child("value");
+            if (armCall.kind() == "Call" &&
+                (intrinsic(armCall.child("func"), "log") ||
+                 intrinsic(armCall.child("func"), "report"))) {
+              SmallVector<AstNode, 4> items;
+              DictionaryAttr spec;
+              StringRef kind;
+              if (failed(buildObservation(armStatement, items, spec, kind)))
+                return failure();
+              SmallVector<Value> observed;
+              for (AstNode item : items) {
+                auto observedValue = [&]() -> FailureOr<Value> {
+                  if (item.kind() == "Call") {
+                    auto invocation = methodCall(item, armAt, armValues);
+                    if (failed(invocation))
+                      return failure();
+                    if (invocation->has_value()) {
+                      if (invocation->value().size() != 1)
+                        return error()
+                               << "an observed Method call requires one result";
+                      return invocation->value().front();
+                    }
+                  }
+                  return lowerObservationValue(item, armAt, decl.symbol,
+                                               armValues, instances);
+                }();
+                if (failed(observedValue))
+                  return failure();
+                observed.push_back(*observedValue);
+              }
+              emitSourceEffect(armAt, armStatement, kind, observed,
+                               {armAt.getNamedAttr("spec", spec)});
+              continue;
+            }
+            if (armCall.kind() != "Call")
+              return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                     << "structured Rule if arms support assignments, "
+                        "asserts and call effects";
+            auto invocation = methodCall(armCall, armAt, armValues);
+            if (failed(invocation))
+              return failure();
+            if (invocation->has_value()) {
+              // A call statement discards its results; its effects remain.
+              continue;
+            }
+            return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                   << "structured Rule if arms support call effects only, got '"
+                   << armCall.child("func").kind() << "' " << armStatement.kind()
+                   << " receiver="
+                   << (armCall.child("func").child("value").kind() == "Name"
+                           ? armCall.child("func").child("value").string("id")
+                           : StringRef("?"))
+                   << " method=" << armCall.child("func").string("attr");
+          }
+          bool annotated = armStatement.kind() == "AnnAssign";
+          if ((!annotated && (armStatement.kind() != "Assign" ||
+                             armStatement.array("targets").size() != 1)) ||
+              !armStatement.child("value"))
+            return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                   << "structured Rule if arms support assignments, "
+                      "asserts and call effects";
+          AstNode armTarget = annotated ? armStatement.child("target")
+                                        : armStatement.item("targets", 0);
+          if (armTarget.kind() != "Name") {
+            if (failed(lowerProjection(armTarget, armStatement.child("value"),
+                                       armAt, armValues, armStatement)))
+              return failure();
+            continue;
+          }
+          StringRef armName = armTarget.string("id");
+          AstNode armRhs = armStatement.child("value");
+          if (ruleStates.contains(armName)) {
+            auto converted = lowerBoundExpression(
+                armRhs, ownerBoundary(ruleStates.lookup(armName)), armAt, decl.symbol,
+                armValues, instances);
+            if (failed(converted))
+              return failure();
+            auto exact = exactType(
+                *converted,
+                ownerBoundary(ruleStates.lookup(armName)).contract().type, armRhs,
+                armAt);
+            if (failed(exact))
+              return failure();
+            createOp(armAt, armStatement.location(b.getContext(), source.path),
+                     "sac.store", {armValues.lookup(armName), *exact}, {}, {});
+            continue;
+          }
+          auto armValue = [&]() -> FailureOr<Value> {
+            if (armRhs.kind() == "Call") {
+              auto invocation = methodCall(armRhs, armAt, armValues);
+              if (failed(invocation))
+                return failure();
+              if (invocation->has_value()) {
+                if (invocation->value().size() != 1)
+                  return error() << "an if-arm assignment requires one result";
+                return invocation->value().front();
+              }
+            }
+            return expression(armRhs, armAt, decl.symbol, armValues, instances);
+          }();
+          if (failed(armValue))
             return failure();
-          if (invocation->has_value()) {
-            if (invocation->value().size() != 1)
-              return error() << "an if-arm assignment requires one result";
-            return invocation->value().front();
-          }
+          armValues[armName] = *armValue;
         }
-        return expression(armRhs, armAt, decl.symbol, armValues, instances);
-      }();
-      if (failed(armValue))
-        return failure();
-      armValues[armName] = *armValue;
-    }
-    return success();
-  };
-  llvm::StringMap<Value> yesValues(ifValues);
-  llvm::StringMap<Value> noValues(ifValues);
-  if (failed(lowerArm(branch->getRegion(0), "body", yesValues)))
-    return failure();
-  if (failed(lowerArm(branch->getRegion(1), "orelse", noValues)))
-    return failure();
-  SmallVector<StringRef> merged;
-  for (const auto &entry : yesValues) {
-    StringRef name = entry.first();
-    Value incoming = ifValues.lookup(name);
-    auto opposite = noValues.find(name);
-    if (opposite == noValues.end())
-      continue;
-    if (entry.second == incoming && opposite->second == incoming)
-      continue;
-    if (entry.second == opposite->second)
-      continue;
-    if (entry.second.getType() != opposite->second.getType())
-      return error() << "structured Rule branch local '" << name
-                     << "' changes its hardware type";
-    merged.push_back(name);
-  }
-  llvm::sort(merged);
-  SmallVector<Value> trueValues, falseValues;
-  SmallVector<Type> resultTypes;
-  for (StringRef name : merged) {
-    trueValues.push_back(yesValues.lookup(name));
-    falseValues.push_back(noValues.lookup(name));
-    resultTypes.push_back(yesValues.lookup(name).getType());
-    ifLocals.insert(name);
-  }
-  // The arms of a merged local share one provenance: when one is already
-  // authoritative fixed bits, the other passes the same boundary, so the
-  // join is authoritative too and a later boundary accepts it.
-  for (auto [index, name] : llvm::enumerate(merged)) {
-    Value &yes = trueValues[index], &no = falseValues[index];
-    bool yesFixed = fixedValues.contains(yes);
-    if (yesFixed == fixedValues.contains(no))
-      continue;
-    OpBuilder armAt = OpBuilder::atBlockEnd(
-        &branch->getRegion(yesFixed ? 1 : 0).front());
-    Value &arm = yesFixed ? no : yes;
-    auto fixed = unsignedBoundary(arm, arm.getType(), ifStatement, armAt,
-                                  decl.symbol);
-    if (failed(fixed))
-      return failure();
-    arm = *fixed;
-  }
-  {
-    OpBuilder thenAt =
-        OpBuilder::atBlockEnd(&branch->getRegion(0).front());
-    OpBuilder elseAt =
-        OpBuilder::atBlockEnd(&branch->getRegion(1).front());
-    createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
-    createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
-  }
-  OperationState complete(ifLoc, "sac.if");
-  complete.addOperands(guard->value);
-  complete.addTypes(resultTypes);
-  complete.addRegion()->takeBody(branch->getRegion(0));
-  complete.addRegion()->takeBody(branch->getRegion(1));
-  Operation *done = ifAt.create(complete);
-  branch->erase();
-  for (auto [index, name] : llvm::enumerate(merged)) {
-    Value joined = done->getResult(index);
-    Value yes = trueValues[index], no = falseValues[index];
-    auto kind = valueInfo(yes).sourceKind;
-    if (fixedValues.contains(yes) && fixedValues.contains(no))
-      fixedValues.insert(joined);
-    else if (kind && valueInfo(no).sourceKind == kind)
-      remember(joined, kind);
-    ifValues[name] = joined;
-  }
-  return success();
-};
-      // `for name in range(N): ...` with a closed N. The locals the body
-      // rebinds are carried through sac.loop, the loop variable is the
-      // ordinal, and the loop ends with one natural flag. break, continue,
-      // for/else and a return inside the body stay outside this slice.
+        return success();
+      };
+      emitRuleIf = [&](const AstNode &statement, OpBuilder &at,
+                       RuleValues &scope, RuleLocals &locals) -> LogicalResult {
+        AstNode test = statement.child("test");
+        auto value = pureTest(test, at, decl.symbol, scope, instances);
+        if (failed(value))
+          return failure();
+        auto guard = predicateView(*value, test, decl.symbol);
+        if (failed(guard))
+          return failure();
+        return emitRuleBranch(guard->value, statement, at, scope, locals,
+                              [&](unsigned index, OpBuilder &arm, RuleValues &values) {
+          return emitRuleSuite(statement, index ? "orelse" : "body", 0,
+                               arm, values, locals);
+        });
+      };
+      // Keep the iteration's carried locals and natural-exit flag in
+      // sac.loop. Only break changes the natural-exit result.
       std::function<LogicalResult(const AstNode &, OpBuilder &,
                                   llvm::StringMap<Value> &,
                                   llvm::StringSet<> &)>
@@ -1612,8 +1652,6 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
             iter.array("args").size() != 1 || !iter.array("keywords").empty())
           return error() << "a structured loop requires range(N) with one "
                             "closed trip count";
-        if (!loopStatement.array("orelse").empty())
-          return error() << "a structured loop does not support for/else";
         AstNode target = loopStatement.child("target");
         if (target.kind() != "Name")
           return error() << "a structured loop target must be a Name";
@@ -1637,6 +1675,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         AstNode bodyNode = loopStatement;
         // Every Name the body rebinds, through its ifs.
         llvm::StringSet<> rebound;
+        bool hasBreak = false, hasContinue = false;
         std::function<LogicalResult(const AstNode &)> scan =
             [&](const AstNode &stmt) -> LogicalResult {
           StringRef kind = stmt.kind();
@@ -1663,6 +1702,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
             for (size_t k = 0; k < stmt.array("orelse").size(); ++k)
               if (failed(scan(stmt.item("orelse", k))))
                 return failure();
+            return success();
+          }
+          if (kind == "Break" || kind == "Continue") {
+            hasBreak |= kind == "Break";
+            hasContinue |= kind == "Continue";
             return success();
           }
           if (kind == "For")
@@ -1719,9 +1763,8 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         }
         OpBuilder bodyAt = OpBuilder::atBlockEnd(body);
         // The ordinal covers every trip index.
-        unsigned ordinalWidth = 1;
-        while (trips > (int64_t(1) << ordinalWidth))
-          ++ordinalWidth;
+        unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(
+                                                 std::max<int64_t>(1, trips)));
         Operation *index = createOp(
             bodyAt, loopLoc, "sac.ordinal", {ordinal},
             {bits(ordinalWidth, target, decl.symbol)}, {});
@@ -1732,95 +1775,38 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         }
         bodyValues[variable] = index->getResult(0);
         llvm::StringSet<> bodyLocals(loopLocals);
-        // The loop body's statements: assignments, ifs, asserts and calls.
-        for (size_t k = 0; k < bodyNode.array("body").size(); ++k) {
-          AstNode stmt = bodyNode.item("body", k);
-          if (docstring(stmt) || stmt.kind() == "Pass")
-            continue;
-          if (stmt.kind() == "If") {
-            if (failed(emitRuleIf(stmt, bodyAt, bodyValues, bodyLocals)))
-              return failure();
-            continue;
-          }
-          if (stmt.kind() == "Expr") {
-            AstNode call = stmt.child("value");
-            if (call.kind() == "Call") {
-              auto invocation = methodCall(call, bodyAt, bodyValues);
-              if (failed(invocation))
-                return failure();
-              if (invocation->has_value())
-                continue;
-            }
-            return error() << "a structured loop body takes call effects "
-                              "only";
-          }
-          if (stmt.kind() == "Assign" &&
-              stmt.array("targets").size() == 1 &&
-              stmt.item("targets", 0).kind() != "Name") {
-            if (failed(lowerProjection(stmt.item("targets", 0),
-                                       stmt.child("value"), bodyAt, bodyValues,
-                                       stmt)))
-              return failure();
-            continue;
-          }
-          if ((stmt.kind() != "Assign" && stmt.kind() != "AnnAssign") ||
-              (stmt.kind() == "Assign" &&
-               stmt.array("targets").size() != 1) ||
-              !stmt.child("value"))
-            return error() << "unsupported structured loop statement '"
-                           << stmt.kind() << "'";
-          StringRef name = stmt.kind() == "AnnAssign"
-                               ? stmt.child("target").string("id")
-                               : stmt.item("targets", 0).string("id");
-          if (ruleStates.contains(name)) {
-            auto converted = lowerBoundExpression(
-                stmt.child("value"), ownerBoundary(ruleStates.lookup(name)),
-                bodyAt, decl.symbol, bodyValues, instances);
-            if (failed(converted))
-              return failure();
-            auto exact = exactType(
-                *converted, ownerBoundary(ruleStates.lookup(name)).contract().type,
-                stmt.child("value"), bodyAt);
-            if (failed(exact))
-              return failure();
-            createOp(bodyAt, stmt.location(b.getContext(), source.path),
-                     "sac.store", {bodyValues.lookup(name), *exact}, {}, {});
-            continue;
-          }
-          if (!bodyValues.contains(name))
-            return error() << "a loop-rebound local '" << name
-                           << "' must be bound before the loop";
-          auto value = [&]() -> FailureOr<Value> {
-            if (stmt.child("value").kind() == "Call") {
-              auto invocation = methodCall(stmt.child("value"), bodyAt,
-                                           bodyValues);
-              if (failed(invocation))
-                return failure();
-              if (invocation->has_value()) {
-                if (invocation->value().size() != 1)
-                  return error() << "a loop body assignment requires one "
-                                  "result";
-                return invocation->value().front();
-              }
-            }
-            return expression(stmt.child("value"), bodyAt, decl.symbol,
-                              bodyValues, instances);
-          }();
-          if (failed(value))
-            return failure();
-          if (bodyValues.lookup(name).getType() != value->getType())
+        auto constantBit = [&](bool value) {
+          return createOp(bodyAt, loopLoc, "ac.bits.constant", {},
+                          {resultTypes.back()},
+                          {bodyAt.getNamedAttr("value", ac::MathIntAttr::get(
+                              b.getContext(), llvm::APSInt::getUnsigned(value)))})
+              ->getResult(0);
+        };
+        if (hasBreak || hasContinue) {
+          loopMarkers = LoopMarkers{constantBit(true), constantBit(false)};
+          bodyValues[loopLive] = loopMarkers->yes;
+          bodyValues[loopBreak] = loopMarkers->no;
+        }
+        auto bodyResult = emitRuleSuite(loopStatement, "body", 0, bodyAt,
+                                        bodyValues, bodyLocals);
+        loopMarkers.reset();
+        if (failed(bodyResult))
+          return failure();
+        SmallVector<Value> next;
+        for (auto [position, name] : llvm::enumerate(carried)) {
+          Value value = bodyValues.lookup(name);
+          if (value.getType() != initial[position].getType())
             return error() << "a loop-carried local '" << name
                            << "' changes its hardware type";
-          bodyValues[name] = *value;
+          next.push_back(value);
         }
-        SmallVector<Value> next;
-        for (StringRef name : carried)
-          next.push_back(bodyValues.lookup(name));
+        int32_t carriedCount = next.size();
+        if (hasBreak)
+          next.push_back(bodyValues.lookup(loopBreak));
         createOp(bodyAt, loopLoc, "sac.step", next, {},
                  {bodyAt.getNamedAttr(
                      "operandSegmentSizes",
-                     b.getDenseI32ArrayAttr(
-                         {static_cast<int32_t>(next.size()), 0}))});
+                     b.getDenseI32ArrayAttr({carriedCount, hasBreak ? 1 : 0}))});
         // The carried results keep the provenance of their initial values.
         for (auto [position, name] : llvm::enumerate(carried)) {
           Value result = loop->getResult(position);
@@ -1830,6 +1816,25 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
           if (fixedValues.contains(initial[position]))
             fixedValues.insert(result);
           loopValues[name] = result;
+        }
+        if (!loopStatement.array("orelse").empty()) {
+          if (trips) {
+            auto *lastOrdinal = createOp(loopAt, loopLoc, "ac.bits.constant", {},
+                                         index->getResultTypes(),
+                                         {loopAt.getNamedAttr(
+                                             "value", ac::MathIntAttr::get(
+                                                 b.getContext(),
+                                                 llvm::APSInt::getUnsigned(trips - 1)))});
+            loopValues[variable] = lastOrdinal->getResult(0);
+          }
+          if (failed(emitRuleBranch(loop->getResults().back(), loopStatement,
+                                    loopAt, loopValues, loopLocals,
+                                    [&](unsigned arm, OpBuilder &at, RuleValues &scope) {
+            if (arm)
+              return success();
+            return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals);
+          })))
+            return failure();
         }
         if (outerVariable)
           loopValues[variable] = *outerVariable;
