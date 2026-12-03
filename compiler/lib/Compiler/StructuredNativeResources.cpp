@@ -64,9 +64,15 @@ FailureOr<StringRef> memoryInterface(sac::CallOp call, sac::MemoryOp memory) {
   auto interface = call.getInterfaceAttr();
   if (!interface)
     return call.emitOpError("memory access requires an interface");
+  StringRef name = interface.getValue();
+  if (memory.getAccessAttr()) {
+    if (name != "raw" || call.getPortAttr() ||
+        !isa<sac::ModuleOp>(call->getParentOp()))
+      return call.emitOpError("raw Memory requires its Module graph pin binding");
+    return name;
+  }
   if (!call->getParentOfType<sac::RuleOp>())
     return call.emitOpError("transaction Memory access requires a Rule body");
-  StringRef name = interface.getValue();
   auto port = call.getPortAttr();
   auto kind = memory.getKind();
   if (kind == "byte_mem") {
@@ -193,7 +199,9 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(memory.getElement()))
       return memory.emitOpError("transaction Memory requires Bits, Struct or Enum storage");
     primitive.addAttribute("kind", memory.getKindAttr());
-    primitive.addAttribute("access", builder.getStringAttr("transaction"));
+    primitive.addAttribute(
+        "access", memory.getAccessAttr() ? memory.getAccessAttr()
+                                         : builder.getStringAttr("transaction"));
   }
   if (auto constraint = source.getAttr("ac.payload_constraint"))
     primitive.addAttribute("ac.payload_constraint", constraint);

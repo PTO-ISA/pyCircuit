@@ -482,7 +482,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       continue;
     auto rhs = statement.child("value");
     auto target = statement.item("targets", 0);
-    if (!moduleCall(rhs) && !(target.kind() == "Tuple" && queueCall(rhs)))
+    const MemoryCallPlan *memory =
+        memoryKind(rhs).empty() ? nullptr : memoryPlan(rhs, decl.symbol);
+    if (!moduleCall(rhs) && !(target.kind() == "Tuple" && queueCall(rhs)) &&
+        !(memory && memory->handleName.empty()))
       continue;
     auto record = [&](const AstNode &leaf) {
       if (leaf.kind() == "Name")
@@ -493,8 +496,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return failure();
   }
   // Pin expressions capture their ordinary SSA bindings at the source
-  // occurrence. Only unique module outputs and raw Queue status may be
-  // filled in when the rest of the graph has been built.
+  // occurrence. Unique Module, Queue and Memory results may be filled in
+  // when the rest of the graph has been built.
   struct GraphBindings {
     llvm::StringMap<Value> values;
     llvm::StringMap<Instance *> registers;
@@ -515,6 +518,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     GraphBindings bindings;
   };
   SmallVector<PendingQueueSides, 0> pendingQueueSides;
+  struct PendingMemoryInputs {
+    Operation *call;
+    const MemoryCallPlan *plan;
+    GraphBindings bindings;
+  };
+  SmallVector<PendingMemoryInputs, 0> pendingMemoryInputs;
   llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
 
   auto collectActualNames = [&](auto &&self, DictionaryAttr node,
@@ -881,29 +890,49 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return handle;
   };
 
-  // A storage memory allocation declares one sac.memory resource:
-  // ac.sync_mem[T](depth=), likewise sync_mem_dp and byte_mem. The binding
-  // plan that the declaration pass validated carries the depth and payload.
-  // The handle is immutable; Rules and methods access the memory through it.
-  auto structuredMemory = [&](const AstNode &call, StringRef name)
-      -> FailureOr<Value> {
-    auto occurrence = sourceOccurrence(b, decl.symbol, call);
-    auto plan = llvm::find_if(
-        memoryPlans, [&](const MemoryCallPlan &candidate) {
-          return candidate.occurrence == occurrence;
-        });
-    if (plan == memoryPlans.end())
-      return error() << "memory allocation has no validated binding plan";
-    Type payload = cast<TypeAttr>(plan->typeArguments.front()).getValue();
-    return createOp(
-               at, call.location(b.getContext(), source.path), "sac.memory", {},
-               {ac::PrimitiveType::get(b.getContext(), payload)},
-               {at.getNamedAttr("sym_name", at.getStringAttr(name)),
-                at.getNamedAttr("element", TypeAttr::get(payload)),
-                at.getNamedAttr("kind", at.getStringAttr(memoryKind(call))),
-                at.getNamedAttr("depth",
-                                at.getI64IntegerAttr(plan->depth))})
-        ->getResult(0);
+  auto structuredMemory = [&](const MemoryCallPlan &plan,
+                              const llvm::StringMap<Value> &values) -> LogicalResult {
+    const AstNode &call = plan.call;
+    bool raw = plan.handleName.empty();
+    std::string stem = raw ? ("memory_" + plan.resultNames.front())
+                           : plan.handleName;
+    std::string name = stem;
+    for (unsigned suffix = 1; declaredNames.contains(name); ++suffix)
+      name = (Twine(stem) + "__" + Twine(suffix)).str();
+    declaredNames.insert(name);
+    Type payload = cast<TypeAttr>(plan.typeArguments.front()).getValue();
+    auto handleType = ac::PrimitiveType::get(b.getContext(), payload);
+    SmallVector<NamedAttribute> attrs{
+        at.getNamedAttr("sym_name", at.getStringAttr(name)),
+        at.getNamedAttr("element", TypeAttr::get(payload)),
+        at.getNamedAttr("kind", at.getStringAttr(memoryKind(call))),
+        at.getNamedAttr("depth", at.getI64IntegerAttr(plan.depth))};
+    if (raw)
+      attrs.push_back(at.getNamedAttr("access", at.getStringAttr("raw")));
+    auto location = call.location(b.getContext(), source.path);
+    Value handle = createOp(at, location, "sac.memory", {}, {handleType}, attrs)
+                       ->getResult(0);
+    if (!raw) {
+      moduleValues[plan.handleName] = handle;
+      return success();
+    }
+    auto bindings = freezeGraphBindings(call, plan.actuals, values);
+    if (failed(bindings))
+      return failure();
+    auto outputs = ArrayRef(plan.resultTypes).take_front(plan.resultNames.size());
+    auto signature = FunctionType::get(b.getContext(), {handleType}, outputs);
+    auto *evaluation = createOp(
+        at, location, "sac.call", {handle}, outputs,
+        {at.getNamedAttr("interface", at.getStringAttr("raw")),
+         at.getNamedAttr("function_type", TypeAttr::get(signature)),
+         at.getNamedAttr("operandSegmentSizes", at.getDenseI32ArrayAttr({1, 0}))});
+    pendingMemoryInputs.push_back({evaluation, &plan, std::move(*bindings)});
+    for (auto [index, output] : llvm::enumerate(evaluation->getResults())) {
+      moduleValues[plan.resultNames[index]] = output;
+      if (plan.resultFixedBits[index])
+        fixedValues.insert(output);
+    }
+    return success();
   };
 
   // The source reads a Rule name as that Rule's value for this cycle. Each
@@ -3467,15 +3496,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         continue;
       }
-      // A storage memory allocation likewise declares one module resource:
-      // ac.sync_mem[T](depth=), sync_mem_dp and byte_mem.
-      if (target.kind() == "Name" && !memoryKind(rhs).empty()) {
-        if (targets.size() != 1)
-          return error() << "a memory allocation binds one Name";
-        auto memory = structuredMemory(rhs, target.string("id"));
-        if (failed(memory))
+      if (!memoryKind(rhs).empty()) {
+        const MemoryCallPlan *plan = memoryPlan(rhs, decl.symbol);
+        if (!plan)
+          return error() << "memory allocation has no validated binding plan";
+        if (failed(structuredMemory(*plan, values)))
           return failure();
-        moduleValues[target.string("id")] = *memory;
         continue;
       }
       // A fixed-result producer (table.first, argmin, the encoders) binds
@@ -3614,6 +3640,25 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       operands.push_back(*value);
     }
     pending.queue->setOperands(operands);
+  }
+  for (PendingMemoryInputs &pending : pendingMemoryInputs) {
+    if (failed(bindForwardResults(pending.call, pending.bindings)))
+      return failure();
+    auto pins = lowerRawMemoryInputs(*pending.plan, at, decl.symbol,
+                                     pending.bindings.values,
+                                     pending.bindings.registers);
+    if (failed(pins))
+      return failure();
+    SmallVector<Value> operands{pending.call->getOperand(0)};
+    llvm::append_range(operands, *pins);
+    pending.call->setOperands(operands);
+    pending.call->setAttr(
+        "operandSegmentSizes",
+        b.getDenseI32ArrayAttr({1, static_cast<int32_t>(pins->size())}));
+    pending.call->setAttr(
+        "function_type",
+        TypeAttr::get(FunctionType::get(b.getContext(), ValueRange(operands).getTypes(),
+                                       pending.call->getResultTypes())));
   }
   // Execution roles are declared with source names, whereas SAC instance
   // symbols are allocation identities and may be generated from the callee.

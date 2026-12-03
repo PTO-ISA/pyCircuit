@@ -26,6 +26,20 @@ Importer::bindMemoryInputs(const MemoryCallPlan &plan, Operation *instance,
     instance->setOperands(inputs);
     return success();
   }
+  auto pins = lowerRawMemoryInputs(plan, at, symbol, values, instances);
+  if (failed(pins))
+    return failure();
+  llvm::copy(*pins, inputs.begin() + 2);
+  instance->setOperands(inputs);
+  return success();
+}
+
+FailureOr<SmallVector<Value>>
+Importer::lowerRawMemoryInputs(const MemoryCallPlan &plan, OpBuilder &at,
+                               FlatSymbolRefAttr symbol,
+                               llvm::StringMap<Value> &values,
+                               llvm::StringMap<Instance *> &instances) {
+  SmallVector<Value> inputs;
   for (auto [i, actual] : llvm::enumerate(plan.actuals)) {
     auto value =
         expression(actual, at, symbol, values, instances, plan.inputTypes[i]);
@@ -49,10 +63,9 @@ Importer::bindMemoryInputs(const MemoryCallPlan &plan, Operation *instance,
         return failure();
       value = *converted;
     }
-    inputs[i + 2] = *value;
+    inputs.push_back(*value);
   }
-  instance->setOperands(inputs);
-  return success();
+  return inputs;
 }
 FailureOr<bool> Importer::bindMemoryResults(
     const AstNode &statement, OpBuilder &at, FlatSymbolRefAttr symbol,

@@ -712,6 +712,11 @@ private:
   LogicalResult prepareMemoryBindings();
   const MemoryCallPlan *memoryPlan(const AstNode &call,
                                    FlatSymbolRefAttr symbol);
+  FailureOr<SmallVector<Value>>
+  lowerRawMemoryInputs(const MemoryCallPlan &plan, OpBuilder &at,
+                       FlatSymbolRefAttr symbol,
+                       llvm::StringMap<Value> &values,
+                       llvm::StringMap<Instance *> &instances);
   LogicalResult bindMemoryInputs(const MemoryCallPlan &plan,
                                  Operation *instance, OpBuilder &at,
                                  FlatSymbolRefAttr symbol,
@@ -5788,18 +5793,16 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
       continue;
     // Module re-exports record only their provider binding. Nominal and
     // literal re-exports also retain the declaration needed by source analysis.
-    if (item.declaration &&
-        ((item.provider &&
-          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp,
-               sac::ModuleImportOp>(item.declaration)) ||
-         (item.builtin && ac::detail::isExplicitRegisterImport(
-                              dyn_cast<ac::ModuleImportOp>(item.declaration)))))
+    if (item.builtin ||
+        (item.declaration && item.provider &&
+         !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp,
+              sac::ModuleImportOp>(item.declaration)))
       continue;
     exports.push_back(b.getDictionaryAttr(
         {b.getNamedAttr("name", b.getStringAttr(name)),
          b.getNamedAttr("target", item.symbol),
          b.getNamedAttr("site", namespaceSite(item.site))}));
-    if (item.declaration && item.provider && !item.builtin)
+    if (item.declaration && item.provider)
       imports.push_back(b.getDictionaryAttr(
           {b.getNamedAttr("source", item.provider),
            b.getNamedAttr("name", b.getStringAttr(item.remote)),

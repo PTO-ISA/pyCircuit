@@ -605,6 +605,8 @@ LogicalResult MemoryOp::verify() {
   StringRef kind = getKind();
   if (kind != "sync_mem" && kind != "sync_mem_dp" && kind != "byte_mem")
     return emitOpError("kind must be sync_mem, sync_mem_dp or byte_mem");
+  if (auto access = getAccessAttr(); access && access.getValue() != "raw")
+    return emitOpError("explicit access must be raw");
   if (getHandle().getType() !=
       ac::PrimitiveType::get(getContext(), getElement()))
     return emitOpError("handle type must be !ac.primitive<element>");
@@ -818,6 +820,21 @@ LogicalResult CallOp::verify() {
       return emitOpError("memory access requires an interface");
     StringRef name = interface.getValue();
     Type element = memory.getPayload();
+    if (name == "raw") {
+      auto allocation = getReceiver().getDefiningOp<MemoryOp>();
+      if (!isa<ModuleOp>((*this)->getParentOp()) || !allocation ||
+          allocation->getBlock() != (*this)->getBlock() ||
+          !allocation.getAccessAttr() || type.getInput(0) != receiverType)
+        return emitOpError("raw Memory requires a local graph allocation");
+      unsigned reads = allocation.getKind() == "sync_mem_dp" ? 2 : 1;
+      unsigned write = allocation.getKind() == "byte_mem" ? 1 : 2 * reads;
+      if (payloadInputs.size() != write + 4 || type.getNumResults() != reads ||
+          payload(write + 2) != element ||
+          !llvm::all_of(type.getResults(),
+                        [&](Type resultType) { return resultType == element; }))
+        return emitOpError("raw Memory pins and results must match its layout");
+      return success();
+    }
     if (!isOrderedOwner((*this)->getParentOp()))
       return emitOpError("Memory access requires an ordered body");
     if (name == "request") {

@@ -105,7 +105,7 @@ def SAC_MemoryOp : SAC_Op<"memory", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Declare a storage memory and yield its handle";
   let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$element,
-      StrAttr:$kind, I64Attr:$depth);
+      StrAttr:$kind, I64Attr:$depth, OptionalAttr<StrAttr>:$access);
   let results = (outs ACIR_PrimitiveType:$handle);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
