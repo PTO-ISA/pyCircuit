@@ -20,11 +20,6 @@ mlir::FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
 extractStructuredSourceInterface(mlir::ModuleOp body);
 
-// Read-only verification of one published SAC body and its derived interface.
-mlir::LogicalResult
-verifyStructuredSourceUnit(mlir::ModuleOp body, mlir::ModuleOp interface,
-                           ac::detail::EmitError emitError);
-
 } // namespace acir::compiler
 
 #endif // ACIR_LIB_COMPILER_STRUCTUREDSOURCE_H

@@ -138,6 +138,14 @@ def verify_program_owner(path: Path) -> dict[str, object]:
     }
 
 
+def verify_structured_program_owner(path: Path) -> dict[str, object]:
+    """Verify a Structured GFIR directory and return its directory owner."""
+
+    owner = verify_program_owner(path)
+    owner["kind"] = "structured-program"
+    return owner
+
+
 def verify_source_unit_owners(
     body: Path, header: Path
 ) -> tuple[dict[str, str], dict[str, str]]:

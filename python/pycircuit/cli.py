@@ -83,6 +83,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
             parameters=args.parameters,
             reset_semantics=args.reset_semantics,
             execution=args.execution,
+            ir=args.ir,
             replace=args.replace,
             target=args.target,
             from_anchor=args.from_anchor,
@@ -258,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Link an explicitly listed unit closure into one verified final design.",
     )
     link_program.add_argument("--execution", choices=("timing", "functional"))
+    link_program.add_argument("--ir", choices=("acir", "structured"), default="acir")
     link_program.add_argument(
         "units",
         nargs="*",
