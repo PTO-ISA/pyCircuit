@@ -2972,6 +2972,7 @@ LogicalResult ClockedMaterializer::bindStorage() {
     }
     fifos[index]->setOperands({clock, reset, inputValid, inputData, outputReady});
   }
+  bool plainImported = false, enabledImported = false;
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
     Value enable = none;
@@ -3023,10 +3024,14 @@ LogicalResult ClockedMaterializer::bindStorage() {
     // phase and commit permission still gate the DFF in each backend.
     const bool plain = instance && enable == one && stateWriterCounts[index] == 1 &&
                        !sampledEnables[index] && !incomingLocal(index);
+    bool &imported = plain ? plainImported : enabledImported;
+    if (!imported) {
+      if (failed(addPrimitive(plain ? "dff" : "dffe")))
+        return failure();
+      imported = true;
+    }
     SmallVector<Value> inputs{clock, reset};
     if (plain) {
-      if (failed(addPrimitive("dff")))
-        return failure();
       instance.setCalleeAttr(
           FlatSymbolRefAttr::get(builder.getContext(), storagePrimitive(true)));
     } else {
@@ -3076,8 +3081,6 @@ LogicalResult ClockedMaterializer::run() {
   sampledQueues = llvm::any_of(plan.rules, [](const auto &rule) {
     return rule.sampled && !rule.requirements.empty();
   });
-  if (!plan.variables.empty() && failed(addPrimitive("dffe")))
-    return failure();
   for (const auto &fifo : plan.fifos)
     if (failed(addPrimitive(fifo.downstreamPop ? "fifo_downstream_pop" : "fifo_local")))
       return failure();
