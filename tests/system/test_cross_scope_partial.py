@@ -15,6 +15,15 @@ from test_source_system_execution import (
 pytestmark = pytest.mark.system
 
 
+def _link_structured(provider, bench, top, final, *, save_gfir=True):
+    arguments = ("link", "--ir", "structured", str(provider), str(bench), "--top", top)
+    if not save_gfir:
+        return _cli(*arguments, "--target", "final", "-o", str(final))
+    graph = final.with_suffix(".gfir")
+    _ok(_cli(*arguments, "--target", "gfir", "-o", str(graph)))
+    return _cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final))
+
+
 def _provider(local_field: str, local_whole: bool = False) -> str:
     local_update = (
         "            state = Fields(left=state.left, right=state.right + 2)"
@@ -56,9 +65,6 @@ def PartialOwner():
     def toggle() -> None:
         flag = ~flag
 
-    local()
-    toggle()
-
 
 @ac.module
 def Parent() -> Fields:
@@ -72,8 +78,7 @@ def Parent() -> Fields:
     def read() -> Fields:
         return child.read()
 
-    drive()
-    return read()
+    return read
 """
 
 
@@ -93,8 +98,6 @@ def ExerciseXScope():
     def tick() -> None:
         pass
 
-    observe()
-    tick()
 """
 
 
@@ -104,26 +107,15 @@ def _program(tmp_path, local_field="right", local_whole=False):
     (source / "provider.py").write_text(_provider(local_field, local_whole))
     (source / "bench.py").write_text(BENCH)
     provider, bench = tmp_path / "provider unit", tmp_path / "bench unit"
-    _ok(_compile(source, "provider.py", provider))
-    _ok(_compile(source, "bench.py", bench, [provider]))
+    _ok(_compile(source, "provider.py", provider, ir="sac"))
+    _ok(_compile(source, "bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "cross scope.ac"
-    return source, provider, bench, final, _compile
+    return provider, bench, final
 
 
 def test_disjoint_cross_scope_field_updates_share_one_transaction_commit(tmp_path):
-    source, provider, bench, final, compile_error = _program(tmp_path)
-    del source, compile_error
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.bench.ExerciseXScope",
-            "-o",
-            str(final),
-        )
-    )
+    provider, bench, final = _program(tmp_path)
+    _ok(_link_structured(provider, bench, "checks.bench.ExerciseXScope", final))
     expected = []
     left = right = 0
     for _cycle in range(6):
@@ -204,26 +196,16 @@ def Parent() -> Views:
     child = Child()
 
     @ac.rule
-    def first() -> None:
-        child.update_left(1)
-
-    @ac.rule(after=(first,))
-    def second() -> None:
-        child.update_left(2)
-
-    @ac.rule
     def read_old() -> Fields:
         return child.read()
 
-    @ac.rule(after=(second,))
+    @ac.rule
     def read_ordered() -> Fields:
+        child.update_left(1)
+        child.update_left(2)
         return child.read()
 
-    first()
-    second()
-    old = read_old()
-    ordered = read_ordered()
-    return Views(old=old, ordered=ordered)
+    return Views(old=read_old, ordered=read_ordered)
 """
 
 
@@ -246,7 +228,6 @@ def ExerciseOrderedMethodUpdates():
             views.ordered.right,
         )
 
-    observe()
 """
 
 
@@ -259,18 +240,12 @@ def test_ordered_cross_scope_partial_method_updates_compose(tmp_path):
         tmp_path / "ordered method provider",
         tmp_path / "ordered method bench",
     )
-    _ok(_compile(source, "ordered_method_provider.py", provider))
-    _ok(_compile(source, "ordered_method_bench.py", bench, [provider]))
+    _ok(_compile(source, "ordered_method_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "ordered_method_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "ordered method.ac"
     _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.ordered_method_bench.ExerciseOrderedMethodUpdates",
-            "-o",
-            str(final),
+        _link_structured(
+            provider, bench, "checks.ordered_method_bench.ExerciseOrderedMethodUpdates", final
         )
     )
 
@@ -306,21 +281,15 @@ def test_ordered_cross_scope_partial_method_updates_compose(tmp_path):
 def test_cross_scope_overlapping_writers_reject_without_replacing_output(
     tmp_path, local_whole
 ):
-    _, provider, bench, final, _ = _program(
+    provider, bench, final = _program(
         tmp_path, local_field="left", local_whole=local_whole
     )
-    result = _cli(
-        "link",
-        str(provider),
-        str(bench),
-        "--top",
-        "checks.bench.ExerciseXScope",
-        "-o",
-        str(final),
+    result = _link_structured(
+        provider, bench, "checks.bench.ExerciseXScope", final, save_gfir=False
     )
     assert result.returncode != 0
     assert not final.exists()
-    assert "disjoint" in (result.stdout + result.stderr)
+    assert "collision" in (result.stdout + result.stderr)
 
 
 TABLE_PROVIDER = """import pycircuit as ac
@@ -348,9 +317,6 @@ def TableOwner():
     def toggle() -> None:
         flag = ~flag
 
-    local()
-    toggle()
-
 
 @ac.module
 def TableParent() -> ac.u8:
@@ -364,8 +330,7 @@ def TableParent() -> ac.u8:
     def read() -> ac.u8:
         return child.read_row(0) + child.read_row(1)
 
-    drive()
-    return read()
+    return read
 """
 
 
@@ -385,8 +350,6 @@ def ExerciseTableXScope():
     def tick() -> None:
         pass
 
-    observe()
-    tick()
 """
 
 
@@ -396,20 +359,10 @@ def test_disjoint_cross_scope_table_indices_compose_per_element(tmp_path):
     (source / "table_provider.py").write_text(TABLE_PROVIDER)
     (source / "table_bench.py").write_text(TABLE_BENCH)
     provider, bench = tmp_path / "table provider", tmp_path / "table bench"
-    _ok(_compile(source, "table_provider.py", provider))
-    _ok(_compile(source, "table_bench.py", bench, [provider]))
+    _ok(_compile(source, "table_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "table_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "table cross scope.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.table_bench.ExerciseTableXScope",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_link_structured(provider, bench, "checks.table_bench.ExerciseTableXScope", final))
     # Each cycle writes row zero. Row one receives +2 only when the previous
     # flag was one; both evaluations in an epoch observe the same committed Q.
     row0 = row1 = 0
@@ -510,9 +463,6 @@ def CompositeOwner():
     def toggle() -> None:
         control = ~control
 
-    local()
-    toggle()
-
 
 @ac.module
 def CompositeParent() -> Packet:
@@ -526,8 +476,7 @@ def CompositeParent() -> Packet:
     def read() -> Packet:
         return child.read()
 
-    drive()
-    return read()
+    return read
 """
 
 
@@ -555,8 +504,6 @@ def ExerciseCompositeXScope():
     def tick() -> None:
         pass
 
-    observe()
-    tick()
 """
 
 
@@ -566,20 +513,10 @@ def test_cross_scope_partial_name_and_composite_types_compose(tmp_path):
     (source / "composite_provider.py").write_text(COMPOSITE_PROVIDER)
     (source / "composite_bench.py").write_text(COMPOSITE_BENCH)
     provider, bench = tmp_path / "composite provider", tmp_path / "composite bench"
-    _ok(_compile(source, "composite_provider.py", provider))
-    _ok(_compile(source, "composite_bench.py", bench, [provider]))
+    _ok(_compile(source, "composite_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "composite_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "composite cross scope.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.composite_bench.ExerciseCompositeXScope",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_link_structured(provider, bench, "checks.composite_bench.ExerciseCompositeXScope", final))
     inner = tag = flag = 0
     wide = (1 << 64) - 1
     expected = []
@@ -642,17 +579,11 @@ def test_cross_scope_same_table_index_rejects_without_output(tmp_path):
     )
     (source / "table_bench.py").write_text(TABLE_BENCH)
     provider, bench = tmp_path / "conflict provider", tmp_path / "conflict bench"
-    _ok(_compile(source, "table_provider.py", provider))
-    _ok(_compile(source, "table_bench.py", bench, [provider]))
+    _ok(_compile(source, "table_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "table_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "table conflict.ac"
-    result = _cli(
-        "link",
-        str(provider),
-        str(bench),
-        "--top",
-        "checks.table_bench.ExerciseTableXScope",
-        "-o",
-        str(final),
+    result = _link_structured(
+        provider, bench, "checks.table_bench.ExerciseTableXScope", final, save_gfir=False
     )
     assert result.returncode != 0
     assert not final.exists()
@@ -696,9 +627,6 @@ def LeafOwner():
     def toggle() -> None:
         flag = ~flag
 
-    local()
-    toggle()
-
 
 @ac.module
 def RelayOwner():
@@ -725,8 +653,7 @@ def TopOwner() -> Fields:
     def read() -> Fields:
         return relay.read()
 
-    drive()
-    return read()
+    return read
 """
 
 
@@ -742,7 +669,6 @@ def ExerciseTwoLevelXScope():
     def observe() -> None:
         ac.log("info", "two level xscope", parent.left, parent.right)
 
-    observe()
 """
 
 
@@ -752,20 +678,10 @@ def test_two_level_cross_scope_partial_lane_preserves_old_q(tmp_path):
     (source / "two_level_provider.py").write_text(TWO_LEVEL_PROVIDER)
     (source / "two_level_bench.py").write_text(TWO_LEVEL_BENCH)
     provider, bench = tmp_path / "two level provider", tmp_path / "two level bench"
-    _ok(_compile(source, "two_level_provider.py", provider))
-    _ok(_compile(source, "two_level_bench.py", bench, [provider]))
+    _ok(_compile(source, "two_level_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "two_level_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "two level.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.two_level_bench.ExerciseTwoLevelXScope",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_link_structured(provider, bench, "checks.two_level_bench.ExerciseTwoLevelXScope", final))
     expected = []
     left = right = 0
     for cycle in range(6):
@@ -831,9 +747,6 @@ def ExclusiveOwner():
     def toggle() -> None:
         control = ~control
 
-    local()
-    toggle()
-
 
 @ac.module
 def ExclusiveParent() -> Fields:
@@ -849,8 +762,7 @@ def ExclusiveParent() -> Fields:
     def read() -> Fields:
         return child.read()
 
-    drive()
-    return read()
+    return read
 """
 
 
@@ -866,7 +778,6 @@ def ExerciseExclusiveXScope():
     def observe() -> None:
         ac.log("info", "exclusive xscope", parent.left)
 
-    observe()
 """
 
 
@@ -876,20 +787,10 @@ def test_cross_scope_same_field_exclusive_paths_share_one_owner(tmp_path):
     (source / "exclusive_provider.py").write_text(EXCLUSIVE_PROVIDER)
     (source / "exclusive_bench.py").write_text(EXCLUSIVE_BENCH)
     provider, bench = tmp_path / "exclusive provider", tmp_path / "exclusive bench"
-    _ok(_compile(source, "exclusive_provider.py", provider))
-    _ok(_compile(source, "exclusive_bench.py", bench, [provider]))
+    _ok(_compile(source, "exclusive_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "exclusive_bench.py", bench, [provider], ir="sac"))
     final = tmp_path / "exclusive.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.exclusive_bench.ExerciseExclusiveXScope",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_link_structured(provider, bench, "checks.exclusive_bench.ExerciseExclusiveXScope", final))
     expected = []
     left = 0
     for cycle in range(6):
