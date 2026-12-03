@@ -288,7 +288,7 @@ HardwareAnalysis::verifyOccurrence(Operation *instance,
 namespace acir::ac {
 LogicalResult HardwareAnalysis::verifySourceIndex(
     Value index, TableType table, const HardwareBindings &bindings,
-    Operation *site) const {
+    Operation *site, llvm::function_ref<Value(BlockArgument)> additionalCapture) const {
   using Range = llvm::ConstantRange;
   using Pred = llvm::CmpInst::Predicate;
   auto extent = getTableSize(table, bindings, site);
@@ -381,6 +381,8 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
             if (!exclusive) return std::optional<Node>();
           }
         }
+      } else if (additionalCapture) {
+        next = additionalCapture(argument);
       }
       if (next) {
         auto formal = resolveType(value.getType(), actual, site), supplied = resolveType(next.getType(), actual, site);

@@ -33,6 +33,14 @@ bool isCombinational(Operation *op) {
              ac::EnumToBitsOp, ac::EnumFromBitsOp>(op);
 }
 
+Value resolveRuleCapture(BlockArgument argument) {
+  auto rule = dyn_cast<RuleOp>(argument.getOwner()->getParentOp());
+  unsigned ordinal = argument.getArgNumber();
+  if (!rule || ordinal >= rule.getCaptures().size())
+    return {};
+  return rule.getCaptures()[ordinal];
+}
+
 LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                   Operation *op, StringRef scope) {
   if (auto view = dyn_cast<ac::TableViewOp>(op)) {
@@ -47,13 +55,18 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                   ac::TableMatchOp, ac::TableChooseOp>(op)) {
     return op->emitOpError() << "operation is unavailable in " << scope;
   }
-  if (failed(hardware.verifyResolvedOperation(op, {})))
+  ac::HardwareBindings bindings;
+  bindings.owner = op->getParentOfType<ModuleOp>();
+  if (isa<ac::TableReadOp>(op))
+    return hardware.verifyCollectionOperation(op, bindings, true,
+                                              resolveRuleCapture);
+  if (failed(hardware.verifyResolvedOperation(op, bindings)))
     return failure();
   if (isa<ac::TableMapOp, ac::TableMatchOp>(op))
     for (Operation &row : op->getRegion(0).front().without_terminator()) {
       if (!isCombinational(&row))
         return row.emitOpError("GFIR Table rows require pure value operations");
-      if (failed(hardware.verifyResolvedOperation(&row, {})))
+      if (failed(hardware.verifyResolvedOperation(&row, bindings)))
         return failure();
     }
   return success();
@@ -801,8 +814,11 @@ LogicalResult Analyzer::bindMethodFormals(StructuredDefinition &caller,
           !isa<ac::BitsType>(table.getElementType()))
         return call.emitOpError("indexed writable binding requires a rank-one Bits Table");
       bound.indexOperand = rowIndex.getValue().getZExtValue();
+      ac::HardwareBindings indexBindings;
+      indexBindings.owner = caller.module;
       if (failed(hardware.verifySourceIndex(call.getInputs()[*bound.indexOperand],
-                                            table, {}, call)))
+                                            table, indexBindings, call,
+                                            detail::resolveRuleCapture)))
         return failure();
       bound.table = table;
       actual = table.getElementType();

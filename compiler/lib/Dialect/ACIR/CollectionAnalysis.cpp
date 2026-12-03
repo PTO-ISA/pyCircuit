@@ -400,7 +400,9 @@ LogicalResult HardwareAnalysis::normalizeMergeOperands(
 LogicalResult
 HardwareAnalysis::verifyCollectionOperation(Operation *op,
                                             const HardwareBindings &bindings,
-                                            bool requireResolved) const {
+                                            bool requireResolved,
+                                            llvm::function_ref<Value(BlockArgument)>
+                                                additionalCapture) const {
   auto error = [&] { return op->emitOpError(); };
   auto type = [&](Type t) { return resolveType(t, bindings, op); };
   auto equal = [&](Type a, Type b) -> LogicalResult {
@@ -592,7 +594,7 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     if (requireResolved ||
         (isStaticEvaluable(input.getShape(), bindings) &&
          isStaticEvaluable(read.getIndex().getType().getWidthSpec(), bindings)))
-      return verifySourceIndex(read.getIndex(), input, bindings, op);
+      return verifySourceIndex(read.getIndex(), input, bindings, op, additionalCapture);
   } else if (auto get = dyn_cast<TableGetOp>(op)) {
     if (failed(equal(get.getInput().getType().getElementType(),
                      get.getValue().getType())) ||

@@ -323,7 +323,8 @@ public:
   /// Discharge retained source Table index obligations using bound layout and
   /// original SSA. Raw TableGet membership semantics do not use this query.
   mlir::LogicalResult verifySourceIndex(mlir::Value index, TableType table,
-      const HardwareBindings &bindings, mlir::Operation *site) const;
+      const HardwareBindings &bindings, mlir::Operation *site,
+      llvm::function_ref<mlir::Value(mlir::BlockArgument)> additionalCapture = {}) const;
   mlir::LogicalResult
   verifyResolvedOperation(mlir::Operation *operation,
                           const HardwareBindings &bindings) const;
@@ -344,7 +345,9 @@ public:
   mlir::LogicalResult
   verifyCollectionOperation(mlir::Operation *operation,
                             const HardwareBindings &bindings,
-                            bool requireResolved = false) const;
+                            bool requireResolved = false,
+                            llvm::function_ref<mlir::Value(mlir::BlockArgument)>
+                                additionalCapture = {}) const;
   mlir::LogicalResult
   verifyStructOperation(mlir::Operation *operation,
                         const HardwareBindings &bindings,

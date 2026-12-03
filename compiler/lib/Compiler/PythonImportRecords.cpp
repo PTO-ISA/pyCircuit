@@ -48,6 +48,13 @@ using namespace mlir;
 namespace acir::compiler::detail {
 namespace {
 
+Operation *sourceHardwareOwner(Operation *operation) {
+  for (auto *owner = operation; owner; owner = owner->getParentOp())
+    if (isa<sac::ModuleOp, func::FuncOp>(owner))
+      return owner;
+  return nullptr;
+}
+
 struct Parameter {
   std::string name;
   AstNode node;
@@ -1706,8 +1713,7 @@ FailureOr<Type> Importer::resolveBranchPayloadType(
     Type type, OpBuilder &at, const AstNode &node) {
   Operation *parent = at.getInsertionBlock()->getParentOp();
   ac::HardwareBindings bindings;
-  bindings.owner = isa<ac::ModuleOp>(parent)
-                       ? parent : parent->getParentOfType<ac::ModuleOp>().getOperation();
+  bindings.owner = sourceHardwareOwner(parent);
   auto chargeAdmission = [&](uint64_t work, uint64_t bytes) -> LogicalResult {
     TableQueryCharge charge;
     std::string reason;
@@ -1754,12 +1760,8 @@ FailureOr<PreparedNominalJoin> Importer::prepareNominalJoin(
     return error() << "changed branch local requires matching Bits or nominal payloads";
   if (yes.getType() != no.getType())
     return error() << "branch values require identical nominal types";
-  auto lexicalOwner = [](OpBuilder &at) {
-    Operation *parent = at.getInsertionBlock()->getParentOp();
-    return isa<ac::ModuleOp>(parent)
-               ? parent : parent->getParentOfType<ac::ModuleOp>().getOperation();
-  };
-  if (lexicalOwner(thenAt) != lexicalOwner(elseAt))
+  if (sourceHardwareOwner(thenAt.getInsertionBlock()->getParentOp()) !=
+      sourceHardwareOwner(elseAt.getInsertionBlock()->getParentOp()))
     return error() << "nominal branch arms require the same lexical module";
   auto trueType = resolveBranchPayloadType(yes.getType(), thenAt, node);
   if (failed(trueType)) return failure();
@@ -2572,7 +2574,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
         return Type(ac::BitsType::get(b.getContext(), *width));
       }
     }
-    auto width = staticExpr(widthNode, ownerSymbol);
+    auto width = staticExpr(widthNode, ownerSymbol,
+                            /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     if (failed(width))
       return failure();
     if (structuredSource) {
@@ -3040,7 +3043,8 @@ Importer::moduleSignatureAttrs(const ModuleDecl &target) {
   for (const Parameter &parameter : target.parameters) {
     ac::StaticExprAttr defaultValue;
     if (parameter.value) {
-      auto value = staticExpr(*parameter.value, target.symbol);
+      auto value = staticExpr(*parameter.value, target.symbol,
+                              /*locals=*/nullptr, /*recordSource=*/!structuredSource);
       if (failed(value))
         return failure();
       defaultValue = *value;
@@ -3099,7 +3103,8 @@ Importer::bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
         ordinal = j;
     if (ordinal == formals.size() || values[ordinal])
       return error() << "unknown or repeated instance parameter";
-    auto value = staticExpr(kw.child("value"), parent);
+    auto value = staticExpr(kw.child("value"), parent,
+                            /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     if (failed(value))
       return failure();
     values[ordinal] = *value;
@@ -3229,9 +3234,12 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
   auto bits = dyn_cast<ac::BitsType>(type);
   if (!bits || isa<ac::MathIntAttr>(bits.getWidthSpec()))
     return type;
-  return Type(ac::BitsType::get(
+  auto bound = ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
-                          bits.getWidth(), calleeAttrs, actuals, typeActuals))));
+                          bits.getWidth(), calleeAttrs, actuals, typeActuals)));
+  if (auto literal = bound.getLiteralWidth())
+    return Type(ac::BitsType::get(b.getContext(), literal));
+  return Type(bound);
 }
 
 LogicalResult Importer::normalizeFixedIntegerPeer(

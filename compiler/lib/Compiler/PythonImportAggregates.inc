@@ -104,7 +104,7 @@ FailureOr<Value> Importer::enumToBits(Value value, const AstNode &node,
                             ac::EnumToBitsOp::getOperationName(), {value},
                             TypeRange{bitsType}, {});
   ac::HardwareBindings bindings;
-  bindings.owner = operation->getParentOfType<ac::ModuleOp>();
+  bindings.owner = sourceHardwareOwner(operation);
   if (failed(analysis.verifyEnumValueOperation(operation, bindings)))
     return failure();
   fixedValues.insert(operation->getResult(0));
@@ -138,7 +138,7 @@ Importer::enumFromBits(const AstNode &call, OpBuilder &at,
                             TypeRange{type, internalBits(1, call, symbol)}, {});
   ac::HardwareAnalysis analysis(*body);
   ac::HardwareBindings bindings;
-  bindings.owner = operation->getParentOfType<ac::ModuleOp>();
+  bindings.owner = sourceHardwareOwner(operation);
   if (failed(analysis.verifyEnumValueOperation(operation, bindings)))
     return failure();
   remember(operation->getResult(1), ac::detail::ValueKind::Boolean);
@@ -1035,7 +1035,7 @@ FailureOr<SourceIndexAdmission> Importer::proveIndex(Value table, Value index,
     Operation *site = table.getDefiningOp() ? table.getDefiningOp()
         : cast<BlockArgument>(table).getOwner()->getParentOp();
     ac::HardwareBindings lexical;
-    lexical.owner = isa<ac::ModuleOp>(site) ? site : site->getParentOfType<ac::ModuleOp>().getOperation();
+    lexical.owner = sourceHardwareOwner(site);
     if (failed(ac::detail::verifySourceTemplateType(analysis, type, lexical, site)))
       return failure();
     auto info = valueInfo(index);
@@ -1235,8 +1235,7 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
     auto constant = value.getDefiningOp<ac::BitsConstantOp>();
     ac::HardwareBindings lexical;
     auto *parent = at.getBlock()->getParentOp();
-    lexical.owner = isa<ac::ModuleOp>(parent) ? parent
-        : parent->getParentOfType<ac::ModuleOp>().getOperation();
+    lexical.owner = sourceHardwareOwner(parent);
     bool contextualStaticConstant = *equivalent && constant &&
         (!closed || !llvm::APSInt(closed.getCanonicalValue()).isNegative()) &&
         ((!targetBits.getLiteralWidth() &&
@@ -1247,7 +1246,8 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
         if (failed(ac::StaticExprAttr::verify(
                 [&] { return constant.emitOpError(); }, expression.getTree())) ||
             failed(ac::detail::verifyHardwareAttributeScope(expression,
-                                                             lexical.owner)))
+                                                             lexical.owner ? lexical.owner
+                                                                           : parent)))
           return failure();
     if (!contextualStaticConstant) {
       if (*equivalent &&

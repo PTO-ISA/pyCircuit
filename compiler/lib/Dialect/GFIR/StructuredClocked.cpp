@@ -352,7 +352,10 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     if (!rowFields && plan.writePaths.contains(op) &&
         (table.getShape().size() != 1 || !isa<ac::BitsType>(table.getElementType())))
       return op->emitOpError("indexed field writes require a rank-one Bits Table");
-    if (failed(hardware.verifySourceIndex(index, table, {}, op)))
+    ac::HardwareBindings bindings;
+    bindings.owner = op->getParentOfType<ModuleOp>();
+    if (failed(hardware.verifySourceIndex(index, table, bindings, op,
+                                          resolveRuleCapture)))
       return failure();
     type = table.getElementType();
     if (rowFields) {
