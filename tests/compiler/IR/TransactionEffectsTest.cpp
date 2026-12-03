@@ -133,8 +133,7 @@ protected:
     ac::HardwareAnalysis analysis(file);
     mlir::LogicalResult result = mlir::success();
     file.walk([&](mlir::Operation *op) {
-      if (isa<ac::SourceFormalWriteOp, ac::SourceMethodOp,
-              ac::SourceMethodCallOp,
+      if (isa<ac::SourceMethodOp, ac::SourceMethodCallOp,
               ac::SourceTransactionOp>(op)) {
         result = analysis.verifyTransactionSurfaceOperation(op, {}, true);
         return failed(result) ? mlir::WalkResult::interrupt()

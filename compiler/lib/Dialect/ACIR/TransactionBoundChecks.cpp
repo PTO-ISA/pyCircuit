@@ -1,11 +1,4 @@
-// Staged transaction-surface bound checks (B2 step-2 design r2 §5
-// ACIRTransactionOps rows): the state selector/payload resolution, the
-// Method contract and call resolution with type agreement, the
-// transaction/branch control predicates, the guard-yield predicate and the
-// bounded branch-result closure compile on the analysis side and are
-// reached from the resolved dispatch. The moved bodies are verbatim. The
-// native verifiers keep the placement, attr-allowlist, formal-index and
-// region-shape grammar.
+// Scoped branch-result type verification and retained callable bound checks.
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "ACIRSourceContracts.h"
@@ -51,99 +44,6 @@ LogicalResult predicate(const HardwareAnalysis &analysis, Value value,
   return stateControlPredicate(analysis, value, bindings, site, description);
 }
 
-FailureOr<Type> selectedPayloadType(const HardwareAnalysis &analysis,
-                                    const HardwareBindings &bindings,
-                                    bool requireResolved, Operation *operation,
-                                    Type root, ArrayAttr selectors,
-                                    ValueRange indices) {
-  // A genuine resolution failure (a malformed reference) stays a failure in
-  // every tier; only the width dependence on a legal unbound parameter
-  // defers, and then just the width evaluation — the carrier, ordinal,
-  // field-name and element-type facts still descend and still reach the
-  // caller's comparison (r8 table-layering review).
-  auto resolved = analysis.resolveType(root, bindings, operation);
-  if (failed(resolved))
-    return failure();
-  Type current = *resolved;
-  unsigned nextIndex = 0;
-  for (Attribute raw : selectors) {
-    auto selector = dyn_cast<DictionaryAttr>(raw);
-    if (!selector || selector.size() != 1)
-      return operation->emitOpError()
-             << "state selector requires exactly field or index";
-    if (auto field = selector.getAs<StringAttr>("field")) {
-      auto record = dyn_cast<StructType>(current);
-      auto declaration = record ? analysis.lookupStruct(record) : StructOp();
-      if (!declaration)
-        return operation->emitOpError()
-               << "state field selector requires a resolved nominal struct";
-      Type selected;
-      for (Attribute rawField : declaration.getFields()) {
-        auto item = cast<DictionaryAttr>(rawField);
-        if (item.getAs<StringAttr>("name") == field) {
-          selected = item.getAs<TypeAttr>("type").getValue();
-          break;
-        }
-      }
-      if (!selected)
-        return operation->emitOpError()
-               << "unknown state field '" << field.getValue() << "'";
-      auto resolvedField = analysis.resolveType(selected, bindings, operation);
-      if (failed(resolvedField))
-        return failure();
-      current = *resolvedField;
-      continue;
-    }
-    auto ordinal = selector.getAs<IntegerAttr>("index");
-    auto table = dyn_cast<TableType>(current);
-    if (!ordinal || !ordinal.getType().isSignlessInteger(64) ||
-        ordinal.getValue().isNegative() ||
-        ordinal.getValue().getZExtValue() != nextIndex ||
-        nextIndex >= indices.size() || !table || table.getShape().empty())
-      return operation->emitOpError()
-             << "state index selector requires a Table and sequential i64 "
-                "SSA index ordinal";
-    if (!isa<BitsType>(indices[nextIndex].getType()))
-      return operation->emitOpError() << "state index must have resolved Bits "
-                                         "type";
-    // Per-index deferral (r8 table-layering review): an unbound parameter
-    // defers only THAT index's width evaluation. The Table template
-    // verification always runs — it tolerates symbolic extents and still
-    // checks the evaluable subexpressions.
-    // The Table template verification always runs — it tolerates symbolic
-    // extents and still checks the evaluable subexpressions. The index
-    // width evaluation defers per index: decide evaluability FIRST so a
-    // legal unbound parameter never reaches the evaluator (which would
-    // emit "unresolved hardware static expression" before the deferral),
-    // while an evaluable-but-failing expression is illegal and rejects.
-    auto indexCarrier = cast<BitsType>(indices[nextIndex].getType());
-    bool widthEvaluable =
-        analysis.isStaticEvaluable(indexCarrier.getWidthSpec(), bindings);
-    if (widthEvaluable || requireResolved ||
-        !operation->getParentOfType<ModuleOp>()) {
-      auto indexWidth = analysis.getPackedWidth(indices[nextIndex].getType(),
-                                                bindings, operation);
-      if (failed(indexWidth))
-        return failure();
-    }
-    if (failed(detail::verifySourceTemplateType(analysis, table, bindings,
-                                                operation)))
-      return failure();
-    ++nextIndex;
-    if (table.getShape().size() == 1)
-      current = table.getElementType();
-    else
-      current = TableType::get(
-          operation->getContext(),
-          ArrayAttr::get(operation->getContext(),
-                         table.getShape().getValue().drop_front()),
-          table.getElementType());
-  }
-  if (nextIndex != indices.size())
-    return operation->emitOpError()
-           << "state selector index count must match SSA indices exactly";
-  return current;
-}
 // The guard branch of the moved region() helper: the guard yield must be a
 // single control predicate under the operation's owner scope. The region
 // shape and yield-type grammar stay with the native region verifier; this
@@ -595,36 +495,6 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
   HardwareBindings scope = bindings;
   if (!scope.owner)
     scope.owner = operation->getParentOfType<ModuleOp>();
-  if (auto formal = dyn_cast<SourceFormalWriteOp>(operation)) {
-    auto method = formal->getParentOfType<SourceMethodOp>();
-    if (!method)
-      return formal.emitOpError() << "formal write requires a lexical Method formal";
-    auto signature = method.getFunctionType();
-    auto index = formal.getFormalAttr();
-    // The writable-formal identification grammar stays native; re-check the
-    // bounds so the payload selection below indexes safely on directly
-    // staged calls.
-    if (!index.getType().isSignlessInteger(64) || index.getInt() < 0 ||
-        static_cast<uint64_t>(index.getInt()) >= signature.getNumInputs())
-      return formal.emitOpError()
-             << "formal write must identify a declared writable input formal";
-    auto selected =
-        selectedPayloadType(*this, scope, requireResolved, formal,
-                            signature.getInput(index.getInt()),
-                            formal.getSelectors(), formal.getIndices());
-    if (failed(selected))
-      return failure();
-    auto payload = resolveType(formal.getPayload().getType(), scope, formal);
-    if (failed(payload))
-      return failure();
-    if (!areEquivalentHardwareTypes(*selected, *payload))
-      return formal.emitOpError()
-             << "formal write payload must match selected input formal type";
-    if (failed(predicate(*this, formal.getPath(), scope, formal,
-                         "formal write path", requireResolved)))
-      return failure();
-    return success();
-  }
   if (auto method = dyn_cast<SourceMethodOp>(operation)) {
     auto lexicalModule = method->getParentOp();
     auto signature = method.getFunctionType();

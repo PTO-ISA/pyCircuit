@@ -430,37 +430,6 @@ def ACIR_SourceMethodCallOp : ACIR_Op<"method.call", [
   }];
 }
 
-def ACIR_SourceFormalWriteOp : ACIR_Op<"formal.write", [
-    AttrSizedOperandSegments,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retain each reached writable-formal assignment demand";
-  let description = [{
-    payload retains the converted selected source RHS even if a later assignment
-    overwrites it. selectors and indices retain the exact assignment footprint;
-    candidate is the whole typed formal after this assignment;
-    path remains a raw four-state predicate. This is demand/provenance evidence,
-    not a second storage write or an authored assertion. The invoking Method
-    call's checked owner binding determines whether the demand applies.
-    A forwarded proposal also supplies previous and produces snapshot; these
-    must be present together. Its snapshot is candidate for an owner-bound
-    invocation and previous for a by-value invocation. A direct assignment
-    omits both, preserving normal local SSA assignment in by-value calls.
-    A forwarded proposal has empty selectors and indices; authenticated callee
-    write domains determine its footprint rather than a new whole-owner write.
-  }];
-  let arguments = (ins ACIR_HardwareType:$payload, ACIR_BitsType:$path,
-      ACIR_HardwareType:$candidate, Variadic<ACIR_BitsType>:$indices,
-      Optional<ACIR_HardwareType>:$previous, I64Attr:$formal, ArrayAttr:$selectors,
-      DictionaryAttr:$occurrence);
-  let results = (outs Optional<ACIR_HardwareType>:$snapshot);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::DictionaryAttr getSourceLocation() {
-      return (*this)->getAttrOfType<::mlir::DictionaryAttr>("ac.location");
-    }
-  }];
-}
-
 def ACIR_SourceTransactionOp : ACIR_Op<"transaction", [
     IsolatedFromAbove, SingleBlock,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {

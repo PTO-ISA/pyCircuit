@@ -79,8 +79,7 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
   }
   for (Operation &nested : block.without_terminator()) {
     if (!guard &&
-        isa<SourceFormalWriteOp, SourceMethodCallOp,
-            SourceExpectOp, SourceObserveOp>(nested))
+        isa<SourceMethodCallOp, SourceExpectOp, SourceObserveOp>(nested))
       continue;
     if (!detail::isCombinationalHardwareOperation(&nested))
       return nested.emitOpError()
@@ -107,51 +106,6 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
 }
 
 } // namespace
-
-LogicalResult SourceFormalWriteOp::verify() {
-  for (NamedAttribute attr : (*this)->getAttrs())
-    if (!llvm::is_contained(ArrayRef<StringRef>{"formal", "selectors",
-                                                "operandSegmentSizes",
-                                                "occurrence", "ac.location"},
-                            attr.getName().getValue()))
-      return emitOpError() << "unknown formal write attribute";
-  if (failed(transactionPlacement(*this)))
-    return failure();
-  auto method = (*this)->getParentOfType<SourceMethodOp>();
-  if (!method)
-    return emitOpError() << "formal write requires a lexical Method formal";
-  auto formal = getFormalAttr();
-  auto signature = method.getFunctionType();
-  auto proposals = method->getAttrOfType<ArrayAttr>("ac.formal_proposals");
-  if (!formal.getType().isSignlessInteger(64) || formal.getInt() < 0 ||
-      static_cast<uint64_t>(formal.getInt()) >= signature.getNumInputs() ||
-      !proposals || !llvm::is_contained(proposals, formal))
-    return emitOpError()
-           << "formal write must identify a declared writable input formal";
-  if (!areEquivalentHardwareTypes(getCandidate().getType(),
-                                  signature.getInput(formal.getInt())))
-    return emitOpError()
-           << "formal write candidate must match the whole input formal type";
-  // The selected payload agreement and the control predicate are the staged
-  // transaction-surface entry.
-  if (bool(getPrevious()) != bool(getSnapshot()))
-    return emitOpError() << "forwarded formal previous and snapshot must be present together";
-  if (getPrevious() &&
-      (!areEquivalentHardwareTypes(getPrevious().getType(), getCandidate().getType()) ||
-       !areEquivalentHardwareTypes(getSnapshot().getType(), getCandidate().getType())))
-    return emitOpError() << "forwarded formal snapshot must preserve the whole formal type";
-  if (getPrevious() && (!getSelectors().empty() || !getIndices().empty()))
-    return emitOpError()
-           << "forwarded formal proposal must inherit callee write domains";
-  auto owner = (*this)->getParentOfType<ModuleOp>();
-  if (failed(detail::verifySourceEffectMetadata(
-          getOccurrence(), getSourceLocation(), owner,
-          [&] { return emitOpError(); })) ||
-      failed(detail::verifyHardwareTypeScope(getPayload().getType(), owner)) ||
-      failed(detail::verifyHardwareTypeScope(getCandidate().getType(), owner)))
-    return failure();
-  return success();
-}
 
 LogicalResult SourceMethodOp::verify() {
   if (failed(namedDeclaration(*this, getSymNameAttr())))
@@ -337,8 +291,7 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceFormalWriteOp,
-            SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
+    if (isa<SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||
           operation->hasAttr("ac.source_unbound_pop") ||

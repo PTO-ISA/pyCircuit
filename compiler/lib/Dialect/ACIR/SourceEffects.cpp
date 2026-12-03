@@ -11,13 +11,6 @@ void SourceExpectOp::getEffects(
   effects.emplace_back(mlir::MemoryEffects::Write::get(),
                        SourceCheckResource::get());
 }
-void SourceFormalWriteOp::getEffects(
-    llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
-  // Retain overwritten RHS evidence until owner-bound demand proof. This is
-  // neither a storage mutation nor an independently executable source check.
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceCheckResource::get());
-}
 void SourceMethodCallOp::getEffects(
     llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(mlir::MemoryEffects::Read::get(),

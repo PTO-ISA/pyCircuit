@@ -641,8 +641,7 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
-  if (isa<SourceFormalWriteOp,
-          SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
+  if (isa<SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
       failed(verifyTransactionSurfaceOperation(op, bindings, true)))
     return failure();
   if (auto observe = dyn_cast<SourceObserveOp>(op);

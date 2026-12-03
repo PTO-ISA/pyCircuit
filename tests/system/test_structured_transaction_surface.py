@@ -293,6 +293,7 @@ def test_branch_yields_match_the_structured_result_contract(
         "ac.state",
         "ac.state.read",
         "ac.state.write",
+        "ac.formal.write",
         "ac.queue",
         "ac.queue.pop",
         "ac.queue.peek",
