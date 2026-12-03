@@ -13,7 +13,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from test_saved_anchor import _json, _save_manifest, _tree
+from test_public_emit import _tree
 from test_scalar_generic_modules import (
     _compile_replace,
     _link,
@@ -96,6 +96,34 @@ def _source(tmp_path, text, name="provider.py"):
     return source
 
 
+def _save_gfir(units, top, output, parameters=None):
+    args = ["link", "--ir", "structured", *(str(unit) for unit in units), "--top", top]
+    if parameters:
+        args += ["--parameters", str(parameters)]
+    _ok(_cli(*args, "--target", "gfir", "-o", str(output)))
+
+
+def _load_gfir(package, final=None, *, replace=False):
+    args = ["link", "--from-gfir", str(package)]
+    if final is None:
+        return _cli(*args, "--verify-only")
+    args += ["--target", "final", "-o", str(final)]
+    if replace:
+        args.append("--replace")
+    return _cli(*args)
+
+
+def _edit_gfir(package, original, replacement):
+    manifest_path = package / "gfir.json"
+    manifest = json.loads(manifest_path.read_text())
+    design = package / manifest["design"]["path"]
+    text = design.read_text()
+    assert original in text
+    design.write_text(text.replace(original, replacement, 1))
+    manifest["design"]["sha256"] = hashlib.sha256(design.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+
 @pytest.mark.parametrize(
     "text,top",
     [
@@ -129,7 +157,7 @@ def _published(tmp_path, consumer, provider_text=PROVIDER):
     body = provider / manifest["files"]["body"]
     interface = (provider / manifest["files"]["interface"]).read_text()
     for name in ("Counter", "Required", "Bank", "BankParent", "Parent"):
-        assert interface.count(f'sym_name = "checks.provider.{name}"') == 1
+        assert interface.count(f"sac.module.import @checks.provider.{name}(") == 1
     # Definitions retain declaration-relative types, even though all consumers
     # in this test happen to use small closed layouts.
     for owner, parameter in (("Counter", "W"), ("Bank", "W"), ("Bank", "N")):
@@ -137,7 +165,7 @@ def _published(tmp_path, consumer, provider_text=PROVIDER):
             f'name = "{parameter}", owner = @checks.provider.{owner}'
             in body.read_text()
         )
-    hidden = tmp_path / "hidden-body.ac"
+    hidden = tmp_path / "hidden-body.sac"
     (source / "provider.py").unlink()
     body.rename(hidden)
     try:
@@ -256,38 +284,17 @@ def test_generic_root_actuals_are_retained(tmp_path, top, bindings):
     unit = tmp_path / "unit"
     _ok(_compile(source, "provider.py", unit))
     parameters = _parameters(tmp_path / "parameters.json", **bindings)
-    anchor = tmp_path / "anchor"
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.provider." + top,
-            "--parameters",
-            str(parameters),
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
+    package = tmp_path / "gfir"
+    _save_gfir([unit], "checks.provider." + top, package, parameters)
     shutil.rmtree(source)
     shutil.rmtree(unit)
-    before = _tree(anchor)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    before = _tree(package)
+    _ok(_load_gfir(package))
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
-    assert _tree(anchor) == before
-    # The final root's actual binding must survive source-absent reload.
-    root = next(
-        line for line in final.read_text().splitlines() if '"ac.system"' in line
-    )
-    for value in bindings.values():
-        assert f"#ac.math_int<{value}>" in root
+    _ok(_load_gfir(package, final))
+    width = bindings.get("W", bindings.get("WIDTH", 8))
+    _entry_export_contract(final, top, width * bindings.get("N", 1))
+    assert _tree(package) == before
 
 
 def test_bound_width_depth_and_initializer_failures_preserve_output(tmp_path):
@@ -383,40 +390,20 @@ def test_bad_state_templates_preserve_publication(tmp_path, mutation):
     assert _tree(unit) == before
 
 
-def test_saved_mixed_instance_anchor_runs_without_sources(tmp_path):
+def test_saved_mixed_instance_gfir_runs_without_sources(tmp_path):
     source, provider, bench = _published(tmp_path, BENCH)
-    anchor = tmp_path / "anchor"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(bench),
-            "--top",
-            "checks.bench.Exercise",
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert any(
-        '"ac.table.read"' in (anchor / row["body"]).read_text()
-        for row in manifest["definitions"]
-    ), "saved bodies must retain the intrinsic checked-read opcode"
+    package = tmp_path / "gfir"
+    _save_gfir([provider, bench], "checks.bench.Exercise", package)
+    assert '"ac.table.read"' in (package / "design.gfir.mlir").read_text()
     for directory in (source, provider, bench):
         shutil.rmtree(directory)
-    before = _tree(anchor)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    before = _tree(package)
+    _ok(_load_gfir(package))
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_load_gfir(package, final))
     _execute(final, tmp_path)
     assert '"ac.table.read"' in final.read_text()
-    assert _tree(anchor) == before
+    assert _tree(package) == before
 
 
 PROBE = """import pycircuit as ac
@@ -718,46 +705,12 @@ def ExerciseCounterParents():
 
 
 @pytest.mark.parametrize("width", [3, 5])
-@pytest.mark.parametrize("ir", ["acir", "structured"])
-def test_counter_root_override_execution_checkpoint(tmp_path, width, ir):
+def test_counter_root_override_execution_checkpoint(tmp_path, width):
     source = _source(tmp_path, COUNTER)
     unit, final = tmp_path / "unit", tmp_path / "root.ac"
     actuals = _parameters(tmp_path / "actuals.json", W=width)
-    if ir == "structured":
-        _ok(
-            _cli(
-                "compile",
-                "-c",
-                str(source / "provider.py"),
-                "--source-root",
-                str(source),
-                "--package-prefix",
-                "checks",
-                "--ir",
-                "sac",
-                "-o",
-                str(unit),
-            )
-        )
-        _ok(
-            _cli(
-                "link",
-                str(unit),
-                "--top",
-                "checks.provider.Counter",
-                "--ir",
-                "structured",
-                "--target",
-                "final",
-                "--parameters",
-                str(actuals),
-                "-o",
-                str(final),
-            )
-        )
-    else:
-        _ok(_compile(source, "provider.py", unit))
-        _ok(_link([unit], "checks.provider.Counter", final, actuals))
+    _ok(_compile(source, "provider.py", unit, ir="sac"))
+    _ok(_link([unit], "checks.provider.Counter", final, actuals))
     _execute_counter_root(final, tmp_path, width)
 
 
@@ -980,7 +933,7 @@ def WriteOnly(enable: ac.u1, index: ac.u2, *, N: int = 4) -> ac.table[N, ac.u8]:
     _ok(_compile(source, "provider.py", unit))
     receipt = json.loads((unit / "unit.json").read_text())
     body = (unit / receipt["files"]["body"]).read_text()
-    assert '"ac.state.write"' in body
+    assert "sac.store" in body
     assert '"ac.table.read"' not in body and '"ac.table.get"' not in body
     _ok(
         _link(
@@ -1210,143 +1163,45 @@ def ExerciseUnknown():
     assert transcripts[0] == transcripts[1] == transcripts[2]
 
 
-def test_resigned_anchor_binding_tamper_cannot_change_actual_layout(tmp_path):
+def test_resigned_gfir_cannot_change_a_bound_result_layout(tmp_path):
     source = _source(tmp_path, COUNTER)
-    unit = tmp_path / "unit"
+    unit, package = tmp_path / "unit", tmp_path / "gfir"
     _ok(_compile(source, "provider.py", unit))
-    anchor = tmp_path / "anchor"
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.provider.Counter",
-            "--parameters",
-            str(_parameters(tmp_path / "actuals.json", W=3)),
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
-    final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
-    before = final.read_bytes()
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert manifest["configuration"]["integer_arguments"] == [
-        {"name": "W", "value": "3"}
-    ]
-    manifest["configuration"]["integer_arguments"][0]["value"] = "5"
-    _save_manifest(anchor, manifest)
-    # Recompute outer manifest identities, so this is not merely a stale hash test.
-    result = _cli(
-        "link",
-        "--from-anchor",
-        str(anchor),
-        "--target",
-        "final",
-        "-o",
-        str(final),
-        "--replace",
-    )
-    _rejected(result, "configuration", "argument", "parameter", "binding", "root")
-    assert final.read_bytes() == before
-    native = _run(
-        [os.environ["PYCIRCUIT_LINKER"], "--from-anchor", str(anchor), "--verify-only"]
-    )
-    assert native.returncode != 0, native.stdout + native.stderr
-
-
-def test_resigned_checked_read_anchor_rejects_malformed_opcode_without_sources(
-    tmp_path,
-):
-    source = _source(tmp_path, RAW_BANK)
-    unit, anchor = tmp_path / "unit", tmp_path / "anchor"
-    _ok(_compile(source, "provider.py", unit))
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.provider.RawBank",
-            "--parameters",
-            str(_parameters(tmp_path / "actuals.json", N=4, W=3)),
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
+    actuals = _parameters(tmp_path / "actuals.json", W=3)
+    _save_gfir([unit], "checks.provider.Counter", package, actuals)
     shutil.rmtree(source)
     shutil.rmtree(unit)
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_load_gfir(package, final))
+    _entry_export_contract(final, "Counter", 3)
     before = final.read_bytes()
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    definition = next(
-        row
-        for row in manifest["definitions"]
-        if '"ac.table.read"' in (anchor / row["body"]).read_text()
-    )
-    body = anchor / definition["body"]
-    body.write_text(body.read_text().replace('"ac.table.read"', '"ac.table.get"', 1))
-    definition["body_sha256"] = hashlib.sha256(body.read_bytes()).hexdigest()
-    old_variant = definition["variant_id"]
-    new_variant = hashlib.sha256(
-        _json(
-            {
-                key: definition[key]
-                for key in ("source", "definition", "spec_sha256", "body_sha256")
-            }
-        )
-    ).hexdigest()
-    (anchor / "definitions" / old_variant).rename(anchor / "definitions" / new_variant)
-    definition["variant_id"] = new_variant
-    for role in ("spec", "body"):
-        definition[role] = f"definitions/{new_variant}/{role}.ac"
-    for row in manifest["files"]:
-        if row["path"].startswith(f"definitions/{old_variant}/"):
-            row["path"] = row["path"].replace(old_variant, new_variant)
-            if row["role"] == "body":
-                row["sha256"] = definition["body_sha256"]
-    manifest["files"].sort(key=lambda row: row["path"])
-    configuration = manifest["configuration"]
-    if configuration["root"]["variant_id"] == old_variant:
-        configuration["root"]["variant_id"] = new_variant
-    configuration["definitions"] = [
-        {
-            key: row[key]
-            for key in ("definition", "variant_id", "spec_sha256", "body_sha256")
-        }
-        for row in manifest["definitions"]
-    ]
-    _save_manifest(anchor, manifest)
-    # All inventory, variant and configuration digests are consistent. The
-    # replacement now has raw TableGet's two-result ABI but only one result.
-    result = _cli(
-        "link",
-        "--from-anchor",
-        str(anchor),
-        "--target",
-        "final",
-        "-o",
-        str(final),
-        "--replace",
-    )
-    _rejected(result, "table.get", "result", "operation")
+    _edit_gfir(package, "-> (!ac.bits<3>) attributes", "-> (!ac.bits<5>) attributes")
+    _rejected(_load_gfir(package, final, replace=True), "result", "type")
     assert final.read_bytes() == before
     native = _run(
-        [os.environ["PYCIRCUIT_LINKER"], "--from-anchor", str(anchor), "--verify-only"]
+        [os.environ["PYCIRCUIT_LINKER"], "--design", str(package), "--verify-only"]
     )
-    _rejected(native, "table.get", "result", "operation")
+    _rejected(native, "result", "type")
+
+
+def test_resigned_checked_read_gfir_rejects_malformed_opcode_without_sources(tmp_path):
+    source = _source(tmp_path, RAW_BANK)
+    unit, package = tmp_path / "unit", tmp_path / "gfir"
+    _ok(_compile(source, "provider.py", unit))
+    actuals = _parameters(tmp_path / "actuals.json", N=4, W=3)
+    _save_gfir([unit], "checks.provider.RawBank", package, actuals)
+    shutil.rmtree(source)
+    shutil.rmtree(unit)
+    final = tmp_path / "final.ac"
+    _ok(_load_gfir(package, final))
+    before = final.read_bytes()
+    _edit_gfir(package, '"ac.table.read"', '"ac.table.get"')
+    _rejected(_load_gfir(package, final, replace=True), "table.get", "result")
+    assert final.read_bytes() == before
+    native = _run(
+        [os.environ["PYCIRCUIT_LINKER"], "--design", str(package), "--verify-only"]
+    )
+    _rejected(native, "table.get", "result")
 
 
 ENTRY_COUNTER = (
@@ -1391,7 +1246,7 @@ def _entry_units(tmp_path, kind):
     return source, unit
 
 
-def _entry_export_contract(final, logical, width, *, boundary=True):
+def _entry_export_contract(final, logical, width):
     payload = json.loads(
         _ok(_run([os.environ["PYCIRCUIT_EMITTER"], str(final), "--target", "cpp"]))
     )
@@ -1413,10 +1268,6 @@ def _entry_export_contract(final, logical, width, *, boundary=True):
     assert [(row["name"], row["width"]) for row in ports["outputs"]] == [
         ("result", width)
     ]
-    assert ("ac.entry_boundary" in final.read_text()) == boundary
-    if boundary:
-        assert "ac.routed_contract = 5 : i64" in final.read_text()
-        assert "pycircuit.__link_entry__" in final.read_text()
     return ports
 
 
@@ -1437,115 +1288,68 @@ def test_entry_boundary_scalar_and_forwarded_roots_execute_once(
     )
     final = tmp_path / "final.ac"
     _ok(_link([unit], "checks.provider." + top, final, parameters))
-    _entry_export_contract(final, top, width, boundary=selected == "logical")
+    _entry_export_contract(final, top, width)
     _execute_counter_root(final, tmp_path, width)
 
 
-def _entry_counter_anchor(tmp_path):
+def _entry_counter_gfir(tmp_path):
     source, unit = _entry_units(tmp_path, "counter")
     actuals = _parameters(tmp_path / "actuals.json", W=5)
-    direct, anchor = tmp_path / "direct.ac", tmp_path / "anchor"
+    direct, package = tmp_path / "direct.ac", tmp_path / "gfir"
     _ok(_link([unit], "checks.provider.Counter", direct, actuals))
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.provider.Counter",
-            "--parameters",
-            str(actuals),
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (4, 5)
-    assert manifest["root"] == '@"checks.provider.Counter"'
-    config = manifest["configuration"]
-    assert config["root"]["definition"] == manifest["root"]
-    assert config["implementation_root"]["definition"] == '@"pycircuit.__link_entry__"'
-    assert config["integer_arguments"] == [{"name": "W", "value": "5"}]
-    definitions = {row["definition"] for row in manifest["definitions"]}
-    assert (
-        manifest["root"] in definitions
-        and config["implementation_root"]["definition"] in definitions
-    )
-    assert '@"checks.provider.Closed"' not in definitions
+    _save_gfir([unit], "checks.provider.Counter", package, actuals)
+    design = (package / "design.gfir.mlir").read_text()
+    assert "gfir.root @checks.provider.Counter" in design
+    assert "gfir.module @checks.provider.Closed" not in design
     shutil.rmtree(source)
     shutil.rmtree(unit)
-    return direct, anchor
+    return direct, package
 
 
-def test_entry_boundary_schema2_portable_reload_keeps_logical_ports(tmp_path):
-    direct, anchor = _entry_counter_anchor(tmp_path)
-    portable = tmp_path / "relocated" / "portable-anchor"
-    shutil.copytree(anchor, portable)
-    shutil.rmtree(anchor)
-    anchor = portable
-    before = _tree(anchor)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+def test_entry_gfir_portable_reload_keeps_logical_ports(tmp_path):
+    direct, package = _entry_counter_gfir(tmp_path)
+    portable = tmp_path / "relocated" / "portable-gfir"
+    shutil.copytree(package, portable)
+    shutil.rmtree(package)
+    before = _tree(portable)
+    _ok(_load_gfir(portable))
     reloaded = tmp_path / "reloaded.ac"
-    _ok(
-        _cli(
-            "link",
-            "--from-anchor",
-            str(anchor),
-            "--target",
-            "final",
-            "-o",
-            str(reloaded),
-        )
-    )
+    _ok(_load_gfir(portable, reloaded))
     assert _entry_export_contract(direct, "Counter", 5) == _entry_export_contract(
         reloaded, "Counter", 5
     )
     _execute_counter_root(reloaded, tmp_path, 5)
-    assert _tree(anchor) == before
+    assert _tree(portable) == before
 
 
 @pytest.mark.parametrize(
-    "mutation",
-    ["missing-implementation", "swap-roots", "actual", "downgrade", "extra-key"],
+    "mutation, diagnostic",
+    [
+        ("missing-root", "root callee"),
+        ("missing-owner", "source owners do not match"),
+        ("contract", "gfir.contract=1"),
+    ],
 )
-def test_entry_boundary_schema2_mutations_preserve_final(tmp_path, mutation):
-    final, anchor = _entry_counter_anchor(tmp_path)
+def test_entry_gfir_mutations_preserve_final(tmp_path, mutation, diagnostic):
+    final, package = _entry_counter_gfir(tmp_path)
     before = final.read_bytes()
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    config = manifest["configuration"]
-    if mutation == "missing-implementation":
-        del config["implementation_root"]
-    elif mutation == "swap-roots":
-        config["root"], config["implementation_root"] = (
-            config["implementation_root"],
-            config["root"],
-        )
-    elif mutation == "actual":
-        config["integer_arguments"][0]["value"] = "3"
-    elif mutation == "downgrade":
-        manifest["schema"], manifest["routed_contract"] = 1, 2
-        del config["implementation_root"]
+    if mutation == "missing-root":
+        _edit_gfir(package, "gfir.root @checks.provider.Counter", "gfir.root @checks.Missing")
+    elif mutation == "missing-owner":
+        path = package / "gfir.json"
+        manifest = json.loads(path.read_text())
+        manifest["sources"] = []
+        path.write_text(json.dumps(manifest))
     else:
-        config["implementation_root"]["trusted"] = True
-    _save_manifest(anchor, manifest)
-    result = _cli(
-        "link",
-        "--from-anchor",
-        str(anchor),
-        "--target",
-        "final",
-        "-o",
-        str(final),
-        "--replace",
-    )
-    assert result.returncode != 0, result.stdout + result.stderr
-    assert "Traceback" not in result.stderr
+        _edit_gfir(package, "gfir.contract = 1 : i64", "gfir.contract = 0 : i64")
+    result = _load_gfir(package, final, replace=True)
+    assert result.returncode != 0 and "Traceback" not in result.stderr
+    assert diagnostic in result.stderr
     assert final.read_bytes() == before
     native = _run(
-        [os.environ["PYCIRCUIT_LINKER"], "--from-anchor", str(anchor), "--verify-only"]
+        [os.environ["PYCIRCUIT_LINKER"], "--design", str(package), "--verify-only"]
     )
-    assert native.returncode != 0, native.stdout + native.stderr
+    assert native.returncode != 0 and diagnostic in native.stderr
 
 
 def _entry_dual_probe(final, tmp_path, cpp_text, rtl_text):
@@ -1635,7 +1439,7 @@ def test_entry_boundary_table_actuals_preserve_every_slot(tmp_path, selected):
     )
     final = tmp_path / "final.ac"
     _ok(_link([unit], "checks.provider." + top, final, actuals))
-    _entry_export_contract(final, top, width * extent, boundary=selected == "logical")
+    _entry_export_contract(final, top, width * extent)
     _execute_entry_table_root(final, tmp_path, extent, width)
 
 
@@ -1717,7 +1521,7 @@ def test_entry_boundary_guarded_zero_availability_and_rollback(tmp_path):
             _parameters(tmp_path / "actuals.json", W=5),
         )
     )
-    assert "ac.entry_boundary" in final.read_text()
+    assert "callee = @checks.provider.Guarded" in final.read_text()
     cpp = r"""#include "pycircuit_system.hpp"
 #include <array>
 #include <iostream>
@@ -1729,7 +1533,7 @@ int main(){for(unsigned workers:{1u,2u}){
  pyc_dut dut(workers);
  auto drive=[&](bool en,bool fail,bool clock,bool reset=false){dut.drive({bit(en),bit(fail),bit(clock),bit(reset)});};
  drive(1,0,0);dut.system().Build();dut.system().Reset();
- auto state=dut.root_->pyc_implementation->pyc_instance_entry->pyc_instance_count_state;
+ auto state=dut.root_->pyc_implementation->pyc_instance_count_state;
  auto snapshot=[&](){auto q=state->current(0);return std::array<std::uint64_t,4>{q.q.packed().value().value(),q.q.packed().knownMask().value(),q.q.packed().zMask().value(),q.clock};};
  auto step=[&](bool en,bool clock,unsigned expected,bool reset=false){drive(en,0,clock,reset);require(dut.system().Step()==gfsim::SimStepResult::Running);auto sample=dut.sample();require(sample.AVAIL.value().value()==en);if(en)require(sample.result.value().value()==expected);};
  step(1,0,0);drive(1,0,1);auto before=snapshot();auto epoch=dut.system().cycle();
@@ -1762,7 +1566,7 @@ initial begin
  expected=2;
  for(i=0;i<70;i=i+1)begin clk=0;prepare(expected);commit();clk=1;prepare(expected);commit();expected=(expected+1)&31;end
  clk=0;prepare(expected);commit();clk=1;fail=1;#1;phase=1;#1;if(error!==1)$fatal(1,"missing failed check");discard();
- if(dut.dut.pyc_instance_entry.pyc_instance_count.q_current!==expected||dut.dut.pyc_instance_entry.pyc_instance_count.managed.clock_current!==0)$fatal(1,"failed entry committed");
+ if(dut.dut.pyc_instance_count.q_current!==expected||dut.dut.pyc_instance_count.managed.clock_current!==0)$fatal(1,"failed entry committed");
  reset_model();prepare(0);commit();clk=1;prepare(0);commit();clk=0;prepare(1);commit();clk=1;rst=1;prepare(1);commit();rst=0;clk=0;prepare(0);commit();
  $display("ENTRY_PROBE_RTL_OK");$finish;
 end
@@ -1924,57 +1728,27 @@ def test_fixed_wrapper_parameterized_state_closure_executes_once(
     unit, final = tmp_path / "unit", tmp_path / "final.ac"
     _ok(_compile(source, "provider.py", unit))
     _ok(_link([unit], "checks.provider." + top, final))
-    _entry_export_contract(final, top, 8, boundary=retained and top == "Wrapper")
+    _entry_export_contract(final, top, 8)
     _execute_counter_root(final, tmp_path, 8)
 
 
-def test_fixed_wrapper_schema2_empty_actuals_reload_without_closed_caller(tmp_path):
+def test_fixed_wrapper_gfir_reloads_without_closed_caller(tmp_path):
     source = _source(tmp_path, _fixed_wrapper_source())
-    unit, anchor = tmp_path / "unit", tmp_path / "anchor"
+    unit, package = tmp_path / "unit", tmp_path / "gfir"
     _ok(_compile(source, "provider.py", unit))
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.provider.Wrapper",
-            "--target",
-            "anchor",
-            "-o",
-            str(anchor),
-        )
-    )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (4, 5)
-    assert manifest["root"] == '@"checks.provider.Wrapper"'
-    assert manifest["configuration"]["integer_arguments"] == []
-    assert manifest["configuration"]["type_arguments"] == []
-    assert (
-        manifest["configuration"]["implementation_root"]["definition"]
-        == '@"pycircuit.__link_entry__"'
-    )
-    assert '@"checks.provider.Closed"' not in {
-        row["definition"] for row in manifest["definitions"]
-    }
+    _save_gfir([unit], "checks.provider.Wrapper", package)
+    design = (package / "design.gfir.mlir").read_text()
+    assert "gfir.root @checks.provider.Wrapper" in design
+    assert "gfir.module @checks.provider.Closed" not in design
     shutil.rmtree(source)
     shutil.rmtree(unit)
-    portable = tmp_path / "relocated" / "anchor"
-    shutil.copytree(anchor, portable)
-    shutil.rmtree(anchor)
+    portable = tmp_path / "relocated" / "gfir"
+    shutil.copytree(package, portable)
+    shutil.rmtree(package)
     before = _tree(portable)
-    _ok(_cli("link", "--from-anchor", str(portable), "--verify-only"))
+    _ok(_load_gfir(portable))
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link",
-            "--from-anchor",
-            str(portable),
-            "--target",
-            "final",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_load_gfir(portable, final))
     _entry_export_contract(final, "Wrapper", 8)
     _execute_counter_root(final, tmp_path, 8)
     assert _tree(portable) == before
@@ -2000,7 +1774,7 @@ def Closed(enable: ac.u1) -> ac.table[5, ac.u5]:
     unit, final = tmp_path / "unit", tmp_path / "final.ac"
     _ok(_compile(source, "provider.py", unit))
     _ok(_link([unit], "checks.provider." + top, final))
-    _entry_export_contract(final, top, 25, boundary=top == "Wrapper")
+    _entry_export_contract(final, top, 25)
     _execute_entry_table_root(final, tmp_path, 5, 5)
 
 
