@@ -309,6 +309,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // states, a local may be rebound by a later module call result; the graph
   // keeps both SSA values.
   llvm::StringSet<> moduleLocals;
+  auto bindModuleValue = [&](const AstNode &target, Value value) -> LogicalResult {
+    StringRef name = target.string("id");
+    bool isHandle = isa<ac::ModuleRefType>(value.getType());
+    if (isHandle && moduleValues.contains(name))
+      return mlir::emitError(target.location(b.getContext(), source.path))
+             << "a Module instance handle requires an unused name: '" << name
+             << "'";
+    moduleValues[name] = value;
+    if (!isHandle)
+      moduleLocals.insert(name);
+    return success();
+  };
   llvm::StringSet<> queueOutputs;
   // Every named child instance keeps its handle here, even when the Name
   // itself binds the child's outputs: the Name still names the child for
@@ -3340,8 +3352,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         auto aliased = moduleValues.find(rhs.string("id"));
         if (aliased != moduleValues.end() &&
             isa<ac::ModuleRefType>(aliased->second.getType())) {
+          Value handle = aliased->second;
           for (AstNode leaf : targets)
-            moduleValues[leaf.string("id")] = aliased->second;
+            if (failed(bindModuleValue(leaf, handle)))
+              return failure();
           continue;
         }
       }
@@ -3450,10 +3464,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (targets.size() != results.size())
         return error() << "SAC module assignment targets differ in count "
                           "from the value results";
-      for (auto [leaf, result] : llvm::zip(targets, results)) {
-        moduleValues[leaf.string("id")] = result;
-        moduleLocals.insert(leaf.string("id"));
-      }
+      for (auto [leaf, result] : llvm::zip(targets, results))
+        if (failed(bindModuleValue(leaf, result)))
+          return failure();
       continue;
     }
     if (statement.kind() == "Expr") {

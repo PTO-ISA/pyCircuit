@@ -301,6 +301,7 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
            << "source body unit_kind must be implementation or declarations";
   bool implementation = body && kind.getValue() == "implementation";
   SourceUnitStructure result;
+  llvm::StringMap<DictionaryAttr> shortExports;
   if (structured) {
     auto interface = readStructuredInterface(unit, emitError);
     if (failed(interface))
@@ -315,22 +316,25 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
         continue;
       auto name = entry.getAs<StringAttr>("name");
       auto ordinal = entry.getAs<IntegerAttr>("import_binding");
+      bool module = bool(entry.getAs<UnitAttr>("module"));
       if (!name || !ordinal || !ordinal.getType().isInteger(64) ||
           ordinal.getInt() < 0 ||
           static_cast<uint64_t>(ordinal.getInt()) >= result.importBindings.size() ||
-          entry.size() != 2)
+          entry.size() != (module ? 3 : 2))
         return emitError() << "external SAC export requires an explicit nominal "
-                              "import or constant import binding";
+                              "import, constant import or Module import binding";
       auto binding = dyn_cast<DictionaryAttr>(result.importBindings[ordinal.getInt()]);
       auto target = binding ? binding.getAs<FlatSymbolRefAttr>("target")
                             : FlatSymbolRefAttr();
       auto site = binding ? binding.getAs<DictionaryAttr>("site") : DictionaryAttr();
       if (!target || !site)
         return emitError() << "external SAC export requires an explicit nominal "
-                              "import or constant import with a target and source site";
+                              "import, constant import or Module import with a target and source site";
       raw = builder.getDictionaryAttr({builder.getNamedAttr("name", name),
                                        builder.getNamedAttr("target", target),
                                        builder.getNamedAttr("site", site)});
+      if (module)
+        shortExports.try_emplace(name.getValue(), binding);
       expanded = true;
     }
     if (expanded)
@@ -380,9 +384,37 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
                 result.declarations.lookup(symbol.getValue()));
           })))
     return failure();
+  // A Module re-export has no local signature snapshot. Other short exports
+  // must still retain their own verified local declaration copy.
+  llvm::DenseSet<Attribute> deferredBindings;
+  for (const auto &entry : shortExports) {
+    auto binding = entry.getValue();
+    auto target = binding.getAs<FlatSymbolRefAttr>("target");
+    if (result.declarations.contains(target.getValue()))
+      return emitError() << "SAC Module re-export cannot retain a local snapshot: "
+                         << target;
+    result.moduleReexports.try_emplace(entry.getKey(), binding);
+    deferredBindings.insert(binding);
+  }
+  ArrayAttr retainedExports = result.exports;
+  ArrayAttr retainedBindings = result.importBindings;
+  if (!deferredBindings.empty()) {
+    SmallVector<Attribute> localExports;
+    for (Attribute raw : result.exports) {
+      auto name = cast<DictionaryAttr>(raw).getAs<StringAttr>("name").getValue();
+      if (!result.moduleReexports.contains(name))
+        localExports.push_back(raw);
+    }
+    SmallVector<Attribute> localBindings;
+    for (Attribute raw : result.importBindings)
+      if (!deferredBindings.contains(raw))
+        localBindings.push_back(raw);
+    retainedExports = ArrayAttr::get(unit.getContext(), localExports);
+    retainedBindings = ArrayAttr::get(unit.getContext(), localBindings);
+  }
   if (failed(detail::verifyRetainedNamespaceTargets(
-          result.owner, result.exports, result.importBindings,
-          result.declarations, emitError)))
+          result.owner, retainedExports, retainedBindings, result.declarations,
+          emitError)))
     return failure();
   if (structured) {
     llvm::DenseSet<std::pair<Attribute, Attribute>> importedSites;
@@ -390,7 +422,7 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
       auto binding = cast<DictionaryAttr>(raw);
       importedSites.insert({binding.get("target"), binding.get("site")});
     }
-    for (Attribute raw : result.exports) {
+    for (Attribute raw : retainedExports) {
       auto binding = cast<DictionaryAttr>(raw);
       auto target = binding.getAs<FlatSymbolRefAttr>("target");
       Operation *declaration = result.declarations.lookup(target.getValue());

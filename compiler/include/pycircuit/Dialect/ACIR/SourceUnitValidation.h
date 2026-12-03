@@ -18,6 +18,8 @@ struct SourceUnitStructure {
   mlir::ArrayAttr exports;
   mlir::ArrayAttr importBindings;
   llvm::StringMap<mlir::Operation *> declarations;
+  /// Short re-exports that need Module authority from the provider closure.
+  llvm::StringMap<mlir::DictionaryAttr> moduleReexports;
 };
 
 mlir::FailureOr<SourceUnitStructure> verifySourceBodyStructure(

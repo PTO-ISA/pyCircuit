@@ -5760,11 +5760,12 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
       continue;
-    // Structured interfaces can re-export a retained nominal or literal
-    // declaration under the local name and record its provider binding.
+    // Module re-exports record only their provider binding. Nominal and
+    // literal re-exports also retain the declaration needed by source analysis.
     if (item.declaration &&
         ((item.provider &&
-          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp>(item.declaration)) ||
+          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp, sac::ModuleImportOp>(
+              item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
                               dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;
@@ -5822,10 +5823,15 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     auto binding = cast<DictionaryAttr>(raw);
     auto imported =
         importOrdinals.find({binding.get("target"), binding.get("site")});
-    if (imported != importOrdinals.end())
-      raw = b.getDictionaryAttr({
+    if (imported != importOrdinals.end()) {
+      SmallVector<NamedAttribute> attrs{
           b.getNamedAttr("name", binding.get("name")),
-          b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))});
+          b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))};
+      auto name = binding.getAs<StringAttr>("name").getValue();
+      if (isa<sac::ModuleImportOp>(names.find(name)->second.declaration))
+        attrs.push_back(b.getNamedAttr("module", b.getUnitAttr()));
+      raw = b.getDictionaryAttr(attrs);
+    }
   }
   (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
   (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));

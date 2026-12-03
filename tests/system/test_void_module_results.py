@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 import pytest
 from test_public_emit import _tree
@@ -12,6 +13,7 @@ from test_source_system_execution import (
     _bundle,
     _cli,
     _compile,
+    _install,
     _ok,
     _records,
     _run,
@@ -116,6 +118,12 @@ def _published_with_hidden_providers(tmp_path, provider_text, consumer_text, exp
     )
     _ok(_compile(source, "provider.py", provider))
     _ok(_compile(source, "facade.py", facade, [provider]))
+    interface = (facade / "facade.interface.sac").read_text(encoding="utf-8")
+    assert "sac.module.import" not in interface
+    names = re.findall(
+        r'\{import_binding = \d+ : i64, module, name = "([^"]+)"\}', interface
+    )
+    assert set(names) == set(exports.split(", "))
     snapshots = [_tree(unit) for unit in (provider, facade)]
     hidden_bodies = []
     for unit in (provider, facade):
@@ -200,6 +208,94 @@ def Exercise() -> None:
         ports = json.loads((output / "ports.json").read_text())
         assert ports["inputs"] == ports["outputs"] == []
         assert ports["domains"] == {"clock": None, "reset": None}
+
+
+def test_module_reexport_chain_resolves_owning_definition_and_rejects_cycles(tmp_path):
+    source = _source(tmp_path)
+    (source / "facade.py").write_text(
+        "from checks.provider import Empty as Public\n", encoding="utf-8"
+    )
+    (source / "bridge.py").write_text(
+        "from checks.facade import Public as Last\n", encoding="utf-8"
+    )
+    (source / "bench.py").write_text(
+        """import pycircuit as ac
+from checks.bridge import Last
+@ac.module
+def Exercise() -> None:
+    Last()
+    Last()
+""",
+        encoding="utf-8",
+    )
+    units = []
+    for stem in ("provider", "facade", "bridge", "bench"):
+        unit = tmp_path / stem
+        _ok(_compile(source, stem + ".py", unit, units))
+        units.append(unit)
+    package = tmp_path / "saved"
+    _ok(
+        _cli(
+            "link",
+            *map(str, units),
+            "--top",
+            "checks.bench.Exercise",
+            "--target",
+            "gfir",
+            "-o",
+            str(package),
+        )
+    )
+    design = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert design.count("gfir.module @checks.provider.Empty(") == 1
+    assert "gfir.module @checks.facade." not in design
+    assert "gfir.module @checks.bridge." not in design
+    assert design.count(" of @checks.provider.Empty") == 2
+
+    # Keep the canonical target and the authenticated Module provider.
+    # Forge only the facade's immediate namespace edge to close a cycle.
+    native = [str(_install() / "bin/pycircuit-link")]
+    unmarked_pair = [native[0], "--verify-only"]
+    provider_owner = '{package = "checks", path = "provider.py"}'
+    bridge_owner = '{package = "checks", path = "bridge.py"}'
+    for unit in units:
+        receipt = json.loads((unit / "unit.json").read_text(encoding="utf-8"))
+        for option, role in (("--body", "body"), ("--header", "interface")):
+            artifact = unit / receipt["files"][role]
+            if unit.name == "facade":
+                text = artifact.read_text(encoding="utf-8")
+                marker = ', module, name = "Public"'
+                assert text.count(marker) == 1
+                unmarked = tmp_path / ("unmarked-" + artifact.name)
+                unmarked.write_text(
+                    text.replace(marker, ', name = "Public"'), encoding="utf-8"
+                )
+                unmarked_pair.extend((option, str(unmarked)))
+                text, mutations = re.subn(
+                    r'(sac\.import_bindings = \[\{name = )"Empty"(, site = .*?, source = )'
+                    + re.escape(provider_owner),
+                    r'\g<1>"Last"\g<2>' + bridge_owner,
+                    text,
+                )
+                assert mutations == 1
+                before = f"sac.imports = [{provider_owner}]"
+                assert text.count(before) == 1
+                text = text.replace(
+                    before, f"sac.imports = [{bridge_owner}, {provider_owner}]"
+                )
+                artifact = tmp_path / ("forged-" + artifact.name)
+                artifact.write_text(text, encoding="utf-8")
+            native.extend((option, str(artifact)))
+    intrinsic = _run(unmarked_pair)
+    assert intrinsic.returncode != 0, intrinsic.stdout + intrinsic.stderr
+    assert "namespace target has no retained declaration" in intrinsic.stderr
+    rejected = tmp_path / "cyclic"
+    result = _run(
+        native + ["--top", "checks.bench.Exercise", "--output", str(rejected)]
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "cyclic SAC Module re-export" in result.stderr
+    assert not rejected.exists()
 
 
 @pytest.mark.parametrize("binding", ["named", "discarded"])
@@ -317,6 +413,7 @@ def test_unannotated_module_results_still_require_an_annotation(tmp_path, payloa
     "body,result",
     [
         ("    occupied = value\n    occupied = Sink(value)\n", "None"),
+        ("    occupied = value\n    first = Sink(value)\n    occupied = first\n", "None"),
         ("    first = Sink(value)\n    first = Sink(value)\n", "None"),
         (
             "    first = Sink(value)\n    alias = first\n    alias = Sink(value)\n",
@@ -355,6 +452,7 @@ def test_unannotated_module_results_still_require_an_annotation(tmp_path, payloa
     ],
     ids=[
         "occupied-local",
+        "occupied-alias",
         "instance-rebind",
         "alias-rebind",
         "argument",

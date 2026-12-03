@@ -795,7 +795,8 @@ private:
           ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
       if (failed(interface))
         return failure();
-      hasNamespaceImports |= interface->interfaces.size() > 1;
+      hasNamespaceImports |= interface->interfaces.size() > 1 ||
+                             !interface->importBindings.empty();
       headers.push_back(unit.header);
       // Rich SAC artifacts remain linkable alongside new compact units.
       if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {

@@ -49,6 +49,41 @@ std::string exportKey(StringRef module, StringRef name) {
   return (Twine(module) + "::" + name).str();
 }
 
+LogicalResult verifyModuleReexports(
+    const llvm::StringMap<DictionaryAttr> &reexports,
+    const SourceHeaderRegistry &registry, ac::detail::EmitError emitError) {
+  // Namespace import verification already matched each edge's canonical
+  // target. Follow those edges to the actual owner's published declaration.
+  llvm::StringSet<> verified;
+  for (const auto &entry : reexports) {
+    if (verified.contains(entry.getKey()))
+      continue;
+    auto target = entry.getValue().getAs<FlatSymbolRefAttr>("target");
+    auto module = dyn_cast_or_null<sac::ModuleImportOp>(
+        registry.lookupDeclaration(target));
+    if (!module)
+      return emitError() << "short SAC re-export does not name a Module authority: "
+                         << target;
+    auto owner = ac::detail::declarationSourceOwner(module);
+    llvm::SmallDenseSet<StringRef> visiting;
+    auto binding = reexports.find(entry.getKey());
+    while (binding != reexports.end() && !verified.contains(binding->getKey())) {
+      if (!visiting.insert(binding->getKey()).second)
+        return emitError() << "cyclic SAC Module re-export for " << target;
+      auto source = binding->getValue().getAs<DictionaryAttr>("source");
+      auto name = binding->getValue().getAs<StringAttr>("name");
+      binding = reexports.find(exportKey(moduleName(source), name.getValue()));
+      if (binding == reexports.end() && source != owner)
+        return emitError() << "SAC Module re-export does not reach its owning "
+                              "provider: "
+                           << target;
+    }
+    for (StringRef name : visiting)
+      verified.insert(name);
+  }
+  return success();
+}
+
 bool ownerLess(DictionaryAttr left, DictionaryAttr right) {
   return ac::detail::compareClosedSourceStructure(left, right) < 0;
 }
@@ -375,6 +410,7 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     ArrayAttr importBindings;
   };
   llvm::DenseMap<Operation *, HeaderNamespace> namespaces;
+  llvm::StringMap<DictionaryAttr> moduleReexports;
   SmallVector<Operation *> snapshots;
   for (ModuleOp header : headers) {
     auto structure = structured
@@ -390,6 +426,9 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     if (!registry.moduleOwners_.try_emplace(owningModule, owner).second)
       return emitError() << "duplicate interface module owner '" << owningModule
                          << "'";
+    for (const auto &entry : structure->moduleReexports)
+      moduleReexports.try_emplace(exportKey(owningModule, entry.getKey()),
+                                  entry.getValue());
     namespaces.try_emplace(
         header.getOperation(),
         HeaderNamespace{structure->interfaces, structure->exports,
@@ -628,6 +667,8 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
             registry, emitError)))
       return failure();
   }
+  if (failed(verifyModuleReexports(moduleReexports, registry, emitError)))
+    return failure();
   SmallVector<Operation *> moduleDeclarations;
   for (const auto &entry : registry.modules_)
     moduleDeclarations.push_back(entry.second);
