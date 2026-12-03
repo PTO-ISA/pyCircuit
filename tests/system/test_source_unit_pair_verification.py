@@ -8,6 +8,7 @@ replacement path against the exact same malformed pairs.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -59,6 +60,26 @@ def Counter(enabled: bool, incoming: Word, outgoing: Word):
     update()
 """
 COUNTER_PORT_B = COUNTER_PORT_A.replace("incoming", "amount")
+SAC_COUNTER = """\
+import pycircuit as ac
+
+@ac.module
+def Counter(incoming: ac.u8) -> ac.u8:
+    return incoming
+"""
+SAC_CALLER = """\
+import pycircuit as ac
+from demo.counter import Counter
+
+@ac.module
+def Caller(incoming: ac.u8) -> ac.u8:
+    value = Counter(incoming)
+    return value
+"""
+
+SAC_STALE_INTERFACE = "SAC interface is stale or differs"
+SAC_PORT = b'input_names = ["incoming"]'
+SAC_RENAMED_PORT = b'input_names = ["renamed"]'
 
 
 def _tool(variable: str, name: str) -> str:
@@ -75,13 +96,14 @@ def _tool(variable: str, name: str) -> str:
 
 
 def _compile_native(
-    root: Path, output: Path, name: str, *, interfaces=(), replace=False
+    root: Path, output: Path, name: str, *, interfaces=(), replace=False, ir="acir"
 ):
     return _compile_source_unit(
         root / name,
         source_root=root,
         package="demo",
         native_compiler=_tool("PYCIRCUIT_SOURCE_COMPILER", "pycircuit-source-unit"),
+        ir=ir,
         output=output,
         interface_units=list(interfaces),
         replace=replace,
@@ -94,6 +116,7 @@ def _compile_cli_replace(
     *,
     source_name: str = "counter.py",
     interfaces: tuple[Path, ...] | None = None,
+    ir: str = "acir",
 ) -> subprocess.CompletedProcess[str]:
     environment = dict(os.environ)
     source_roots = [
@@ -119,6 +142,8 @@ def _compile_cli_replace(
         str(workspace.root),
         "--package-prefix",
         "demo",
+        "--ir",
+        ir,
     ]
     if interfaces is None:
         interfaces = (workspace.units / "types",) if source_name == "counter.py" else ()
@@ -163,11 +188,13 @@ def _pair_result(
     )
 
 
-def _assert_private_pair_rejected(body: Path, header: Path, scratch: Path) -> None:
+def _assert_private_pair_rejected(
+    body: Path, header: Path, scratch: Path, *, diagnostic: str = "error:"
+) -> None:
     report = scratch / "unit-owner.json"
     result = _pair_result(body, header, report)
     assert result.returncode == 1, (result.returncode, result.stderr)
-    assert "error:" in result.stderr, "native verifier returned no semantic diagnostic"
+    assert diagnostic in result.stderr, result.stderr
     assert (
         not report.exists()
     ), "native verifier wrote owner evidence for a rejected pair"
@@ -179,6 +206,123 @@ class _Workspace:
     units: Path
 
 
+@pytest.fixture
+def sac_workspace(tmp_path: Path) -> _Workspace:
+    root = tmp_path / "src"
+    units = tmp_path / "units"
+    root.mkdir()
+    units.mkdir()
+    (root / "counter.py").write_text(SAC_COUNTER, encoding="utf-8")
+    _compile_native(root, units / "counter", "counter.py", ir="sac")
+    return _Workspace(root, units)
+
+
+def test_sac_pair_reports_both_intrinsic_owners(
+    sac_workspace: _Workspace, tmp_path: Path
+) -> None:
+    unit = sac_workspace.units / "counter"
+    report = tmp_path / "owners.json"
+    result = _pair_result(unit / "counter.sac", unit / "counter.interface.sac", report)
+    assert result.returncode == 0, result.stderr
+    owner = {"package": "demo", "path": "counter.py"}
+    assert json.loads(report.read_text(encoding="utf-8")) == {
+        "body": owner,
+        "header": owner,
+    }
+    loaded = _load_full_source_unit(
+        unit, owner={"kind": "source-unit", "source": owner}
+    )
+    assert loaded.receipt.body == "counter.sac"
+    assert loaded.receipt.interface == "counter.interface.sac"
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        (SAC_PORT, SAC_RENAMED_PORT),
+        (
+            b'ac.source_owner = {package = "demo", path = "counter.py"}',
+            b'ac.source_owner = {package = "demo", path = "foreign.py"}',
+        ),
+    ],
+    ids=["stale-port-name", "foreign-owner"],
+)
+def test_sac_pair_rejects_single_header_change(
+    sac_workspace: _Workspace, tmp_path: Path, original: bytes, replacement: bytes
+) -> None:
+    unit = sac_workspace.units / "counter"
+    body = unit / "counter.sac"
+    header = (unit / "counter.interface.sac").read_bytes()
+    assert original in header
+    changed_header = tmp_path / "changed.interface.sac"
+    changed_header.write_bytes(header.replace(original, replacement, 1))
+    _assert_private_pair_rejected(
+        body, changed_header, tmp_path, diagnostic=SAC_STALE_INTERFACE
+    )
+
+
+def test_sac_replace_preserves_corrupted_pair_and_publication_state(
+    sac_workspace: _Workspace,
+) -> None:
+    unit = sac_workspace.units / "counter"
+    result = _compile_cli_replace(sac_workspace, unit, interfaces=(), ir="sac")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    header = unit / "counter.interface.sac"
+    original = header.read_bytes()
+    assert original.count(SAC_PORT) == 1
+    header.write_bytes(original.replace(SAC_PORT, SAC_RENAMED_PORT, 1))
+    before = _tree(unit)
+    control = unit.parent / ".counter.pycircuit-publication"
+    control_before = _tree(control)
+    assert {item.name for item in control.iterdir()} == {"lock", "owner.json"}
+
+    result = _compile_cli_replace(sac_workspace, unit, interfaces=(), ir="sac")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert SAC_STALE_INTERFACE in result.stderr
+    assert "Traceback" not in result.stderr
+    assert _tree(unit) == before
+    assert {item.name for item in control.iterdir()} == set(control_before)
+    assert _tree(control) == control_before
+
+
+def test_sac_consumer_keeps_its_snapshot_and_can_consume_header_only_provider(
+    sac_workspace: _Workspace,
+) -> None:
+    root, units = sac_workspace.root, sac_workspace.units
+    (root / "caller.py").write_text(SAC_CALLER, encoding="utf-8")
+    provider = units / "counter"
+    caller = units / "caller"
+    published = _compile_native(
+        root, caller, "caller.py", interfaces=(provider,), ir="sac"
+    )
+    before = _tree(caller)
+
+    (root / "counter.py").write_text(
+        SAC_COUNTER.replace("incoming", "renamed"), encoding="utf-8"
+    )
+    updated = _compile_native(root, provider, "counter.py", replace=True, ir="sac")
+    assert 'input_names = ["renamed"]' in (provider / updated.interface).read_text(
+        encoding="utf-8"
+    )
+    loaded = _load_full_source_unit(caller, owner=published.owner)
+    assert loaded.body
+    assert _tree(caller) == before
+
+    (provider / updated.body).unlink()
+    (provider / updated.depfile).unlink()
+    rebuilt = units / "caller-from-header"
+    rebuilt_unit = _compile_native(
+        root, rebuilt, "caller.py", interfaces=(provider,), ir="sac"
+    )
+    assert "counter.interface.sac" in (rebuilt / rebuilt_unit.depfile).read_text(
+        encoding="utf-8"
+    )
+
+
+# These fixtures and checks describe legacy Source ACIR. Keep them until the
+# equivalent public contracts have been migrated or the format is retired.
 @pytest.fixture
 def workspace(tmp_path: Path) -> _Workspace:
     root = tmp_path / "src"
