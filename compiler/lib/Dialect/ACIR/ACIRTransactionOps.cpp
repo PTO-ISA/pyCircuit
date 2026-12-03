@@ -48,12 +48,12 @@ bool equivalentTypes(TypeRange left, TypeRange right) {
   return true;
 }
 
-LogicalResult transactionPlacement(Operation *operation, bool allowGuard) {
+LogicalResult transactionPlacement(Operation *operation) {
   Operation *parent = operation->getParentOp();
   if (!isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent))
     return operation->emitOpError()
            << "requires direct method or transaction region placement";
-  if (!allowGuard && operation->getParentRegion() != &parent->getRegion(1))
+  if (operation->getParentRegion() != &parent->getRegion(1))
     return operation->emitOpError()
            << "state writes and method calls are forbidden in guards";
   return occurrence(operation);
@@ -78,8 +78,6 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
     return yield.emitOpError() << "body yield types do not match results";
   }
   for (Operation &nested : block.without_terminator()) {
-    if (isa<SourceStateReadOp>(nested))
-      continue;
     if (!guard &&
         isa<SourceStateWriteOp, SourceFormalWriteOp, SourceMethodCallOp,
             SourceExpectOp, SourceObserveOp>(nested))
@@ -141,12 +139,8 @@ LogicalResult SourceStateOp::verify() {
   return success();
 }
 
-LogicalResult SourceStateReadOp::verify() {
-  return transactionPlacement(*this, true);
-}
-
 LogicalResult SourceStateWriteOp::verify() {
-  return transactionPlacement(*this, false);
+  return transactionPlacement(*this);
 }
 
 LogicalResult SourceFormalWriteOp::verify() {
@@ -156,7 +150,7 @@ LogicalResult SourceFormalWriteOp::verify() {
                                                 "occurrence", "ac.location"},
                             attr.getName().getValue()))
       return emitOpError() << "unknown formal write attribute";
-  if (failed(transactionPlacement(*this, false)))
+  if (failed(transactionPlacement(*this)))
     return failure();
   auto method = (*this)->getParentOfType<SourceMethodOp>();
   if (!method)
@@ -279,7 +273,7 @@ LogicalResult SourceMethodCallOp::verify() {
     if (failed(verifySourceRelativeReceiver(receiver.getDictionary(getContext()), *this)))
       return failure();
   }
-  if (failed(transactionPlacement(*this, false)))
+  if (failed(transactionPlacement(*this)))
     return failure();
   if (Attribute raw = (*this)->getAttr("ac.reference")) {
     auto reference = dyn_cast<StringAttr>(raw);
@@ -378,7 +372,7 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceStateOp, SourceStateReadOp, SourceStateWriteOp,
+    if (isa<SourceStateOp, SourceStateWriteOp,
             SourceFormalWriteOp, SourceMethodOp, SourceMethodCallOp, SourceTransactionOp,
             SourceQueuePopOp, SourceQueuePeekOp,
             SourceQueuePushOp>(operation) ||

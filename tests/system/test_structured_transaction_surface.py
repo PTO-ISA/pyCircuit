@@ -252,11 +252,12 @@ def test_branch_yields_match_the_structured_result_contract(
     _reject(tmp_path, package, assembly, "values must match the conditional results")
 
 
-def test_native_parser_no_longer_registers_the_source_branch(
-    tmp_path: Path,
+@pytest.mark.parametrize("operation", ["ac.branch", "ac.state.read"])
+def test_native_parser_no_longer_registers_retired_source_ops(
+    tmp_path: Path, operation: str,
 ) -> None:
-    old = tmp_path / "retired-branch.ac"
-    old.write_text('module { "ac.branch"() : () -> () }\n', encoding="utf-8")
+    old = tmp_path / "retired-source-op.ac"
+    old.write_text(f'module {{ "{operation}"() : () -> () }}\n', encoding="utf-8")
     result = subprocess.run(
         [_native() / "bin" / "pycircuit-opt", old],
         capture_output=True,
@@ -265,7 +266,7 @@ def test_native_parser_no_longer_registers_the_source_branch(
         env=_environment(),
     )
     assert result.returncode != 0
-    assert "unregistered operation 'ac.branch'" in result.stderr
+    assert f"unregistered operation '{operation}'" in result.stderr
 
 
 @pytest.mark.parametrize(

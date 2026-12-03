@@ -18,15 +18,6 @@ void SourceStateOp::getEffects(
   effects.emplace_back(mlir::MemoryEffects::Read::get(),
                        SourceStateResource::get());
 }
-void SourceStateReadOp::getEffects(
-    llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
-  effects.emplace_back(mlir::MemoryEffects::Read::get(),
-                       SourceStateResource::get());
-  // Index and control checks remain obligations even when the payload is dead.
-  // Lowering may discharge them; pre-proof DCE must retain the source read.
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceCheckResource::get());
-}
 void SourceStateWriteOp::getEffects(
     llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(mlir::MemoryEffects::Write::get(),

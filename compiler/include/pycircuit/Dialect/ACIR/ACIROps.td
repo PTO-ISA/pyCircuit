@@ -436,16 +436,6 @@ def ACIR_CDCRefinementOp : ACIR_Op<"cdc.refinement", [
   let hasVerifier = 1;
 }
 
-def ACIR_SourceStateReadOp : ACIR_Op<"state.read", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Read a selected transaction-local owner candidate";
-  let arguments = (ins ACIR_BitsType:$path, Variadic<ACIR_BitsType>:$indices,
-      StrAttr:$state, ArrayAttr:$selectors,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-
 def ACIR_SourceStateWriteOp : ACIR_Op<"state.write", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Propose a selected transaction-local owner update";

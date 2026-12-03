@@ -622,29 +622,6 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
   HardwareBindings scope = bindings;
   if (!scope.owner)
     scope.owner = operation->getParentOfType<ModuleOp>();
-  if (auto read = dyn_cast<SourceStateReadOp>(operation)) {
-    if (failed(predicate(*this, read.getPath(), scope, read,
-                         "state read path", requireResolved)))
-      return failure();
-    auto selected =
-        selectedStateType(*this, scope, requireResolved, read,
-                          read.getSelectors(), read.getIndices());
-    if (failed(selected))
-      return failure();
-    // Both sides resolve through the caller's bindings: at the binding tier
-    // the selected payload carries the actual extents while the read's SSA
-    // result keeps its template spelling, and the agreement fact compares
-    // the same resolution space on each side (as the Method call row does).
-    // A deferred source-stage selection (legal unbound parameter) skips the
-    // comparison; the binding tier re-runs it.
-    auto result = resolveType(read.getValue().getType(), scope, read);
-    if (failed(result))
-      return failure();
-    if (!areEquivalentHardwareTypes(*selected, *result))
-      return read.emitOpError()
-             << "state read result must match selected payload type";
-    return success();
-  }
   if (auto write = dyn_cast<SourceStateWriteOp>(operation)) {
     if (failed(predicate(*this, write.getPath(), scope, write,
                          "state write path", requireResolved)))

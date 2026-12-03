@@ -635,7 +635,7 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
-  if (isa<SourceStateReadOp, SourceStateWriteOp, SourceFormalWriteOp,
+  if (isa<SourceStateWriteOp, SourceFormalWriteOp,
           SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
       failed(verifyTransactionSurfaceOperation(op, bindings, true)))
     return failure();

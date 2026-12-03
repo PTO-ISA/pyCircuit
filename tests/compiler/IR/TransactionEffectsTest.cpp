@@ -7,6 +7,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
+#include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -49,13 +51,10 @@ module {
     %packet_q = "ac.state"(%clk, %rst, %initial_packet) {instance_name = "packet", occurrence = #packet_state} : (!b1, !b1, !ac.struct<"Packet">) -> !ac.struct<"Packet">
     "ac.method"(%rst) ({
     ^bb0(%delta: !b8, %path: !b1):
-      %current = "ac.state.read"(%path) {state = "count", selectors = [], occurrence = #counter} : (!b1) -> !b8
       "ac.yield"(%path) : (!b1) -> ()
     }, {
     ^bb0(%delta: !b8, %path: !b1):
-      %old = "ac.state.read"(%path) {state = "count", selectors = [], occurrence = #counter} : (!b1) -> !b8
-      %lane = "ac.state.read"(%path, %path) {state = "packet", selectors = [{field = "lanes"}, {index = 0 : i64}], occurrence = #counter} : (!b1, !b1) -> !b8
-      %next = "ac.bits.binary"(%old, %delta) {opcode = "add"} : (!b8, !b8) -> !b8
+      %next = "ac.bits.binary"(%delta, %delta) {opcode = "add"} : (!b8, !b8) -> !b8
       %pair = "ac.table.splat"(%next) {shape = [#w2]} : (!b8) -> !lanes
       %mapped = "ac.table.map"(%pair) ({
       ^bb0(%ordinal: !b1, %entry: !b8):
@@ -63,8 +62,8 @@ module {
         "ac.yield"(%twice) : (!b8) -> ()
       }) {shape = [#w2], operandSegmentSizes = array<i32: 1, 0>} : (!lanes) -> !lanes
       "ac.state.write"(%path, %next) {state = "count", selectors = [], occurrence = #counter} : (!b1, !b8) -> ()
-      "ac.state.write"(%path, %lane, %path) {state = "packet", selectors = [{field = "lanes"}, {index = 0 : i64}], occurrence = #counter} : (!b1, !b8, !b1) -> ()
-      "ac.yield"(%old) : (!b8) -> ()
+      "ac.state.write"(%path, %next, %path) {state = "packet", selectors = [{field = "lanes"}, {index = 0 : i64}], occurrence = #counter} : (!b1, !b8, !b1) -> ()
+      "ac.yield"(%delta) : (!b8) -> ()
     }) {sym_name = "add", function_type = (!b8) -> !b8, argument_names = ["delta"], ac.parameters = [{name = "delta", binding = "positional_or_keyword", constraint = #byte_constraint, default = {present = false}, origin = #counter, location = #span}], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #counter} : (!b1) -> ()
     "ac.method"(%rst) ({
     ^bb0(%delta: !b8, %path: !b1):
@@ -143,7 +142,7 @@ protected:
     ac::HardwareAnalysis analysis(file);
     mlir::LogicalResult result = mlir::success();
     file.walk([&](mlir::Operation *op) {
-      if (isa<ac::SourceStateReadOp, ac::SourceStateWriteOp,
+      if (isa<ac::SourceStateWriteOp,
               ac::SourceFormalWriteOp, ac::SourceMethodOp,
               ac::SourceMethodCallOp,
               ac::SourceTransactionOp>(op)) {
@@ -235,22 +234,49 @@ TEST_F(TransactionEffectsTest, StateEffectsAreDistinctFromCheckEffects) {
   auto file = parse();
   ASSERT_TRUE(file);
   auto state = find(*file, "ac.state");
-  auto read = find(*file, "ac.state.read");
   auto write = find(*file, "ac.state.write");
   EXPECT_TRUE(
       (hasEffect<mlir::MemoryEffects::Allocate>(state, "source.state")));
   EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(state, "source.state")));
-  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(read, "source.state")));
-  EXPECT_FALSE((hasEffect<mlir::MemoryEffects::Write>(read, "source.state")));
-  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(read, "source.check")));
   EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(write, "source.state")));
   EXPECT_FALSE((hasEffect<mlir::MemoryEffects::Write>(write, "source.check")));
-  for (auto *op : {state, read, write}) {
+  for (auto *op : {state, write}) {
     EXPECT_FALSE(mlir::isMemoryEffectFree(op));
     EXPECT_FALSE(mlir::isSpeculatable(op));
   }
-  retained(read);
   retained(write);
+}
+
+TEST_F(TransactionEffectsTest, StructuredStateReadsAndChecksUseTheirResources) {
+  context.loadDialect<sac::SACDialect>();
+  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"sac(
+module {
+  sac.module @surface.design.Counter() -> (!ac.bits<8>) attributes {domains = ["default"], input_names = [], output_names = ["result"], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+    %zero = "ac.bits.constant"() <{value = #ac.math_int<0>}> : () -> !ac.bits<8>
+    %state = sac.state @count init %zero : !ac.bits<8>
+    %old = sac.load %state : (!ac.state<!ac.bits<8>>) -> !ac.bits<8>
+    sac.method @step(%delta: !ac.bits<8>)[%target = %state : !ac.state<!ac.bits<8>>] attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Counter}}} -> (!ac.bits<8>) {
+      %yes = "ac.bits.constant"() <{value = #ac.math_int<1>}> : () -> !ac.bits<1>
+      sac.store %target, %delta : (!ac.state<!ac.bits<8>>, !ac.bits<8>) -> ()
+      sac.effect assert %yes : !ac.bits<1>
+      sac.yield %delta : !ac.bits<8>
+    }
+    sac.yield %old : !ac.bits<8>
+  }
+}
+)sac", &context);
+  ASSERT_TRUE(unit);
+  auto *read = find(*unit, "sac.load");
+  auto *write = find(*unit, "sac.store");
+  auto *check = find(*unit, "sac.effect");
+  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(read, "source.state")));
+  EXPECT_FALSE((hasEffect<mlir::MemoryEffects::Write>(read, "source.state")));
+  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(write, "source.state")));
+  EXPECT_FALSE((hasEffect<mlir::MemoryEffects::Write>(write, "source.check")));
+  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(check, "source.check")));
+  EXPECT_FALSE((hasEffect<mlir::MemoryEffects::Write>(check, "source.state")));
+  retained(write);
+  retained(check);
 }
 
 TEST_F(TransactionEffectsTest, CallsAndTransactionsRetainConservativeEffects) {
@@ -279,7 +305,7 @@ TEST_F(TransactionEffectsTest,
       << diagnostics;
   EXPECT_TRUE(
       mlir::failed(capture([&] { return verifyHardwarePackage(*file); })));
-  EXPECT_NE(diagnostics.find("unlowered"), std::string::npos) << diagnostics;
+  EXPECT_NE(diagnostics.find("retired Source ACIR"), std::string::npos) << diagnostics;
 }
 
 TEST_F(TransactionEffectsTest, MissingAndForeignStateReferencesFailClosed) {
@@ -300,7 +326,7 @@ TEST_F(TransactionEffectsTest, MissingAndForeignStateReferencesFailClosed) {
       foreign->setOperand(2, initial->getResult(0));
       root.getOperations().insert(std::next(root.begin()), foreign);
     }
-    find(*file, "ac.state.read")
+    find(*file, "ac.state.write")
         ->setAttr("state", builder.getStringAttr(symbol));
     // The selected state resolution is the staged transaction entry.
     rejectStaged(*file, "state");
@@ -336,8 +362,8 @@ TEST_F(TransactionEffectsTest,
         "[{field = \"lanes\", index = 0 : i64}]", "[{field = \"lanes\"}]"}) {
     auto file = parse();
     ASSERT_TRUE(file);
-    auto *read = find(*file, "ac.state.read", 2);
-    read->setAttr("selectors", mlir::parseAttribute(selectors, &context));
+    auto *write = find(*file, "ac.state.write", 1);
+    write->setAttr("selectors", mlir::parseAttribute(selectors, &context));
     // The selected state resolution is the staged transaction entry.
     rejectStaged(*file, "state");
   }
@@ -383,7 +409,7 @@ TEST_F(TransactionEffectsTest, GuardCannotPerformWritesOrMethodCalls) {
 
 TEST_F(TransactionEffectsTest, DeclarationAndOccurrenceMetadataAreVerified) {
   for (llvm::StringRef name :
-       {"ac.state", "ac.state.read", "ac.state.write", "ac.method",
+       {"ac.state", "ac.state.write", "ac.method",
         "ac.method.call", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
@@ -469,7 +495,8 @@ TEST_F(TransactionEffectsTest, PureFinalRuleRejectsTypedStateAccess) {
   ASSERT_TRUE(file);
   auto *method = find(*file, "ac.method");
   mlir::OperationState rule(method->getLoc(), RuleOp::getOperationName());
-  rule.addOperands(method->getOperands());
+  auto payload = method->getBlock()->getArgument(2);
+  rule.addOperands({method->getOperand(0), payload});
   rule.addTypes(method->getOperand(0).getType());
   rule.addAttribute("name", builder.getStringAttr("pure"));
   rule.addAttribute("occurrence", method->getAttr("occurrence"));
@@ -480,9 +507,11 @@ TEST_F(TransactionEffectsTest, PureFinalRuleRejectsTypedStateAccess) {
   pure->getRegion(0).push_back(block);
   auto path =
       block->addArgument(method->getOperand(0).getType(), method->getLoc());
-  auto *read = find(*file, "ac.state.read")->clone();
-  read->setOperand(0, path);
-  block->push_back(read);
+  auto candidate = block->addArgument(payload.getType(), method->getLoc());
+  auto *write = find(*file, "ac.state.write")->clone();
+  write->setOperand(0, path);
+  write->setOperand(1, candidate);
+  block->push_back(write);
   builder.setInsertionPointToEnd(block);
   mlir::OperationState yield(method->getLoc(), YieldOp::getOperationName());
   yield.addOperands(path);
@@ -492,7 +521,7 @@ TEST_F(TransactionEffectsTest, PureFinalRuleRejectsTypedStateAccess) {
 
 TEST_F(TransactionEffectsTest, TransactionControlPredicatesRequireOneBit) {
   for (llvm::StringRef name :
-       {"ac.state.read", "ac.state.write", "ac.method.call", "ac.transaction"}) {
+       {"ac.state.write", "ac.method.call", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *op = find(*file, name);
@@ -676,14 +705,15 @@ TEST_F(TransactionEffectsTest,
 }
 
 TEST_F(TransactionEffectsTest, PureCollectionRegionsDoNotAdmitHiddenEffects) {
-  for (bool stateRead : {false, true}) {
+  for (bool stateWrite : {false, true}) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto &map = find(*file, "ac.table.map")->getRegion(0).front();
-    if (stateRead) {
-      auto *read = find(*file, "ac.state.read")->clone();
-      read->setOperand(0, map.getArgument(0));
-      map.getOperations().insert(map.getTerminator()->getIterator(), read);
+    if (stateWrite) {
+      auto *write = find(*file, "ac.state.write")->clone();
+      write->setOperand(0, map.getArgument(0));
+      write->setOperand(1, map.getArgument(1));
+      map.getOperations().insert(map.getTerminator()->getIterator(), write);
       reject(*file, "placement");
     } else {
       context.allowUnregisteredDialects();
@@ -791,7 +821,7 @@ TEST_F(TransactionEffectsTest,
       break;
     }
     case 8:
-      find(*file, "ac.state.read")
+      find(*file, "ac.state.write")
           ->setAttr("state", mlir::FlatSymbolRefAttr::get(&context, "count"));
       break;
     case 9: {
