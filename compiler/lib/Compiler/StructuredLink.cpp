@@ -1373,6 +1373,13 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   LogicalResult status = success();
   SymbolTable symbols(package);
   package->walk([&](Operation *op) {
+    for (StringRef name : {"ac.after", "ac.callable_after"}) {
+      if (op->hasAttr(name)) {
+        status = op->emitOpError("retired callable order in structured package: ")
+                 << name;
+        return WalkResult::interrupt();
+      }
+    }
     if (op->getDialect() && op->getDialect()->getNamespace() == "sac") {
       status = op->emitOpError("residual SAC operation in structured package");
       return WalkResult::interrupt();
