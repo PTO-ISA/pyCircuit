@@ -155,9 +155,6 @@ def run_command(
                 for line in cache.read_text().splitlines()
                 if line.startswith(key + ":")
             ]
-            if key == "PYC_EXAMPLE_IR" and not found:
-                # Earlier runs without a recorded selection used Source ACIR.
-                found = ["acir"]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(
                     "build directory belongs to another IR, execution or model selection"
