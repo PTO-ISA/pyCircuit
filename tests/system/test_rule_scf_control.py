@@ -348,7 +348,7 @@ def test_nested_for_values_bindings_and_nearest_control_from_one_final(
     for fixture in (provider_name, bench_name):
         shutil.copy2(FIXTURE / fixture, source)
     provider, bench = tmp_path / "provider", tmp_path / "bench"
-    structured = system == "ExerciseNestedRule"
+    structured = system != "ExerciseNestedMethod"
     ir = "sac" if structured else None
     providers = []
     if system != "ExerciseNestedRule":
@@ -361,12 +361,16 @@ def test_nested_for_values_bindings_and_nearest_control_from_one_final(
         gfir = tmp_path / "gfir"
         _ok(
             _cli(
-                "link", "--ir", "structured", str(bench), "--top", top,
+                "link", "--ir", "structured", *(str(unit) for unit in providers),
+                str(bench), "--top", top,
                 "--target", "gfir", "-o", str(gfir),
             )
         )
         assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
-        assert assembly.count("gfir.loop") == 3
+        if system == "ExerciseNestedRule":
+            assert assembly.count("gfir.loop") == 3
+        else:
+            assert assembly.count("gfir.loop") > 3
         assert "break_if" in assembly
         _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
     else:

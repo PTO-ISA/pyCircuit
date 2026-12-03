@@ -311,10 +311,33 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
   if (operation.getName().getDialectNamespace() == "scf")
     return operation.emitOpError("helper control flow must be normalized to SAC");
   if (!ac::detail::isCombinationalHardwareOperation(&operation) &&
-      !isa<ac::YieldOp, gfir::YieldOp, sac::YieldOp,
-           sac::StructSetOp, sac::TableSetOp>(operation))
+      !isa<ac::YieldOp, gfir::YieldOp, sac::YieldOp, sac::StructSetOp,
+           sac::TableSetOp, gfir::LoopOp, gfir::StepOp, gfir::OrdinalBitsOp,
+           sac::LoopOp, sac::StepOp, sac::OrdinalOp>(operation))
     return operation.emitOpError("operation is not a pure structured helper value");
-  auto *copy = builder.cloneWithoutRegions(operation, mapping);
+  StringRef target;
+  if (isa<sac::LoopOp>(operation))
+    target = gfir::LoopOp::getOperationName();
+  else if (isa<sac::StepOp>(operation))
+    target = gfir::StepOp::getOperationName();
+  else if (isa<sac::OrdinalOp>(operation))
+    target = gfir::OrdinalBitsOp::getOperationName();
+  Operation *copy;
+  if (target.empty()) {
+    copy = builder.cloneWithoutRegions(operation, mapping);
+  } else {
+    SmallVector<Value> operands;
+    for (Value operand : operation.getOperands())
+      operands.push_back(mapping.lookup(operand));
+    OperationState state(operation.getLoc(), target);
+    state.addOperands(operands);
+    state.addTypes(operation.getResultTypes());
+    state.addAttributes(operation.getAttrs());
+    for (unsigned i = 0; i < operation.getNumRegions(); ++i)
+      state.addRegion();
+    copy = builder.create(state);
+    mapping.map(operation.getResults(), copy->getResults());
+  }
   for (auto [oldRegion, newRegion] :
        llvm::zip_equal(operation.getRegions(), copy->getRegions())) {
     if (!oldRegion.hasOneBlock())
@@ -389,10 +412,17 @@ LogicalResult inlineStructuredHelpers(mlir::ModuleOp package) {
   for (auto match : matches)
     if (failed(inliner.lowerMatch(match)))
       return failure();
+  SmallVector<Operation *> graphBranches;
   for (auto module : package.getOps<gfir::ModuleOp>())
-    for (auto &operation : llvm::make_early_inc_range(module.getBody().front()))
-      if (isa<gfir::IfOp, sac::IfOp>(operation) && failed(inliner.graphIf(operation)))
-        return failure();
+    module.walk<WalkOrder::PostOrder>([&](Operation *operation) {
+      if (isa<gfir::IfOp, sac::IfOp>(operation) &&
+          !operation->getParentOfType<gfir::RuleOp>() &&
+          !operation->getParentOfType<gfir::MethodOp>())
+        graphBranches.push_back(operation);
+    });
+  for (Operation *operation : graphBranches)
+    if (failed(inliner.graphIf(*operation)))
+      return failure();
   return success();
 }
 

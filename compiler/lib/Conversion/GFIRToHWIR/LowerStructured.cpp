@@ -29,6 +29,44 @@ using namespace mlir;
 namespace acir {
 namespace {
 
+Value pureLoopConstant(OpBuilder &builder, Location loc, Type type, uint64_t value) {
+  OperationState literal(loc, ac::BitsConstantOp::getOperationName());
+  literal.addTypes(type);
+  literal.addAttribute("value", ac::MathIntAttr::get(
+      builder.getContext(), llvm::APSInt::getUnsigned(value)));
+  return builder.create(literal)->getResult(0);
+}
+
+void materializePureLoop(gfir::LoopOp loop, OpBuilder &builder, IRMapping &mapping) {
+  auto &body = loop.getBody().front();
+  auto step = cast<gfir::StepOp>(body.getTerminator());
+  SmallVector<Value> carries;
+  for (Value initial : loop.getInitial())
+    carries.push_back(mapping.lookupOrDefault(initial));
+  uint64_t count = loop.getTripCountAttr().getInt();
+  for (uint64_t iteration = 0; iteration < count; ++iteration) {
+    IRMapping local(mapping);
+    local.map(body.getArguments().drop_front(), carries);
+    for (Operation &operation : body.without_terminator()) {
+      if (auto index = dyn_cast<gfir::OrdinalBitsOp>(operation)) {
+        local.map(index.getValue(), pureLoopConstant(builder, index.getLoc(),
+                                                    index.getValue().getType(), iteration));
+      } else if (auto nested = dyn_cast<gfir::LoopOp>(operation)) {
+        materializePureLoop(nested, builder, local);
+      } else {
+        builder.clone(operation, local);
+      }
+    }
+    carries.clear();
+    for (Value value : step.getValues())
+      carries.push_back(local.lookupOrDefault(value));
+  }
+  mapping.map(loop.getResults().drop_back(), carries);
+  auto natural = loop.getResults().back();
+  if (!natural.use_empty())
+    mapping.map(natural, pureLoopConstant(builder, loop.getLoc(), natural.getType(), 1));
+}
+
 bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
   const auto &root = program.definitions[program.rootIndex];
   auto entry = program.root;
@@ -508,6 +546,28 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
+  OwningOpRef<mlir::ModuleOp> expanded;
+  if (llvm::any_of(package.getOps<gfir::ModuleOp>(), [](gfir::ModuleOp module) {
+        return !module.getBody().front().getOps<gfir::LoopOp>().empty();
+      })) {
+    expanded = cast<mlir::ModuleOp>(package->clone());
+    for (auto module : expanded->getOps<gfir::ModuleOp>())
+      for (auto loop : llvm::make_early_inc_range(module.getBody().front().getOps<gfir::LoopOp>())) {
+        OpBuilder builder(loop);
+        IRMapping mapping;
+        materializePureLoop(loop, builder, mapping);
+        for (Value result : loop.getResults())
+          if (!result.use_empty())
+            result.replaceAllUsesWith(mapping.lookup(result));
+        loop.erase();
+      }
+    if (failed(verify(*expanded)))
+      return failure();
+    package = *expanded;
+    program = gfir::analyzeStructured(package);
+    if (failed(program))
+      return failure();
+  }
   auto reduced = pruneUnusedAggregates(package, *program);
   if (reduced) {
     if (failed(verify(*reduced)))

@@ -969,6 +969,9 @@ private:
   LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
                                       FlatSymbolRefAttr symbol,
                                       BranchEnvironment &environment);
+  LogicalResult structuredForStatement(const AstNode &statement, OpBuilder &at,
+                                       FlatSymbolRefAttr symbol,
+                                       BranchEnvironment &environment);
   LogicalResult structuredStatements(const AstNode &parent, StringRef field,
                                      OpBuilder &at, FlatSymbolRefAttr symbol,
                                      BranchEnvironment &environment,

@@ -123,8 +123,8 @@ LogicalResult verifyStructuredHelper(func::FuncOp helper, ModuleOp unit) {
       return failed(status) ? WalkResult::interrupt() : WalkResult::advance();
     }
     StringRef name = operation->getName().getStringRef();
-    if (name == "sac.if" || name == "sac.struct.set" ||
-        name == "sac.table.set" ||
+    if (isa<sac::LoopOp, sac::StepOp, sac::OrdinalOp>(operation) ||
+        name == "sac.if" || name == "sac.struct.set" || name == "sac.table.set" ||
         ac::detail::isCombinationalHardwareOperation(operation))
       return WalkResult::advance();
     status = operation->emitOpError()

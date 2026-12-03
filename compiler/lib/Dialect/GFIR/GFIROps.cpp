@@ -724,8 +724,8 @@ void LoopOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult LoopOp::verify() {
-  if (!isOrderedOwner((*this)->getParentOp()))
-    return emitOpError("requires an ordered body");
+  if (!isValueOwner((*this)->getParentOp()))
+    return emitOpError("requires a value or ordered body");
   if (getTripCountAttr().getInt() < 0)
     return emitOpError("range requires a nonnegative i64 trip count");
   if (getNumResults() != getInitial().size() + 1 ||

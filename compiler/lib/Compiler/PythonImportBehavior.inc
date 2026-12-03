@@ -2556,7 +2556,10 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
       }
     }
     if (stmt.kind() == "For") {
-      if (failed(lowerLiteralFor(stmt, at, symbol, environment, owners)))
+      auto lowered = structuredSource
+                         ? structuredForStatement(stmt, at, symbol, environment)
+                         : lowerLiteralFor(stmt, at, symbol, environment, owners);
+      if (failed(lowered))
         return failure();
       continue;
     }

@@ -3038,7 +3038,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       continue;
     if (moduleReturned)
       return error() << "SAC module return must be the final statement";
-    if (statement.kind() == "If" || statement.kind() == "Match") {
+    if (statement.kind() == "If" || statement.kind() == "Match" ||
+        statement.kind() == "For") {
       if (failed(emitOrdinaryModuleStatement(i)))
         return failure();
       continue;

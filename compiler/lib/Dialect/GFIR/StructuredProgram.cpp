@@ -405,6 +405,9 @@ private:
                                const ac::WireEndpoint &endpoint, Operation *site);
   LogicalResult addValue(StructuredDefinition &definition, Value value);
   FailureOr<SmallVector<ac::WireEndpoint>> dependencies(ac::WireEndpoint endpoint);
+  FailureOr<uint64_t> verifyPureLoop(LoopOp loop);
+  FailureOr<SmallVector<ac::WireEndpoint>>
+  pureLoopDependencies(LoopOp loop, unsigned result, ac::FieldPath path);
   LogicalResult bindCall(CallOp call, InstanceOp receiver,
                          ModuleOp callee);
   LogicalResult describeFifoQuery(StructuredDefinition &definition,
@@ -639,6 +642,12 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
       if (!bound.insert(receiver).second)
         return call.emitOpError("instance already has a call binding");
       if (failed(bindCall(call, receiver, callee)))
+        return failure();
+      continue;
+    }
+    if (auto loop = dyn_cast<LoopOp>(op)) {
+      auto work = verifyPureLoop(loop);
+      if (failed(work) || failed(budget.debit(*work, loop)))
         return failure();
       continue;
     }
@@ -961,8 +970,118 @@ LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) 
   return success();
 }
 
+FailureOr<uint64_t> Analyzer::verifyPureLoop(LoopOp loop) {
+  using Budget = ac::detail::SourceCheckBudget;
+  if (failed(detail::verifyAttributes(loop, {"trip_count"})))
+    return failure();
+  auto width = hardware.getPackedWidth(loop.getResults().back().getType(), {}, loop);
+  if (failed(width) || *width != 1)
+    return loop.emitOpError("pure loop continuation result must be Bits1");
+  auto &body = loop.getBody().front();
+  auto step = cast<StepOp>(body.getTerminator());
+  if (step.getBreakIf())
+    return step.emitOpError("pure loop requires a fixed number of iterations");
+  uint64_t count = loop.getTripCountAttr().getInt();
+  uint64_t iterationWork = body.getNumArguments();
+  for (Operation &operation : body.without_terminator()) {
+    uint64_t work = 1 + operation.getNumOperands() + operation.getNumResults();
+    if (failed(budget.debit(work, &operation)))
+      return failure();
+    if (auto nested = dyn_cast<LoopOp>(operation)) {
+      auto nestedWork = verifyPureLoop(nested);
+      if (failed(nestedWork))
+        return failure();
+      work = Budget::add(work, *nestedWork);
+    } else if (auto ordinal = dyn_cast<OrdinalBitsOp>(operation)) {
+      auto bits = hardware.getPackedWidth(ordinal.getValue().getType(), {}, ordinal);
+      if (failed(bits) || !*bits || (*bits < 64 && count > 1 && (count - 1) >> *bits))
+        return ordinal.emitOpError("Bits width cannot represent every range ordinal");
+    } else if (failed(detail::verifyValueOperation(hardware, &operation,
+                                                   "the pure loop body"))) {
+      return failure();
+    }
+    iterationWork = Budget::add(iterationWork, work);
+  }
+  return Budget::multiply(count, iterationWork);
+}
+
+FailureOr<SmallVector<ac::WireEndpoint>> Analyzer::pureLoopDependencies(
+    LoopOp loop, unsigned result, ac::FieldPath path) {
+  auto &body = loop.getBody().front();
+  auto step = cast<StepOp>(body.getTerminator());
+  SmallVector<ac::WireEndpoint> captures;
+  if (result == loop.getInitial().size())
+    return captures;
+  SmallVector<ac::WireEndpoint> carries{{body.getArgument(result + 1), std::move(path)}};
+  auto append = [&](SmallVectorImpl<ac::WireEndpoint> &values, ac::WireEndpoint edge) {
+    if (failed(budget.debit(1 + values.size() + edge.path.size(), loop)))
+      return failure();
+    if (!llvm::is_contained(values, edge))
+      values.push_back(std::move(edge));
+    return success();
+  };
+  // Compose the carried field dependencies in reverse. Stable transfers can
+  // reuse the same captured inputs for the remaining iterations.
+  uint64_t count = loop.getTripCountAttr().getInt();
+  for (uint64_t iteration = 0; iteration < count && !carries.empty(); ++iteration) {
+    SmallVector<ac::WireEndpoint> pending;
+    for (const auto &carried : carries) {
+      unsigned ordinal = cast<BlockArgument>(carried.value).getArgNumber() - 1;
+      pending.push_back({step.getValues()[ordinal], carried.path});
+    }
+    SmallVector<ac::WireEndpoint> previous;
+    llvm::DenseMap<Value, SmallVector<ac::FieldPath>> visited;
+    while (!pending.empty()) {
+      auto edge = pending.pop_back_val();
+      auto &seen = visited[edge.value];
+      if (failed(budget.debit(1 + seen.size() + edge.path.size(), loop)))
+        return failure();
+      if (llvm::is_contained(seen, edge.path))
+        continue;
+      seen.push_back(edge.path);
+      if (auto argument = dyn_cast<BlockArgument>(edge.value);
+          argument && argument.getOwner() == &body) {
+        if (argument.getArgNumber() && failed(append(previous, std::move(edge))))
+          return failure();
+        continue;
+      }
+      auto *owner = edge.value.getDefiningOp();
+      if (!owner)
+        owner = edge.value.getParentBlock()->getParentOp();
+      if (!loop->isProperAncestor(owner)) {
+        if (failed(append(captures, std::move(edge))))
+          return failure();
+      } else if (!isa<OrdinalBitsOp>(owner)) {
+        auto edges = dependencies(std::move(edge));
+        if (failed(edges))
+          return failure();
+        llvm::append_range(pending, *edges);
+      }
+    }
+    if (failed(budget.debit(ac::detail::SourceCheckBudget::multiply(
+                                carries.size(), previous.size()), loop)))
+      return failure();
+    const bool stable = previous.size() == carries.size() &&
+                        llvm::all_of(previous, [&](const ac::WireEndpoint &edge) {
+                          return llvm::is_contained(carries, edge);
+                        });
+    carries = std::move(previous);
+    if (stable)
+      break;
+  }
+  for (auto &edge : carries) {
+    edge.value = loop.getInitial()[cast<BlockArgument>(edge.value).getArgNumber() - 1];
+    if (failed(append(captures, std::move(edge))))
+      return failure();
+  }
+  return captures;
+}
+
 FailureOr<SmallVector<ac::WireEndpoint>>
 Analyzer::dependencies(ac::WireEndpoint endpoint) {
+  if (auto loop = endpoint.value.getDefiningOp<LoopOp>())
+    return pureLoopDependencies(loop, cast<OpResult>(endpoint.value).getResultNumber(),
+                                std::move(endpoint.path));
   auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
   auto edges = hardware.getDependencies(endpoint.value, endpoint.path, {}, debit);
   auto *regionOp = endpoint.value.getDefiningOp();

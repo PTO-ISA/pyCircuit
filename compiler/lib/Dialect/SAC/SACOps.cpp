@@ -1292,8 +1292,9 @@ void LoopOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult LoopOp::verify() {
-  if (!isa<RuleOp, MethodOp, IfOp, MatchOp, LoopOp>((*this)->getParentOp()))
-    return emitOpError("requires an ordered body");
+  if (!isValueOwner((*this)->getParentOp()) &&
+      !isa<func::FuncOp>((*this)->getParentOp()))
+    return emitOpError("requires a value or ordered body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("loops are forbidden in guards");
   if (getTripCountAttr().getInt() < 0)
