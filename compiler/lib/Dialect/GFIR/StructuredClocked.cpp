@@ -109,7 +109,7 @@ LogicalResult verifyInitializer(Value root, Operation *site,
     if (!visited.insert(current).second)
       continue;
     auto *op = current.getDefiningOp();
-    if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op,
+    if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op, ac::EnumCreateOp,
                          ac::StructCreateOp, ac::TableSplatOp>(op))
       return site->emitOpError("initializer requires a closed constant value");
     if (failed(budget.debit(1 + op->getNumOperands(), site)))
@@ -120,7 +120,8 @@ LogicalResult verifyInitializer(Value root, Operation *site,
 }
 
 struct BodyUses {
-  SmallVector<unsigned> methods, states, writes;
+  SmallVector<std::pair<unsigned, uint64_t>> methods;
+  SmallVector<unsigned> states, writes;
   SmallVector<unsigned> formalWrites;
   SmallVector<CallOp> forwardingCalls;
   llvm::SmallDenseSet<unsigned> childStates;
@@ -148,7 +149,8 @@ private:
   LogicalResult bindTransactionMemory(CallOp call, unsigned index, unsigned rule);
   LogicalResult verifyBody(Operation *owner, Block &block, BodyUses &uses,
                            std::optional<unsigned> rule);
-  LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site);
+  LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site,
+                          uint64_t repetitions = 1);
   LogicalResult resolveMethodEffects();
   LogicalResult resolveBranchWrites();
   LogicalResult resolveRuleEffects(ArrayRef<StructuredChildState> childStates);
@@ -402,7 +404,7 @@ LogicalResult ClockedAnalyzer::bindMethod(CallOp call, BodyUses &body) {
     }
     body.forwardingCalls.push_back(call);
   }
-  body.methods.push_back(found->second);
+  body.methods.emplace_back(found->second, 1);
   plan.methodCalls.try_emplace(call, found->second);
   return success();
 }
@@ -502,8 +504,11 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                isa<RuleOp, MethodOp>(owner) ? 1 : 0)))
       return failure();
   for (Operation &op : block) {
-    if (inLoop && isa<CallOp, GuardOp>(op))
-      return op.emitOpError("fixed-range body supports values, state and Rule observations");
+    if (inLoop) {
+      auto call = dyn_cast<CallOp>(op);
+      if (isa<GuardOp>(op) || (call && call.getReceiverAttr()))
+        return op.emitOpError("fixed-range body requires local Method calls");
+    }
     if (isLoop && isa<YieldOp>(op))
       return op.emitOpError("fixed-range body requires a step terminator");
     auto work = 1 + uint64_t(op.getNumOperands()) + op.getNumResults();
@@ -530,6 +535,10 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         uses.states.append(iteration.states.begin(), iteration.states.end());
         uses.writes.append(iteration.writes.begin(), iteration.writes.end());
         uses.formalWrites.append(iteration.formalWrites);
+        for (auto [method, calls] : iteration.methods)
+          uses.methods.emplace_back(
+              method, ac::detail::SourceCheckBudget::multiply(count, calls));
+        uses.forwardingCalls.append(iteration.forwardingCalls);
         uses.sampledControls = ac::detail::SourceCheckBudget::add(
             uses.sampledControls,
             ac::detail::SourceCheckBudget::multiply(count, iteration.sampledControls));
@@ -713,7 +722,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
 }
 
 LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
-                                        Operation *site) {
+                                        Operation *site, uint64_t repetitions) {
   if (failed(budget.debit(into.states.size() + into.writes.size() +
                               from.states.size() + from.writes.size(), site)))
     return failure();
@@ -725,28 +734,30 @@ LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
   append(into.states, from.states);
   append(into.writes, from.writes);
   append(into.formalWrites, {});
-  into.expandedWork =
-      ac::detail::SourceCheckBudget::add(into.expandedWork, from.expandedWork);
-  into.sampledControls =
-      ac::detail::SourceCheckBudget::add(into.sampledControls, from.sampledControls);
-  into.effects = ac::detail::SourceCheckBudget::add(into.effects, from.effects);
+  using Budget = ac::detail::SourceCheckBudget;
+  into.expandedWork = Budget::add(
+      into.expandedWork, Budget::multiply(repetitions, from.expandedWork));
+  into.sampledControls = Budget::add(
+      into.sampledControls, Budget::multiply(repetitions, from.sampledControls));
+  into.effects = Budget::add(into.effects, Budget::multiply(repetitions, from.effects));
   return success();
 }
 
 LogicalResult ClockedAnalyzer::resolveMethodEffects() {
-  SmallVector<SmallVector<unsigned>> users(methodUses.size());
+  SmallVector<SmallVector<std::pair<unsigned, uint64_t>>> users(methodUses.size());
   SmallVector<unsigned> pending(methodUses.size()), order;
   for (auto [index, body] : llvm::enumerate(methodUses)) {
     pending[index] = body.methods.size();
     if (body.methods.empty())
       order.push_back(index);
-    for (unsigned callee : body.methods)
-      users[callee].push_back(index);
+    for (auto [callee, calls] : body.methods)
+      users[callee].emplace_back(index, calls);
   }
   for (unsigned head = 0; head < order.size(); ++head) {
     unsigned done = order[head];
-    for (unsigned caller : users[done]) {
-      if (failed(mergeUses(methodUses[caller], methodUses[done], plan.methods[caller])))
+    for (auto [caller, calls] : users[done]) {
+      if (failed(mergeUses(methodUses[caller], methodUses[done],
+                           plan.methods[caller], calls)))
         return failure();
       if (--pending[caller] == 0)
         order.push_back(caller);
@@ -773,25 +784,17 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
       plan.sampledMethods.insert(index);
     using Budget = ac::detail::SourceCheckBudget;
     uint64_t entries = 1; // Callable entry.
-    auto supported = method.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (op == method.getOperation() || isa<IfOp, LoopOp>(op))
-        return WalkResult::advance();
-      if (isa<GuardOp, ReadOp, WriteOp, YieldOp, StepOp, OrdinalBitsOp,
-              CallOp, EffectOp, ac::TableGetOp>(op) || isCombinational(op))
-        return WalkResult::skip();
-      return WalkResult::interrupt();
-    });
-    if (supported.wasInterrupted())
-      continue;
+    // verifyBody already authenticated every ordinary computation, including
+    // pure Table regions. The call-order walk below closes their effects.
     unsigned depth = 1;
-    for (unsigned callee : uses.methods) {
+    for (auto [callee, calls] : uses.methods) {
       auto effects = plan.directMethodEffects.find(callee);
       if (effects == plan.directMethodEffects.end()) {
         depth = 0;
         break;
       }
       depth = std::max(depth, effects->second.depth + 1);
-      entries = Budget::add(entries, callableEntries[callee]);
+      entries = Budget::add(entries, Budget::multiply(calls, callableEntries[callee]));
     }
     // The structured body analysis already counted controls at every reached
     // iteration and in every invocation. Add one check per callable entry.
@@ -841,8 +844,8 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
   bool hasOrderedFifo = false;
   for (auto [index, body] : llvm::enumerate(ruleUses)) {
     auto &rule = plan.rules[index];
-    for (unsigned callee : body.methods)
-      if (failed(mergeUses(body, methodUses[callee], rule.operation)))
+    for (auto [callee, calls] : body.methods)
+      if (failed(mergeUses(body, methodUses[callee], rule.operation, calls)))
         return failure();
     if (failed(mergeUses(body, BodyUses{}, rule.operation)))
       return failure();
@@ -1038,10 +1041,11 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         const auto &binding = child->second;
         const auto &callee = binding.path.empty()
             ? owner : *definitions[binding.definition].clocked;
-        onBoundCall(callee, binding.method, ArrayRef<InstanceOp>(binding.path));
+        onBoundCall(owner, &op, callee, binding.method,
+                    ArrayRef<InstanceOp>(binding.path));
       } else if (auto method = owner.methodCalls.find(&op); method != owner.methodCalls.end()) {
         if (bound)
-          onBoundCall(owner, method->second, ArrayRef<InstanceOp>{});
+          onBoundCall(owner, &op, owner, method->second, ArrayRef<InstanceOp>{});
         else
           onCall(&op, method->second);
       }
@@ -1075,7 +1079,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
             plan.checkOffsets.try_emplace(call, next);
             next = Budget::add(next, methodSizes[method]);
           },
-          [&](const StructuredClocked &owner, unsigned method, ArrayRef<InstanceOp>) {
+          [&](const StructuredClocked &, Operation *, const StructuredClocked &owner,
+              unsigned method, ArrayRef<InstanceOp>) {
             next = Budget::add(next, owner.directMethodEffects.find(method)->second.boundChecks);
           }, [](const StructuredClocked &, EffectOp) {});
     return next;
@@ -1126,12 +1131,13 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
       }
       return occurrence;
     };
-    auto addCheck = [&](Operation *op, DictionaryAttr occurrence) {
+    auto addCheck = [&](Operation *op, DictionaryAttr occurrence,
+                        DictionaryAttr callSite = {}) {
       auto id = builder.getDictionaryAttr({
           builder.getNamedAttr("registration", registration),
           builder.getNamedAttr("check", occurrence),
           builder.getNamedAttr("obligation", builder.getI64IntegerAttr(rule.checks.size()))});
-      rule.checks.push_back({id, location(op), op});
+      rule.checks.push_back({id, location(op), op, callSite});
     };
     auto add = [&](const StructuredClocked &owner, Operation *op) {
       addCheck(op, expandedOccurrence(owner, op));
@@ -1180,7 +1186,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     };
     add(plan, rule.operation);
     auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
-                      bool bound, ArrayRef<InstanceOp> path, Operation *call) -> void {
+                      bool bound, ArrayRef<InstanceOp> path, Operation *call,
+                      DictionaryAttr callSite) -> void {
       ArrayAttr prior = logicalReceiver;
       if (!path.empty()) {
         SmallVector<Attribute> instances;
@@ -1196,22 +1203,28 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           activeCalls.pop_back();
       });
       auto definition = owner.methods[method];
-      add(owner, definition);
+      addCheck(definition, expandedOccurrence(owner, definition), callSite);
       visit(visit, definition.getBody().front(), owner, bound, add,
             [&](Operation *nested, unsigned next) {
-              self(self, owner, next, false, {}, nested);
+              self(self, owner, next, false, {}, nested,
+                   expandedOccurrence(owner, nested));
             },
-            [&](const StructuredClocked &callee, unsigned next, ArrayRef<InstanceOp> path) {
-              self(self, callee, next, true, path, nullptr);
+            [&](const StructuredClocked &caller, Operation *site,
+                const StructuredClocked &callee, unsigned next, ArrayRef<InstanceOp> path) {
+              self(self, callee, next, true, path, nullptr,
+                   expandedOccurrence(caller, site));
             },
             rememberEffect);
     };
     visit(visit, body, plan, false, add,
           [&](Operation *call, unsigned method) {
-            expand(expand, plan, method, false, {}, call);
+            expand(expand, plan, method, false, {}, call,
+                   expandedOccurrence(plan, call));
           },
-          [&](const StructuredClocked &callee, unsigned method, ArrayRef<InstanceOp> path) {
-            expand(expand, callee, method, true, path, nullptr);
+          [&](const StructuredClocked &caller, Operation *site,
+              const StructuredClocked &callee, unsigned method, ArrayRef<InstanceOp> path) {
+            expand(expand, callee, method, true, path, nullptr,
+                   expandedOccurrence(caller, site));
           },
           rememberEffect);
     if (failed(effectStatus))

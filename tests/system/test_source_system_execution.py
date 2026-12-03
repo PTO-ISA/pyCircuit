@@ -2674,8 +2674,8 @@ def test_finite_state_types_preserve_candidates_hold_and_instance_identity(tmp_p
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "finite state provider"
     consumer = tmp_path / "finite state consumer"
-    _ok(_compile(source, "finite_state_provider.py", provider))
-    _ok(_compile(source, "finite_state_bench.py", consumer, [provider]))
+    _ok(_compile(source, "finite_state_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "finite_state_bench.py", consumer, [provider], ir="sac"))
     final = tmp_path / "finite-state-system.ac"
     _ok(
         _cli(
@@ -2684,6 +2684,10 @@ def test_finite_state_types_preserve_candidates_hold_and_instance_identity(tmp_p
             str(consumer),
             "--top",
             "checks.finite_state_bench.ExerciseFiniteState",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -2976,8 +2980,8 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
         provider_source.write_text(text[:start] + text[end:])
     provider = tmp_path / "scf rule provider"
     consumer = tmp_path / "scf rule consumer"
-    _ok(_compile(source, "scf_rule_provider.py", provider))
-    _ok(_compile(source, "scf_rule_bench.py", consumer, [provider]))
+    _ok(_compile(source, "scf_rule_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "scf_rule_bench.py", consumer, [provider], ir="sac"))
     final = tmp_path / "scf-rule-system.ac"
     _ok(
         _cli(
@@ -2986,6 +2990,10 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
             str(consumer),
             "--top",
             "checks.scf_rule_bench.ExerciseScfRules",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
             "-o",
             str(final),
         )

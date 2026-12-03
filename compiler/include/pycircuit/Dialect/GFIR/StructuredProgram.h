@@ -71,6 +71,7 @@ struct StructuredCheckSite {
   mlir::DictionaryAttr id;
   mlir::DictionaryAttr location;
   mlir::Operation *operation = nullptr;
+  mlir::DictionaryAttr callSite;
 };
 
 struct StructuredWritePath {

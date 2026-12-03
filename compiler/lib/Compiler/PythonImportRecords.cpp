@@ -4691,6 +4691,10 @@ FailureOr<Value> Importer::lowerObservationValue(
     const AstNode &node, OpBuilder &at, FlatSymbolRefAttr symbol,
     llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances,
     llvm::StringMap<SmallVector<Value>> *captures) {
+  // SAC lowers a state handle to its payload at the reached read. Querying
+  // its type in the surface bindings would inspect the handle instead.
+  if (structuredSource)
+    return expression(node, at, symbol, values, instances, {}, captures);
   // The prequery preserves contextual literal typing and the existing
   // observation admission boundary. The actual lowering remains authoritative
   // for the published SSA type, and the expression is evaluated only once.

@@ -1705,6 +1705,34 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return finish(*value);
       };
 
+      auto bindOrderedTuple = [&](const AstNode &target, const AstNode &rhs,
+                                  OpBuilder &where, RuleValues &values,
+                                  RuleLocals &locals) -> LogicalResult {
+        auto invocation = methodCall(rhs, where, values);
+        if (failed(invocation))
+          return failure();
+        if (!invocation->has_value() ||
+            invocation->value().size() != target.array("elts").size())
+          return error() << "a tuple assignment requires a matching multi-result call";
+        for (auto [index, result] : llvm::enumerate(**invocation)) {
+          auto leaf = target.item("elts", index);
+          auto name = leaf.string("id");
+          if (leaf.kind() != "Name" || ruleStates.contains(name) ||
+              (!locals.contains(name) && values.contains(name)))
+            return mlir::emitError(leaf.location(b.getContext(), source.path))
+                   << "tuple assignment requires ordinary local Name targets";
+          if (Value existing = values.lookup(name)) {
+            auto typed = exactType(result, existing.getType(), rhs, where);
+            if (failed(typed))
+              return failure();
+            result = *typed;
+          }
+          values[name] = result;
+          locals.insert(name);
+        }
+        return success();
+      };
+
       auto emitRuleBranch = [&](Value predicate, const AstNode &site,
                                 OpBuilder &ifAt, RuleValues &ifValues,
                                 RuleLocals &ifLocals, RuleArm lowerArm,
@@ -2087,6 +2115,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                         : armStatement.item("targets", 0);
           if (annotated && armTarget.kind() != "Name")
             return error() << "a Rule annotation requires an ordinary Name";
+          if (armTarget.kind() == "Tuple") {
+            if (failed(bindOrderedTuple(armTarget, armStatement.child("value"),
+                                        armAt, armValues, ifLocals)))
+              return failure();
+            continue;
+          }
           if (armTarget.kind() != "Name") {
             if (failed(lowerProjection(armTarget, armStatement.child("value"),
                                        armAt, armValues, armStatement)))
@@ -2228,8 +2262,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             for (size_t t = 0; t < count; ++t) {
               AstNode leaf = kind == "Assign" ? stmt.item("targets", t)
                                               : stmt.child("target");
+              if (leaf.kind() == "Tuple") {
+                for (size_t j = 0; j < leaf.array("elts").size(); ++j) {
+                  auto element = leaf.item("elts", j);
+                  if (element.kind() != "Name")
+                    return error() << "a loop tuple rebind requires ordinary Names";
+                  rebound.insert(element.string("id"));
+                }
+                continue;
+              }
               StringRef root = assignmentRoot(leaf);
-              if (root.empty() || leaf.kind() == "Tuple")
+              if (root.empty())
                 return error() << "a structured loop rebinds ordinary Names "
                                   "or their projections only";
               rebound.insert(root);
@@ -2693,24 +2736,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           continue;
         }
         // A Tuple target unpacks one multi-result call into ordinary locals.
-        if (target.kind() == "Tuple" && rhs && rhs.kind() == "Call") {
-          auto invocation = methodCall(rhs, inside, values);
-          if (failed(invocation))
+        if (target.kind() == "Tuple" && rhs) {
+          if (failed(bindOrderedTuple(target, rhs, inside, values, locals)))
             return failure();
-          if (!invocation->has_value() ||
-              invocation->value().size() != target.array("elts").size())
-            return error()
-                   << "a tuple assignment requires a matching multi-result "
-                      "call";
-          for (size_t element = 0; element < target.array("elts").size();
-               ++element) {
-            AstNode leaf = target.item("elts", element);
-            if (leaf.kind() != "Name")
-              return error()
-                     << "tuple assignment requires ordinary Name targets";
-            values[leaf.string("id")] = invocation->value()[element];
-            locals.insert(leaf.string("id"));
-          }
           continue;
         }
         if ((target.kind() == "Attribute" || target.kind() == "Subscript") &&

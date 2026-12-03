@@ -1262,7 +1262,9 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
       ? plan : *program.definitions[invocation.definition].clocked;
   auto method = child.methods[methodIndex];
   if (sampled) {
-    const auto &caller = entry ? plan : child;
+    unsigned check = sampled->controls.size();
+    if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
+      return call.emitOpError("bound Method has no verified call occurrence");
     DictionaryAttr receiver;
     if (!entry) {
       // Source check frames resolve their path from the Rule's physical root.
@@ -1277,7 +1279,7 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
           builder.getNamedAttr("instance_path", path->second)});
     }
     sampled->invocation.push_back(builder.getDictionaryAttr({
-        builder.getNamedAttr("call", caller.orderedOccurrences.lookup(call)),
+        builder.getNamedAttr("call", sampled->plannedChecks[check].callSite),
         builder.getNamedAttr("receiver", receiver)}));
   }
   auto popFrame = llvm::scope_exit([&] {
@@ -2012,9 +2014,12 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         IRMapping nested;
         auto method = plan.methods[plan.methodCalls.lookup(call)];
         if (sampled) {
+          unsigned check = sampled->controls.size();
+          if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
+            return call.emitOpError("Method has no verified call occurrence");
           sampled->localCalls.push_back(call);
           sampled->invocation.push_back(builder.getDictionaryAttr({
-              builder.getNamedAttr("call", plan.orderedOccurrences.lookup(call)),
+              builder.getNamedAttr("call", sampled->plannedChecks[check].callSite),
               builder.getNamedAttr("receiver", builder.getDictionaryAttr({
                   builder.getNamedAttr("instance_path", builder.getArrayAttr({}))}))}));
           if (failed(addControl("callable_guard", method, one)))
@@ -2627,7 +2632,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
 
 LogicalResult ClockedMaterializer::bindTransactionWiring() {
   if (transactionWriters.empty() && definition.fieldOutputs.empty() &&
-      llvm::none_of(definition.incomingStates, [](const auto &entry) { return entry.writable; }))
+      definition.incomingStates.empty())
     return success();
   SmallVector<Attribute> declarations;
   for (auto [index, state] : llvm::enumerate(states))
