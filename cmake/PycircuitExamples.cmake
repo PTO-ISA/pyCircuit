@@ -268,7 +268,8 @@ function(pycircuit_add_example name)
     if(_target STREQUAL "verilog" AND PYC_EXAMPLE_RTL_MODE)
       list(APPEND _rtl_mode_args --rtl-mode "${PYC_EXAMPLE_RTL_MODE}")
     endif()
-    set(_byproducts "${CMAKE_CURRENT_BINARY_DIR}/${_target}/CMakeLists.txt")
+    set(_byproducts "${CMAKE_CURRENT_BINARY_DIR}/${_target}/CMakeLists.txt"
+      "${CMAKE_CURRENT_BINARY_DIR}/${_target}/ports.json")
     foreach(_stem IN LISTS _source_stems)
       list(APPEND _byproducts
         "${CMAKE_CURRENT_BINARY_DIR}/${_target}/sources/${_package_path}/${_stem}.source-map.json")
