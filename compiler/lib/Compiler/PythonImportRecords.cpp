@@ -921,6 +921,14 @@ private:
   FailureOr<Value> materializeMatchKey(const MatchPatternKey &key, Type type,
                                        OpBuilder &at, FlatSymbolRefAttr owner,
                                        bool fixedBits);
+  struct PreparedMatch {
+    SmallVector<CapturedMatchArmSyntax> arms;
+    SmallVector<Value> predicates;
+  };
+  FailureOr<PreparedMatch> prepareMatch(const AstNode &statement, OpBuilder &at,
+                                        FlatSymbolRefAttr owner,
+                                        llvm::StringMap<Value> &values,
+                                        llvm::StringMap<Instance *> &instances);
   LogicalResult matchStatement(const AstNode &statement, OpBuilder &at,
                                FlatSymbolRefAttr owner,
                                BranchEnvironment &environment,

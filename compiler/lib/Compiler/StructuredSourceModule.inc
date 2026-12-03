@@ -1624,6 +1624,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
                                   RuleLocals &)> emitRuleIf;
       std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
+                                  RuleLocals &)> emitRuleMatch;
+      std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
                                   RuleLocals &)> lowerLoop;
       std::function<LogicalResult(const AstNode &, StringRef, size_t, OpBuilder &,
                                   RuleValues &, RuleLocals &)> emitRuleSuite;
@@ -1657,6 +1659,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
           if (armStatement.kind() == "If") {
             if (failed(emitRuleIf(armStatement, armAt, armValues, ifLocals)))
+              return failure();
+            continue;
+          }
+          if (armStatement.kind() == "Match") {
+            if (failed(emitRuleMatch(armStatement, armAt, armValues, ifLocals)))
               return failure();
             continue;
           }
@@ -1783,10 +1790,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                      "sac.store", {armValues.lookup(armName), *exact}, {}, {});
             continue;
           }
+          if (!ifLocals.contains(armName) && armValues.contains(armName))
+            return error() << "Rule local cannot rebind a captured input";
           auto armValue = lowerOrderedLocal(armStatement, armTarget, armAt, armValues);
           if (failed(armValue))
             return failure();
           armValues[armName] = *armValue;
+          ifLocals.insert(armName);
         }
         return success();
       };
@@ -1805,6 +1815,34 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                arm, values, locals);
         });
       };
+      emitRuleMatch = [&](const AstNode &statement, OpBuilder &at,
+                          RuleValues &scope, RuleLocals &locals) -> LogicalResult {
+        auto prepared = prepareMatch(statement, at, decl.symbol, scope, instances);
+        if (failed(prepared))
+          return failure();
+        auto next = [&](auto &&self, size_t index, OpBuilder &at,
+                        RuleValues &scope) -> LogicalResult {
+          if (index == prepared->arms.size())
+            return success();
+          const auto &arm = prepared->arms[index];
+          if (arm.catchAll)
+            return emitRuleSuite(arm.originalSite, "body", 0, at, scope, locals);
+          if (failed(chargeLoopDescriptorWork(arm.originalSite, "structured match arm")))
+            return failure();
+          auto predicate = predicateView(prepared->predicates[index],
+                                         arm.originalSite, decl.symbol);
+          if (failed(predicate))
+            return failure();
+          return emitRuleBranch(predicate->value, arm.originalSite, at, scope,
+                                locals, [&](unsigned alternative, OpBuilder &armAt,
+                                            RuleValues &armScope) {
+            if (alternative)
+              return self(self, index + 1, armAt, armScope);
+            return emitRuleSuite(arm.originalSite, "body", 0, armAt, armScope, locals);
+          });
+        };
+        return next(next, 0, at, scope);
+      };
       // Keep the iteration's carried locals and natural-exit flag in
       // sac.loop. Only break changes the natural-exit result.
       lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
@@ -1822,6 +1860,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (target.kind() != "Name")
           return error() << "a structured loop target must be a Name";
         StringRef variable = target.string("id");
+        if (ruleStates.contains(variable))
+          return error() << "a structured loop cannot bind persistent state as its index";
+        if (!loopLocals.contains(variable) && loopValues.contains(variable))
+          return error() << "Rule loop index cannot rebind a captured input";
         auto tripExpr = staticExpr(iter.item("args", 0), decl.symbol, &loopValues);
         if (failed(tripExpr))
           return failure();
@@ -1870,12 +1912,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                 return failure();
             return success();
           }
+          if (kind == "Match") {
+            for (size_t k = 0; k < stmt.array("cases").size(); ++k) {
+              AstNode arm = stmt.item("cases", k);
+              for (size_t j = 0; j < arm.array("body").size(); ++j)
+                if (failed(scan(arm.item("body", j), ownsControl)))
+                  return failure();
+            }
+            return success();
+          }
           if (kind == "Break" || kind == "Continue") {
             hasBreak |= ownsControl && kind == "Break";
             hasContinue |= ownsControl && kind == "Continue";
             return success();
           }
           if (kind == "For") {
+            if (AstNode binder = stmt.child("target"); binder.kind() == "Name")
+              rebound.insert(binder.string("id"));
             for (size_t k = 0; k < stmt.array("body").size(); ++k)
               if (failed(scan(stmt.item("body", k), false)))
                 return failure();
@@ -1892,10 +1945,25 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (size_t k = 0; trips && k < bodyNode.array("body").size(); ++k)
           if (failed(scan(bodyNode.item("body", k), true)))
             return failure();
-        if (rebound.contains(variable))
-          return error() << "a structured loop cannot rebind its variable";
-        // State is stored in place. Only locals bound before the loop are
-        // carried across iterations; new declarations stay in the body.
+        // Each entry sets the index from the ordinal. Its last assigned value
+        // remains visible after the loop, including assignments before a break.
+        unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(
+                                                 std::max<int64_t>(1, trips)));
+        Type ordinalType = bits(ordinalWidth, target, decl.symbol);
+        Location loopLoc = loopStatement.location(b.getContext(), source.path);
+        if (trips) {
+          rebound.insert(variable);
+          if (!loopValues.contains(variable)) {
+            auto initial = constant(ordinalType, 0, target, loopAt, decl.symbol);
+            if (failed(initial))
+              return failure();
+            remember(*initial, ac::detail::ValueKind::Integer);
+            loopValues[variable] = *initial;
+          }
+          loopLocals.insert(variable);
+        }
+        // Persistent state uses the transaction candidate. A carried SSA
+        // local needs an incoming binding for paths that skip its assignment.
         SmallVector<StringRef> carried;
         SmallVector<StringRef> reboundNames;
         for (const auto &entry : rebound)
@@ -1914,7 +1982,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           resultTypes.push_back(loopValues.lookup(name).getType());
         }
         resultTypes.push_back(bits(1, loopStatement, decl.symbol));
-        Location loopLoc = loopStatement.location(b.getContext(), source.path);
         Operation *loop = createOp(
             loopAt, loopLoc, "sac.loop", initial, resultTypes,
             {loopAt.getNamedAttr("trip_count",
@@ -1929,26 +1996,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           bodyValues[name] = argument;
           auto facts = valueInfo(value);
           facts.value = argument;
+          facts.closedSourceConstant = {};
+          facts.interval.reset();
           recordValueInfo(std::move(facts));
           if (fixedValues.contains(value))
             fixedValues.insert(argument);
         }
         OpBuilder bodyAt = OpBuilder::atBlockEnd(body);
-        // The ordinal covers every trip index.
-        unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(
-                                                 std::max<int64_t>(1, trips)));
-        Operation *index = createOp(
-            bodyAt, loopLoc, "sac.ordinal", {ordinal},
-            {bits(ordinalWidth, target, decl.symbol)}, {});
-        remember(index->getResult(0), ac::detail::ValueKind::Integer,
-                 IntegerInterval{llvm::APSInt::getUnsigned(0),
-                                 llvm::APSInt::getUnsigned(std::max<int64_t>(1, trips))});
-        std::optional<Value> outerVariable;
-        if (loopValues.contains(variable)) {
-          outerVariable = loopValues.lookup(variable);
-          bodyValues.erase(variable);
-        }
-        bodyValues[variable] = index->getResult(0);
         llvm::StringSet<> bodyLocals(loopLocals);
         auto constantBit = [&](bool value) {
           return createOp(bodyAt, loopLoc, "ac.bits.constant", {},
@@ -1958,6 +2012,25 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               ->getResult(0);
         };
         if (trips) {
+          Value index = createOp(bodyAt, loopLoc, "sac.ordinal", {ordinal},
+                                 {ordinalType}, {})->getResult(0);
+          const IntegerInterval indexRange{llvm::APSInt::getUnsigned(0),
+                                           llvm::APSInt::getUnsigned(trips)};
+          remember(index, ac::detail::ValueKind::Integer, indexRange);
+          Value binding = loopValues.lookup(variable);
+          bool fixed = fixedValues.contains(binding);
+          if (fixed || ordinalType != binding.getType()) {
+            auto coerced = unsignedBoundary(index, binding.getType(), target,
+                                            bodyAt, decl.symbol);
+            if (failed(coerced))
+              return failure();
+            index = *coerced;
+            if (!fixed) {
+              fixedValues.erase(index);
+              remember(index, ac::detail::ValueKind::Integer, indexRange);
+            }
+          }
+          bodyValues[variable] = index;
           auto outerMarkers = std::exchange(loopMarkers, std::nullopt);
           auto restoreLoop = llvm::scope_exit(
               [&] { loopMarkers = std::move(outerMarkers); });
@@ -1985,29 +2058,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  {bodyAt.getNamedAttr(
                      "operandSegmentSizes",
                      b.getDenseI32ArrayAttr({carriedCount, hasBreak ? 1 : 0}))});
-        // The carried results keep the provenance of their initial values.
         for (auto [position, name] : llvm::enumerate(carried)) {
           Value result = loop->getResult(position);
           auto facts = valueInfo(initial[position]);
           facts.value = result;
+          facts.closedSourceConstant = {};
+          facts.interval.reset();
+          if (name == variable)
+            facts.interval = valueInfo(next[position]).interval;
           recordValueInfo(std::move(facts));
           if (fixedValues.contains(initial[position]))
             fixedValues.insert(result);
           loopValues[name] = result;
         }
         if (!loopStatement.array("orelse").empty()) {
-          if (trips) {
-            auto number = ac::MathIntAttr::get(
-                b.getContext(), llvm::APSInt::getUnsigned(trips - 1));
-            auto *lastOrdinal = createOp(loopAt, loopLoc, "ac.bits.constant", {},
-                                         index->getResultTypes(),
-                                         {loopAt.getNamedAttr("value", number)});
-            loopValues[variable] = lastOrdinal->getResult(0);
-            remember(loopValues.lookup(variable), ac::detail::ValueKind::Integer,
-                     IntegerInterval{llvm::APSInt::getUnsigned(trips - 1),
-                                     llvm::APSInt::getUnsigned(trips)},
-                     number);
-          }
           if (!hasBreak) {
             if (failed(emitRuleSuite(loopStatement, "orelse", 0, loopAt,
                                      loopValues, loopLocals)))
@@ -2021,10 +2085,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           })))
             return failure();
         }
-        if (outerVariable)
-          loopValues[variable] = *outerVariable;
-        else
-          loopValues.erase(variable);
         return success();
       };
       for (size_t statementIndex = 0;
@@ -2101,6 +2161,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         if (statement.kind() == "If") {
           if (failed(emitRuleIf(statement, inside, values, locals)))
+            return failure();
+          continue;
+        }
+        if (statement.kind() == "Match") {
+          if (failed(emitRuleMatch(statement, inside, values, locals)))
             return failure();
           continue;
         }
