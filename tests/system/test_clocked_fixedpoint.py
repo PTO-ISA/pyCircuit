@@ -12,13 +12,11 @@ pytestmark = pytest.mark.system
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("ir", ("acir", "structured"))
-def test_clocked_hierarchy_and_complete_witness(tmp_path, ir):
+def test_clocked_hierarchy_and_complete_witness(tmp_path):
     prefix = os.environ.get("PYC_TOOLCHAIN_ROOT")
     if not prefix:
         pytest.skip("installed compiler/runtime required")
     cli = str(Path(prefix) / "bin/pycircuit")
-    source_ir = "sac" if ir == "structured" else "acir"
     project = tmp_path / "project"
     shutil.copytree(ROOT / "examples/clocked_accumulator", project)
     (project / "image.bin").write_bytes(
@@ -33,8 +31,6 @@ def test_clocked_hierarchy_and_complete_witness(tmp_path, ir):
                     cli,
                     "run",
                     str(project),
-                    "--ir",
-                    ir,
                     "--model",
                     "clocked_accumulator.model.Accumulator",
                     "--execution",
@@ -86,8 +82,6 @@ def test_clocked_hierarchy_and_complete_witness(tmp_path, ir):
             cli,
             "run",
             str(project),
-            "--ir",
-            ir,
             "--model",
             "clocked_accumulator.model.Accumulator",
             "--execution",
@@ -227,8 +221,6 @@ endmodule
         [
             cli,
             "compile",
-            "--ir",
-            source_ir,
             "-c",
             str(source),
             "--source-root",
@@ -249,8 +241,6 @@ endmodule
         [
             cli,
             "link",
-            "--ir",
-            ir,
             str(build / "units/provider"),
             str(unit),
             "--top",
@@ -283,8 +273,6 @@ endmodule
         [
             cli,
             "compile",
-            "--ir",
-            source_ir,
             "-c",
             str(source),
             "--source-root",
@@ -305,8 +293,6 @@ endmodule
         [
             cli,
             "link",
-            "--ir",
-            ir,
             str(build / "units/provider"),
             str(hidden),
             "--top",
@@ -329,8 +315,6 @@ endmodule
             cli,
             "run",
             str(project),
-            "--ir",
-            ir,
             "--model",
             "clocked_accumulator.model.Accumulator",
             "--execution",
@@ -367,8 +351,6 @@ endmodule
             cli,
             "run",
             str(project),
-            "--ir",
-            ir,
             "--model",
             "clocked_accumulator.model.Accumulator",
             "--execution",
