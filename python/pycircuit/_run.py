@@ -63,11 +63,13 @@ def run_command(
         raise _DriverError("execution must be functional or timing")
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
-    if ir == "structured" and (
-        target != "cpp" or execution != "timing" or model is None or memory is None
+    if (
+        ir == "structured"
+        and execution is not None
+        and (execution != "timing" or memory is None)
     ):
         raise _DriverError(
-            "structured IR requires --target cpp, --execution timing, --model and --memory"
+            "structured execution models require --execution timing, --model and --memory"
         )
     if memory is not None and (
         inputs is not None
@@ -167,7 +169,7 @@ def run_command(
                 found = ["acir"]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(
-                    "build directory belongs to another execution/model selection"
+                    "build directory belongs to another IR, execution or model selection"
                 )
     execution_receipt = build / "run-execution.json"
     execution_receipt.unlink(missing_ok=True)
@@ -232,6 +234,14 @@ def run_command(
         env=env,
     )
     source_build_seconds = time.perf_counter() - compiled_at
+    structured_inputs = []
+    if ir == "structured":
+        structured_inputs = [
+            build / "structured/gfir.json",
+            build / "structured/design.gfir.mlir",
+        ]
+        if not all(path.is_file() for path in structured_inputs):
+            raise _DriverError("structured run did not publish its GFIR package")
     generated = build / target
     receipt = json.loads((generated / "generated.json").read_text())
     if memory is not None:
@@ -351,6 +361,7 @@ def run_command(
         "executable": str(executable),
     }
     candidates.extend(sorted(installed.glob("lib*/*pyc6_runtime*")))
+    candidates.extend(structured_inputs)
     candidates.append(generated / "generated.json")
     for item in receipt["files"]:
         relative = Path(item["path"])

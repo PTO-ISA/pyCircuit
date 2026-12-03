@@ -409,6 +409,7 @@ def verify_system(helper, case, **kwargs):
         case["toolchain"],
         kwargs.get("cycles", 2),
         kwargs.get("timeout", 1.25),
+        ir=kwargs.get("ir", "acir"),
     )
 
 
@@ -444,6 +445,8 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
             str(system_case["driver"]),
             "run",
             str(system_case["source"]),
+            "--ir",
+            "acir",
             "--target",
             target,
             "--build-dir",
@@ -469,6 +472,40 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
         "toolchain/pycircuit-emit": system_case["toolchain"] / "bin/pycircuit-emit",
     }.items():
         assert receipt["inputs"][label] == helper.digest(path)
+
+
+def test_system_structured_route_binds_source_and_gfir(
+    helper, system_case, monkeypatch
+):
+    calls = system_runs(helper, monkeypatch, [system_records()] * 3)
+    build = system_case["build"]
+    opt = "pycircuit-opt.exe" if sys.platform == "win32" else "pycircuit-opt"
+    (system_case["toolchain"] / "bin" / opt).write_text("structured lowering tool\n")
+    for target in ("cpp", "verilog"):
+        units = build / target / "units/model"
+        (units / "model.ac").rename(units / "model.sac")
+        (units / "model.interface.sac").write_text("SAC interface\n")
+        package = build / target / "structured"
+        package.mkdir()
+        (package / "gfir.json").write_text("{}\n")
+        (package / "design.gfir.mlir").write_text("selected GFIR package\n")
+
+    verify_system(helper, system_case, ir="structured")
+
+    assert all(
+        command[command.index("--ir") + 1] == "structured" for command, _ in calls
+    )
+    receipt = json.loads((build / "verification.json").read_text())
+    assert receipt["ir"] == "structured"
+    for target in ("cpp", "verilog"):
+        for artifact in (
+            "units/model/model.sac",
+            "units/model/model.interface.sac",
+            "structured/gfir.json",
+            "structured/design.gfir.mlir",
+        ):
+            label = f"{target}/{artifact}"
+            assert receipt["inputs"][label] == helper.digest(build / label)
 
 
 def test_assert_only_system_accepts_selected_root_compiler_metadata(

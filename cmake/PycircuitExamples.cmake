@@ -25,7 +25,7 @@ function(pycircuit_add_system_verification name cycles timeout)
   endif()
   add_test(NAME ${name}_system COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/verify_example.py"
-    --system --source "${CMAKE_CURRENT_SOURCE_DIR}"
+    --system --ir "${PYC_EXAMPLE_IR}" --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --runner "${PYC_DRIVER}" --toolchain "${PYCIRCUIT_TOOLCHAIN_ROOT}"
     --build "${CMAKE_CURRENT_BINARY_DIR}/system-verification"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}"
@@ -45,9 +45,9 @@ function(pycircuit_add_example name)
   set(_interface_extension interface.ac)
   set(_source_ir_args)
   if(PYC_EXAMPLE_IR STREQUAL "structured")
-    if(NOT PYC_EXAMPLE_RUN_TARGET STREQUAL "cpp" OR
-       NOT PYC_EXAMPLE_EXECUTION STREQUAL "timing" OR NOT PYC_EXAMPLE_MODEL_TOP)
-      message(FATAL_ERROR "Structured IR requires a C++ timing execution model")
+    if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
+       (NOT PYC_EXAMPLE_EXECUTION STREQUAL "timing" OR NOT PYC_EXAMPLE_MODEL_TOP))
+      message(FATAL_ERROR "Structured execution models require timing and a model root")
     endif()
     set(_body_extension sac)
     set(_interface_extension interface.sac)
@@ -258,17 +258,15 @@ function(pycircuit_add_example name)
     add_custom_command(OUTPUT "${_final}"
       COMMAND "${_opt}" "${_structured_ir}" --gfir-to-hwir --ac-verify-hardware -o "${_final}"
       DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}" VERBATIM)
-    set(_hardware_targets cpp)
   else()
     add_custom_command(OUTPUT "${_final}"
       COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
       DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
-    set(_hardware_targets cpp verilog)
   endif()
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()
-  foreach(_target IN LISTS _hardware_targets)
+  foreach(_target cpp verilog)
     set(_rtl_mode_args)
     if(_target STREQUAL "verilog" AND PYC_EXAMPLE_RTL_MODE)
       list(APPEND _rtl_mode_args --rtl-mode "${PYC_EXAMPLE_RTL_MODE}")
@@ -376,7 +374,7 @@ function(pycircuit_add_example name)
   endif()
   find_program(VERILATOR_EXECUTABLE verilator REQUIRED)
   add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/verify_example.py"
-    --source "${CMAKE_CURRENT_SOURCE_DIR}"
+    --ir "${PYC_EXAMPLE_IR}" --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --runner "$<TARGET_FILE:${EX_RUNNER}>" --build "${CMAKE_CURRENT_BINARY_DIR}"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}" --verilator "${VERILATOR_EXECUTABLE}"
     --timeout "${EX_TIMEOUT_SECONDS}")
