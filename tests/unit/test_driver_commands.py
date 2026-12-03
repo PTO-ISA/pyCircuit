@@ -493,7 +493,7 @@ def _verification_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     ("ir", "extension", "kind"),
     [
         (None, "sac", "pycircuit-structured-source-unit"),
-        ("acir", "ac", "pycircuit-source-unit"),
+        ("sac", "sac", "pycircuit-structured-source-unit"),
     ],
 )
 def test_compile_publishes_exactly_the_four_documented_files(
@@ -1158,17 +1158,10 @@ def test_link_hands_the_helper_in_lock_snapshot_copies(
     assert seen == set(published.values())
 
 
-@pytest.mark.parametrize(
-    ("ir", "expected"),
-    [
-        (None, "structured program file set is not closed"),
-        ("acir", "no program or owner report"),
-    ],
-)
 def test_link_requires_the_helper_to_produce_both_outputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ir: str | None, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, units = _two_units(tmp_path, monkeypatch, ir=ir)
+    _, units = _two_units(tmp_path, monkeypatch)
     destination = tmp_path / "program.ac"
 
     for label, behaviour in (
@@ -1179,10 +1172,8 @@ def test_link_requires_the_helper_to_produce_both_outputs(
             tmp_path, tmp_path / "record.json", behaviour + "\n", name=label
         )
         monkeypatch.setenv("PYCIRCUIT_LINKER", str(path))
-        selection = () if ir is None else ("--ir", ir)
         cli = _cli(
             "link",
-            *selection,
             str(units / "types"),
             str(units / "counter"),
             "--top",
@@ -1190,7 +1181,7 @@ def test_link_requires_the_helper_to_produce_both_outputs(
             "-o",
             str(destination),
         )
-        assert expected in _reject(cli, "link")
+        assert "structured program file set is not closed" in _reject(cli, "link")
         _assert_nothing_published(destination)
 
 
@@ -1258,16 +1249,16 @@ def test_link_owner_is_the_reported_root_source_not_a_provider(
     [
         (
             '{"source": {"package": "demo", "path": "counter.py"}}',
-            "entry owner report is not closed",
+            "published program owner report fields are not closed",
         ),
         (
             '{"source": {"package": "demo"}, "definition": "@\\"demo.counter.Counter\\""}',
-            "has no source owner",
+            "published program owner report fields are not closed",
         ),
         (
             '{"source": {"package": 7, "path": "counter.py"}, '
             '"definition": "@\\"demo.counter.Counter\\""}',
-            "entry owner report is not textual",
+            "published program owner report is not textual",
         ),
         (
             '{"source": {"package": "demo", "path": "../counter.py"}, '
@@ -1288,7 +1279,7 @@ def test_link_rejects_a_malformed_entry_owner_report(
     payload: str,
     expected: str,
 ) -> None:
-    _, units = _two_units(tmp_path, monkeypatch, ir="acir")
+    _, units = _two_units(tmp_path, monkeypatch)
     monkeypatch.setenv(
         "PYCIRCUIT_LINKER",
         str(
@@ -1301,8 +1292,6 @@ def test_link_rejects_a_malformed_entry_owner_report(
 
     cli = _cli(
         "link",
-        "--ir",
-        "acir",
         str(units / "types"),
         str(units / "counter"),
         "--top",
@@ -1614,3 +1603,19 @@ def test_link_accepts_omitted_and_empty_parameter_bindings(
     assert first.code == 0, first.stderr
     assert second.code == 0, second.stderr
     assert omitted.read_bytes() == explicit.read_bytes() == b"// linked\n"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "option"),
+    [
+        (("compile", "--ir", "acir"), "acir"),
+        (("link", "--ir", "acir"), "acir"),
+        (("link", "--target", "anchor"), "anchor"),
+        (("link", "--from-anchor", "old"), "--from-anchor"),
+        (("run", "--ir", "acir"), "acir"),
+    ],
+)
+def test_public_cli_rejects_retired_source_and_anchor_options(arguments, option):
+    result = _cli(*arguments)
+    assert result.code == 2
+    assert option in result.stderr

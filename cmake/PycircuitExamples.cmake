@@ -41,20 +41,16 @@ function(pycircuit_add_example name)
   if(NOT PYC_EXAMPLE_IR)
     set(PYC_EXAMPLE_IR structured)
   endif()
-  set(_body_extension ac)
-  set(_interface_extension interface.ac)
-  set(_source_ir_args --ir acir)
-  if(PYC_EXAMPLE_IR STREQUAL "structured")
-    if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
-       (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
-      message(FATAL_ERROR "Structured execution models require a strategy and a model root")
-    endif()
-    set(_body_extension sac)
-    set(_interface_extension interface.sac)
-    set(_source_ir_args --ir sac)
-  elseif(NOT PYC_EXAMPLE_IR STREQUAL "acir")
-    message(FATAL_ERROR "PYC_EXAMPLE_IR must be acir or structured")
+  if(NOT PYC_EXAMPLE_IR STREQUAL "structured")
+    message(FATAL_ERROR "PYC_EXAMPLE_IR must be structured")
   endif()
+  if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
+     (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
+    message(FATAL_ERROR "Structured execution models require a strategy and a model root")
+  endif()
+  set(_body_extension sac)
+  set(_interface_extension interface.sac)
+  set(_source_ir_args --ir sac)
   foreach(_required TOP PACKAGE ENTRY_SOURCE SOURCES)
     if(NOT EX_${_required})
       message(FATAL_ERROR "pycircuit_add_example requires ${_required}")
@@ -243,30 +239,23 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_MODEL_TOP)
     set(EX_TOP "${PYC_EXAMPLE_MODEL_TOP}")
   endif()
-  if(PYC_EXAMPLE_IR STREQUAL "structured")
-    set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
-    set(_structured_ir "${_structured}/design.gfir.mlir")
-    set(_opt "${PYCIRCUIT_TOOLCHAIN_ROOT}/bin/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
-    if(NOT EXISTS "${_opt}")
-      message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
-    endif()
-    add_custom_command(OUTPUT "${_structured}/gfir.json"
-      BYPRODUCTS "${_structured_ir}"
-      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured
-        --target gfir ${_execution_args} -o "${_structured}" --replace
-      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
-    add_custom_command(OUTPUT "${_final}"
-      COMMAND "${PYC_DRIVER}" link --from-gfir "${_structured}" --target final
-        -o "${_final}" --replace
-      DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}"
-        ${_helpers} VERBATIM)
-  else()
-    add_custom_command(OUTPUT "${_final}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir acir
-        ${_execution_args} -o "${_final}" --replace
-      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
+  set(_structured_ir "${_structured}/design.gfir.mlir")
+  set(_opt "${PYCIRCUIT_TOOLCHAIN_ROOT}/bin/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
+  if(NOT EXISTS "${_opt}")
+    message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
   endif()
+  add_custom_command(OUTPUT "${_structured}/gfir.json"
+    BYPRODUCTS "${_structured_ir}"
+    COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
+    COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured
+      --target gfir ${_execution_args} -o "${_structured}" --replace
+    DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  add_custom_command(OUTPUT "${_final}"
+    COMMAND "${PYC_DRIVER}" link --from-gfir "${_structured}" --target final
+      -o "${_final}" --replace
+    DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}"
+      ${_helpers} VERBATIM)
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()

@@ -56,12 +56,12 @@ function(source_unit stem)
   foreach(_dependency IN LISTS ARGN)
     list(APPEND _interfaces -I "${_units}/${_dependency}")
     list(APPEND _dependencies
-      "${_units}/${_dependency}/${_dependency}.interface.ac"
+      "${_units}/${_dependency}/${_dependency}.interface.sac"
       "${_units}/${_dependency}/unit.json")
   endforeach()
   add_custom_command(
-    OUTPUT "${_directory}/${stem}.ac"
-      "${_directory}/${stem}.interface.ac" "${_directory}/unit.json"
+    OUTPUT "${_directory}/${stem}.sac"
+      "${_directory}/${stem}.interface.sac" "${_directory}/unit.json"
     BYPRODUCTS "${_directory}/${stem}.d"
     DEPFILE "${_directory}/${stem}.d"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
@@ -91,7 +91,7 @@ set(_link_dependencies)
 foreach(_stem IN LISTS _stems)
   list(APPEND _link_inputs "${_units}/${_stem}")
   list(APPEND _link_dependencies "${_units}/${_stem}/${_stem}.ac"
-    "${_units}/${_stem}/${_stem}.interface.ac"
+    "${_units}/${_stem}/${_stem}.interface.sac"
     "${_units}/${_stem}/unit.json")
 endforeach()
 set(_final "${CMAKE_BINARY_DIR}/linked/${PYCIRCUIT_DESIGN}.ac")

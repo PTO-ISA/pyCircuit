@@ -752,7 +752,7 @@ def main():
         for name in ("runner", "build", "include", "source", "toolchain"):
             parser.add_argument("--" + name, required=True)
         parser.add_argument(
-            "--ir", choices=("structured", "acir"), default="structured"
+            "--ir", choices=("structured",), default="structured"
         )
         parser.add_argument("--cycles", type=int, default=None)
         parser.add_argument("--timeout", type=positive_timeout, default=180)
@@ -771,7 +771,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("runner", "build", "include", "verilator", "source"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--ir", choices=("structured", "acir"), default="structured")
+    parser.add_argument("--ir", choices=("structured",), default="structured")
     parser.add_argument(
         "--timeout",
         type=positive_timeout,

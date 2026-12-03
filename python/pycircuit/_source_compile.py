@@ -3,7 +3,7 @@
 One call compiles exactly one Python source with explicitly supplied managed
 interface units and atomically publishes the four-file source unit:
 
-    <stem>.ac  <stem>.interface.ac  <stem>.d  unit.json
+    <stem>.sac  <stem>.interface.sac  <stem>.d  unit.json
 
 The stem comes from the source file name. Python captures, schedules, and
 publishes; every semantic decision stays with the native MLIR compiler. The
@@ -133,21 +133,15 @@ def _depfile_text(target: Path, prerequisites: Sequence[Path]) -> str:
     return f"{_make_escape(str(target))}: {body}\n"
 
 
-def _receipt_text(*, package: str, source_path: str, stem: str, ir: str) -> str:
-    structured = ir == "sac"
-    extension = "sac" if structured else "ac"
+def _receipt_text(*, package: str, source_path: str, stem: str) -> str:
     return (
         json.dumps(
             {
-                "kind": (
-                    "pycircuit-structured-source-unit"
-                    if structured
-                    else "pycircuit-source-unit"
-                ),
+                "kind": "pycircuit-structured-source-unit",
                 "source": {"package": package, "path": source_path},
                 "files": {
-                    "body": f"{stem}.{extension}",
-                    "interface": f"{stem}.interface.{extension}",
+                    "body": f"{stem}.sac",
+                    "interface": f"{stem}.interface.sac",
                     "depfile": f"{stem}.d",
                 },
             },
@@ -163,7 +157,7 @@ def _compile_source_unit(
     source_root: str | Path,
     package: str,
     native_compiler: str | Path,
-    ir: str = "acir",
+    ir: str = "sac",
     output: str | Path,
     interface_units: Sequence[str | Path] = (),
     replace: bool = False,
@@ -175,9 +169,8 @@ def _compile_source_unit(
     fs = filesystem or _PublicationFileSystem()
     destination = Path(output)
     compiler = Path(native_compiler)
-    if ir not in ("acir", "sac"):
-        raise _PublicationError("source IR must be acir or sac")
-    extension = "sac" if ir == "sac" else "ac"
+    if ir != "sac":
+        raise _PublicationError("source IR must be sac")
 
     # Discovery reads the declared owners only to name the expected inputs. The
     # lock set below re-validates every owner and artifact under the lock, so a
@@ -239,12 +232,12 @@ def _compile_source_unit(
                     ),
                 )
                 views[key] = view
-                header_path = scratch / f"header_{index}.{extension}"
+                header_path = scratch / f"header_{index}.sac"
                 header_path.write_text(view.interface, encoding="utf-8")  # type: ignore[attr-defined]
                 header_paths.append(header_path)
 
-            body_path = scratch / f"{stem}.{extension}.tmp"
-            interface_path = scratch / f"{stem}.interface.{extension}.tmp"
+            body_path = scratch / f"{stem}.sac.tmp"
+            interface_path = scratch / f"{stem}.interface.sac.tmp"
             deps_path = scratch / "consumed.json"
             command = [
                 str(compiler),
@@ -295,15 +288,15 @@ def _compile_source_unit(
             body_text = body_path.read_text(encoding="utf-8")
             interface_text = interface_path.read_text(encoding="utf-8")
             depfile_text = _depfile_text(
-                destination / f"{stem}.{extension}", prerequisites
+                destination / f"{stem}.sac", prerequisites
             )
             receipt_text = _receipt_text(
-                package=package, source_path=relative, stem=stem, ir=ir
+                package=package, source_path=relative, stem=stem
             )
 
             def build(stage: Path) -> None:
-                (stage / f"{stem}.{extension}").write_text(body_text, encoding="utf-8")
-                (stage / f"{stem}.interface.{extension}").write_text(
+                (stage / f"{stem}.sac").write_text(body_text, encoding="utf-8")
+                (stage / f"{stem}.interface.sac").write_text(
                     interface_text, encoding="utf-8"
                 )
                 (stage / f"{stem}.d").write_text(depfile_text, encoding="utf-8")
@@ -323,8 +316,8 @@ def _compile_source_unit(
     return _SourceCompileResult(
         destination=destination,
         owner=owner,
-        body=f"{stem}.{extension}",
-        interface=f"{stem}.interface.{extension}",
+        body=f"{stem}.sac",
+        interface=f"{stem}.interface.sac",
         depfile=f"{stem}.d",
         result=result,
     )

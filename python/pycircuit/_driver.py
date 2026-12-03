@@ -448,7 +448,6 @@ def link_command(
     execution: str | None = None,
     target: str | None = None,
     ir: str | None = None,
-    from_anchor: str | Path | None = None,
     from_gfir: str | Path | None = None,
     verify_only: bool = False,
     replace: bool = False,
@@ -460,355 +459,41 @@ def link_command(
     exactly as the private per-source entry already allows.
     """
 
-    if ir is None:
-        ir = "acir" if from_anchor is not None or target == "anchor" else "structured"
-    if ir not in ("acir", "structured"):
-        raise _DriverError("IR must be acir or structured")
+    if ir not in (None, "structured"):
+        raise _DriverError("IR must be structured")
     if execution not in (None, "timing", "functional"):
         raise _DriverError("execution requires timing or functional")
     if from_gfir is not None:
-        if (
-            ir != "structured"
-            or from_anchor is not None
-            or units
-            or top is not None
-            or parameters is not None
-            or reset_semantics is not None
-            or execution is not None
-        ):
-            raise _DriverError(
-                "--from-gfir requires Structured IR and forbids anchors, units and rebinding options"
-            )
-        if verify_only:
-            if output is not None or target is not None or replace:
-                raise _DriverError(
-                    "--verify-only forbids output and transformation options"
-                )
-        elif target != "final" or output is None:
-            raise _DriverError("--from-gfir refinement requires --target final and -o")
-        return _link_from_gfir(
-            from_gfir, output=output, replace=replace, filesystem=filesystem
-        )
-    if ir == "structured":
-        if from_anchor is not None or verify_only:
-            raise _DriverError(
-                "structured unit linking forbids anchor inputs and verify-only"
-            )
-        if target not in (None, "gfir", "final"):
-            raise _DriverError("structured link target must be gfir or final")
-        if top is None or output is None:
-            raise _DriverError("structured link requires --top and -o")
-        return _link_structured(
-            units,
-            top=top,
-            output=output,
-            target=target or "final",
-            reset_semantics=reset_semantics or "strict",
-            execution=execution,
-            parameters=parameters,
-            replace=replace,
-            filesystem=filesystem,
-        )
-    if execution is not None and (
-        from_anchor is not None or verify_only or target == "anchor"
-    ):
-        raise _DriverError("execution selection requires source-unit final linking")
-    if from_anchor is not None:
         if (
             units
             or top is not None
             or parameters is not None
             or reset_semantics is not None
+            or execution is not None
         ):
-            raise _DriverError(
-                "--from-anchor forbids units, --top, --parameters and --reset-semantics"
-            )
+            raise _DriverError("--from-gfir forbids units and rebinding options")
         if verify_only:
             if output is not None or target is not None or replace:
-                raise _DriverError(
-                    "--verify-only forbids output and transformation options"
-                )
+                raise _DriverError("--verify-only forbids output and transformation options")
         elif target != "final" or output is None:
-            raise _DriverError(
-                "--from-anchor refinement requires --target final and -o"
-            )
-        return _link_from_anchor(
-            from_anchor,
-            output=output,
-            verify_only=verify_only,
-            replace=replace,
-            filesystem=filesystem,
+            raise _DriverError("--from-gfir refinement requires --target final and -o")
+        return _link_from_gfir(
+            from_gfir, output=output, replace=replace, filesystem=filesystem
         )
     if verify_only:
-        raise _DriverError("--verify-only requires --from-anchor")
+        raise _DriverError("--verify-only requires --from-gfir")
+    if target not in (None, "gfir", "final"):
+        raise _DriverError("structured link target must be gfir or final")
     if top is None or output is None:
-        raise _DriverError("source link requires --top and -o")
-    target = target or "final"
-    if target not in ("final", "anchor"):
-        raise _DriverError("link target must be final or anchor")
-    reset_semantics = reset_semantics or "strict"
-    if reset_semantics not in ("strict", "if_one"):
-        raise _DriverError("reset semantics must be strict or if_one")
-    parameter_bindings = _read_parameter_bindings(parameters)
-    fs = filesystem or _PublicationFileSystem()
-    destination = Path(output)
-    harness = _native_helper("design")
-    from ._anchor_files import _capture_anchor, _validate_anchor
-
-    validate_output = (
-        _validate_anchor if target == "anchor" else _validate_published_program
+        raise _DriverError("structured link requires --top and -o")
+    return _link_structured(
+        units,
+        top=top,
+        output=output,
+        target=target or "final",
+        reset_semantics=reset_semantics or "strict",
+        execution=execution,
+        parameters=parameters,
+        replace=replace,
+        filesystem=filesystem,
     )
-
-    # Discovery reads declared owners only to name the expected inputs; the lock
-    # set re-validates every owner and artifact under the lock, so a
-    # substitution between discovery and locking fails closed.
-    inputs: list[_PublicationInput] = []
-    directories: dict[tuple[str, str], Path] = {}
-    owners: dict[tuple[str, str], dict[str, object]] = {}
-    for unit in units:
-        directory = _require_published_unit(unit, role="link unit")
-        owner = _discover_source_unit_owner(directory)
-        declared = owner["source"]
-        assert isinstance(declared, dict)
-        key = (str(declared["package"]), str(declared["path"]))
-        if key in directories:
-            raise _DriverError("two link units declare the same source")
-        directories[key] = directory
-        owners[key] = owner
-        inputs.append(
-            _PublicationInput(
-                destination=directory,
-                owner=owner,
-                # link reads the full body/header closure, unlike compile, which
-                # is satisfied by a managed interface.
-                stable_validate=_validate_full_source_unit,
-                recovery_validate=_validate_full_source_unit,
-            )
-        )
-    if not inputs:
-        raise _DriverError("link requires at least one explicitly listed unit")
-
-    if replace and (destination.exists() or destination.is_symlink()):
-        # Replacement must not touch anything this driver did not publish,
-        # but a program carries no owner record, so the only invariant Python can
-        # check is that a publication control directory names this destination.
-        # That is a typo and accident guard, not proof of a prior publication:
-        # the control directory is also bootstrapped by any earlier command that
-        # reached the lock set at this path and then failed. Requiring it before
-        # the lock set runs avoids creating one here, and is_symlink() catches a
-        # dangling link, whose target exists() cannot see.
-        try:
-            _require_initialized_control(_paths_for(destination, fs), fs)
-        except _PublicationError as error:
-            raise _DriverError(
-                "refusing to replace a path without a publication control "
-                f"directory naming it: {destination}"
-            ) from error
-
-    scratch = Path(tempfile.mkdtemp(prefix="pycircuit-link-")).resolve()
-    try:
-        parameter_snapshot = scratch / "parameters.json"
-        if parameter_bindings:
-            parameter_snapshot.write_text(
-                json.dumps(parameter_bindings), encoding="utf-8"
-            )
-        with _publication_lock_set(
-            inputs=inputs,
-            outputs=[
-                _PublicationOutput(
-                    destination=destination,
-                    recovery_validate=validate_output,
-                )
-            ],
-            filesystem=fs,
-        ) as locks:
-            command = [
-                str(harness),
-                "--ir",
-                "acir",
-                "--reset-semantics",
-                reset_semantics,
-            ]
-            if execution is not None:
-                command += ["--execution", execution]
-            if parameter_bindings:
-                command += ["--parameters", str(parameter_snapshot)]
-            for index, key in enumerate(sorted(directories)):
-                view = locks.snapshot(
-                    directories[key],
-                    functools.partial(
-                        _read_full_source_unit, owner=owners[key], filesystem=fs
-                    ),
-                )
-                # The linker consumes scratch copies of the in-lock snapshots and
-                # never reopens a provider file.
-                body = scratch / f"{index}.body.ac"
-                header = scratch / f"{index}.interface.ac"
-                body.write_text(view.body, encoding="utf-8")
-                header.write_text(view.interface, encoding="utf-8")
-                command += ["--body", str(body), "--header", str(header)]
-            program = scratch / ("anchor" if target == "anchor" else "design_top.ac")
-            report = scratch / "entry-owner.json"
-            command += [
-                "--top",
-                top,
-                "--target",
-                target,
-                "--output",
-                str(program),
-                "--entry-owner-out",
-                str(report),
-            ]
-            completed = subprocess.run(
-                command, text=True, capture_output=True, check=False
-            )
-            if completed.returncode != 0:
-                detail = _native_verify._native_failure_detail(completed)
-                raise _DriverError(f"native link rejected the unit set: {detail}")
-            if not report.is_file() or (target == "final" and not program.is_file()):
-                raise _DriverError("native link produced no program or owner report")
-            owner = _program_owner_from_report(_read_entry_owner_report(report))
-            if target == "anchor":
-                owner["kind"] = "anchor"
-                manifest = _capture_anchor(program)
-                if manifest["owner"] != owner:
-                    raise _DriverError(
-                        "native anchor manifest and owner report disagree"
-                    )
-                return _publish_directory(
-                    destination,
-                    owner=owner,
-                    build=lambda stage: _capture_anchor(program, stage),
-                    validate=_validate_anchor,
-                    replace=replace,
-                    filesystem=fs,
-                    locks=locks,
-                )
-            if not program.is_file():
-                raise _DriverError("native link produced no program")
-            text = program.read_text(encoding="utf-8")
-
-            def build(stage: Path) -> None:
-                stage.write_text(text, encoding="utf-8")
-
-            return _publish_file(
-                destination,
-                owner=owner,
-                build=build,
-                validate=_validate_published_program,
-                replace=replace,
-                filesystem=fs,
-                locks=locks,
-            )
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-
-
-def _read_entry_owner_report(path: Path) -> object:
-    from ._anchor_files import _MANIFEST_LIMIT, _read_bounded, _unique_object
-
-    try:
-        return json.loads(
-            _read_bounded(path, _MANIFEST_LIMIT, _PublicationFileSystem()).decode(
-                "utf-8"
-            ),
-            object_pairs_hook=_unique_object,
-        )
-    except (ValueError, UnicodeError, RecursionError) as error:
-        raise _DriverError(
-            f"native entry owner report is not bounded strict JSON: {error}"
-        ) from error
-
-
-def _link_from_anchor(
-    anchor: str | Path,
-    *,
-    output: str | Path | None,
-    verify_only: bool,
-    replace: bool,
-    filesystem: _PublicationFileSystem | None,
-) -> _PublicationResult:
-    from ._anchor_files import _capture_anchor, _discover_anchor_owner, _validate_anchor
-
-    fs = filesystem or _PublicationFileSystem()
-    source = fs.absolute(anchor)
-    owner, managed = _discover_anchor_owner(source)
-    paths = _paths_for(source, fs)
-    outputs = []
-    if output is not None:
-        output_paths = _paths_for(output, fs)
-        for left in (paths.destination, paths.control):
-            for right in (output_paths.destination, output_paths.control):
-                if _paths_conflict(left, right):
-                    raise _PublicationError(
-                        "anchor input and publication output overlap"
-                    )
-        if replace and fs.kind(output_paths.destination) is not None:
-            _require_initialized_control(output_paths, fs)
-        outputs.append(_PublicationOutput(output, _validate_published_program))
-    inputs = (
-        [_PublicationInput(source, owner, _validate_anchor, _validate_anchor)]
-        if managed
-        else []
-    )
-    with tempfile.TemporaryDirectory(prefix="pycircuit-anchor-link-") as scratch_name:
-        scratch = Path(scratch_name).resolve()
-        snapshot = scratch / "anchor"
-        with _publication_lock_set(
-            inputs=inputs, outputs=outputs, filesystem=fs
-        ) as locks:
-            if managed:
-                manifest = locks.snapshot(
-                    source, lambda path: _capture_anchor(path, snapshot)
-                )
-            else:
-                if fs.kind(paths.control) is not None:
-                    raise _PublicationError(
-                        "anchor controls appeared before portable snapshot"
-                    )
-                manifest = _capture_anchor(source, snapshot)
-                if fs.kind(paths.control) is not None:
-                    raise _PublicationError(
-                        "anchor controls appeared while capturing portable snapshot"
-                    )
-            if manifest["owner"] != owner:
-                raise _PublicationError("anchor owner changed while capturing")
-            actual_owner = _native_verify.verify_anchor_owner(snapshot)
-            if actual_owner != owner:
-                raise _PublicationError("native anchor owner does not match manifest")
-            if verify_only:
-                return _PublicationResult(committed=False)
-            program, report = scratch / "final.ac", scratch / "entry-owner.json"
-            _native_verify._run(
-                [
-                    str(_native_helper("design")),
-                    "--from-anchor",
-                    str(snapshot),
-                    "--target",
-                    "final",
-                    "--output",
-                    str(program),
-                    "--entry-owner-out",
-                    str(report),
-                ],
-                "anchor refinement",
-            )
-            program_owner = _program_owner_from_report(_read_entry_owner_report(report))
-            if program_owner != {**owner, "kind": "program"}:
-                raise _PublicationError(
-                    "refined program owner differs from saved anchor"
-                )
-            if not program.is_file() or program.is_symlink():
-                raise _DriverError(
-                    "anchor refinement produced no ordinary final artifact"
-                )
-            text = program.read_text(encoding="utf-8")
-            return _publish_file(
-                output,
-                owner=program_owner,
-                build=lambda stage: stage.write_text(text, encoding="utf-8"),
-                validate=_validate_published_program,
-                replace=replace,
-                filesystem=fs,
-                locks=locks,
-            )

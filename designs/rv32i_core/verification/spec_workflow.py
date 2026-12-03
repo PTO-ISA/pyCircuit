@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--clang", type=Path, required=True)
     parser.add_argument("--spike", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--ir", choices=("structured", "acir"), default="structured")
+    parser.add_argument("--ir", choices=("structured",), default="structured")
     parser.add_argument(
         "--before",
         type=Path,

@@ -16,7 +16,7 @@ def main():
     p.add_argument("--prefix", type=Path, required=True)
     p.add_argument("--programs", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--ir", choices=["structured", "acir"], default="structured")
+    p.add_argument("--ir", choices=["structured"], default="structured")
     p.add_argument("--case", action="append")
     p.add_argument("--target", action="append", choices=["cpp", "verilog"])
     p.add_argument("--strategy", action="append", choices=["functional", "timing"])

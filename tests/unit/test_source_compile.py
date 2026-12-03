@@ -213,22 +213,22 @@ def test_declaration_unit_publishes_the_closed_four_file_set(tmp_path: Path) -> 
     result = _publish_types(root, units, _fake_compiler(tmp_path, OK))
 
     assert sorted(entry.name for entry in (units / "types").iterdir()) == [
-        "types.ac",
         "types.d",
-        "types.interface.ac",
+        "types.interface.sac",
+        "types.sac",
         "unit.json",
     ]
     assert (result.body, result.interface, result.depfile) == (
-        "types.ac",
-        "types.interface.ac",
+        "types.sac",
+        "types.interface.sac",
         "types.d",
     )
     assert json.loads((units / "types" / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": "pycircuit-source-unit",
+        "kind": "pycircuit-structured-source-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": "types.ac",
-            "interface": "types.interface.ac",
+            "body": "types.sac",
+            "interface": "types.interface.sac",
             "depfile": "types.d",
         },
     }
@@ -260,9 +260,9 @@ def test_depfile_lists_only_consumed_interfaces(tmp_path: Path) -> None:
     )
 
     depfile = (units / "counter" / "counter.d").read_text(encoding="utf-8")
-    assert depfile.startswith(f"{(units / 'counter' / 'counter.ac')}: ")
+    assert depfile.startswith(f"{(units / 'counter' / 'counter.sac')}: ")
     assert str(root / "counter.py") in depfile
-    assert str(units / "types" / "types.interface.ac") in depfile
+    assert str(units / "types" / "types.interface.sac") in depfile
     assert str(units / "types" / "unit.json") in depfile
     # the supplied but unconsumed unit and every scratch input stay out
     assert "extra" not in depfile
@@ -407,18 +407,18 @@ def test_unmanaged_interface_unit_is_rejected(tmp_path: Path) -> None:
     (unmanaged / "unit.json").write_text(
         json.dumps(
             {
-                "kind": "pycircuit-source-unit",
+                "kind": "pycircuit-structured-source-unit",
                 "source": {"package": "demo", "path": "types.py"},
                 "files": {
-                    "body": "types.ac",
-                    "interface": "types.interface.ac",
+                    "body": "types.sac",
+                    "interface": "types.interface.sac",
                     "depfile": "types.d",
                 },
             }
         ),
         encoding="utf-8",
     )
-    (unmanaged / "types.interface.ac").write_text("// loose\n", encoding="utf-8")
+    (unmanaged / "types.interface.sac").write_text("// loose\n", encoding="utf-8")
 
     with pytest.raises(_PublicationError, match="unmanaged publication input"):
         _compile_source_unit(

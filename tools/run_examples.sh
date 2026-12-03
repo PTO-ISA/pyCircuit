@@ -7,14 +7,14 @@ list_only=0
 while (($#)); do
   case "$1" in
     --tier) tier="${2:?--tier requires gate or nightly}"; shift 2 ;;
-    --ir) ir="${2:?--ir requires structured or acir}"; shift 2 ;;
+    --ir) ir="${2:?--ir requires structured}"; shift 2 ;;
     --list) list_only=1; shift ;;
-    -h|--help) echo "Usage: $0 [--tier gate|nightly] [--ir structured|acir] [--list]"; exit 0 ;;
+    -h|--help) echo "Usage: $0 [--tier gate|nightly] [--ir structured] [--list]"; exit 0 ;;
     *) pyc_die "unknown option: $1" ;;
   esac
 done
 [[ "$tier" == gate || "$tier" == nightly ]] || pyc_die "tier must be gate or nightly"
-[[ "$ir" == structured || "$ir" == acir ]] || pyc_die "ir must be structured or acir"
+[[ "$ir" == structured ]] || pyc_die "ir must be structured"
 if ((!list_only)); then
   pyc_begin_test_run examples "$tier"
 fi
