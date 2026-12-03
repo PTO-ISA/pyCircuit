@@ -438,22 +438,79 @@ FailureOr<OwningOpRef<sac::ModuleOp>> TransactionClosure::run() {
   return closed;
 }
 
+// Gather the state declarations reachable through calls on the same receiver.
+// A declaration may have several field or row writers. The hardware proof
+// will resolve the write domains after closure places them on one actual owner.
+void collectStateWrites(sac::ModuleOp module, SmallVector<Operation *> pending,
+                        DenseSet<Value> &writes) {
+  DenseSet<Operation *> visited;
+  while (!pending.empty()) {
+    auto *body = pending.pop_back_val();
+    if (!visited.insert(body).second)
+      continue;
+    body->walk([&](Operation *op) {
+      if (auto store = dyn_cast<sac::StoreOp>(op)) {
+        if (Value state = lexicalReceiver(store.getState()))
+          if (state.getDefiningOp<sac::StateOp>())
+            writes.insert(state);
+      } else if (auto call = dyn_cast<sac::CallOp>(op)) {
+        if (call.getSelf() && call.getInterfaceAttr())
+          if (auto method = sac::findMethod(module, call.getInterfaceAttr()))
+            pending.push_back(method);
+      }
+    });
+  }
+}
+
 } // namespace
 
-bool needsStructuredTransactionClosure(sac::ModuleOp module) {
-  return module.walk([](Operation *op) {
-    if (auto instance = dyn_cast<sac::InstanceOp>(op))
-      if (!instance.getParams().empty())
+bool needsStructuredTransactionClosure(
+    ArrayRef<Operation *> selected, const llvm::StringMap<Operation *> &modules) {
+  DenseMap<Operation *, DenseSet<Value>> autonomousWrites, methodWrites;
+  auto sharesState = [&](sac::CallOp call, ac::ModuleRefType receiver) {
+    auto owner = dyn_cast_or_null<sac::ModuleOp>(modules.lookup(receiver.getModule().getValue()));
+    if (!owner || !call.getInterfaceAttr())
+      return false;
+    auto method = sac::findMethod(owner, call.getInterfaceAttr());
+    if (!method)
+      return false;
+    auto [local, newOwner] = autonomousWrites.try_emplace(owner);
+    if (newOwner) {
+      SmallVector<Operation *> roots;
+      for (auto rule : owner.getBody().front().getOps<sac::RuleOp>())
+        roots.push_back(rule);
+      collectStateWrites(owner, std::move(roots), local->second);
+    }
+    if (local->second.empty())
+      return false;
+    auto [remote, newMethod] = methodWrites.try_emplace(method);
+    if (newMethod)
+      collectStateWrites(owner, {method}, remote->second);
+    return llvm::any_of(remote->second, [&](Value state) {
+      return local->second.contains(state);
+    });
+  };
+  return llvm::any_of(selected, [&](Operation *definition) {
+    if (!isa<sac::ModuleOp>(definition))
+      return false;
+    return definition->walk([&](Operation *op) {
+      if (auto instance = dyn_cast<sac::InstanceOp>(op); instance && !instance.getParams().empty())
         return WalkResult::interrupt();
-    if (auto call = dyn_cast<sac::CallOp>(op))
-      if (Value receiver = call.getReceiver())
-        // The ordered GFIR body can bind another instance in a Rule. A
-        // Method's external receiver instead belongs to its caller's closure.
-        if (isa<ac::QueueType, ac::PrimitiveType, ac::ModuleRefType>(receiver.getType()) &&
-            call->getParentOfType<sac::MethodOp>())
-          return WalkResult::interrupt();
-    return WalkResult::advance();
-  }).wasInterrupted();
+      auto call = dyn_cast<sac::CallOp>(op);
+      if (!call || !call.getReceiver())
+        return WalkResult::advance();
+      Type type = call.getReceiver().getType();
+      // The ordered GFIR body can bind another instance in a Rule. A
+      // Method's external receiver instead belongs to its caller's closure.
+      if (isa<ac::QueueType, ac::PrimitiveType, ac::ModuleRefType>(type) &&
+          call->getParentOfType<sac::MethodOp>())
+        return WalkResult::interrupt();
+      if (auto receiver = dyn_cast<ac::ModuleRefType>(type);
+          receiver && call->getParentOfType<sac::RuleOp>() && sharesState(call, receiver))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    }).wasInterrupted();
+  });
 }
 
 FailureOr<OwningOpRef<sac::ModuleOp>>

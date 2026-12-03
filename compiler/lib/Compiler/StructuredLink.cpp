@@ -1214,10 +1214,7 @@ private:
           failed(emitDeclaration(definition)))
         return failure();
     emissionState_.clear();
-    bool closeTransactions = llvm::any_of(worklist_, [](Operation *op) {
-      auto module = dyn_cast<sac::ModuleOp>(op);
-      return module && needsStructuredTransactionClosure(module);
-    });
+    bool closeTransactions = needsStructuredTransactionClosure(worklist_, modules_);
     for (Operation *definition : worklist_) {
       if ((isa<func::FuncOp>(definition) ||
            (!closeTransactions && isa<sac::ModuleOp>(definition))) &&
