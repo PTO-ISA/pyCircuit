@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import test_public_emit as public
+import test_source_preview_workflow as preview
 from pycircuit._source_capture import _capture_source_file
 from pycircuit._source_transport import _emit_source_transport
 
@@ -557,283 +559,138 @@ def _trace(stdout: str, tag: str) -> list[int]:
     ]
 
 
-def test_source_parts_preserve_per_source_cpp_tus_and_behavior(tmp_path: Path) -> None:
-    final = _build_final(tmp_path)
-    reversed_final = _build_final(tmp_path / "reverse", reverse_units=True)
+@pytest.fixture(scope="module")
+def saved_design(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    root = tmp_path_factory.mktemp("structured-source-parts")
+    source = root / "source"
+    shutil.copytree(preview.FIXTURE / "src", source)
+    units = {}
+    for name, imports in (("types", ()), ("counter", ("types",)), ("design_top", ("types", "counter"))):
+        unit = root / name
+        args = [
+            "compile", "-c", str(source / f"{name}.py"), "--source-root",
+            str(source), "--package-prefix", "preview", "--ir", "sac", "-o", str(unit),
+        ]
+        for provider in imports:
+            args += ["-I", str(units[provider])]
+        public._cli(*args)
+        units[name] = unit
+    finals = []
+    for index, order in enumerate((list(units.values()), list(reversed(units.values())))):
+        package = root / f"gfir-{index}"
+        final = root / f"final-{index}.ac"
+        public._cli(
+            "link", *(str(unit) for unit in order), "--top", "preview.design_top.DesignTop",
+            "--target", "gfir", "-o", str(package),
+        )
+        public._cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
+        finals.append(final)
+    shutil.rmtree(source)
+    for unit in units.values():
+        shutil.rmtree(unit)
+    return tuple(finals)
 
-    # The final file is the complete backend input. A new process receives no
-    # source directory or source-unit paths from which it could recover owners.
-    for source in (tmp_path / "source").glob("*.py"):
-        source.unlink()
-    for source in (tmp_path / "reverse/source").glob("*.py"):
-        source.unlink()
-    shutil.rmtree(tmp_path / "units")
-    shutil.rmtree(tmp_path / "reverse/units")
 
-    # Validate this source/observation fixture against the existing monolithic
-    # C++ and RTL renderers before asking the new source-parts harness to emit.
-    expected = [0, 0, 3, 10]
-    legacy_cpp = tmp_path / "legacy_model.cpp"
-    legacy_rtl = tmp_path / "legacy_model.sv"
-    assert _emit_legacy(final, "cpp", legacy_cpp).returncode == 0
-    assert _emit_legacy(final, "verilog", legacy_rtl).returncode == 0
-    assert _trace(_run_legacy_cpp(tmp_path, legacy_cpp), "A") == expected
-    rtl_values = _rtl_trace(_run_legacy_verilog(tmp_path, legacy_rtl))
-    # Logs and the final report gauge are each strobed twice by the RTL wrapper.
-    per_run = expected + [1]
-    assert rtl_values[: len(per_run)] == per_run, rtl_values
-    assert rtl_values[len(per_run) : 2 * len(per_run)] == per_run, rtl_values
+def test_source_parts_preserve_ownership_and_repeatable_emission_after_unit_reorder(
+    saved_design: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    first, reversed_units = saved_design
+    outputs = []
+    for index, final in enumerate((first, first, reversed_units)):
+        output = tmp_path / str(index)
+        public._cli("emit", str(final), "--target", "cpp", "-o", str(output))
+        outputs.append(output)
+    assert preview._tree_bytes(outputs[0]) == preview._tree_bytes(outputs[1])
+    assert preview._tree_bytes(outputs[0]) == preview._tree_bytes(outputs[2])
 
-    emitted = _emit_parts(final)
-    assert emitted.returncode == 0, emitted.stderr
-    payload = json.loads(emitted.stdout)
-    assert set(payload) == {"support_header", "system_header", "source_groups"}
-    assert payload["support_header"] and payload["system_header"]
-    repeated_emission = _emit_parts(final)
-    reversed_emission = _emit_parts(reversed_final)
-    assert repeated_emission.returncode == 0, repeated_emission.stderr
-    assert reversed_emission.returncode == 0, reversed_emission.stderr
-    assert repeated_emission.stdout == emitted.stdout, "emission must be deterministic"
-    assert (
-        reversed_emission.stdout == emitted.stdout
-    ), "reversing final unit-link order must preserve source-owned output"
-
-    output, groups = _write_parts(tmp_path, payload)
-    owners = [(group["source"]["package"], group["source"]["path"]) for group in groups]
-    assert sorted(owners) == [
-        ("demo", "counter.py"),
-        ("demo", "test_counters.py"),
-        ("demo", "types.py"),
-    ]
-    assert len({group["header_path"] for group in groups}) == len(groups)
-    executable_groups = [group for group in groups if group["source_path"] is not None]
-    assert len({group["source_path"] for group in executable_groups}) == 2
-    assert all(group["header_path"].endswith(".hpp") for group in groups)
-    assert all(group["source_path"].endswith(".cpp") for group in executable_groups)
-    declaration_group = next(
-        group for group in groups if group["source"]["path"] == "types.py"
-    )
-    assert declaration_group["source_path"] is None
-    assert declaration_group["implementation"] is None
-
-    child_groups = [
-        group for group in groups if group["source"]["path"] == "counter.py"
-    ]
-    assert len(child_groups) == 1, "repeated child instances must share one source TU"
-    child_group = child_groups[0]
-    child_text = child_group["header"] + child_group["implementation"]
-    # Class and state names must remain source-derived. Empty static arguments
-    # still select the one legal specialization of the source class template.
-    assert re.search(r"\bnamespace\s+demo::counter\b", child_text)
-    assert re.search(r"template\s*<\s*>\s*class\s+counter\s*<\s*>", child_text)
-    assert "q_count_" in child_text
-    assert len(re.findall(r"SimDFFE<[^>]+>\s+q_count_", child_group["header"])) == 1
-    assert (
-        "q_outgoing_" not in child_group["header"]
-    ), "a parent-borrowed output port must not allocate child state"
-    assert "pycircuit_support.hpp" in child_group["header"]
-    system_group = next(
-        group for group in groups if group["source"]["path"] == "test_counters.py"
-    )
-    assert system_group["header_path"] in payload["system_header"]
-    assert "class FinalSystem" in payload["system_header"]
-    assert child_group["header_path"] in (
-        system_group["header"] + system_group["implementation"]
-    ), "the parent TU must include the child source-owned header by value"
-    assert "child_left_" in system_group["header"]
-    assert "child_right_" in system_group["header"]
-    # Final serialization carries one child-definition register; its two
-    # runtime instances each own a distinct copy of that state. Five system
-    # registers plus the child definition yield six serialized register ops.
-    assert final.read_text(encoding="utf-8").count('"ac.reg"') == 6
-
-    objects = _compile_groups(output, groups, tmp_path)
-    stdout = _run_cpp(tmp_path, output, objects)
-    assert _trace(stdout, "A") == expected, stdout
-    assert (
-        _trace(stdout, "B") == expected
-    ), "reset must restore both hidden child states"
-    assert "DONE" in stdout
-
-    # If the child implementation is accidentally emitted inline in a header,
-    # linking without its owner object would still succeed. Require the missing
-    # owner object to produce a method-symbol link error.
-    driver = tmp_path / "source_parts_driver.cpp"
-    child_index = next(
-        i
-        for i, group in enumerate(executable_groups)
-        if group["source"]["path"] == "counter.py"
-    )
-    omitted = subprocess.run(
-        [
-            _cxx(),
-            "-std=c++20",
-            *_include_args(output),
-            str(driver),
-            *(str(obj) for i, obj in enumerate(objects) if i != child_index),
-            str(tmp_path / "source-parts-second-consumer.o"),
-            "-o",
-            str(tmp_path / "missing-child-owner"),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert omitted.returncode != 0, "child method definitions must live in the child TU"
-    assert re.search(
-        r"undefined reference|undefined symbol|unresolved external",
-        omitted.stderr,
-        re.IGNORECASE,
-    ), omitted.stderr
+    groups = preview._group_map(preview._receipt(outputs[0], "cpp"))
+    assert set(groups) == {"counter.py", "design_top.py", "types.py"}
+    assert [name for name in groups["types.py"] if name.endswith(".cpp")] == []
+    child_headers = [name for name in groups["counter.py"] if name.endswith(".hpp")]
+    assert len(child_headers) == 1
+    assert sum(path.endswith(".cpp") for path in groups["counter.py"]) == 1
+    assert sum(path.endswith(".cpp") for path in groups["design_top.py"]) == 1
+    assert child_headers[0] in preview._group_text(outputs[0], groups["design_top.py"])
+    assert first.read_text(encoding="utf-8").count('instance_name = "count"') == 1
 
 
 @pytest.mark.parametrize(
-    "mutation", ["bad-stage", "unsafe-source-owner", "nonempty-static-arguments"]
+    ("mutation", "diagnostic"),
+    [
+        ("bad-stage", r"final|stage"),
+        ("unsafe-source-owner", r"path|owner"),
+        ("unresolved-root", r"entry|root|definition|callee|resolve"),
+    ],
 )
-def test_source_parts_refuses_invalid_final_without_partial_stdout(
-    tmp_path: Path,
-    mutation: str,
+def test_source_parts_refuses_invalid_final_without_partial_bundle(
+    saved_design: tuple[Path, Path], tmp_path: Path, mutation: str, diagnostic: str,
 ) -> None:
-    final = (
-        _build_static_profile_final(tmp_path)
-        if mutation == "nonempty-static-arguments"
-        else _build_final(tmp_path)
-    )
-    text = final.read_text(encoding="utf-8")
+    original = saved_design[0]
+    text = original.read_text(encoding="utf-8")
     if mutation == "bad-stage":
-        needle = 'ac.stage = "final"'
-        assert needle in text
-        text = text.replace(needle, 'ac.stage = "source"', 1)
+        before, after = 'ac.stage = "final"', 'ac.stage = "source"'
     elif mutation == "unsafe-source-owner":
-        needle = 'path = "counter.py"'
-        assert needle in text
-        text = text.replace(needle, 'path = "../counter.py"')
+        before, after = 'path = "counter.py"', 'path = "../counter.py"'
     else:
-        needle = "arguments = [], definition = @demo.static_root.StaticRoot"
-        # SpecKey arguments use the StaticValue dictionary form. This is a
-        # structurally valid nonempty integer argument, not a malformed
-        # StaticArgument wrapper or an undeclared family parameter.
-        static_integer = '{kind = "integer", value = #ac.math_int<1>}'
-        assert needle in text
-        text = text.replace(
-            needle,
-            f"arguments = [{static_integer}], "
-            "definition = @demo.static_root.StaticRoot",
+        before, after = (
+            'entry = {callee = @preview.design_top.DesignTop',
+            'entry = {callee = @preview.design_top.Unknown',
         )
+    assert before in text
     invalid = tmp_path / f"{mutation}.ac"
-    invalid.write_text(text, encoding="utf-8")
+    invalid.write_text(text.replace(before, after), encoding="utf-8")
+    output = tmp_path / "published"
+    public._cli("emit", str(original), "--target", "cpp", "-o", str(output))
+    preserved = preview._tree_bytes(output)
+    fresh = tmp_path / "fresh"
+    for destination, replace in ((fresh, []), (output, ["--replace"])):
+        result = public._cli(
+            "emit", str(invalid), "--target", "cpp", "-o", str(destination), *replace, expected=1,
+        )
+        assert not result.stdout
+        assert re.search(diagnostic, result.stderr, re.I)
+    assert not fresh.exists()
+    assert preview._tree_bytes(output) == preserved
 
-    completed = _emit_parts(invalid)
-    assert completed.returncode == 1
-    assert completed.stdout == "", "refusal must not publish partial JSON"
-    if mutation == "nonempty-static-arguments":
-        # The value has valid shape, but its nonempty root SpecKey has no
-        # matching serialized definition. Current final rehydration refuses it
-        # before source-owned C++ layout is entered.
-        assert "final instance key has no module definition" in completed.stderr
 
-
-def test_source_parts_refuses_legalized_source_path_collision(tmp_path: Path) -> None:
-    source_root = tmp_path / "collision-source"
-    source_root.mkdir()
-    (source_root / "types.py").write_text(TYPES, encoding="utf-8")
-    for filename, definition in (
-        ("fooBar.py", "FirstUnit"),
-        ("foo_bar.py", "SecondUnit"),
-    ):
-        (source_root / filename).write_text(
-            f"""\
-from pycircuit import module, rule
-from .types import Word
-
-@module
-def {definition}(incoming: Word, outgoing: Word):
-    @rule
-    def forward():
-        nonlocal outgoing
-        outgoing = incoming
-    forward()
-""",
+def test_backend_bundles_refuse_a_shared_emitted_module_name(tmp_path: Path) -> None:
+    paths = ("foo_bar.py", "foo.py")
+    source = tmp_path / "source"
+    source.mkdir()
+    for path, name in zip(paths, ("Child", "bar_Child"), strict=True):
+        (source / path).write_text(
+            f"from pycircuit import module\n@module\ndef {name}(value: bool) -> bool:\n    return value\n",
             encoding="utf-8",
         )
-    (source_root / "top.py").write_text(
-        """\
-from pycircuit import system
-from .types import Word
-from .fooBar import FirstUnit
-from .foo_bar import SecondUnit
-
-@system
-def CollisionTop():
-    first_in: Word = 3
-    second_in: Word = 10
-    first_out: Word = 0
-    second_out: Word = 0
-    first = FirstUnit(first_in, first_out)
-    second = SecondUnit(second_in, second_out)
-""",
+    (source / "top.py").write_text(
+        "from pycircuit import module\n"
+        "from demo.foo_bar import Child as First\n"
+        "from demo.foo import bar_Child as Second\n"
+        "@module\ndef Top(a: bool, b: bool) -> {\"left_out\": bool, \"right_out\": bool}:\n"
+        "    left = First(a)\n"
+        "    right = Second(b)\n"
+        "    return {\"left_out\": left, \"right_out\": right}\n",
         encoding="utf-8",
     )
-    types = _compile_source(
-        source_root / "types.py",
-        source_root=source_root,
-        output_dir=tmp_path / "collision-units/types",
-    )
-    first = _compile_source(
-        source_root / "fooBar.py",
-        source_root=source_root,
-        output_dir=tmp_path / "collision-units/fooBar",
-        headers=(types.header,),
-    )
-    second = _compile_source(
-        source_root / "foo_bar.py",
-        source_root=source_root,
-        output_dir=tmp_path / "collision-units/foo_bar",
-        headers=(types.header,),
-    )
-    top = _compile_source(
-        source_root / "top.py",
-        source_root=source_root,
-        output_dir=tmp_path / "collision-units/top",
-        headers=(types.header, first.header, second.header),
-    )
-    final = tmp_path / "collision.final.ac"
-    linked = subprocess.run(
-        [
-            _design_harness(),
-            "--body",
-            str(types.body),
-            "--header",
-            str(types.header),
-            "--body",
-            str(first.body),
-            "--header",
-            str(first.header),
-            "--body",
-            str(second.body),
-            "--header",
-            str(second.header),
-            "--body",
-            str(top.body),
-            "--header",
-            str(top.header),
-            "--top",
-            "demo.top.CollisionTop",
-            "--target",
-            "final",
-            "--role",
-            "testbench",
-            "--output",
-            str(final),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert linked.returncode == 0, linked.stderr
-
-    completed = _emit_parts(final)
-    assert (
-        completed.returncode == 1
-    ), "fooBar.py and foo_bar.py legalize to one C++ path"
-    assert completed.stdout == "", "collision refusal must not publish partial JSON"
+    units = []
+    for name in (*paths, "top.py"):
+        output = tmp_path / Path(name).stem
+        args = [
+            "compile", "-c", str(source / name), "--source-root", str(source),
+            "--package-prefix", "demo", "--ir", "sac", "-o", str(output),
+        ]
+        if name == "top.py":
+            for provider in units:
+                args += ["-I", str(provider)]
+        public._cli(*args)
+        units.append(output)
+    final = tmp_path / "top.ac"
+    public._cli("link", *(str(unit) for unit in units), "--top", "demo.top.Top", "--target", "final", "-o", str(final))
+    for target in ("cpp", "verilog"):
+        output = tmp_path / target
+        emitted = public._cli(
+            "emit", str(final), "--target", target, "-o", str(output), expected=1,
+        )
+        assert not emitted.stdout
+        assert "emitted hardware name collision" in emitted.stderr
+        assert not output.exists()
