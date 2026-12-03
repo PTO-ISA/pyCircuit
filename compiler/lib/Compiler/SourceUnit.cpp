@@ -276,9 +276,10 @@ extractStructuredSourceInterface(ModuleOp body) {
       auto name = entry ? entry.getAs<StringAttr>("name") : StringAttr();
       auto target =
           entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
-      if (!name || !target || !names.insert(name.getValue()).second)
+      auto import = entry ? entry.getAs<IntegerAttr>("import_binding") : IntegerAttr();
+      if (!name || (!target && !import) || !names.insert(name.getValue()).second)
         return body.emitOpError(
-            "sac.exports requires unique name/target entries");
+            "sac.exports requires unique names and a target or import binding");
     }
   }
   OwningOpRef<ModuleOp> interface(cast<ModuleOp>(body->clone()));

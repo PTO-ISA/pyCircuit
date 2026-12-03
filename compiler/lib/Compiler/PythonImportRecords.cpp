@@ -6620,6 +6620,21 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
                                                     right.get("target")) < 0;
   });
   if (structuredSource) {
+    llvm::DenseMap<std::pair<Attribute, Attribute>, unsigned> importOrdinals;
+    for (auto [ordinal, raw] : llvm::enumerate(imports)) {
+      auto binding = cast<DictionaryAttr>(raw);
+      importOrdinals.try_emplace({binding.get("target"), binding.get("site")},
+                                ordinal);
+    }
+    for (Attribute &raw : exports) {
+      auto binding = cast<DictionaryAttr>(raw);
+      auto imported =
+          importOrdinals.find({binding.get("target"), binding.get("site")});
+      if (imported != importOrdinals.end())
+        raw = b.getDictionaryAttr({
+            b.getNamedAttr("name", binding.get("name")),
+            b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))});
+    }
     (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
     for (Operation &declaration : *body->getBody())

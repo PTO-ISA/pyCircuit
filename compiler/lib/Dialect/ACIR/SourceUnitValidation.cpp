@@ -306,6 +306,35 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
     if (failed(interface))
       return failure();
     result = std::move(*interface);
+    SmallVector<Attribute> exports(result.exports.begin(), result.exports.end());
+    bool expanded = false;
+    Builder builder(unit.getContext());
+    for (Attribute &raw : exports) {
+      auto entry = dyn_cast<DictionaryAttr>(raw);
+      if (!entry || !entry.get("import_binding"))
+        continue;
+      auto name = entry.getAs<StringAttr>("name");
+      auto ordinal = entry.getAs<IntegerAttr>("import_binding");
+      if (!name || !ordinal || !ordinal.getType().isInteger(64) ||
+          ordinal.getInt() < 0 ||
+          static_cast<uint64_t>(ordinal.getInt()) >= result.importBindings.size() ||
+          entry.size() != 2)
+        return emitError() << "external SAC export requires an explicit nominal "
+                             "import binding";
+      auto binding = dyn_cast<DictionaryAttr>(result.importBindings[ordinal.getInt()]);
+      auto target = binding ? binding.getAs<FlatSymbolRefAttr>("target")
+                            : FlatSymbolRefAttr();
+      auto site = binding ? binding.getAs<DictionaryAttr>("site") : DictionaryAttr();
+      if (!target || !site)
+        return emitError() << "external SAC export requires an explicit nominal "
+                             "import with a target and source site";
+      raw = builder.getDictionaryAttr({builder.getNamedAttr("name", name),
+                                       builder.getNamedAttr("target", target),
+                                       builder.getNamedAttr("site", site)});
+      expanded = true;
+    }
+    if (expanded)
+      result.exports = builder.getArrayAttr(exports);
   } else {
     auto owner =
         verifyEnvelope(unit, body ? kind.getValue() : "interface", emitError);
