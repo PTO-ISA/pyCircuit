@@ -395,6 +395,55 @@ def test_public_compile_link_and_both_emitters_recover_replacement_process_crash
             _assert_control_clean(destination, lock_identity)
 
 
+def test_saved_structured_program_recovers_policy_replacement_crashes(
+    tmp_path: Path,
+) -> None:
+    env = _environment()
+    source = tmp_path / "source"
+    shutil.copytree(FIXTURE / "old", source)
+    unit = tmp_path / "unit"
+    _checked(_compile(source, unit), env=env, cwd=tmp_path)
+    arguments = (
+        "link", str(unit), "--ir", "structured", "--target", "gfir",
+        "--top", "measurement.root.Root", "--reset-semantics",
+    )
+    destination = tmp_path / "program"
+    expected = tmp_path / "new-policy"
+    old_command = _cli(*arguments, "strict", "-o", str(destination))
+    new_command = _cli(*arguments, "if_one", "-o", str(destination), "--replace")
+    _checked(old_command, env=env, cwd=tmp_path)
+    _checked(_cli(*arguments, "if_one", "-o", str(expected)), env=env, cwd=tmp_path)
+    before, after = _snapshot(destination), _snapshot(expected)
+    assert before is not None and after is not None and before != after
+
+    for point in PUBLICATION_POINTS:
+        _checked(_replace(old_command), env=env, cwd=tmp_path)
+        assert _snapshot(destination) == before
+        lock_identity = _lock_identity(destination)
+        _crash_at(new_command, point, env=env, cwd=tmp_path)
+        _assert_replacement_crash_shape(
+            destination,
+            artifact="structured-program",
+            target=None,
+            point=point,
+            old_bytes=before,
+            new_bytes=after,
+            lock_identity=lock_identity,
+        )
+        _checked(
+            _cli("link", "--from-gfir", str(destination), "--verify-only"),
+            env=env,
+            cwd=tmp_path,
+        )
+        committed = point == "after_journal_committed"
+        assert _snapshot(destination) == (after if committed else before)
+        if committed:
+            assert _snapshot(_control(destination) / "previous") == before
+            _checked(new_command, env=env, cwd=tmp_path)
+            assert _snapshot(destination) == after
+        _assert_control_clean(destination, lock_identity)
+
+
 def test_first_source_unit_publication_restores_absence_before_commit(
     tmp_path: Path,
 ) -> None:

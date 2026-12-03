@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import sys
 
 import pytest
 from test_source_system_execution import (
@@ -332,67 +331,3 @@ def test_anchor_verification_rejects_rebinding_options(tmp_path, saved_anchor, e
     result = _cli("link", "--from-anchor", str(saved_anchor), "--verify-only", *extra)
     assert result.returncode != 0 and "Traceback" not in result.stderr
     assert _tree(saved_anchor) == before
-
-
-@pytest.mark.skipif(
-    os.name == "nt", reason="Existing SIGKILL recovery harness is POSIX-only"
-)
-def test_anchor_publication_recovers_each_replacement_crash(tmp_path):
-    from test_publication_process_recovery import (
-        PUBLICATION_POINTS,
-        _assert_control_clean,
-        _assert_replacement_crash_shape,
-        _crash_at,
-        _lock_identity,
-    )
-
-    destination = _publish(tmp_path, remove_sources=False)
-    before = _tree(destination)
-    arguments = [
-        "link",
-        str(tmp_path / "provider"),
-        str(tmp_path / "consumer"),
-        "--top",
-        TOP,
-        "--target",
-        "anchor",
-        "--reset-semantics",
-    ]
-    expected = tmp_path / "new-policy"
-    _ok(_cli(*arguments, "if_one", "-o", str(expected)))
-    after = _tree(expected)
-    assert before != after
-    for point in PUBLICATION_POINTS:
-        _ok(_cli(*arguments, "strict", "-o", str(destination), "--replace"))
-        assert _tree(destination) == before
-        lock_identity = _lock_identity(destination)
-        command = [
-            sys.executable,
-            "-m",
-            "pycircuit.cli",
-            *arguments,
-            "if_one",
-            "-o",
-            str(destination),
-            "--replace",
-        ]
-        _crash_at(command, point, env=os.environ.copy(), cwd=tmp_path)
-        _assert_replacement_crash_shape(
-            destination,
-            artifact="anchor",
-            target=None,
-            point=point,
-            old_bytes=before,
-            new_bytes=after,
-            lock_identity=lock_identity,
-        )
-        _ok(_cli("link", "--from-anchor", str(destination), "--verify-only"))
-        assert _tree(destination) == (
-            after if point == "after_journal_committed" else before
-        )
-        if point == "after_journal_committed":
-            # Existing shared reads accept committed bytes without taking an
-            # exclusive cleanup lock. The next writer finishes that cleanup.
-            _ok(_cli(*arguments, "if_one", "-o", str(destination), "--replace"))
-            assert _tree(destination) == after
-        _assert_control_clean(destination, lock_identity)
