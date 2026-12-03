@@ -1648,6 +1648,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }();
         if (failed(replacement))
           return failure();
+        if (selected.field) {
+          BindingBoundary field(structFieldPort(selected.field, target), true);
+          replacement = applyBindingBoundary(*replacement, field, rhs, at,
+                                             decl.symbol);
+          if (failed(replacement))
+            return failure();
+        }
         auto converted = exactType(*replacement, selected.type, rhs, at);
         if (failed(converted))
           return failure();
