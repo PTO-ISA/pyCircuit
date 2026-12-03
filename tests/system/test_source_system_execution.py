@@ -287,7 +287,7 @@ def _branch_method_units(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "branch method provider unit"
     consumer = tmp_path / "branch method consumer unit"
-    _ok(_compile(source, "method_branch_provider.py", provider))
+    _ok(_compile(source, "method_branch_provider.py", provider, ir="sac"))
     provider_source = source / "method_branch_provider.py"
     provider_source.unlink()
     receipt = json.loads((provider / "unit.json").read_text())
@@ -296,7 +296,7 @@ def _branch_method_units(tmp_path):
     provider_body.rename(hidden_body)
     try:
         assert not provider_body.exists()
-        _ok(_compile(source, "method_branch_bench.py", consumer, [provider]))
+        _ok(_compile(source, "method_branch_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden_body.rename(provider_body)
     assert not provider_source.exists()
@@ -314,7 +314,7 @@ def _conditional_method_program(tmp_path, *, probe=False):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "conditional provider unit"
     consumer = tmp_path / "conditional consumer unit"
-    _ok(_compile(source, provider_name, provider))
+    _ok(_compile(source, provider_name, provider, ir="sac"))
     (source / provider_name).unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
@@ -322,48 +322,34 @@ def _conditional_method_program(tmp_path, *, probe=False):
     body.rename(hidden)
     try:
         assert not body.exists() and not (source / provider_name).exists()
-        _ok(_compile(source, consumer_name, consumer, [provider]))
+        _ok(_compile(source, consumer_name, consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
 
-    before = tmp_path / "conditional transaction input.ac"
-    after = tmp_path / "conditional transaction output.ac"
-    final = tmp_path / "conditional system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
     name = (
         "method_conditional_probe.ConditionalProbe"
         if probe
         else "method_conditional_bench.ExerciseConditionalMethods"
     )
-    arguments += [
-        "--top",
-        f"checks.{name}",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(before),
-        "--transaction-output-out",
-        str(after),
-    ]
-    _ok(_run(arguments))
-    assert '"ac.method.call"' in before.read_text()
-    assert "ac.branch" in before.read_text()
-    assert '"ac.method.call"' not in after.read_text()
-    assert "ac.branch" not in after.read_text()
-    assert "ac.sampled_admission" in after.read_text()
-    return final, before, after
+    return _refine_method_gfir(tmp_path, "conditional", provider, consumer, f"checks.{name}")
+
+
+def _refine_method_gfir(tmp_path, name, provider, consumer, top):
+    graph = tmp_path / (name + " gfir")
+    _ok(_cli(
+        "link", "--ir", "structured", "--target", "gfir", str(provider), str(consumer),
+        "--top", top, "-o", str(graph),
+    ))
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    compact = assembly.read_text()
+    assert "gfir.method" in compact and "gfir.call" in compact and "gfir.if" in compact
+    final = tmp_path / (name + " system.ac")
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
+    refined = final.read_text()
+    assert "ac.sampled_admission" in refined
+    assert "gfir.call" not in refined and "gfir.if" not in refined
+    return final, assembly, receipt
 
 
 def _assert_conditional_method_rows(rows):
@@ -1006,48 +992,17 @@ endmodule
 
 
 def _branch_method_program(tmp_path):
-    source, provider, consumer = _branch_method_units(tmp_path)
-    transaction_input = tmp_path / "branch method transaction input.ac"
-    transaction_output = tmp_path / "branch method transaction output.ac"
-    final = tmp_path / "branch method system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
+    _, provider, consumer = _branch_method_units(tmp_path)
+    final, assembly, receipt = _refine_method_gfir(
+        tmp_path, "branch method", provider, consumer,
         "checks.method_branch_bench.ExerciseMethodBranches",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(transaction_input),
-        "--transaction-output-out",
-        str(transaction_output),
-    ]
-    _ok(_run(arguments))
-    assert transaction_input.is_file() and transaction_output.is_file()
-    before = transaction_input.read_text()
-    after = transaction_output.read_text()
+    )
     final_text = final.read_text()
-    assert '"ac.method.call"' in before
-    assert "ac.branch" in before
-    assert "ac.sampled_admission" in after
-    assert '"ac.method.call"' not in after
-    assert "ac.branch" not in after
     assert final_text.count('"ac.observe"(') == 6
     assert final_text.count("ac.observation_id") == 6
     assert final_text.count('kind = "assert"') >= 2
     assert "invocation" in final_text and "owner" in final_text
-    return source, provider, consumer, final, transaction_input, transaction_output
+    return final, assembly, receipt
 
 
 def _branch_probe_program(tmp_path, mode):
@@ -1075,11 +1030,12 @@ def _branch_probe_program(tmp_path, mode):
         f"        {calls[mode]}\n\n"
     )
     consumer = tmp_path / f"branch {mode} consumer unit"
-    _ok(_compile(source, probe.name, consumer, [provider]))
+    _ok(_compile(source, probe.name, consumer, [provider], ir="sac"))
     final = tmp_path / f"branch {mode} probe.ac"
     _ok(
         _cli(
             "link",
+            "--ir", "structured", "--target", "final",
             str(provider),
             str(consumer),
             "--top",
@@ -3153,18 +3109,11 @@ def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_pa
 def test_method_branch_system_executes_shared_candidates_from_one_final_artifact(
     tmp_path,
 ):
-    (
-        _,
-        _,
-        _,
-        final,
-        transaction_input,
-        transaction_output,
-    ) = _branch_method_program(tmp_path)
+    final, assembly, receipt = _branch_method_program(tmp_path)
     final_digest = hashlib.sha256(final.read_bytes()).hexdigest()
     stage_digests = {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     }
     transcripts = []
     failures = []
@@ -3214,8 +3163,8 @@ def test_method_branch_system_executes_shared_candidates_from_one_final_artifact
     assert failures[0] == failures[1] == transcripts[0]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == final_digest
     assert {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     } == stage_digests
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
 
@@ -3344,8 +3293,8 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
 def test_conditional_method_system_candidates_and_effects_from_one_final_artifact(
     tmp_path,
 ):
-    final, before, after = _conditional_method_program(tmp_path)
-    artifacts = (final, before, after)
+    final, assembly, receipt = _conditional_method_program(tmp_path)
+    artifacts = (final, assembly, receipt)
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     transcripts = []
     entries = []
@@ -3405,8 +3354,8 @@ def test_conditional_method_system_candidates_and_effects_from_one_final_artifac
 
 
 def test_conditional_method_four_state_effects_and_system_rollback(tmp_path):
-    final, before, after = _conditional_method_program(tmp_path, probe=True)
-    artifacts = (final, before, after)
+    final, assembly, receipt = _conditional_method_program(tmp_path, probe=True)
+    artifacts = (final, assembly, receipt)
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     cpp = tmp_path / "conditional-probe-cpp"
     cpp.mkdir()

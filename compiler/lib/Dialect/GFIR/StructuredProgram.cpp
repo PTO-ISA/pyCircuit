@@ -833,9 +833,14 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
   auto module = definition.module;
   auto &body = module.getBody().front();
   for (auto [index, rule] : llvm::enumerate(body.getOps<RuleOp>())) {
-    auto &ordered = rule.getBody().front();
+    SmallVector<CallOp> orderedCalls;
+    rule.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+      if (auto call = dyn_cast<CallOp>(operation))
+        orderedCalls.push_back(call);
+      return isa<RuleOp, IfOp>(operation) ? WalkResult::advance() : WalkResult::skip();
+    });
     bool usesChild = false;
-    for (auto call : ordered.getOps<CallOp>()) {
+    for (auto call : orderedCalls) {
       auto receiver = call.getReceiverAttr();
       if (!receiver && !call.getBindingsAttr())
         continue;
@@ -891,12 +896,9 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
       usesChild = true;
     }
     if (usesChild)
-      for (Operation &op : ordered) {
-        auto call = dyn_cast<CallOp>(op);
-        if (isa<IfOp, LoopOp>(op) ||
-            (call && call.getReceiverAttr() && !calls.contains(&op)))
-          return op.emitOpError("child Method caller requires a direct ordered body");
-      }
+      for (auto call : orderedCalls)
+        if (call.getReceiverAttr() && !calls.contains(call))
+          return call.emitOpError("bound Methods cannot share a Rule with native resource calls");
   }
   return success();
 }

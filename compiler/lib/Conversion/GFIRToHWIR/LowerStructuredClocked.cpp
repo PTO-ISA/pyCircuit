@@ -1670,16 +1670,23 @@ LogicalResult ClockedMaterializer::lowerBranch(
     sampled->path = parentPath;
     sampled->pathIdentity = parentPathIdentity;
   }
-  for (unsigned state : writes) {
-    if (bound && thenState[state] == local[state] &&
+  auto mergeState = [&](unsigned state, bool changedOnly) {
+    if (changedOnly && thenState[state] == local[state] &&
         elseState[state] == local[state] &&
         thenIntents[state] == localIntents[state] &&
         elseIntents[state] == localIntents[state])
-      continue;
+      return;
     local[state] = merge(elseState[state], predicate, thenState[state]);
     localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
         {predicate, thenIntents[state], elseIntents[state]}, {bit})->getResult(0);
-  }
+  };
+  for (unsigned state : writes)
+    mergeState(state, bound);
+  // A Rule's bound calls can update remote slots beyond the local state
+  // inventory. Preserve only the candidates and intents from the chosen arm.
+  if (!bound)
+    for (unsigned state = states.size(); state < local.size(); ++state)
+      mergeState(state, true);
   for (auto [result, yes, no] : llvm::zip(branch.getResults(), *thenValues, *elseValues))
     mapping.map(result, merge(no, predicate, yes));
   return success();

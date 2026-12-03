@@ -558,7 +558,9 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (auto child = plan.childMethodCalls.find(call);
           child != plan.childMethodCalls.end()) {
         const auto &invocation = child->second;
-        uses.sampledControls += invocation.requiresSampling;
+        // Entering a bound Method is an ordered event in a selected arm,
+        // including calls that would not otherwise need sampling.
+        uses.sampledControls += invocation.requiresSampling || isArm;
         if (invocation.path.empty()) {
           const auto &effects = plan.directMethodEffects.find(invocation.method)->second;
           uses.states.append(effects.states);
