@@ -2,6 +2,7 @@
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceHeaderHelpers.h"
 #include "StructuredExecutionProjection.h"
 #include "StructuredHelperInlining.h"
@@ -570,6 +571,8 @@ public:
       if (failed(projected))
         return failure();
       operationOwners_[projected->get()] = operationOwners_.lookup(root_);
+      if (auto sites = sourceSites_.lookup(root_))
+        sourceSites_[projected->get()] = sites;
       modules_[root_.getSymName()] = projected->get();
       projectedRoot_ = std::move(*projected);
       root_ = projectedRoot_.get();
@@ -730,6 +733,8 @@ private:
     if (!children.empty())
       retypeSpecializedCalls(cast<sac::ModuleOp>(copy));
     operationOwners_[copy] = operationOwners_.lookup(source);
+    if (auto sites = sourceSites_.lookup(source))
+      sourceSites_[copy] = sites;
     auto variant = cast<sac::ModuleOp>(copy);
     modules_[variant.getSymName()] = variant;
     specializations_.try_emplace(key, variant);
@@ -787,6 +792,24 @@ private:
         stripStructuredProvenance(*compact);
         unit.body = *compact;
         normalizedBodies_.push_back(std::move(compact));
+      }
+      if (Attribute rawSites = unit.body->getAttr(ac::detail::sourceSitesAttr)) {
+        auto table = dyn_cast<ArrayAttr>(rawSites);
+        if (!table)
+          return unit.body.emitOpError("source provenance must be an array");
+        SymbolTable symbols(unit.body);
+        for (Attribute raw : table) {
+          auto group = dyn_cast<ArrayAttr>(raw);
+          auto definition = group && group.size() == 3
+                                ? dyn_cast<FlatSymbolRefAttr>(group[0])
+                                : FlatSymbolRefAttr();
+          Operation *subject = definition ? symbols.lookup(definition.getValue())
+                                          : nullptr;
+          if (!isa_and_nonnull<sac::ModuleOp, ac::StructOp, ac::EnumOp>(subject) ||
+              isImportSnapshot(subject) ||
+              !sourceSites_.try_emplace(subject, group).second)
+            return unit.body.emitOpError("invalid source provenance subject");
+        }
       }
       for (Operation &op : unit.body.getBody()->getOperations()) {
         StringAttr name = SymbolTable::getSymbolName(&op);
@@ -1184,6 +1207,7 @@ private:
     if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
       return failure();
     stripStructuredProvenance(*package_);
+    attachSourceSites(owners);
     if (failed(verify(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
@@ -1197,6 +1221,39 @@ private:
     return success();
   }
 
+  void attachSourceSites(ArrayRef<Attribute> owners) {
+    DenseMap<Attribute, SmallVector<Attribute>> tables;
+    DenseSet<Attribute> retainedGroups;
+    DenseMap<Attribute, NamedAttrList> aliases;
+    for (const auto &[subject, group] : sourceSites_) {
+      // Declaration-only sources keep their inventory, including unused
+      // nominals. Modules contribute only when selected for this design.
+      if (!isa<ac::StructOp, ac::EnumOp>(subject) && !selected_.contains(subject))
+        continue;
+      auto owner = operationOwners_.lookup(subject);
+      if (retainedGroups.insert(group).second)
+        tables[owner].push_back(group);
+      auto actual = SymbolTable::getSymbolName(subject);
+      if (cast<FlatSymbolRefAttr>(group[0]).getValue() != actual.getValue())
+        aliases[owner].set(actual, group[0]);
+    }
+    SmallVector<Attribute> records;
+    for (Attribute owner : owners) {
+      auto found = tables.find(owner);
+      if (found == tables.end())
+        continue;
+      auto &groups = found->second;
+      llvm::sort(groups, [](Attribute lhs, Attribute rhs) {
+        return cast<FlatSymbolRefAttr>(cast<ArrayAttr>(lhs)[0]).getValue() <
+               cast<FlatSymbolRefAttr>(cast<ArrayAttr>(rhs)[0]).getValue();
+      });
+      records.push_back(builder.getArrayAttr(
+          {owner, builder.getArrayAttr(groups), aliases[owner].getDictionary(context)}));
+    }
+    if (!records.empty())
+      (*package_)->setAttr(ac::detail::sourceSitesAttr, builder.getArrayAttr(records));
+  }
+
   ArrayRef<StructuredLinkUnit> units;
   ac::detail::EmitError emitError;
   MLIRContext *context;
@@ -1208,6 +1265,7 @@ private:
   llvm::StringMap<Operation *> declarations_;
   llvm::StringMap<Operation *> registerImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
+  DenseMap<Operation *, ArrayAttr> sourceSites_;
   DenseSet<Attribute> constantSymbols_;
   DenseSet<Operation *> selected_;
   SmallVector<Operation *> worklist_;

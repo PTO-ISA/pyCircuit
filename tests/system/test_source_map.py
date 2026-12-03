@@ -83,7 +83,7 @@ def _expected_origins(filename):
     return sorted(expected)
 
 
-def _compile_saved_final(tmp_path, sources, imports, *, ir):
+def _compile_saved_final(tmp_path, sources, imports, *, ir, readback=False):
     source = tmp_path / "source"
     source.mkdir()
     units = tmp_path / "published" / "units"
@@ -114,29 +114,35 @@ def _compile_saved_final(tmp_path, sources, imports, *, ir):
         public._cli(*command)
         directories[name] = directory
     final = tmp_path / "published" / "final.ac"
+    output = final.parent / "gfir" if readback else final
     public._cli(
         "link",
         "--ir",
         ir,
-        *(("--target", "final") if ir == "structured" else ()),
+        *(("--target", "gfir" if readback else "final") if ir == "structured" else ()),
         *(str(directory) for directory in directories.values()),
         "--top",
         "source_public.design_top.DesignTop",
         "-o",
-        str(final),
+        str(output),
     )
     shutil.rmtree(source)
     shutil.rmtree(units)
+    if readback:
+        public._cli(
+            "link", "--from-gfir", str(output), "--target", "final", "-o", str(final)
+        )
     return final
 
 
-def _compile_legacy_closure(tmp_path, *, extended=False):
+def _compile_ast_fixture(tmp_path, *, ir, extended=False, readback=False):
     names = SOURCES if extended else ("types.py", "child.py", "design_top.py")
     return _compile_saved_final(
         tmp_path,
         {name: SOURCES[name] for name in names},
         {"design_top.py": ("child.py",), "facade/__init__.py": ("types.py",)},
-        ir="acir",
+        ir=ir,
+        readback=readback,
     )
 
 
@@ -210,10 +216,11 @@ def _map_rows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def test_legacy_acir_maps_inventory_exact_final_origins_for_both_targets(
-    tmp_path: Path,
+@pytest.mark.parametrize(("ir", "readback"), [("acir", False), ("structured", True)])
+def test_native_maps_inventory_exact_final_origins_for_both_targets(
+    tmp_path: Path, ir: str, readback: bool
 ) -> None:
-    final = _compile_legacy_closure(tmp_path)
+    final = _compile_ast_fixture(tmp_path, ir=ir, readback=readback)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -250,10 +257,11 @@ def test_legacy_acir_maps_inventory_exact_final_origins_for_both_targets(
     ]
 
 
-def test_legacy_acir_maps_cover_empty_facade_unicode_and_private_unused_units(
-    tmp_path: Path,
+@pytest.mark.parametrize("ir", ["acir", "structured"])
+def test_final_maps_cover_empty_facade_unicode_and_private_unused_units(
+    tmp_path: Path, ir: str
 ) -> None:
-    final = _compile_legacy_closure(tmp_path, extended=True)
+    final = _compile_ast_fixture(tmp_path, ir=ir, extended=True)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -344,10 +352,7 @@ def test_removed_facade_inventory_is_not_historical_authentication(
     # otherwise unreferenced source envelope.
     from test_enum_source_units import _generic, _replace_attribute, _value_span
 
-    compile_closure = (
-        _compile_structured_closure if ir == "structured" else _compile_legacy_closure
-    )
-    final = compile_closure(tmp_path, extended=True)
+    final = _compile_ast_fixture(tmp_path, ir=ir, extended=True)
     text = _generic(final, tmp_path / "generic.mlir")
     start, end = _value_span(text, "ac.source_units")
     inventory = text[start:end]

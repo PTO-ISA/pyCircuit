@@ -86,6 +86,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   Operation *module = createOp(
       b, decl.node.location(b.getContext(), source.path), "sac.module", {}, {},
       moduleAttrs, 1);
+  recordSourceSite("ac.module", decl.symbol, decl.node);
   if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
     return failure();
   Block *graph = new Block();
@@ -547,6 +548,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     Operation *instance = createOp(
         at, location, "sac.instance", instanceParams, {handleType},
         instanceAttrs);
+    recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<Type> callInputs{handleType};
     llvm::append_range(callInputs, inputTypes);
     SmallVector<Value> operands{instance->getResult(0)};
@@ -1478,6 +1480,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         {},
         callableAttrs,
         callable.syntax.guard ? 2 : 1);
+    if (!isMethod)
+      authoredSites.push_back({b.getStringAttr("ac.rule"),
+                               rule->getAttrOfType<DictionaryAttr>("occurrence"),
+                               rule->getLoc(), {}});
 
     auto emitRegion = [&](Region &region, bool guard) -> LogicalResult {
       Block *block = new Block();

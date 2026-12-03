@@ -1,5 +1,6 @@
 #include "SourceUnit.h"
 #include "StructuredSource.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "PythonImportRecords.h"
@@ -209,6 +210,7 @@ DictionaryAttr exportOccurrence(StringAttr symbol, ArrayAttr exports,
 } // namespace
 
 void stripStructuredProvenance(ModuleOp module) {
+  Attribute sites = module->removeAttr(ac::detail::sourceSitesAttr);
   AttrTypeReplacer replacer;
   llvm::DenseSet<DictionaryAttr> sampleSchedules;
   replacer.addReplacement([](ac::BitsType bits) -> std::optional<Type> {
@@ -260,6 +262,8 @@ void stripStructuredProvenance(ModuleOp module) {
   replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
                                        /*replaceLocs=*/false,
                                        /*replaceTypes=*/true);
+  if (sites)
+    module->setAttr(ac::detail::sourceSitesAttr, sites);
 }
 
 FailureOr<OwningOpRef<ModuleOp>>
@@ -278,6 +282,7 @@ extractStructuredSourceInterface(ModuleOp body) {
     }
   }
   OwningOpRef<ModuleOp> interface(cast<ModuleOp>(body->clone()));
+  (*interface)->removeAttr(ac::detail::sourceSitesAttr);
   (*interface)->setAttr("sac.unit_kind",
                         StringAttr::get(body.getContext(), "interface"));
   interface->getBody()->getOperations().clear();

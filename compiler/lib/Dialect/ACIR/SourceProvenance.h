@@ -1,0 +1,154 @@
+#ifndef PYCIRCUIT_LIB_DIALECT_ACIR_SOURCEPROVENANCE_H
+#define PYCIRCUIT_LIB_DIALECT_ACIR_SOURCEPROVENANCE_H
+
+#include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "mlir/IR/Builders.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
+
+#include <limits>
+
+namespace acir::ac::detail {
+
+inline constexpr llvm::StringLiteral sourceSitesAttr = "ac.source_sites";
+
+struct AuthoredSite {
+  mlir::StringAttr operation;
+  mlir::DictionaryAttr occurrence;
+  mlir::LocationAttr location;
+  mlir::StringAttr instance;
+};
+
+// A file owns one table. Each definition stores its common AST path prefix;
+// each row stores the remainder and the line/column relative to that file.
+inline mlir::ArrayAttr encodeAuthoredSites(mlir::DictionaryAttr owner,
+                                          llvm::ArrayRef<AuthoredSite> sites) {
+  mlir::Builder b(owner.getContext());
+  llvm::MapVector<mlir::Attribute, llvm::SmallVector<const AuthoredSite *>>
+      byDefinition;
+  auto getSite = [](const AuthoredSite &site) {
+    return site.occurrence.getAs<mlir::DictionaryAttr>("site");
+  };
+  auto getPath = [&](const AuthoredSite &site) {
+    return getSite(site).getAs<mlir::ArrayAttr>("ast_path").getValue();
+  };
+  auto compactPath = [&](llvm::ArrayRef<mlir::Attribute> path) {
+    llvm::SmallVector<mlir::Attribute> components;
+    for (auto raw : path) {
+      auto component = mlir::cast<mlir::DictionaryAttr>(raw);
+      auto kind = component.getAs<mlir::StringAttr>("kind").getValue();
+      components.push_back(component.get(kind == "field" ? "name" : "value"));
+    }
+    return b.getArrayAttr(components);
+  };
+  for (const AuthoredSite &site : sites)
+    byDefinition[getSite(site).get("definition")].push_back(&site);
+
+  llvm::SmallVector<mlir::Attribute> definitions;
+  auto file = owner.getAs<mlir::StringAttr>("path");
+  for (auto &[definition, entries] : byDefinition) {
+    auto prefix = getPath(*entries.front());
+    for (const auto *entry : entries) {
+      auto path = getPath(*entry);
+      size_t length = 0;
+      while (length < std::min(prefix.size(), path.size()) &&
+             prefix[length] == path[length])
+        ++length;
+      prefix = prefix.take_front(length);
+    }
+    llvm::SmallVector<mlir::Attribute> rows;
+    for (const auto *entry : entries) {
+      mlir::Attribute where = entry->location;
+      if (auto loc = mlir::dyn_cast<mlir::FileLineColLoc>(where);
+          loc && loc.getFilename() == file)
+        where = b.getDenseI64ArrayAttr({loc.getLine(), loc.getColumn()});
+      llvm::SmallVector<mlir::Attribute> row = {
+          entry->operation, compactPath(getPath(*entry).drop_front(prefix.size())),
+          where};
+      if (entry->instance)
+        row.push_back(entry->instance);
+      if (auto expansion = entry->occurrence.getAs<mlir::ArrayAttr>("expansion");
+          expansion && !expansion.empty())
+        row.push_back(expansion);
+      rows.push_back(b.getArrayAttr(row));
+    }
+    definitions.push_back(
+        b.getArrayAttr({definition, compactPath(prefix), b.getArrayAttr(rows)}));
+  }
+  return b.getArrayAttr(definitions);
+}
+
+inline mlir::LogicalResult readAuthoredSites(
+    mlir::DictionaryAttr owner, mlir::ArrayAttr groups,
+    llvm::function_ref<mlir::LogicalResult(AuthoredSite)> visit,
+    EmitError emitError) {
+  mlir::Builder b(owner.getContext());
+  auto path = owner.getAs<mlir::StringAttr>("path");
+  if (!path)
+    return emitError() << "source provenance requires a SourceOwner path";
+  auto appendPath = [&](mlir::ArrayAttr components,
+                        llvm::SmallVectorImpl<mlir::Attribute> &into) {
+    for (auto raw : components) {
+      mlir::StringRef kind = mlir::isa<mlir::StringAttr>(raw) ? "field" : "index";
+      into.push_back(b.getDictionaryAttr({
+          b.getNamedAttr("kind", b.getStringAttr(kind)),
+          b.getNamedAttr(kind == "field" ? "name" : "value", raw)}));
+    }
+  };
+  for (auto raw : groups) {
+    auto group = mlir::dyn_cast<mlir::ArrayAttr>(raw);
+    if (!group || group.size() != 3 ||
+        !mlir::isa<mlir::FlatSymbolRefAttr>(group[0]) ||
+        !mlir::isa<mlir::ArrayAttr>(group[1]) ||
+        !mlir::isa<mlir::ArrayAttr>(group[2]))
+      return emitError() << "invalid source provenance definition";
+    llvm::SmallVector<mlir::Attribute> prefix;
+    appendPath(mlir::cast<mlir::ArrayAttr>(group[1]), prefix);
+    for (auto rawRow : mlir::cast<mlir::ArrayAttr>(group[2])) {
+      auto row = mlir::dyn_cast<mlir::ArrayAttr>(rawRow);
+      if (!row || row.size() < 3 || row.size() > 5 ||
+          !mlir::isa<mlir::StringAttr>(row[0]) ||
+          !mlir::isa<mlir::ArrayAttr>(row[1]))
+        return emitError() << "invalid source provenance row";
+      auto operation = mlir::cast<mlir::StringAttr>(row[0]);
+      auto where = mlir::dyn_cast<mlir::LocationAttr>(row[2]);
+      if (auto coordinates = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(row[2])) {
+        auto values = coordinates.asArrayRef();
+        if (values.size() != 2 || llvm::any_of(values, [](int64_t number) {
+              return number < 1 || number > std::numeric_limits<unsigned>::max();
+            }))
+          return emitError() << "invalid source provenance coordinates";
+        where = mlir::FileLineColLoc::get(path, values[0], values[1]);
+      }
+      if (!where)
+        return emitError() << "invalid source provenance location";
+      llvm::SmallVector<mlir::Attribute> components(prefix);
+      appendPath(mlir::cast<mlir::ArrayAttr>(row[1]), components);
+      auto placement = operation.getValue() == "ac.instance";
+      unsigned next = 3;
+      mlir::StringAttr instance;
+      if (placement && next < row.size())
+        instance = mlir::dyn_cast<mlir::StringAttr>(row[next++]);
+      if (placement && !instance)
+        return emitError() << "source provenance placement has no identity";
+      auto expansion = b.getArrayAttr({});
+      if (next < row.size())
+        expansion = mlir::dyn_cast<mlir::ArrayAttr>(row[next++]);
+      if (!expansion || next != row.size())
+        return emitError() << "invalid source provenance expansion";
+      auto occurrence = b.getDictionaryAttr({
+          b.getNamedAttr("expansion", expansion),
+          b.getNamedAttr("site", b.getDictionaryAttr({
+              b.getNamedAttr("definition", group[0]),
+              b.getNamedAttr("ast_path", b.getArrayAttr(components))}))});
+      if (mlir::failed(verifyOccurrence(occurrence, emitError)) ||
+          mlir::failed(visit({operation, occurrence, where, instance})))
+        return mlir::failure();
+    }
+  }
+  return mlir::success();
+}
+
+} // namespace acir::ac::detail
+
+#endif

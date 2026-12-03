@@ -3,6 +3,7 @@
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareGrantProof.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceDeclarationContext.h"
 #include "SourceRuleWrites.h"
 
@@ -493,6 +494,13 @@ private:
   DictionaryAttr sourceOccurrence(OpBuilder &at, FlatSymbolRefAttr symbol,
                                   const AstNode &node) {
     return occurrence(at, symbol, node, activeSourceExpansion);
+  }
+  void recordSourceSite(StringRef operation, FlatSymbolRefAttr definition,
+                        const AstNode &node, StringAttr instance = {}) {
+    authoredSites.push_back({b.getStringAttr(operation),
+                             sourceOccurrence(b, definition, node),
+                             node.location(b.getContext(), source.path),
+                             instance});
   }
   LogicalResult preflightForCapabilities(const AstNode &statement,
                                          LoopAdmissionSummary &summary);
@@ -1167,6 +1175,7 @@ private:
   llvm::DenseMap<Value, Value> originalCaptures;
   llvm::DenseMap<Block *, llvm::DenseMap<Value, Value>> helperCaptureBindings;
   SmallVector<DictionaryAttr> activeSourceExpansion;
+  SmallVector<ac::detail::AuthoredSite> authoredSites;
   LoopLoweringContext *activeLoop = nullptr;
   SmallVector<SmallVector<StringRef>> queryArguments;
   bool queryBound(StringRef name) const {
@@ -6582,6 +6591,15 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
   if (structuredSource) {
     (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
+    for (Operation &declaration : *body->getBody())
+      if (isa<ac::StructOp, ac::EnumOp>(declaration) &&
+          declaration.getAttr("ac.source_owner") == owner)
+        if (auto origin = declaration.getAttrOfType<DictionaryAttr>("ac.origin"))
+          authoredSites.push_back({declaration.getName().getIdentifier(),
+                                   origin, declaration.getLoc(), {}});
+    if (!authoredSites.empty())
+      (*body)->setAttr(ac::detail::sourceSitesAttr,
+                      ac::detail::encodeAuthoredSites(owner, authoredSites));
   } else {
     (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
