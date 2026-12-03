@@ -45,26 +45,26 @@ LogicalResult detail::verifyHardwarePackageStage(
            << "unsupported or missing ac.routed_contract; regenerate the routed artifact";
   bool domainProfile = marker && marker.getInt() == 7;
   auto closed = package.walk([&](Operation *operation) {
+    auto module = dyn_cast<ModuleOp>(operation);
+    bool structuredDomains = module && !marker && stage &&
+                             stage.getValue() == "final" &&
+                             !module.getBody().empty() &&
+                             module->hasAttr("ac.domain_clock_inputs");
     if (operation->hasAttr("ac.port_domains")) {
-      auto module = dyn_cast<ModuleOp>(operation);
-      bool structuredDomains = module && !marker && stage &&
-                           stage.getValue() == "final" &&
-                           !module.getBody().empty() &&
-                           module->hasAttr("ac.domain_clock_inputs");
       if (!module || (!domainProfile && !structuredDomains)) {
         operation->emitOpError("ac.port_domains requires a contract-7 Module "
                                "or a final Structured Module with named clocks");
         return WalkResult::interrupt();
       }
     }
-    if (!domainProfile && isa<ModuleOp, ModuleImportOp>(operation)) {
+    if (!domainProfile && !structuredDomains && isa<ModuleOp, ModuleImportOp>(operation)) {
       auto kind = operation->getAttrOfType<StringAttr>("ac.root_kind");
       auto samples =
           operation->getAttrOfType<DictionaryAttr>("ac.system_samples");
       if (kind && kind.getValue() == "system" &&
           (operation->hasAttr("ac.domain_clock_inputs") ||
            (samples && samples.get("inputs")))) {
-        operation->emitOpError("multi-control System requires routed contract 7");
+        operation->emitOpError("multi-control System requires a final Module with named clocks");
         return WalkResult::interrupt();
       }
     }

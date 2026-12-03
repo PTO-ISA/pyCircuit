@@ -103,15 +103,16 @@ LogicalResult verifyRoot(RootOp root) {
   if (failed(verifyAttributes(root, {"callee", "kind", "domains", "execution_policy",
                                      "system_samples", "functional_step"})))
     return failure();
-  if (root.getKind() == "system" && !detail::hasGeneratedDomain(root))
-    return root.emitOpError("System requires the generated default domain");
-  if (root.getKind() != "system" && root.getSystemSamplesAttr())
+  auto rawDomains = root->getAttr("domains");
+  auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
+  if (rawDomains && !domains)
+    return root.emitOpError("domains require an array of domain bindings");
+  auto samples = root.getSystemSamplesAttr();
+  if (root.getKind() == "system" && !detail::hasGeneratedDomain(root) &&
+      (!domains || domains.empty() || !samples || !samples.get("inputs")))
+    return root.emitOpError("System requires a generated default or explicitly sampled domains");
+  if (root.getKind() != "system" && samples)
     return root.emitOpError("only a System can declare sample rows");
-  if (Attribute raw = root->getAttr("domains")) {
-    auto domains = dyn_cast<ArrayAttr>(raw);
-    if (!domains || (!domains.empty() && !detail::hasGeneratedDomain(root) && root.getKind() != "module"))
-      return root.emitOpError("structured roots support a single generated rising default domain");
-  }
   if (Attribute raw = root->getAttr("execution_policy")) {
     auto policy = dyn_cast<DictionaryAttr>(raw);
     auto reset = policy ? policy.getAs<StringAttr>("reset") : StringAttr();
@@ -2004,14 +2005,27 @@ FailureOr<StructuredProgram> Analyzer::run() {
       hardware.lookupDefinition(result.root.getCalleeAttr().getValue()));
   if (!top)
     return result.root.emitOpError("root must select a defined structured module");
+  auto rootType = top.getFunctionType();
+  bool generatedDomain = detail::hasGeneratedDomain(result.root);
   if (result.root.getKind() == "system" &&
-      (top.getFunctionType().getNumInputs() || top.getFunctionType().getNumResults()))
+      (rootType.getNumResults() || (generatedDomain && rootType.getNumInputs())))
     return result.root.emitOpError("System requires a closed module interface");
   result.samples = ArrayAttr::get(package.getContext(), {});
   if (auto metadata = result.root.getSystemSamplesAttr()) {
     auto samples = ac::getSystemSampleRows(metadata, top);
     if (failed(samples))
       return failure();
+    if (!generatedDomain) {
+      auto inputs = metadata.getAs<ArrayAttr>("inputs");
+      if (!inputs || inputs.size() != rootType.getNumInputs())
+        return result.root.emitOpError(
+            "explicit System samples must cover its closed logical input boundary");
+      for (Type input : rootType.getInputs()) {
+        auto width = hardware.getPackedWidth(input, {}, result.root);
+        if (!isa<ac::BitsType>(input) || failed(width) || *width != 1)
+          return result.root.emitOpError("System sample controls require one-bit logical inputs");
+      }
+    }
     result.samples = *samples;
   }
   if (auto domains = result.root->getAttrOfType<ArrayAttr>("domains");

@@ -21,6 +21,34 @@ mlir::FailureOr<HardwareResetSemantics> readResetSemantics(SystemOp system) {
   return reset.getValue() == "if_one" ? HardwareResetSemantics::IfOne
                                       : HardwareResetSemantics::Strict;
 }
+
+mlir::FailureOr<llvm::SmallVector<unsigned>>
+readSystemSampleInputs(mlir::Operation *declaration, mlir::DictionaryAttr metadata) {
+  if (!metadata || !metadata.get("inputs"))
+    return llvm::SmallVector<unsigned>{};
+  auto ordinals = metadata.getAs<mlir::ArrayAttr>("inputs");
+  auto signature = declaration->getAttrOfType<mlir::TypeAttr>("function_type");
+  auto type = signature
+                  ? mlir::dyn_cast<mlir::FunctionType>(signature.getValue())
+                  : mlir::FunctionType();
+  if (!ordinals || ordinals.empty() || !type)
+    return declaration->emitOpError() << "explicit System samples must cover "
+                                         "its closed logical input boundary";
+  llvm::DenseSet<unsigned> seen;
+  llvm::SmallVector<unsigned> result;
+  for (auto raw : ordinals) {
+    auto ordinal = mlir::dyn_cast<mlir::IntegerAttr>(raw);
+    if (!ordinal || ordinal.getInt() < 0 ||
+        ordinal.getValue().getActiveBits() > 32 ||
+        ordinal.getValue().getZExtValue() >= type.getNumInputs() ||
+        !seen.insert(ordinal.getValue().getZExtValue()).second)
+      return declaration->emitOpError()
+             << "System sample inputs require unique logical input ordinals";
+    unsigned index = ordinal.getValue().getZExtValue();
+    result.push_back(index);
+  }
+  return result;
+}
 } // namespace
 
 mlir::FailureOr<HardwareResetSemantics>
@@ -81,7 +109,7 @@ getSystemSampleRows(mlir::DictionaryAttr metadata, mlir::Operation *declaration)
           metadata.getAs<mlir::DictionaryAttr>("location"), declaration,
           error)))
     return mlir::failure();
-  auto inputs = readSystemSampleInputs(declaration);
+  auto inputs = readSystemSampleInputs(declaration, metadata);
   if (mlir::failed(inputs))
     return mlir::failure();
   if (metadata.size() == 4 && inputs->empty())
@@ -102,32 +130,8 @@ getSystemSampleRows(mlir::DictionaryAttr metadata, mlir::Operation *declaration)
 
 mlir::FailureOr<llvm::SmallVector<unsigned>>
 readSystemSampleInputs(mlir::Operation *declaration) {
-  auto metadata =
-      declaration->getAttrOfType<mlir::DictionaryAttr>("ac.system_samples");
-  if (!metadata || !metadata.get("inputs"))
-    return llvm::SmallVector<unsigned>{};
-  auto ordinals = metadata.getAs<mlir::ArrayAttr>("inputs");
-  auto signature = declaration->getAttrOfType<mlir::TypeAttr>("function_type");
-  auto type = signature
-                  ? mlir::dyn_cast<mlir::FunctionType>(signature.getValue())
-                  : mlir::FunctionType();
-  if (!ordinals || ordinals.empty() || !type)
-    return declaration->emitOpError() << "explicit System samples must cover "
-                                         "its closed logical input boundary";
-  llvm::DenseSet<unsigned> seen;
-  llvm::SmallVector<unsigned> result;
-  for (auto raw : ordinals) {
-    auto ordinal = mlir::dyn_cast<mlir::IntegerAttr>(raw);
-    if (!ordinal || ordinal.getInt() < 0 ||
-        ordinal.getValue().getActiveBits() > 32 ||
-        ordinal.getValue().getZExtValue() >= type.getNumInputs() ||
-        !seen.insert(ordinal.getValue().getZExtValue()).second)
-      return declaration->emitOpError()
-             << "System sample inputs require unique logical input ordinals";
-    unsigned index = ordinal.getValue().getZExtValue();
-    result.push_back(index);
-  }
-  return result;
+  return readSystemSampleInputs(
+      declaration, declaration->getAttrOfType<mlir::DictionaryAttr>("ac.system_samples"));
 }
 
 mlir::LogicalResult SystemOp::verify() {

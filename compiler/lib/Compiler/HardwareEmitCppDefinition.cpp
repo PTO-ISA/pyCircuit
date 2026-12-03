@@ -2500,15 +2500,22 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
   auto rootKind = definition->getAttrOfType<StringAttr>("ac.root_kind");
   if (selectedRoot && ctx.sourceChecks().managedSampling && rootKind &&
       rootKind.getValue() == "system") {
-    auto domains = definition->getAttrOfType<DictionaryAttr>("ac.domain_inputs");
-    for (StringRef role : {"clock", "reset"}) {
-      auto ordinal = domains ? domains.getAs<IntegerAttr>(role) : IntegerAttr{};
-      if (!ordinal || ordinal.getValue().uge(scalarInputCount))
-        return definition.emitOpError("System has no verified sampling controls");
-      auto pin = id(cast<StringAttr>(definition.getInputNames()[ordinal.getInt()]).getValue());
-      if (failed(pin))
-        return failure();
-      systemPins.push_back(std::move(*pin));
+    auto samples = ac::getSystemSampleInputs(definition);
+    if (failed(samples))
+      return failure();
+    // Explicit controls sample their own verified physical endpoints. The
+    // synthetic clock/reset pair belongs to the generated-clock System.
+    if (samples->empty()) {
+      auto domains = definition->getAttrOfType<DictionaryAttr>("ac.domain_inputs");
+      for (StringRef role : {"clock", "reset"}) {
+        auto ordinal = domains ? domains.getAs<IntegerAttr>(role) : IntegerAttr{};
+        if (!ordinal || ordinal.getValue().uge(scalarInputCount))
+          return definition.emitOpError("System has no verified sampling controls");
+        auto pin = id(cast<StringAttr>(definition.getInputNames()[ordinal.getInt()]).getValue());
+        if (failed(pin))
+          return failure();
+        systemPins.push_back(std::move(*pin));
+      }
     }
   }
   auto bridge = [&](bool input) -> LogicalResult {
