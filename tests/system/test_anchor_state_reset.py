@@ -1145,35 +1145,40 @@ def test_structured_two_domain_event_batch_has_one_commit_barrier(tmp_path):
     _verify_two_domain_event_consumers(final, tmp_path)
 
 
-def test_ir_anchor_reset_value_public_consumers(tmp_path, monkeypatch):
-    build = os.environ.get("PYC_BUILD_DIR")
-    assert build, "set PYC_BUILD_DIR to this candidate's build"
-    producer = Path(build) / "bin/ACIRAnchorArtifactTests"
-    assert producer.is_file(), producer
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_STATE_RESET_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "SavedLogicalStateRetainsDistinctInitializationAndReset",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_STATE_RESET_ANCHOR")
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+STRUCTURED_RESET_VALUE = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+#owner = {package = "reset_value", path = "fixture.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @reset_value.fixture.Held(%enable: !bit) -> !word
+      attributes {source_owner = #owner, input_names = ["enable"], output_names = ["q"], domains = ["default"]} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %reset_value = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    gfir.var @count init %initial reset(%reset_value : !word) : !word
+    "gfir.rule"(%enable) ({
+    ^bb0(%allow: !bit):
+      gfir.guard %allow : !bit
+      %old = gfir.read @count : !word
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!word, !word) -> !word
+      "gfir.write"(%next) {state = @count} : (!word) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = (!bit) -> ()} : (!bit) -> ()
+    %q = gfir.read @count : !word
+    gfir.yield %q : !word
+  }
+  gfir.root @reset_value.fixture.Held kind "module" {domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]}
+}
+"""
+
+
+def test_saved_gfir_reset_value_public_consumers(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, STRUCTURED_RESET_VALUE, "reset_value.fixture.Held", "fixture.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     identity = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"
     _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(cpp)))
@@ -1229,9 +1234,7 @@ def test_ir_anchor_reset_value_public_consumers(tmp_path, monkeypatch):
     assert "STATE_RESET_PHYSICAL_OK" in transcript
     assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 1
     assert hashlib.sha256(final.read_bytes()).hexdigest() == identity
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(anchor) == original
 
 
 CDC_ROLLBACK_CPP = r"""
