@@ -31,6 +31,7 @@ nightly_python_tests=(
   tests/system/test_physical_rtl_export.py
   tests/system/test_physical_projection_rejections.py
   tests/system/test_source_system_execution.py
+  tests/system/test_structured_transaction_surface.py
   tests/system/test_shared_execution_models.py
   tests/system/test_clocked_fixedpoint.py
   tests/system/test_installed_model_project.py

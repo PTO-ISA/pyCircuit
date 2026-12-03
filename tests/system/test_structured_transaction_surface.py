@@ -1,0 +1,203 @@
+"""Transaction invariant checks on published Structured GFIR."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+from test_public_emit import _cli
+
+pytestmark = pytest.mark.system
+
+SOURCE = """import pycircuit as ac
+from pycircuit import dff
+
+
+@ac.module
+def Counter() -> ac.u8:
+    count: ac.u8 = 0
+
+    @ac.method
+    def step(delta: ac.u8) -> ac.u8:
+        count = count + delta
+        return count
+
+    return count
+
+
+@ac.module
+def Other() -> ac.u8:
+    data: ac.u8 = 0
+
+    @ac.method
+    def read() -> ac.u8:
+        return data
+
+    return data
+
+
+@ac.module
+def Top(enable: bool, incoming: ac.u8) -> tuple[ac.u8, ac.u8, ac.u8]:
+    current: ac.u8 = 0
+    child = Counter()
+    other = Other()
+
+    @ac.rule
+    def update() -> None:
+        if enable:
+            current = incoming
+
+    @ac.rule
+    def invoke() -> ac.u8:
+        return child.step(incoming)
+
+    return invoke, other, current
+
+
+@ac.module
+def Clocked(clock: ac.u1, reset: ac.u1, incoming: ac.u8) -> ac.u8:
+    register = dff(T=ac.u8)
+    register(clk=clock, rst=reset, d=incoming, init=0)
+    return register.q
+"""
+
+
+@pytest.fixture(scope="module")
+def transaction_packages(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    workspace = tmp_path_factory.mktemp("transaction-surface")
+    source = workspace / "design.py"
+    source.write_text(SOURCE, encoding="utf-8")
+    unit = workspace / "unit"
+    _cli(
+        "compile",
+        "--ir",
+        "sac",
+        "-c",
+        str(source),
+        "--source-root",
+        str(workspace),
+        "--package-prefix",
+        "surface",
+        "-o",
+        str(unit),
+    )
+    packages = {}
+    for top in ("Top", "Clocked"):
+        package = workspace / (top + "-gfir")
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            "--target",
+            "gfir",
+            str(unit),
+            "--top",
+            "surface.design." + top,
+            "-o",
+            str(package),
+        )
+        _cli(
+            "link",
+            "--from-gfir",
+            str(package),
+            "--target",
+            "final",
+            "-o",
+            str(workspace / (top + ".ac")),
+        )
+        packages[top] = package
+    return packages
+
+
+def _reject(tmp_path: Path, original: Path, assembly: str, diagnostic: str) -> None:
+    package = tmp_path / "gfir"
+    shutil.copytree(original, package)
+    design = package / "design.gfir.mlir"
+    design.write_text(assembly, encoding="utf-8")
+    manifest = package / "gfir.json"
+    receipt = json.loads(manifest.read_text(encoding="utf-8"))
+    receipt["design"]["sha256"] = hashlib.sha256(design.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(receipt), encoding="utf-8")
+    final = tmp_path / "invalid.ac"
+    rejected = _cli(
+        "link",
+        "--from-gfir",
+        str(package),
+        "--target",
+        "final",
+        "-o",
+        str(final),
+        expected=1,
+    )
+    assert diagnostic in rejected.stderr
+    assert not final.exists()
+
+
+@pytest.mark.parametrize(
+    "case, diagnostic",
+    [
+        ("missing-state", "state must resolve to a local variable"),
+        ("scalar-selector", "indexed state write requires Table"),
+        ("wide-predicate", "condition requires one bit"),
+        ("dynamic-initializer", "initializer requires a closed constant"),
+        ("wrong-method-owner", "Method on the actual receiver"),
+    ],
+)
+def test_saved_transaction_surface_rejects_invalid_bindings(
+    tmp_path: Path, transaction_packages: dict[str, Path], case: str, diagnostic: str
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    write = re.search(r"gfir\.write @current, (%\w+) : !ac\.bits<8>", assembly)
+    inputs = re.search(
+        r"gfir\.module @surface\.design\.Top\(%\w+: !ac\.bits<1>, (%\w+): !ac\.bits<8>\)",
+        assembly,
+    )
+    assert write and inputs
+    data_in_rule = write[1]
+    data_in_graph = inputs[1]
+    other = re.search(r"gfir\.instance (@\w+) of @surface\.design\.Other\b", assembly)
+    assert other
+    changes = {
+        "missing-state": (r"gfir\.read @current :", "gfir.read @missing :"),
+        "scalar-selector": (
+            re.escape(write[0]),
+            f"gfir.write @current[{data_in_rule} : !ac.bits<8>], "
+            f"{data_in_rule} : !ac.bits<8>",
+        ),
+        "wide-predicate": (
+            r"gfir\.if %\w+ : !ac\.bits<1>",
+            f"gfir.if {data_in_rule} : !ac.bits<8>",
+        ),
+        "dynamic-initializer": (
+            r"gfir\.var @current init %\w+",
+            f"gfir.var @current init {data_in_graph}",
+        ),
+        "wrong-method-owner": (
+            r'gfir\.call @\w+\["step"\]',
+            f'gfir.call {other[1]}["step"]',
+        ),
+    }
+    pattern, replacement = changes[case]
+    assembly, count = re.subn(pattern, replacement, assembly)
+    assert count == 1
+    _reject(tmp_path, package, assembly, diagnostic)
+
+
+def test_saved_transaction_surface_rejects_a_wide_register_clock(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    package = transaction_packages["Clocked"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    # Use the register's existing word operand in its clock position.
+    assembly, count = re.subn(
+        r'("gfir\.register"\()(%\w+), (%\w+), (%\w+)([^\n]*? : \()!ac\.bits<1>',
+        r"\g<1>\g<4>, \g<3>, \g<4>\g<5>!ac.bits<8>",
+        assembly,
+    )
+    assert count == 1
+    _reject(tmp_path, package, assembly, "explicit register pin type")
