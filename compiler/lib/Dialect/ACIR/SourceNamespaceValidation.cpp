@@ -138,16 +138,12 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
 }
 
 LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
+                                          ArrayAttr interfaces,
+                                          ArrayAttr exports,
+                                          ArrayAttr importBindings,
                                           ac::detail::EmitError emitError) {
   auto owner = header ? header->getAttrOfType<DictionaryAttr>("ac.source_owner")
                       : DictionaryAttr();
-  auto interfaces =
-      header ? header->getAttrOfType<ArrayAttr>("ac.interfaces") : ArrayAttr();
-  auto exports =
-      header ? header->getAttrOfType<ArrayAttr>("ac.exports") : ArrayAttr();
-  auto importBindings =
-      header ? header->getAttrOfType<ArrayAttr>("ac.import_bindings")
-             : ArrayAttr();
   if (!owner || !interfaces || !exports || !importBindings)
     return emitError() << "interface namespace metadata is incomplete";
   bool compact = hasCompactStructuredSource(header);
@@ -211,16 +207,10 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
 }
 
 LogicalResult
-verifyRetainedNamespaceTargets(mlir::ModuleOp header,
+verifyRetainedNamespaceTargets(DictionaryAttr owner, ArrayAttr exports,
+                               ArrayAttr importBindings,
                                const llvm::StringMap<Operation *> &declarations,
                                ac::detail::EmitError emitError) {
-  auto owner = header ? header->getAttrOfType<DictionaryAttr>("ac.source_owner")
-                      : DictionaryAttr();
-  auto exports =
-      header ? header->getAttrOfType<ArrayAttr>("ac.exports") : ArrayAttr();
-  auto importBindings =
-      header ? header->getAttrOfType<ArrayAttr>("ac.import_bindings")
-             : ArrayAttr();
   if (!owner || !exports || !importBindings)
     return emitError() << "interface retained namespace targets are incomplete";
 

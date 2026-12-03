@@ -12,11 +12,12 @@ struct NamespaceExportBinding {
 };
 
 mlir::FailureOr<llvm::SmallVector<NamespaceExportBinding>>
-readNamespaceExports(mlir::ModuleOp header,
+readNamespaceExports(mlir::ArrayAttr entries,
                      const SourceHeaderRegistry &registry,
                      ac::detail::EmitError emitError);
 
-mlir::LogicalResult verifyNamespaceImports(mlir::ModuleOp header,
+mlir::LogicalResult verifyNamespaceImports(mlir::DictionaryAttr owner,
+                                           mlir::ArrayAttr entries,
                                            const SourceHeaderRegistry &registry,
                                            ac::detail::EmitError emitError);
 

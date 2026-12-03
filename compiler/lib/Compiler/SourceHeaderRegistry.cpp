@@ -201,7 +201,7 @@ SourceHeaderRegistry::create(ArrayRef<ModuleOp> headers,
 
 FailureOr<SourceHeaderRegistry>
 SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
-                             ac::detail::EmitError emitError) {
+                             ac::detail::EmitError emitError, bool structured) {
   SourceHeaderRegistry registry;
   if (!context)
     return emitError() << "source header registry requires an MLIRContext";
@@ -369,9 +369,18 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     return failure();
 
   llvm::DenseMap<Attribute, ModuleOp> ownerHeaders;
+  struct HeaderNamespace {
+    ArrayAttr interfaces;
+    ArrayAttr exports;
+    ArrayAttr importBindings;
+  };
+  llvm::DenseMap<Operation *, HeaderNamespace> namespaces;
   SmallVector<Operation *> snapshots;
   for (ModuleOp header : headers) {
-    auto structure = ac::verifySourceInterfaceStructure(header, emitError);
+    auto structure = structured
+                         ? ac::verifyStructuredSourceInterfaceStructure(
+                               header, emitError)
+                         : ac::verifySourceInterfaceStructure(header, emitError);
     if (failed(structure))
       return failure();
     DictionaryAttr owner = structure->owner;
@@ -381,16 +390,20 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     if (!registry.moduleOwners_.try_emplace(owningModule, owner).second)
       return emitError() << "duplicate interface module owner '" << owningModule
                          << "'";
+    namespaces.try_emplace(
+        header.getOperation(),
+        HeaderNamespace{structure->interfaces, structure->exports,
+                        structure->importBindings});
     registry.headers_.push_back(header);
   }
 
   for (ModuleOp header : registry.headers_) {
-    auto interfaces = header->getAttrOfType<ArrayAttr>("ac.interfaces");
+    auto interfaces = namespaces.lookup(header.getOperation()).interfaces;
     for (auto [index, rawOwner] : llvm::enumerate(interfaces)) {
       if (index == 0)
         continue;
       if (!ownerHeaders.contains(rawOwner))
-        return emitError() << "ac.interfaces names a dependency without an "
+        return emitError() << "source interface names a dependency without an "
                               "explicitly supplied header";
     }
   }
@@ -401,8 +414,8 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     llvm::DenseSet<Attribute> visited;
     visited.insert(owner);
     SmallVector<DictionaryAttr> pending;
-    auto firstInterfaces = header->getAttrOfType<ArrayAttr>("ac.interfaces");
-    for (auto [index, rawOwner] : llvm::enumerate(firstInterfaces))
+    auto declaredInterfaces = namespaces.lookup(header.getOperation()).interfaces;
+    for (auto [index, rawOwner] : llvm::enumerate(declaredInterfaces))
       if (index != 0)
         pending.push_back(cast<DictionaryAttr>(rawOwner));
     for (size_t index = 0; index < pending.size(); ++index) {
@@ -411,7 +424,7 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
         continue;
       ModuleOp dependencyHeader = ownerHeaders.lookup(dependency);
       auto dependencies =
-          dependencyHeader->getAttrOfType<ArrayAttr>("ac.interfaces");
+          namespaces.lookup(dependencyHeader.getOperation()).interfaces;
       for (auto [dependencyIndex, rawDependency] :
            llvm::enumerate(dependencies))
         if (dependencyIndex != 0)
@@ -425,7 +438,6 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     SmallVector<Attribute> closure{owner};
     llvm::append_range(closure, sortedDependencies);
     ArrayAttr expectedClosure = ArrayAttr::get(header.getContext(), closure);
-    auto declaredInterfaces = header->getAttrOfType<ArrayAttr>("ac.interfaces");
     if (declaredInterfaces != expectedClosure)
       return emitError() << "ac.interfaces must contain the complete sorted "
                             "dependency closure";
@@ -598,7 +610,8 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
     DictionaryAttr owner =
         header->getAttrOfType<DictionaryAttr>("ac.source_owner");
     std::string module = moduleName(owner);
-    auto exports = detail::readNamespaceExports(header, registry, emitError);
+    auto exports = detail::readNamespaceExports(
+        namespaces.lookup(header.getOperation()).exports, registry, emitError);
     if (failed(exports))
       return failure();
     for (const detail::NamespaceExportBinding &binding : *exports) {
@@ -608,9 +621,13 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
                            << binding.name.getValue() << "' in " << module;
     }
   }
-  for (ModuleOp header : registry.headers_)
-    if (failed(detail::verifyNamespaceImports(header, registry, emitError)))
+  for (ModuleOp header : registry.headers_) {
+    auto owner = header->getAttrOfType<DictionaryAttr>("ac.source_owner");
+    if (failed(detail::verifyNamespaceImports(
+            owner, namespaces.lookup(header.getOperation()).importBindings,
+            registry, emitError)))
       return failure();
+  }
   SmallVector<Operation *> moduleDeclarations;
   for (const auto &entry : registry.modules_)
     moduleDeclarations.push_back(entry.second);

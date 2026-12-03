@@ -139,11 +139,13 @@ mlir::LogicalResult verifyOriginDefinition(mlir::DictionaryAttr origin,
                                            mlir::FlatSymbolRefAttr expected,
                                            llvm::StringRef description,
                                            EmitError emitError);
-mlir::LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp unit,
-                                                EmitError emitError);
+mlir::LogicalResult verifyNamespaceRecordShapes(
+    mlir::ModuleOp unit, mlir::ArrayAttr interfaces, mlir::ArrayAttr exports,
+    mlir::ArrayAttr importBindings, EmitError emitError);
 mlir::LogicalResult verifyRetainedNamespaceTargets(
-    mlir::ModuleOp unit, const llvm::StringMap<mlir::Operation *> &declarations,
-    EmitError emitError);
+    mlir::DictionaryAttr owner, mlir::ArrayAttr exports,
+    mlir::ArrayAttr importBindings,
+    const llvm::StringMap<mlir::Operation *> &declarations, EmitError emitError);
 mlir::LogicalResult
 verifyNamespaceTargetCategory(mlir::Operation *declaration,
                               mlir::FlatSymbolRefAttr target,
