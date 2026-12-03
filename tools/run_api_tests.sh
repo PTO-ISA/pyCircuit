@@ -65,6 +65,7 @@ nightly_python_tests=(
   tests/system/test_source_captured_validity.py
   tests/system/test_unannotated_rule_execution.py
   tests/system/test_source_map.py
+  tests/system/test_source_unit_pair_verification.py
   tests/system/test_incremental_build.py
   tests/system/test_relocated_compiler.py
   tests/system/test_publication_process_recovery.py

@@ -25,39 +25,32 @@ pytestmark = pytest.mark.system
 
 ROOT = Path(__file__).resolve().parents[2]
 DECLARATION = """\
-from typing import Annotated
+import pycircuit as ac
 
-Word = Annotated[int, range(256)]
+@ac.struct
+class Word:
+    value: ac.u8
 """
 COUNTER = """\
 from pycircuit import module, rule
-from .types import Word
+from demo.types import Word
 
 @module
 def Counter():
-    total: Word = 0
+    total: Word = Word(value=0)
 
     @rule
     def tick():
-        nonlocal total
-        total = (total + 1) & 255
-
-    tick()
+        total.value = total.value + 1
 """
 OTHER = COUNTER.replace("Counter", "Other").replace("total", "count")
 COUNTER_PORT_A = """\
-from pycircuit import module, rule
-from .types import Word
+from pycircuit import module
+from demo.types import Word
 
 @module
-def Counter(enabled: bool, incoming: Word, outgoing: Word):
-    @rule
-    def update():
-        nonlocal outgoing
-        if enabled and incoming != 0:
-            outgoing = (incoming + 1) & 255
-
-    update()
+def Counter(enabled: bool, incoming: Word) -> Word:
+    return incoming
 """
 COUNTER_PORT_B = COUNTER_PORT_A.replace("incoming", "amount")
 SAC_COUNTER = """\
@@ -96,14 +89,14 @@ def _tool(variable: str, name: str) -> str:
 
 
 def _compile_native(
-    root: Path, output: Path, name: str, *, interfaces=(), replace=False, ir="acir"
+    root: Path, output: Path, name: str, *, interfaces=(), replace=False
 ):
     return _compile_source_unit(
         root / name,
         source_root=root,
         package="demo",
         native_compiler=_tool("PYCIRCUIT_SOURCE_COMPILER", "pycircuit-source-unit"),
-        ir=ir,
+        ir="sac",
         output=output,
         interface_units=list(interfaces),
         replace=replace,
@@ -116,7 +109,6 @@ def _compile_cli_replace(
     *,
     source_name: str = "counter.py",
     interfaces: tuple[Path, ...] | None = None,
-    ir: str = "acir",
 ) -> subprocess.CompletedProcess[str]:
     environment = dict(os.environ)
     source_roots = [
@@ -143,7 +135,7 @@ def _compile_cli_replace(
         "--package-prefix",
         "demo",
         "--ir",
-        ir,
+        "sac",
     ]
     if interfaces is None:
         interfaces = (workspace.units / "types",) if source_name == "counter.py" else ()
@@ -213,7 +205,7 @@ def sac_workspace(tmp_path: Path) -> _Workspace:
     root.mkdir()
     units.mkdir()
     (root / "counter.py").write_text(SAC_COUNTER, encoding="utf-8")
-    _compile_native(root, units / "counter", "counter.py", ir="sac")
+    _compile_native(root, units / "counter", "counter.py")
     return _Workspace(root, units)
 
 
@@ -265,7 +257,7 @@ def test_sac_replace_preserves_corrupted_pair_and_publication_state(
     sac_workspace: _Workspace,
 ) -> None:
     unit = sac_workspace.units / "counter"
-    result = _compile_cli_replace(sac_workspace, unit, interfaces=(), ir="sac")
+    result = _compile_cli_replace(sac_workspace, unit, interfaces=())
     assert result.returncode == 0, result.stdout + result.stderr
 
     header = unit / "counter.interface.sac"
@@ -277,7 +269,7 @@ def test_sac_replace_preserves_corrupted_pair_and_publication_state(
     control_before = _tree(control)
     assert {item.name for item in control.iterdir()} == {"lock", "owner.json"}
 
-    result = _compile_cli_replace(sac_workspace, unit, interfaces=(), ir="sac")
+    result = _compile_cli_replace(sac_workspace, unit, interfaces=())
     assert result.returncode == 1, result.stdout + result.stderr
     assert result.stdout == ""
     assert SAC_STALE_INTERFACE in result.stderr
@@ -295,14 +287,14 @@ def test_sac_consumer_keeps_its_snapshot_and_can_consume_header_only_provider(
     provider = units / "counter"
     caller = units / "caller"
     published = _compile_native(
-        root, caller, "caller.py", interfaces=(provider,), ir="sac"
+        root, caller, "caller.py", interfaces=(provider,)
     )
     before = _tree(caller)
 
     (root / "counter.py").write_text(
         SAC_COUNTER.replace("incoming", "renamed"), encoding="utf-8"
     )
-    updated = _compile_native(root, provider, "counter.py", replace=True, ir="sac")
+    updated = _compile_native(root, provider, "counter.py", replace=True)
     assert 'input_names = ["renamed"]' in (provider / updated.interface).read_text(
         encoding="utf-8"
     )
@@ -314,7 +306,7 @@ def test_sac_consumer_keeps_its_snapshot_and_can_consume_header_only_provider(
     (provider / updated.depfile).unlink()
     rebuilt = units / "caller-from-header"
     rebuilt_unit = _compile_native(
-        root, rebuilt, "caller.py", interfaces=(provider,), ir="sac"
+        root, rebuilt, "caller.py", interfaces=(provider,)
     )
     assert "counter.interface.sac" in (rebuilt / rebuilt_unit.depfile).read_text(
         encoding="utf-8"
@@ -362,7 +354,7 @@ def _same_owner_other_header(
     header_text = (workspace.units / "other-snapshot" / other.interface).read_text(
         encoding="utf-8"
     )
-    header = tmp_path / "counter.interface.ac"
+    header = tmp_path / "counter.interface.sac"
     header.write_text(header_text, encoding="utf-8")
     assert (
         'ac.source_owner = {package = "demo", path = "counter.py"}'
@@ -414,7 +406,7 @@ def test_private_verify_only_rejects_stage_swaps(
     unit = workspace.units / "counter"
     body = unit / counter.body
     header = unit / counter.interface
-    wrong_stage = tmp_path / f"{swap}.ac"
+    wrong_stage = tmp_path / f"{swap}.sac"
     if swap == "interface-as-body":
         wrong_stage.write_bytes(header.read_bytes())
     else:
@@ -426,8 +418,8 @@ def test_private_verify_only_rejects_stage_swaps(
     "mutation",
     [
         'module attributes {ac.source_owner = {package = "demo", path = "counter.py"}} {}',
-        'module attributes {ac.source_owner = {package = "demo", path = "counter.py"}, ac.stage = "body"} {}',
-        'module attributes {ac.source_owner = {package = "demo", path = "counter.py"}, ac.unit_kind = "implementation"} {}',
+        'module attributes {ac.source_owner = {package = "demo", path = "counter.py"}, sac.stage = "source"} {}',
+        'module attributes {ac.source_owner = {package = "demo", path = "counter.py"}, sac.unit_kind = "implementation"} {}',
     ],
     ids=["owner-only-empty-builtin", "missing-unit-kind", "missing-stage"],
 )
@@ -443,9 +435,9 @@ def test_private_verify_only_rejects_empty_builtin_body_metadata(
         "counter.py",
         interfaces=(workspace.units / "types",),
     )
-    body = tmp_path / "counter.ac"
+    body = tmp_path / "counter.sac"
     body.write_text(mutation + "\n", encoding="utf-8")
-    header = workspace.units / "counter" / "counter.interface.ac"
+    header = workspace.units / "counter" / "counter.interface.sac"
     _assert_private_pair_rejected(body, header, tmp_path)
 
 
@@ -456,9 +448,9 @@ def test_private_verify_only_rejects_changed_retained_export_snapshot(
     _, counter = _publish_counter(workspace)
     unit = workspace.units / "counter"
     body = unit / counter.body
-    header = tmp_path / "counter.interface.ac"
+    header = tmp_path / "counter.interface.sac"
     text = (unit / counter.interface).read_text(encoding="utf-8")
-    assert "ac.exports" in text
+    assert "sac.exports" in text
     changed = text.replace('name = "Counter"', 'name = "Unexpected"', 1)
     assert changed != text
     header.write_text(changed, encoding="utf-8")
@@ -472,9 +464,9 @@ def test_private_verify_only_rejects_changed_retained_import_binding_snapshot(
     _, counter = _publish_counter(workspace)
     unit = workspace.units / "counter"
     body = unit / counter.body
-    header = tmp_path / "counter.interface.ac"
+    header = tmp_path / "counter.interface.sac"
     text = (unit / counter.interface).read_text(encoding="utf-8")
-    marker = "ac.import_bindings = "
+    marker = "sac.import_bindings = "
     start = text.index(marker) + len(marker)
     end = text.index("\n", start)
     original = text[start:end]
@@ -494,8 +486,9 @@ def test_full_load_accepts_ordinary_implementation_and_declaration_units(
         workspace.units / "counter", owner=counter.owner
     )
     loaded_types = _load_full_source_unit(workspace.units / "types", owner=types.owner)
-    assert 'ac.unit_kind = "implementation"' in loaded_counter.body
-    assert 'ac.unit_kind = "declarations"' in loaded_types.body
+    assert 'sac.unit_kind = "implementation"' in loaded_counter.body
+    assert 'sac.unit_kind = "implementation"' in loaded_types.body
+    assert "sac.module " not in loaded_types.body
 
 
 def test_full_load_accepts_consistent_stale_dependency_snapshot_and_header_only_provider(
@@ -504,7 +497,8 @@ def test_full_load_accepts_consistent_stale_dependency_snapshot_and_header_only_
     types, counter = _publish_counter(workspace)
     counter_before = _tree(workspace.units / "counter")
     (workspace.root / "types.py").write_text(
-        DECLARATION + "\nAlias = Word\n", encoding="utf-8"
+        DECLARATION + "\n@ac.struct\nclass Additional:\n    value: ac.u16\n",
+        encoding="utf-8",
     )
     _compile_native(workspace.root, workspace.units / "types", "types.py", replace=True)
 
@@ -540,9 +534,9 @@ def test_compile_replace_preserves_corrupted_pair_and_publication_state(
     header.write_bytes(original.replace(b"demo.counter.Counter", b"demo.counter.Other"))
     before = _tree(unit)
     assert set(before) == {
-        "counter.ac",
+        "counter.sac",
         "counter.d",
-        "counter.interface.ac",
+        "counter.interface.sac",
         "unit.json",
     }
     control = unit.parent / ".counter.pycircuit-publication"
@@ -595,9 +589,9 @@ def test_declaration_replace_preserves_definition_role_snapshot_as_import_snapsh
         item.name: item.read_bytes() for item in control.iterdir() if item.is_file()
     }
     assert set(before) == {
-        "types.ac",
+        "types.sac",
         "types.d",
-        "types.interface.ac",
+        "types.interface.sac",
         "unit.json",
     }
     assert set(control_before) == {"lock", "owner.json"}
@@ -615,12 +609,12 @@ def test_declaration_replace_preserves_definition_role_snapshot_as_import_snapsh
     } == control_before
 
 
-def test_full_load_accepts_type_alias_through_a_native_facade_reexport(
+def test_full_load_accepts_a_nominal_type_through_a_native_facade_reexport(
     workspace: _Workspace,
 ) -> None:
     types = _compile_native(workspace.root, workspace.units / "types", "types.py")
     (workspace.root / "facade.py").write_text(
-        "from .types import Word as PublicWord\n", encoding="utf-8"
+        "from demo.types import Word as PublicWord\n", encoding="utf-8"
     )
     facade = _compile_native(
         workspace.root,
@@ -629,15 +623,11 @@ def test_full_load_accepts_type_alias_through_a_native_facade_reexport(
         interfaces=(workspace.units / "types",),
     )
     (workspace.root / "consumer.py").write_text(
-        "from pycircuit import module, rule\n"
-        "from .facade import PublicWord\n\n"
+        "from pycircuit import module\n"
+        "from demo.facade import PublicWord\n\n"
         "@module\n"
-        "def Consumer(incoming: PublicWord, outgoing: PublicWord):\n"
-        "    @rule\n"
-        "    def update():\n"
-        "        nonlocal outgoing\n"
-        "        outgoing = incoming\n\n"
-        "    update()\n",
+        "def Consumer(incoming: PublicWord) -> PublicWord:\n"
+        "    return incoming\n",
         encoding="utf-8",
     )
     consumer = _compile_native(
@@ -666,7 +656,7 @@ def _retarget_local_attribute(
     original = path.read_bytes()
     marker = f"{attribute} = ".encode()
     start = original.index(marker) + len(marker)
-    end = original.index(b", ac.", start)
+    end = original.index(b", sac.", start)
     value = original[start:end]
     assert value.count(old_target) == 1, (path, attribute, value)
     changed = (
@@ -682,9 +672,9 @@ def _assert_replace_rejected_without_touching_unit(
 ) -> None:
     before = _tree(unit)
     assert set(before) == {
-        "counter.ac",
+        "counter.sac",
         "counter.d",
-        "counter.interface.ac",
+        "counter.interface.sac",
         "unit.json",
     }
     control = unit.parent / f".{unit.name}.pycircuit-publication"
@@ -722,7 +712,7 @@ def test_private_verify_rejects_both_exports_retargeted_to_missing_definition(
 ) -> None:
     _, counter, unit = _published_counter_with_local_target_mutation(
         workspace,
-        "ac.exports",
+        "sac.exports",
         b"target = @demo.counter.Counter",
         b"target = @demo.counter.Missing",
     )
@@ -736,7 +726,7 @@ def test_replace_preserves_both_exports_retargeted_to_missing_definition(
 ) -> None:
     _, _, unit = _published_counter_with_local_target_mutation(
         workspace,
-        "ac.exports",
+        "sac.exports",
         b"target = @demo.counter.Counter",
         b"target = @demo.counter.Missing",
     )
@@ -748,7 +738,7 @@ def test_private_verify_rejects_both_import_bindings_retargeted_to_missing_type(
 ) -> None:
     _, counter, unit = _published_counter_with_local_target_mutation(
         workspace,
-        "ac.import_bindings",
+        "sac.import_bindings",
         b"target = @demo.types.Word",
         b"target = @demo.types.MissingWord",
     )
@@ -762,7 +752,7 @@ def test_replace_preserves_both_import_bindings_retargeted_to_missing_type(
 ) -> None:
     _, _, unit = _published_counter_with_local_target_mutation(
         workspace,
-        "ac.import_bindings",
+        "sac.import_bindings",
         b"target = @demo.types.Word",
         b"target = @demo.types.MissingWord",
     )
