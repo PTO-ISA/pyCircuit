@@ -2,11 +2,31 @@ if (node.kind() == "Call" && intrinsic(node.child("func"), "four_state")) {
   auto pattern = fourStatePattern(node);
   if (failed(pattern))
     return failure();
+  auto target = expected ? dyn_cast<ac::BitsType>(*expected) : ac::BitsType();
+  auto literal = target ? target.getLiteralWidth() : ac::MathIntAttr();
+  uint64_t width = pattern->size();
+  if (literal && literal.getCanonicalValue().getAsInteger(10, width))
+    return error() << "four_state destination width is out of range";
+  if (width < pattern->size())
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "four_state narrowing requires an explicit slice";
+  std::string symbols = pattern->lower();
+  if (width > symbols.size()) {
+    uint64_t padding = width - symbols.size();
+    TableQueryCharge charge;
+    std::string reason;
+    if (!TableQueryBudget::add(charge, TableQueryResource::ConstantBytes, padding) ||
+        !TableQueryBudget::add(charge, TableQueryResource::Work, padding) ||
+        !queryBudget.reserve(charge, reason))
+      return error() << "four_state widening budget exceeded: " << reason;
+    symbols.insert(0, padding, '0');
+  }
+  Type type = literal ? target : internalBits(width, node, ownerSymbol);
   auto result =
       createOp(at, node.location(b.getContext(), source.path),
                ac::BitsConstant4Op::getOperationName(), {},
-               TypeRange{internalBits(pattern->size(), node, ownerSymbol)},
-               {at.getNamedAttr("pattern", at.getStringAttr(pattern->lower()))})
+               TypeRange{type},
+               {at.getNamedAttr("pattern", at.getStringAttr(symbols))})
           ->getResult(0);
   remember(result, std::nullopt);
   fixedValues.insert(result);

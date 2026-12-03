@@ -28,6 +28,8 @@ namespace {
 LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
                                  ModuleOp definition,
                                  const HardwareBindings &bindings,
+                                 const llvm::DenseMap<Operation *, detail::SampledAdmissionView>
+                                     &sampledRules,
                                  detail::SourceCheckBudget &budget) {
   using Budget = detail::SourceCheckBudget;
   llvm::DenseMap<Value, SmallVector<FieldPath, 0>> seen;
@@ -224,6 +226,20 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (isa<YieldOp>(user) || user->getName().getStringRef() == "scf.yield") {
         Operation *owner = user->getParentOp();
+        if (auto sampled = sampledRules.find(owner); sampled != sampledRules.end()) {
+          const auto &view = sampled->second;
+          // A guard owns the raw half of its verified check pair. A selected
+          // diagnostic branch can use an observer without admitting a Rule.
+          if (index >= view.checkBase) {
+            uint64_t offset = index - view.checkBase;
+            if (offset % 2 == 0 && offset / 2 < view.controls.size()) {
+              auto kind = view.controls[offset / 2].kind;
+              if (kind == detail::SampledControlKind::CallableGuard ||
+                  kind == detail::SampledControlKind::OrderedGuard)
+                return reject(user);
+            }
+          }
+        }
         if (!isa<RuleOp, TableMapOp, TableMatchOp>(owner) &&
             owner->getName().getStringRef() != "scf.if")
           return reject(user);
@@ -710,8 +726,6 @@ detail::definitionSourceChecks(const HardwareAnalysis &analysis,
   if (definition->getNumRegions() != 1 || !definition.getBody().hasOneBlock())
     return definition.emitOpError()
            << "source checks require one definition graph block";
-  if (failed(verifyObserverUses(analysis, definition, bindings, budget)))
-    return failure();
   SmallVector<HardwareCheckBinding> result;
   // Keep registration ordering once per registration. IDs within a group
   // have already proved that registration and compare only the remaining
@@ -874,6 +888,8 @@ detail::definitionSourceChecks(const HardwareAnalysis &analysis,
                         pathResult});
     }
   }
+  if (failed(verifyObserverUses(analysis, definition, bindings, sampledRules, budget)))
+    return failure();
   for (auto expect : definition.getBody().front().getOps<SourceExpectOp>()) {
     if (failed(detail::verifySourceExpectOperation(analysis, expect, bindings)))
       return failure();
