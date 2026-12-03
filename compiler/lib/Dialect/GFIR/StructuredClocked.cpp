@@ -553,6 +553,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (auto child = plan.childMethodCalls.find(call);
           child != plan.childMethodCalls.end()) {
         const auto &invocation = child->second;
+        uses.sampledControls += invocation.requiresSampling;
         if (invocation.path.empty()) {
           const auto &effects = plan.directMethodEffects.find(invocation.method)->second;
           uses.states.append(effects.states);
@@ -754,14 +755,26 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
     if (failed(mergeUses(methodUses[index], BodyUses{}, method)))
       return failure();
     const auto &uses = methodUses[index];
-    if (uses.sampledControls != 0) {
+    if (uses.sampledControls != 0)
       plan.sampledMethods.insert(index);
-      continue;
-    }
-    if (llvm::any_of(method.getBody().front(), [](Operation &op) {
-          return !isa<ReadOp, WriteOp, YieldOp, CallOp, ac::TableGetOp>(op) &&
-                 !isCombinational(&op);
-        }))
+    using Budget = ac::detail::SourceCheckBudget;
+    uint64_t boundChecks = 1; // Callable entry.
+    bool requiresSampling = false;
+    auto supported = method.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (op == method.getOperation())
+        return WalkResult::advance();
+      if (isa<GuardOp>(op) || plan.checkedBranches.contains(op)) {
+        requiresSampling = true;
+        boundChecks = Budget::add(boundChecks, 1);
+      }
+      if (isa<IfOp>(op))
+        return WalkResult::advance();
+      if (isa<GuardOp, ReadOp, WriteOp, YieldOp, CallOp, ac::TableGetOp>(op) ||
+          isCombinational(op))
+        return WalkResult::skip();
+      return WalkResult::interrupt();
+    });
+    if (supported.wasInterrupted())
       continue;
     unsigned depth = 1;
     for (unsigned callee : uses.methods) {
@@ -771,11 +784,14 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
         break;
       }
       depth = std::max(depth, effects->second.depth + 1);
+      boundChecks = Budget::add(boundChecks, effects->second.boundChecks);
+      requiresSampling |= effects->second.requiresSampling;
     }
     // Use the same source transaction call depth as the staged ownership proof.
     if (depth && depth <= 128)
       plan.directMethodEffects.try_emplace(
-          index, StructuredMethodEffects{uses.expandedWork, depth, uses.states,
+          index, StructuredMethodEffects{uses.expandedWork, boundChecks, depth,
+                                         requiresSampling, uses.states,
                                          uses.writes, uses.formalWrites});
   }
   return success();
@@ -832,8 +848,9 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (!rule.assertions.empty() || !rule.observations.empty()) {
       auto unsupported = rule.operation.walk([&](Operation *op) {
         bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (isa<CallOp>(op) && !resource && !plan.methodCalls.contains(op)) {
-          op->emitOpError("effect Rule requires local Methods or direct resources");
+        if (isa<CallOp>(op) && !resource &&
+            !plan.methodCalls.contains(op) && !plan.childMethodCalls.contains(op)) {
+          op->emitOpError("effect Rule requires verified Methods or direct resources");
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -948,8 +965,11 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
 } // namespace
 
 LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
+                                 ArrayRef<StructuredDefinition> definitions,
                                  ac::detail::SourceCheckBudget &budget) {
-  if (llvm::none_of(plan.rules, [](const StructuredRule &rule) { return rule.sampled; }))
+  bool hasSampledRules =
+      llvm::any_of(plan.rules, [](const StructuredRule &rule) { return rule.sampled; });
+  if (!hasSampledRules && plan.directMethodEffects.empty())
     return success();
   using Budget = ac::detail::SourceCheckBudget;
   Builder builder(module.getContext());
@@ -974,35 +994,53 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
   });
   if (indexed.wasInterrupted())
     return failure();
+  if (!hasSampledRules)
+    return success();
 
   SmallVector<uint64_t> methodSizes(plan.methods.size());
   SmallVector<std::pair<LoopOp, uint64_t>> activeIterations;
-  auto visit = [&](auto &&recurse, Block &body, auto &&onCheck, auto &&onCall) -> void {
+  auto visit = [&](auto &&recurse, Block &body, const StructuredClocked &owner,
+                   bool bound, auto &&onCheck, auto &&onCall,
+                   auto &&onBoundCall) -> void {
     for (Operation &op : body) {
-      if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end())
+      auto check = [&] { onCheck(owner, &op); };
+      if (auto uses = owner.dataCaptureUses.find(&op); uses != owner.dataCaptureUses.end())
         for (const auto &use : uses->second)
-          onCheck(&op);
-      if (plan.guardedCaptureUses.contains(&op))
-        onCheck(&op);
-      if (isa<GuardOp>(op) || plan.checkedBranches.contains(&op))
-        onCheck(&op);
+          check();
+      if (owner.guardedCaptureUses.contains(&op))
+        check();
+      if (isa<GuardOp>(op) || owner.checkedBranches.contains(&op))
+        check();
       if (auto step = dyn_cast<StepOp>(op); step && step.getBreakIf())
-        onCheck(&op);
-      if (plan.fifoCalls.contains(&op))
-        onCheck(&op);
-      if (auto memory = plan.transactionMemoryCalls.find(&op);
-          memory != plan.transactionMemoryCalls.end())
+        check();
+      if (owner.fifoCalls.contains(&op))
+        check();
+      if (auto memory = owner.transactionMemoryCalls.find(&op);
+          memory != owner.transactionMemoryCalls.end())
         for (unsigned i = 0, count = std::max<unsigned>(1, op.getNumOperands()); i < count; ++i)
-          onCheck(&op);
-      if (auto method = plan.methodCalls.find(&op); method != plan.methodCalls.end())
-        onCall(&op, method->second);
+          check();
+      if (auto child = owner.childMethodCalls.find(&op);
+          child != owner.childMethodCalls.end()) {
+        const auto &binding = child->second;
+        const auto &callee = binding.path.empty()
+            ? owner : *definitions[binding.definition].clocked;
+        onBoundCall(callee, binding.method);
+      } else if (auto method = owner.methodCalls.find(&op); method != owner.methodCalls.end()) {
+        if (bound)
+          onBoundCall(owner, method->second);
+        else
+          onCall(&op, method->second);
+      }
       if (auto branch = dyn_cast<IfOp>(op)) {
-        recurse(recurse, branch.getThenBody().front(), onCheck, onCall);
-        recurse(recurse, branch.getElseBody().front(), onCheck, onCall);
+        recurse(recurse, branch.getThenBody().front(), owner, bound,
+                onCheck, onCall, onBoundCall);
+        recurse(recurse, branch.getElseBody().front(), owner, bound,
+                onCheck, onCall, onBoundCall);
       } else if (auto loop = dyn_cast<LoopOp>(op)) {
         for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
           activeIterations.emplace_back(loop, i);
-          recurse(recurse, loop.getBody().front(), onCheck, onCall);
+          recurse(recurse, loop.getBody().front(), owner, bound,
+                  onCheck, onCall, onBoundCall);
           activeIterations.pop_back();
         }
       }
@@ -1010,7 +1048,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
   };
   auto assignOffsets = [&](Block &body) {
     uint64_t next = 1;
-    visit(visit, body, [&](Operation *op) {
+    visit(visit, body, plan, false, [&](const StructuredClocked &, Operation *op) {
             if (plan.guardedCaptureUses.contains(op))
               plan.checkOffsets[op] = next;
             else
@@ -1020,6 +1058,9 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           [&](Operation *call, unsigned method) {
             plan.checkOffsets.try_emplace(call, next);
             next = Budget::add(next, methodSizes[method]);
+          },
+          [&](const StructuredClocked &owner, unsigned method) {
+            next = Budget::add(next, owner.directMethodEffects.find(method)->second.boundChecks);
           });
     return next;
   };
@@ -1030,7 +1071,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;
     uint64_t col = loc ? std::max<uint64_t>(loc.getColumn(), 1) : 1;
     return builder.getDictionaryAttr({
-        builder.getNamedAttr("path", sitePath),
+        builder.getNamedAttr("path",
+            op->getParentOfType<ModuleOp>().getSourceOwner().getAs<StringAttr>("path")),
         builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
         builder.getNamedAttr("column", builder.getI64IntegerAttr(col)),
         builder.getNamedAttr("end_line", builder.getI64IntegerAttr(line)),
@@ -1048,15 +1090,15 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     if (failed(budget.debit(count, rule.operation)))
       return failure();
     rule.checks.reserve(count);
-    auto add = [&](Operation *op) {
-      auto occurrence = plan.orderedOccurrences.lookup(op);
+    auto add = [&](const StructuredClocked &owner, Operation *op) {
+      auto occurrence = owner.orderedOccurrences.lookup(op);
       if (!activeIterations.empty()) {
         auto originalExpansion = occurrence.getAs<ArrayAttr>("expansion");
         SmallVector<Attribute> expansion(originalExpansion.begin(), originalExpansion.end());
         for (auto [loop, ordinal] : activeIterations)
           expansion.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("kind", builder.getStringAttr("iteration")),
-            builder.getNamedAttr("site", plan.orderedOccurrences.lookup(loop).get("site")),
+            builder.getNamedAttr("site", owner.orderedOccurrences.lookup(loop).get("site")),
             builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
             builder.getNamedAttr("value", builder.getDictionaryAttr({
                 builder.getNamedAttr("kind", builder.getStringAttr("integer")),
@@ -1072,18 +1114,25 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           builder.getNamedAttr("obligation", builder.getI64IntegerAttr(rule.checks.size()))});
       rule.checks.push_back({id, location(op), op});
     };
-    add(rule.operation);
-    auto expand = [&](auto &&self, Operation *, unsigned method) -> void {
-      auto definition = plan.methods[method];
-      add(definition);
-      visit(visit, definition.getBody().front(), add,
-            [&](Operation *call, unsigned next) { self(self, call, next); });
+    add(plan, rule.operation);
+    auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
+                      bool bound) -> void {
+      auto definition = owner.methods[method];
+      add(owner, definition);
+      visit(visit, definition.getBody().front(), owner, bound, add,
+            [&](Operation *, unsigned next) { self(self, owner, next, false); },
+            [&](const StructuredClocked &callee, unsigned next) {
+              self(self, callee, next, true);
+            });
     };
-    visit(visit, body, add,
-          [&](Operation *call, unsigned method) { expand(expand, call, method); });
+    visit(visit, body, plan, false, add,
+          [&](Operation *, unsigned method) { expand(expand, plan, method, false); },
+          [&](const StructuredClocked &callee, unsigned method) {
+            expand(expand, callee, method, true);
+          });
     for (auto assertion : rule.assertions) {
       plan.checkOffsets.try_emplace(assertion, rule.checks.size());
-      add(assertion);
+      add(plan, assertion);
     }
     for (auto [ordinal, observation] : llvm::enumerate(rule.observations)) {
       auto effect = observation.operation;

@@ -116,6 +116,7 @@ struct StructuredChildMethod {
   llvm::SmallVector<InstanceOp, 2> path;
   unsigned definition;
   unsigned method;
+  bool requiresSampling;
   /// Callee state ordinal and transaction slot in the calling definition.
   llvm::SmallVector<std::pair<unsigned, unsigned>> states;
   llvm::SmallVector<StructuredFormalBinding> formals;
@@ -130,7 +131,9 @@ struct StructuredObservation {
 
 struct StructuredMethodEffects {
   uint64_t expandedWork;
+  uint64_t boundChecks;
   unsigned depth;
+  bool requiresSampling;
   llvm::SmallVector<unsigned> states;
   llvm::SmallVector<unsigned> writes;
   llvm::SmallVector<unsigned> formalWrites;

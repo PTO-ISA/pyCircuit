@@ -860,11 +860,12 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
       unsigned methodIndex = found - callee.methods.begin();
       auto effects = callee.directMethodEffects.find(methodIndex);
       if (effects == callee.directMethodEffects.end())
-        return call.emitOpError("bound Method requires a bounded guard-free chain of state and value operations");
+        return call.emitOpError("bound Method requires a bounded chain of state, value and ordered control operations");
       const auto &effect = effects->second;
       if (failed(budget.debit(effect.expandedWork, call)))
         return failure();
-      StructuredChildMethod binding{path->instances, calleeIndex, methodIndex, {}, {}};
+      StructuredChildMethod binding{path->instances, calleeIndex, methodIndex,
+                                    effect.requiresSampling, {}, {}};
       if (receiver)
         for (unsigned state : effect.states) {
           const bool writes = llvm::is_contained(effect.writes, state);
@@ -879,9 +880,12 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
       usesChild = true;
     }
     if (usesChild)
-      for (Operation &op : ordered)
-        if (isa<IfOp, LoopOp>(op) || (isa<CallOp>(op) && !calls.contains(&op)))
+      for (Operation &op : ordered) {
+        auto call = dyn_cast<CallOp>(op);
+        if (isa<IfOp, LoopOp>(op) ||
+            (call && call.getReceiverAttr() && !calls.contains(&op)))
           return op.emitOpError("child Method caller requires a direct ordered body");
+      }
   }
   return success();
 }
@@ -1656,7 +1660,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   if (failed(analyzeAvailability(definition, clockedCallNodes)))
     return failure();
   if (definition.clocked) {
-    if (failed(detail::buildClockedChecks(module, *definition.clocked, budget)))
+    if (failed(detail::buildClockedChecks(module, *definition.clocked, result.definitions, budget)))
       return failure();
     for (const auto &rule : definition.clocked->rules)
       definition.sourceCheckCount = ac::detail::SourceCheckBudget::add(

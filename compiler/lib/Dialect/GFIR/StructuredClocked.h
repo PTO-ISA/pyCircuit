@@ -31,6 +31,7 @@ analyzeClocked(ModuleOp module, const ac::HardwareAnalysis &hardware,
                ac::detail::SourceCheckBudget &budget,
                ClockedCallBinder bindCalls);
 mlir::LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
+                                      llvm::ArrayRef<StructuredDefinition> definitions,
                                       ac::detail::SourceCheckBudget &budget);
 
 } // namespace acir::gfir::detail

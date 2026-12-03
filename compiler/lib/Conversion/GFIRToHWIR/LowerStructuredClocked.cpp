@@ -7,6 +7,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include <functional>
 #include <memory>
@@ -142,6 +143,14 @@ private:
                                          SmallVector<Value> &intents,
                                          IRMapping &mapping,
                                          std::optional<uint64_t> ordinal = {});
+  using LowerArm = llvm::function_ref<FailureOr<SmallVector<Value>>(
+      Block &, SmallVector<Value> &, SmallVector<Value> &, IRMapping &)>;
+  LogicalResult lowerBranch(gfir::IfOp branch,
+                            const gfir::StructuredClocked &owner,
+                            ArrayRef<unsigned> writes, SmallVector<Value> &local,
+                            SmallVector<Value> &localIntents,
+                            IRMapping &mapping, LowerArm lowerArm,
+                            bool bound = false);
   FailureOr<Value> indexedWrite(Value previous, Value index, Value replacement);
   LogicalResult bindStorage();
   LogicalResult bindObservations();
@@ -153,7 +162,10 @@ private:
   FailureOr<SmallVector<Value>> lowerChildMethod(
       gfir::CallOp call, const gfir::StructuredChildMethod &invocation, unsigned methodIndex,
       SmallVector<Value> &local, SmallVector<Value> &localIntents, IRMapping &mapping,
-      ArrayRef<std::pair<unsigned, MethodPlace>> forwarded = {});
+      ArrayRef<std::pair<unsigned, MethodPlace>> forwarded = {},
+      bool entry = true);
+  FailureOr<std::pair<ac::ModuleOp, ArrayAttr>>
+  resolveReceiver(ArrayRef<gfir::InstanceOp> route);
   DictionaryAttr localStateID(Operation *storage);
   FailureOr<Value> availability(const gfir::StructuredAvailability &sources);
   FailureOr<Value> projectField(Value value, ArrayRef<StringAttr> path);
@@ -1227,9 +1239,35 @@ FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
 FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
     gfir::CallOp call, const gfir::StructuredChildMethod &invocation, unsigned methodIndex,
     SmallVector<Value> &local, SmallVector<Value> &localIntents, IRMapping &mapping,
-    ArrayRef<std::pair<unsigned, MethodPlace>> forwarded) {
-  const auto &child = *program.definitions[invocation.definition].clocked;
+    ArrayRef<std::pair<unsigned, MethodPlace>> forwarded, bool entry) {
+  const auto &child = invocation.path.empty()
+      ? plan : *program.definitions[invocation.definition].clocked;
   auto method = child.methods[methodIndex];
+  if (sampled) {
+    const auto &caller = entry ? plan : child;
+    DictionaryAttr receiver;
+    if (!entry) {
+      // Source check frames resolve their path from the Rule's physical root.
+      // A call on self inherits the receiver already resolved by its caller.
+      receiver = cast<DictionaryAttr>(sampled->invocation.back())
+                     .getAs<DictionaryAttr>("receiver");
+    } else {
+      auto path = resolveReceiver(invocation.path);
+      if (failed(path))
+        return failure();
+      receiver = builder.getDictionaryAttr({
+          builder.getNamedAttr("instance_path", path->second)});
+    }
+    sampled->invocation.push_back(builder.getDictionaryAttr({
+        builder.getNamedAttr("call", caller.orderedOccurrences.lookup(call)),
+        builder.getNamedAttr("receiver", receiver)}));
+  }
+  auto popFrame = llvm::scope_exit([&] {
+    if (sampled)
+      sampled->invocation.pop_back();
+  });
+  if (sampled && failed(addControl("callable_guard", method, one)))
+    return failure();
   auto boundPlace = [&](unsigned ordinal) -> std::optional<MethodPlace> {
     if (!call.getBindingsAttr())
       return std::nullopt;
@@ -1249,17 +1287,36 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
     }
     return std::nullopt;
   };
+  auto receiverPlace = [&](unsigned state) -> std::optional<MethodPlace> {
+    if (invocation.path.empty())
+      return MethodPlace{state, nullptr, {}};
+    for (auto [ordinal, receiver] : invocation.states)
+      if (ordinal == state)
+        return MethodPlace{childSlots.lookup(receiver), nullptr, {}};
+    return std::nullopt;
+  };
   auto statePlace = [&](Operation *op) -> std::optional<MethodPlace> {
     auto formal = child.formalAccesses.find(op);
     if (formal != child.formalAccesses.end())
       return boundPlace(formal->second);
-    if (invocation.path.empty())
-      return MethodPlace{child.stateAccesses.lookup(op), nullptr, {}};
-    for (auto [ordinal, receiver] : invocation.states)
-      if (ordinal == child.stateAccesses.lookup(op))
-        return MethodPlace{childSlots.lookup(receiver), nullptr, {}};
-    return std::nullopt;
+    return receiverPlace(child.stateAccesses.lookup(op));
   };
+  SmallVector<unsigned> writes;
+  const auto &effects = child.directMethodEffects.find(methodIndex)->second;
+  for (unsigned state : effects.writes) {
+    auto place = receiverPlace(state);
+    if (!place)
+      return call.emitOpError("missing verified child state slot");
+    writes.push_back(place->slot);
+  }
+  for (unsigned formal : effects.formalWrites) {
+    auto place = boundPlace(formal);
+    if (!place)
+      return call.emitOpError("missing verified writable formal slot");
+    writes.push_back(place->slot);
+  }
+  llvm::sort(writes);
+  writes.erase(std::unique(writes.begin(), writes.end()), writes.end());
   auto project = [&](Value value, const gfir::StructuredWritePath *path) {
     if (path)
       for (auto [field, type] : llvm::zip(path->fields, path->types))
@@ -1280,63 +1337,79 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
     auto place = boundPlace(argument.getArgNumber());
     nested.map(argument, place ? readPlace(*place) : mapping.lookup(call.getInputs()[supplied++]));
   }
-  for (Operation &op : method.getBody().front()) {
-    if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-      SmallVector<Value> results;
-      for (Value value : yield.getValues())
-        results.push_back(nested.lookup(value));
-      return results;
-    }
-    if (auto read = dyn_cast<gfir::ReadOp>(op)) {
-      auto place = statePlace(read);
-      if (!place)
-        return read.emitOpError("missing verified child state slot");
-      nested.map(read.getValue(), readPlace(*place));
-    } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
-      auto place = statePlace(write);
-      if (!place)
-        return write.emitOpError("missing verified child state slot");
-      if (auto path = child.writePaths.find(write); path != child.writePaths.end())
-        place->projection = &path->second;
-      if (write.getIndex())
-        place->index = nested.lookup(write.getIndex());
-      auto &current = local[place->slot];
-      Value value = nested.lookup(write.getValue());
-      if (place->index) {
-        auto next = indexedWrite(project(current, place->projection), place->index, value);
-        if (failed(next))
-          return failure();
-        value = *next;
+  auto lowerRegion = [&](auto &&self, Block &body, SmallVector<Value> &local,
+                         SmallVector<Value> &localIntents,
+                         IRMapping &nested) -> FailureOr<SmallVector<Value>> {
+    auto recurse = [&](Block &arm, SmallVector<Value> &state,
+                       SmallVector<Value> &intents, IRMapping &mapping) {
+      return self(self, arm, state, intents, mapping);
+    };
+    for (Operation &op : body) {
+      if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
+        SmallVector<Value> results;
+        for (Value value : yield.getValues())
+          results.push_back(nested.lookup(value));
+        return results;
       }
-      if (place->projection)
-        value = make(ac::ValueMergeOp::getOperationName(), {current, one, value},
-            {current.getType(), bit}, {
-            builder.getNamedAttr("paths", builder.getArrayAttr({place->projection->fields})),
-            builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
-      current = value;
-      localIntents[place->slot] = one;
-    } else if (auto invoke = dyn_cast<gfir::CallOp>(op)) {
-      SmallVector<std::pair<unsigned, MethodPlace>> nextBindings;
-      if (auto forwarding = child.forwardedFormals.find(invoke);
-          forwarding != child.forwardedFormals.end()) {
-        for (auto [formal, actual] : forwarding->second) {
-          auto place = boundPlace(actual);
-          if (!place)
-            return invoke.emitOpError("missing verified forwarded formal slot");
-          nextBindings.emplace_back(formal, *place);
+      if (auto read = dyn_cast<gfir::ReadOp>(op)) {
+        auto place = statePlace(read);
+        if (!place)
+          return read.emitOpError("missing verified child state slot");
+        nested.map(read.getValue(), readPlace(*place));
+      } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
+        auto place = statePlace(write);
+        if (!place)
+          return write.emitOpError("missing verified child state slot");
+        if (auto path = child.writePaths.find(write); path != child.writePaths.end())
+          place->projection = &path->second;
+        if (write.getIndex())
+          place->index = nested.lookup(write.getIndex());
+        auto &current = local[place->slot];
+        Value value = nested.lookup(write.getValue());
+        if (place->index) {
+          auto next = indexedWrite(project(current, place->projection), place->index, value);
+          if (failed(next))
+            return failure();
+          value = *next;
         }
+        if (place->projection)
+          value = make(ac::ValueMergeOp::getOperationName(), {current, one, value},
+              {current.getType(), bit}, {
+              builder.getNamedAttr("paths", builder.getArrayAttr({place->projection->fields})),
+              builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
+        current = value;
+        localIntents[place->slot] = one;
+      } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+        if (failed(addControl("ordered_guard", guard, nested.lookup(guard.getPredicate()))))
+          return failure();
+      } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
+        if (failed(lowerBranch(branch, child, writes, local, localIntents, nested,
+                               recurse, /*bound=*/true)))
+          return failure();
+      } else if (auto invoke = dyn_cast<gfir::CallOp>(op)) {
+        SmallVector<std::pair<unsigned, MethodPlace>> nextBindings;
+        if (auto forwarding = child.forwardedFormals.find(invoke);
+            forwarding != child.forwardedFormals.end()) {
+          for (auto [formal, actual] : forwarding->second) {
+            auto place = boundPlace(actual);
+            if (!place)
+              return invoke.emitOpError("missing verified forwarded formal slot");
+            nextBindings.emplace_back(formal, *place);
+          }
+        }
+        auto results = lowerChildMethod(invoke, invocation, child.methodCalls.lookup(invoke),
+                                        local, localIntents, nested, nextBindings, /*entry=*/false);
+        if (failed(results))
+          return failure();
+        for (auto [result, value] : llvm::zip(invoke.getOutputs(), *results))
+          nested.map(result, value);
+      } else {
+        builder.clone(op, nested);
       }
-      auto results = lowerChildMethod(invoke, invocation, child.methodCalls.lookup(invoke),
-                                      local, localIntents, nested, nextBindings);
-      if (failed(results))
-        return failure();
-      for (auto [result, value] : llvm::zip(invoke.getOutputs(), *results))
-        nested.map(result, value);
-    } else {
-      builder.clone(op, nested);
     }
-  }
-  return method.emitOpError("verified child Method has no yield");
+    return method.emitOpError("verified child Method has no yield");
+  };
+  return lowerRegion(lowerRegion, method.getBody().front(), local, localIntents, nested);
 }
 
 DictionaryAttr ClockedMaterializer::localStateID(Operation *storage) {
@@ -1354,22 +1427,31 @@ std::optional<unsigned> ClockedMaterializer::incomingLocal(unsigned state) const
   return {};
 }
 
-FailureOr<DictionaryAttr>
-ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
+FailureOr<std::pair<ac::ModuleOp, ArrayAttr>>
+ClockedMaterializer::resolveReceiver(ArrayRef<gfir::InstanceOp> route) {
   ac::ModuleOp owner = target;
   SmallVector<Attribute> path;
-  for (auto original : route.path) {
+  for (auto original : route) {
     ac::InstanceOp selected;
     for (auto instance : owner.getBody().front().getOps<ac::InstanceOp>())
       if (instance.getInstanceName() == original.getSymName()) selected = instance;
     if (!selected)
-      return original.emitOpError("state route requires an allocated instance");
+      return original.emitOpError("receiver route requires an allocated instance");
     path.push_back(selected->getAttr("occurrence"));
     owner = dyn_cast_or_null<ac::ModuleOp>(
         SymbolTable::lookupSymbolIn(package, selected.getCalleeAttr()));
     if (!owner)
-      return original.emitOpError("state route requires a lowered Module");
+      return original.emitOpError("receiver route requires a lowered Module");
   }
+  return std::pair{owner, builder.getArrayAttr(path)};
+}
+
+FailureOr<DictionaryAttr>
+ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
+  auto receiver = resolveReceiver(route.path);
+  if (failed(receiver))
+    return failure();
+  auto [owner, path] = *receiver;
   auto variable = program.definitions[route.definition].clocked->variables[route.state];
   Operation *storage = nullptr;
   for (auto &allocation : owner.getBody().front())
@@ -1379,7 +1461,7 @@ ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
   if (!storage)
     return variable.emitOpError("state route requires allocated storage");
   NamedAttrList id(localStateID(storage));
-  id.set("owner", builder.getDictionaryAttr({builder.getNamedAttr("instance_path", builder.getArrayAttr(path))}));
+  id.set("owner", builder.getDictionaryAttr({builder.getNamedAttr("instance_path", path)}));
   return id.getDictionary(builder.getContext());
 }
 
@@ -1442,6 +1524,75 @@ FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringA
         builder.getNamedAttr("field", name)})->getResult(0);
   }
   return value;
+}
+
+LogicalResult ClockedMaterializer::lowerBranch(
+    gfir::IfOp branch, const gfir::StructuredClocked &owner,
+    ArrayRef<unsigned> writes, SmallVector<Value> &local,
+    SmallVector<Value> &localIntents, IRMapping &mapping, LowerArm lowerArm,
+    bool bound) {
+  Value predicate = mapping.lookup(branch.getPredicate());
+  Value parentPath;
+  DictionaryAttr parentPathIdentity;
+  std::optional<unsigned> selection;
+  if (sampled && owner.checkedBranches.contains(branch)) {
+    parentPath = sampled->path;
+    parentPathIdentity = sampled->pathIdentity;
+    auto control = addControl("branch_select", branch, predicate);
+    if (failed(control))
+      return failure();
+    selection = *control;
+    sampled->path = known(predicate, true);
+    if (parentPath)
+      sampled->path = binary("and", parentPath, sampled->path);
+    sampled->pathIdentity = builder.getDictionaryAttr({
+        builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+        builder.getNamedAttr("when_true", builder.getBoolAttr(true))});
+  }
+  bool trackRawPath = selection || (sampled && sampled->sharedWriterBody);
+  if (trackRawPath)
+    sampled->rawAncestors.push_back(predicate);
+  SmallVector<Value> thenState(local), thenIntents(localIntents);
+  auto thenValues = lowerArm(branch.getThenBody().front(), thenState,
+                             thenIntents, mapping);
+  if (failed(thenValues))
+    return failure();
+  if (trackRawPath)
+    sampled->rawAncestors.back() = make(ac::BitsUnaryOp::getOperationName(),
+        {predicate}, {bit}, {
+        builder.getNamedAttr("opcode", builder.getStringAttr("not"))})->getResult(0);
+  if (selection) {
+    sampled->path = known(predicate, false);
+    if (parentPath)
+      sampled->path = binary("and", parentPath, sampled->path);
+    sampled->pathIdentity = builder.getDictionaryAttr({
+        builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+        builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
+  }
+  SmallVector<Value> elseState(local), elseIntents(localIntents);
+  auto elseValues = lowerArm(branch.getElseBody().front(), elseState,
+                             elseIntents, mapping);
+  if (failed(elseValues))
+    return failure();
+  if (trackRawPath)
+    sampled->rawAncestors.pop_back();
+  if (selection) {
+    sampled->path = parentPath;
+    sampled->pathIdentity = parentPathIdentity;
+  }
+  for (unsigned state : writes) {
+    if (bound && thenState[state] == local[state] &&
+        elseState[state] == local[state] &&
+        thenIntents[state] == localIntents[state] &&
+        elseIntents[state] == localIntents[state])
+      continue;
+    local[state] = merge(elseState[state], predicate, thenState[state]);
+    localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
+        {predicate, thenIntents[state], elseIntents[state]}, {bit})->getResult(0);
+  }
+  for (auto [result, yes, no] : llvm::zip(branch.getResults(), *thenValues, *elseValues))
+    mapping.map(result, merge(no, predicate, yes));
+  return success();
 }
 
 FailureOr<SmallVector<Value>>
@@ -1699,62 +1850,13 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       if (sampled->sharedWriterBody == &body)
         sampled->rootGuards.push_back(mapping.lookup(guard.getPredicate()));
     } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
-      Value predicate = mapping.lookup(branch.getPredicate());
-      Value parentPath;
-      DictionaryAttr parentPathIdentity;
-      std::optional<unsigned> selection;
-      if (sampled && plan.checkedBranches.contains(branch)) {
-        parentPath = sampled->path;
-        parentPathIdentity = sampled->pathIdentity;
-        auto control = addControl("branch_select", branch, predicate);
-        if (failed(control))
-          return failure();
-        selection = *control;
-        sampled->path = known(predicate, true);
-        if (parentPath)
-          sampled->path = binary("and", parentPath, sampled->path);
-        sampled->pathIdentity = builder.getDictionaryAttr({
-            builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-            builder.getNamedAttr("when_true", builder.getBoolAttr(true))});
-      }
-      bool trackRawPath = selection || (sampled && sampled->sharedWriterBody);
-      if (trackRawPath)
-        sampled->rawAncestors.push_back(predicate);
-      SmallVector<Value> thenState(local), thenIntents(localIntents);
-      auto thenValues = lowerBody(branch.getThenBody().front(), {}, thenState,
-                                  thenIntents, mapping);
-      if (failed(thenValues))
+      auto lowerArm = [&](Block &arm, SmallVector<Value> &state,
+                          SmallVector<Value> &intents, IRMapping &scope) {
+        return lowerBody(arm, {}, state, intents, scope);
+      };
+      if (failed(lowerBranch(branch, plan, plan.branchWrites.find(branch)->second,
+                             local, localIntents, mapping, lowerArm)))
         return failure();
-      if (trackRawPath)
-        sampled->rawAncestors.back() = make(ac::BitsUnaryOp::getOperationName(),
-            {predicate}, {bit}, {
-            builder.getNamedAttr("opcode", builder.getStringAttr("not"))})->getResult(0);
-      if (selection) {
-        sampled->path = known(predicate, false);
-        if (parentPath)
-          sampled->path = binary("and", parentPath, sampled->path);
-        sampled->pathIdentity = builder.getDictionaryAttr({
-            builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-            builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
-      }
-      SmallVector<Value> elseState(local), elseIntents(localIntents);
-      auto elseValues = lowerBody(branch.getElseBody().front(), {}, elseState,
-                                  elseIntents, mapping);
-      if (failed(elseValues))
-        return failure();
-      if (trackRawPath)
-        sampled->rawAncestors.pop_back();
-      if (selection) {
-        sampled->path = parentPath;
-        sampled->pathIdentity = parentPathIdentity;
-      }
-      for (unsigned state : plan.branchWrites.find(branch)->second) {
-        local[state] = merge(elseState[state], predicate, thenState[state]);
-        localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
-            {predicate, thenIntents[state], elseIntents[state]}, {bit})->getResult(0);
-      }
-      for (auto [result, yes, no] : llvm::zip(branch.getResults(), *thenValues, *elseValues))
-        mapping.map(result, merge(no, predicate, yes));
     } else if (auto call = dyn_cast<gfir::CallOp>(op)) {
       if (auto child = plan.childMethodCalls.find(call); child != plan.childMethodCalls.end()) {
         auto results = lowerChildMethod(call, child->second, child->second.method,
