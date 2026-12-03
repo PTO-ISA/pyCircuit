@@ -391,8 +391,8 @@ FailureOr<Value> Importer::stateInitializer(
   if (failed(ac::detail::verifySourceTemplateType(
           analysis, contract.type, bindings, bindings.owner)))
     return failure();
-  // Typed states additionally admit closed captured constants; SourceStateOp
-  // verifies the complete actual initializer SSA before publication.
+  // Typed states additionally admit closed captured constants. The structured
+  // hardware verifier checks the complete initializer before refinement.
   if (!allowCapturedConstants && !staticInitializer(initializer))
     return error() << "persistent initializer must be a static complete value";
   auto tableType = dyn_cast<ac::TableType>(contract.type);

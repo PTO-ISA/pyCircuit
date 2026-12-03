@@ -287,7 +287,7 @@ FailureOr<ResolvedQueueConfig> checkQueue(const HardwareAnalysis &analysis,
     return error() << "queue requires a nonempty instance_name";
   for (Operation &other : owner.getBody().front())
     if (&other != queue.getOperation() &&
-        (isa<SourceStateOp, InstanceOp, CollectionOp>(other) ||
+        (isa<InstanceOp, CollectionOp>(other) ||
          isa<acir::LogicalStateOpInterface>(other)) &&
         other.getAttrOfType<StringAttr>("instance_name") == instanceName)
       return error() << "instance_name must be unique within parent";

@@ -319,7 +319,7 @@ static FailureOr<DictionaryAttr> getSourceNativeOwnerRow(InstanceOp queue) {
   // Source publication and effects require a unique actual allocation identity.
   for (Operation &other : owner.getBody().front())
     if (&other != queue.getOperation() &&
-        isa<SourceStateOp, InstanceOp, CollectionOp>(other) &&
+        isa<InstanceOp, CollectionOp>(other) &&
         other.getAttrOfType<DictionaryAttr>("occurrence") == queue.getOccurrence())
       return queue.emitOpError() << "source queue allocations require distinct occurrence identities";
   Builder builder(queue->getContext());
@@ -551,7 +551,7 @@ LogicalResult verifySourceFormalOwnerBindings(
         return site->emitOpError() << "writable owner bindings overlap the same caller state";
       if (failed(detail::verifyPythonAstIdentifier(
               state.getValue(), true, [&] { return site->emitOpError(); })) ||
-          !hasCallerState(state.getValue()))
+          !hasCallerState || !hasCallerState(state.getValue()))
         return site->emitOpError()
                << "formal owner binding requires a caller lexical state";
     } else if (auto formal = row.getAs<IntegerAttr>("caller_formal")) {

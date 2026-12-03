@@ -179,7 +179,7 @@ LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis,
   for (Operation &op : body) {
     if (failed(debit(8, &op))) return failure();
     if (auto instance = dyn_cast<InstanceOp>(op)) { child = instance; ++children; }
-    if (isa<SourceStateOp, SourceMethodOp, SourceTransactionOp, CollectionOp>(
+    if (isa<SourceMethodOp, SourceTransactionOp, CollectionOp>(
             op) ||
         isa<acir::LogicalStateOpInterface, acir::LogicalStateUpdateOpInterface>(
             op))

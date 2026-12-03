@@ -694,19 +694,15 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
       if (failed(check(actual, formal)))
         return failure();
     auto caller = call->getParentOfType<SourceMethodOp>();
-    auto lexical = call->getParentOfType<ModuleOp>();
     return verifySourceFormalOwnerBindings(
         call->getAttr("ac.formal_owner_bindings"), call.getArguments().size(),
         resolved->method.getFormalProposals(),
         caller ? caller.getFunctionType() : FunctionType(),
         caller ? caller->getAttrOfType<ArrayAttr>("ac.formal_proposals")
                : ArrayAttr(),
-        [&](StringRef name) {
-          for (auto state : lexical.getBody().front().getOps<SourceStateOp>())
-            if (state.getInstanceName() == name)
-              return true;
-          return false;
-        },
+        // State identities in retained historical summaries still have their
+        // own inventory. No legacy allocation operation can provide one here.
+        {},
         call);
   }
   if (auto transaction = dyn_cast<SourceTransactionOp>(operation)) {

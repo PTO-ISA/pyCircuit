@@ -279,6 +279,7 @@ verifySourceMethodFormalProposals(const SourceMethodView &method,
 
 /// Closed local schema for call owner bindings. A missing callee proposal
 /// contract means external-header closure still has to establish membership.
+/// An absent caller state inventory closes the retired lexical-state binding.
 /// Actual SSA/current-candidate identity remains an invocation analysis proof.
 mlir::LogicalResult verifySourceFormalOwnerBindings(
     mlir::Attribute raw, unsigned argumentCount,

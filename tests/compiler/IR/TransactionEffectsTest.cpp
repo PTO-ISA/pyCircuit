@@ -32,8 +32,6 @@ const char *counterAndTwoInstances = R"ir(
 !b1 = !ac.bits<#w1>
 !b8 = !ac.bits<#w8>
 !lanes = !ac.table<[#w2], !b8>
-#count_state = {site = {definition = @Counter, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
-#packet_state = {site = {definition = @Counter, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
 #counter = {site = {definition = @Counter, ast_path = []}, expansion = []}
 #left_instance = {site = {definition = @Root, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
 #right_instance = {site = {definition = @Root, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
@@ -44,11 +42,6 @@ module {
   ac.struct "Packet" fields [{name = "lanes", type = !lanes}]
   "ac.module"() ({
   ^bb0(%clk: !b1, %rst: !b1, %seed: !b8, %packet: !ac.struct<"Packet">):
-    %initial = "ac.bits.constant"() {value = #w1} : () -> !b8
-    %initial_lanes = "ac.table.splat"(%initial) {shape = [#w2]} : (!b8) -> !lanes
-    %initial_packet = "ac.struct.create"(%initial_lanes) : (!lanes) -> !ac.struct<"Packet">
-    %q = "ac.state"(%clk, %rst, %initial) {instance_name = "count", occurrence = #count_state} : (!b1, !b1, !b8) -> !b8
-    %packet_q = "ac.state"(%clk, %rst, %initial_packet) {instance_name = "packet", occurrence = #packet_state} : (!b1, !b1, !ac.struct<"Packet">) -> !ac.struct<"Packet">
     "ac.method"(%rst) ({
     ^bb0(%delta: !b8, %path: !b1):
       "ac.yield"(%path) : (!b1) -> ()
@@ -71,7 +64,7 @@ module {
       %result = "ac.method.call"(%path, %delta) {callee = @Counter::@add, instance_path = [], occurrence = #counter} : (!b1, !b8) -> !b8
       "ac.yield"(%result) : (!b8) -> ()
     }) {sym_name = "relay", function_type = (!b8) -> !b8, argument_names = ["delta"], ac.parameters = [{name = "delta", binding = "positional_or_keyword", constraint = #byte_constraint, default = {present = false}, origin = #counter, location = #span}], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #counter} : (!b1) -> ()
-    "ac.yield"(%q) : (!b8) -> ()
+    "ac.yield"(%seed) : (!b8) -> ()
   }) {sym_name = "Counter", source_owner = {package = "", path = "transactions.py"}, parameters = [], type_parameters = [], function_type = (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8, input_names = ["clk", "rst", "seed", "packet"], output_names = ["count"]} : () -> ()
   "ac.module"() ({
   ^bb0(%clk: !b1, %rst: !b1, %seed: !b8, %packet: !ac.struct<"Packet">):
@@ -347,8 +340,7 @@ TEST_F(TransactionEffectsTest, GuardCannotPerformMethodCalls) {
 
 TEST_F(TransactionEffectsTest, DeclarationAndOccurrenceMetadataAreVerified) {
   for (llvm::StringRef name :
-       {"ac.state", "ac.method",
-        "ac.method.call", "ac.transaction"}) {
+       {"ac.method", "ac.method.call", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     find(*file, name)->setAttr("occurrence", builder.getDictionaryAttr({}));
@@ -588,17 +580,13 @@ TEST_F(TransactionEffectsTest,
 
 TEST_F(TransactionEffectsTest,
        NestedDeclarationsCannotCreateAnotherOwnerScope) {
-  for (llvm::StringRef name : {"ac.state", "ac.method", "ac.transaction"}) {
+  for (llvm::StringRef name : {"ac.method", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *nested = find(*file, name)->clone();
     auto *method = find(*file, "ac.method");
     auto &body = method->getRegion(1).front();
-    if (name == "ac.state") {
-      nested->setOperand(0, body.getArgument(1));
-      nested->setOperand(1, body.getArgument(1));
-      nested->setOperand(2, body.getArgument(0));
-    } else if (name == "ac.method") {
+    if (name == "ac.method") {
       nested->setOperand(0, body.getArgument(1));
     } else {
       nested->setOperand(0, body.getArgument(1));
@@ -624,27 +612,6 @@ TEST_F(TransactionEffectsTest, PureCollectionRegionsDoNotAdmitHiddenEffects) {
 }
 
 TEST_F(TransactionEffectsTest,
-       StateIdentityAndNamesCannotCollapseDistinctOwners) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *first = find(*file, "ac.state");
-  auto *second = find(*file, "ac.state", 1);
-  second->setAttr("occurrence", first->getAttr("occurrence"));
-  reject(*file, "occurrence");
-
-  auto collision = parse();
-  ASSERT_TRUE(collision);
-  auto *state = find(*collision, "ac.state");
-  auto &owner = state->getParentOp()->getRegion(0).front();
-  auto *child = find(*collision, "ac.instance")->clone();
-  child->setAttr("instance_name", state->getAttr("instance_name"));
-  child->setAttr("occurrence", state->getAttr("occurrence"));
-  child->setOperands(owner.getArguments());
-  owner.getOperations().insert(state->getIterator(), child);
-  reject(*collision, "instance_name");
-}
-
-TEST_F(TransactionEffectsTest,
        ReceiverIdentityCannotCollapseDistinctInstances) {
   auto file = parse();
   ASSERT_TRUE(file);
@@ -659,30 +626,30 @@ TEST_F(TransactionEffectsTest, ReceiverOccurrenceMustNameItsActualParent) {
   auto file = parse();
   ASSERT_TRUE(file);
   find(*file, "ac.instance")
-      ->setAttr("occurrence", find(*file, "ac.state")->getAttr("occurrence"));
+      ->setAttr("occurrence", find(*file, "ac.method")->getAttr("occurrence"));
   rejectStaged(*file, "definition");
 }
 
 TEST_F(TransactionEffectsTest, SourceIdentityMustNameItsActualModuleOwner) {
-  for (llvm::StringRef name : {"ac.state", "ac.method", "ac.transaction"}) {
+  for (llvm::StringRef name : {"ac.method", "ac.transaction"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *op = find(*file, name);
     auto *foreign =
-        find(*file, name == "ac.transaction" ? "ac.state" : "ac.transaction");
+        find(*file, name == "ac.transaction" ? "ac.method" : "ac.transaction");
     op->setAttr("occurrence", foreign->getAttr("occurrence"));
     reject(*file, "definition");
   }
   auto file = parse();
   ASSERT_TRUE(file);
   find(*file, "ac.transaction")
-      ->setAttr("declaration", find(*file, "ac.state")->getAttr("occurrence"));
+      ->setAttr("declaration", find(*file, "ac.method")->getAttr("occurrence"));
   reject(*file, "definition");
 }
 
 TEST_F(TransactionEffectsTest,
        MalformedAttributesDiagnoseBeforeTypedAccessors) {
-  for (unsigned mutation = 0; mutation != 11; ++mutation) {
+  for (unsigned mutation = 0; mutation != 9; ++mutation) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *call = find(*file, "ac.method.call", 1);
@@ -713,22 +680,11 @@ TEST_F(TransactionEffectsTest,
       instance->setAttr("parameters", builder.getStringAttr("invalid"));
       break;
     case 7: {
-      auto *state = find(*file, "ac.state");
-      state->setAttr("sym_name", builder.getStringAttr("count"));
-      break;
-    }
-    case 8: {
       auto *transaction = find(*file, "ac.transaction");
       transaction->setAttr("sym_name", builder.getStringAttr("step"));
       break;
     }
-    case 9: {
-      auto *state = find(*file, "ac.state");
-      state->removeAttr("instance_name");
-      state->setAttr("sym_name", builder.getStringAttr("count"));
-      break;
-    }
-    case 10: {
+    case 8: {
       auto *transaction = find(*file, "ac.transaction");
       transaction->removeAttr("name");
       transaction->setAttr("sym_name", builder.getStringAttr("step"));

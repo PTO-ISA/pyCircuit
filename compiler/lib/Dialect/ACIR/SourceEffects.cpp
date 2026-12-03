@@ -11,13 +11,6 @@ void SourceExpectOp::getEffects(
   effects.emplace_back(mlir::MemoryEffects::Write::get(),
                        SourceCheckResource::get());
 }
-void SourceStateOp::getEffects(
-    llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
-  effects.emplace_back(mlir::MemoryEffects::Allocate::get(),
-                       SourceStateResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Read::get(),
-                       SourceStateResource::get());
-}
 void SourceFormalWriteOp::getEffects(
     llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
   // Retain overwritten RHS evidence until owner-bound demand proof. This is

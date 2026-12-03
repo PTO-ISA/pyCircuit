@@ -108,37 +108,6 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
 
 } // namespace
 
-LogicalResult SourceStateOp::verify() {
-  auto package = (*this)->getParentOfType<mlir::ModuleOp>();
-  auto stage = package ? package->getAttrOfType<StringAttr>("ac.stage")
-                       : StringAttr();
-  if (stage && stage.getValue() == "final")
-    return emitOpError() << "logical state is forbidden in a final package";
-  if ((*this)->hasAttr("sym_name"))
-    return emitOpError() << "state uses instance_name; sym_name is unsupported";
-  if (failed(namedDeclaration(*this, getInstanceNameAttr())))
-    return failure();
-  auto owner = cast<ModuleOp>((*this)->getParentOp());
-  for (Operation &other : owner.getBody().front())
-    if (&other != getOperation() &&
-        isa<SourceStateOp, InstanceOp, CollectionOp>(other) &&
-        other.getAttrOfType<StringAttr>("instance_name") ==
-            getInstanceNameAttr())
-      return emitOpError() << "state instance_name must be unique across state "
-                              "and child instance declarations";
-  for (auto other : owner.getBody().front().getOps<SourceStateOp>()) {
-    if (other == *this)
-      continue;
-    if (failed(occurrence(other)))
-      return failure();
-    if (detail::compareClosedSourceStructure(getOccurrence(),
-                                             other.getOccurrence()) == 0)
-      return emitOpError() << "state declarations require distinct occurrence "
-                              "identities within their module";
-  }
-  return success();
-}
-
 LogicalResult SourceFormalWriteOp::verify() {
   for (NamedAttribute attr : (*this)->getAttrs())
     if (!llvm::is_contained(ArrayRef<StringRef>{"formal", "selectors",
@@ -368,7 +337,7 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceStateOp, SourceFormalWriteOp,
+    if (isa<SourceFormalWriteOp,
             SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||

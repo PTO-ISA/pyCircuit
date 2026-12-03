@@ -1495,8 +1495,6 @@ rootControlSource(HardwareEmitContext &context, Value value, uint64_t owner,
                                cast<ac::YieldOp>(rule.getBody().front().back())
                                    .getOperand(result.getResultNumber()),
                                owner, visiting, memo, remaining, depth + 1);
-    if (isa<ac::SourceStateOp>(op))
-      return RootControlSource{};
     SmallVector<std::pair<Value, uint64_t>> operands;
     bool forwarding =
         isa<ac::TableSplatOp, ac::TableCreateOp, ac::TableViewOp>(op);

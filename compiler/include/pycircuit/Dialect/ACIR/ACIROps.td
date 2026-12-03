@@ -355,30 +355,6 @@ def ACIR_RuleOp : ACIR_Op<"rule", [IsolatedFromAbove, SingleBlock, Pure]> {
   let hasRegionVerifier = 1;
 }
 
-// Typed source effects remain explicit until routing; logical declarations
-// remain source-owned until routing replaces them by gfir.state. None is
-// executable final hardware, and state effects are never marked Pure.
-def ACIR_SourceStateOp : ACIR_Op<"state", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Declare one source-owned state and its old-Q value";
-  let description = [{
-    A source-stage declaration. Routing authenticates each declaration and
-    constructs its routed gfir.state replacement; this class never enters a
-    routed package and does not implement the routed logical-state
-    interface (B1-boundary.md).
-  }];
-  let arguments = (ins ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      ACIR_HardwareType:$initial, StrAttr:$instance_name,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$q);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::DictionaryAttr getPayloadConstraint() {
-      return (*this)->getAttrOfType<::mlir::DictionaryAttr>("ac.payload_constraint");
-    }
-  }];
-}
-
 def ACIR_ClockSourceOp : ACIR_Op<"clock.source"> {
   let summary = "Declare a registered derived clock and retain its identity";
   let description = [{
