@@ -34,6 +34,7 @@ nightly_python_tests=(
   tests/system/test_masked_next_register.py
   tests/system/test_scalar_generic_modules.py
   tests/system/test_generic_assignment_roundtrip.py
+  tests/system/test_generic_multi_assignment.py
   tests/system/test_stateful_static_parameters.py
   tests/system/test_physical_rtl_export.py
   tests/system/test_physical_projection_rejections.py
@@ -45,6 +46,7 @@ nightly_python_tests=(
   tests/system/test_shared_execution_models.py
   tests/system/test_clocked_fixedpoint.py
   tests/system/test_structured_dff_storage.py
+  tests/system/test_storage_selection.py
   tests/system/test_installed_model_project.py
   tests/system/test_boolean_record_fields.py
   tests/system/test_source_literal_constants.py
