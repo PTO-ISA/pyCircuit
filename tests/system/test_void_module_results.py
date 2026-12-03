@@ -6,7 +6,7 @@ import hashlib
 import json
 
 import pytest
-from test_saved_anchor import _tree
+from test_public_emit import _tree
 from test_scalar_generic_modules import _compile_replace, _link
 from test_source_system_execution import (
     _bundle,

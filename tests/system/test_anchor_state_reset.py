@@ -1,4 +1,4 @@
-"""Consume a hand-authored logical anchor without a Python DUT or source routing."""
+"""Exercise saved Structured GFIR and final hardware clock and reset behavior."""
 
 from __future__ import annotations
 
@@ -10,9 +10,30 @@ from collections import deque
 from pathlib import Path
 
 import pytest
+from test_public_emit import _tree
 from test_source_system_execution import _bundle, _cli, _install, _ok, _records, _run
 
 pytestmark = pytest.mark.system
+
+
+def _portable_gfir(package, assembly, root, source):
+    package.mkdir()
+    design = package / "design.gfir.mlir"
+    design.write_text(
+        assembly.replace(
+            "module attributes {",
+            'module attributes {gfir.profile = "pycircuit-v1", ',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    manifest = {
+        "kind": "pycircuit-structured-gfir",
+        "root": f"@{root}",
+        "design": {"path": design.name, "sha256": hashlib.sha256(design.read_bytes()).hexdigest()},
+        "sources": [{"source": {"package": root.split(".", 1)[0], "path": source}}],
+    }
+    (package / "gfir.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 CPP = r"""
@@ -1017,28 +1038,6 @@ endmodule
 """
 
 
-def test_two_domain_event_batch_has_one_commit_barrier(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_PHYSICAL_BARRIER_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishTwoDomainPhysicalBarrierForIndependentTrace",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_PHYSICAL_BARRIER_ANCHOR")
-    final = tmp_path / "barrier.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
-    _verify_two_domain_event_consumers(final, tmp_path)
-
-
 def _verify_two_domain_event_consumers(final, tmp_path):
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, BARRIER_CPP)
@@ -1357,53 +1356,23 @@ def test_cdc_release_and_data_rollback_match_successful_replay(tmp_path, monkeyp
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
 
 
-def test_unsupported_fifo_capacity_preserves_existing_public_output(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchors = []
-    for label, variable, fixture in (
-        (
-            "supported",
-            "PYCIRCUIT_TEST_FIFO_ANCHOR",
-            "PublishFIFOSystemForIndependentScoreboard",
-        ),
-        (
-            "logical_three",
-            "PYCIRCUIT_TEST_DEPTH_THREE_FIFO_ANCHOR",
-            "PublishLogicalDepthThreeFIFOWithoutPhysicalization",
-        ),
-    ):
-        anchor = tmp_path / label
-        monkeypatch.setenv(variable, str(anchor))
-        _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-        monkeypatch.delenv(variable)
-        _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-        anchors.append(anchor)
+def test_unsupported_fifo_capacity_preserves_existing_public_output(tmp_path):
+    package = tmp_path / "supported"
+    _portable_gfir(package, STRUCTURED_ASYNC_FIFO, "cdc.fifo.Buffer", "fifo.py")
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
     final = tmp_path / "protected.ac"
-    _ok(
-        _cli(
-            "link",
-            "--from-anchor",
-            str(anchors[0]),
-            "--target",
-            "final",
-            "-o",
-            str(final),
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final)))
     before = final.read_bytes()
+
+    invalid = tmp_path / "invalid"
+    assembly = STRUCTURED_ASYNC_FIFO.replace("depth = 4", "depth = 3", 1)
+    _portable_gfir(invalid, assembly, "cdc.fifo.Buffer", "fifo.py")
     rejected = _cli(
-        "link",
-        "--from-anchor",
-        str(anchors[1]),
-        "--target",
-        "final",
-        "-o",
-        str(final),
-        "--replace",
+        "link", "--from-gfir", str(invalid), "--target", "final", "-o",
+        str(final), "--replace",
     )
     assert rejected.returncode != 0
+    assert "depth must be a power of two at least two" in rejected.stderr
     assert final.read_bytes() == before
 
 
@@ -2045,38 +2014,6 @@ def _verify_independent_reset_fifo_consumers(final, tmp_path):
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
 
 
-def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_INDEPENDENT_RESET_FIFO_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishIndependentResetFIFOForConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
-    _verify_independent_reset_fifo_consumers(final, tmp_path)
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-
-
 STRUCTURED_ASYNC_FIFO = r"""
 !bit = !ac.bits<1>
 !word = !ac.bits<9>
@@ -2131,7 +2068,14 @@ def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
     rejected = _run([optimizer, str(wrong), "--gfir-to-hwir"])
     assert rejected.returncode == 1, rejected.stdout + rejected.stderr
     assert "depth must be a power of two at least two" in rejected.stderr
-    _verify_independent_reset_fifo_consumers(final, tmp_path)
+    package = tmp_path / "portable"
+    _portable_gfir(package, STRUCTURED_ASYNC_FIFO, "cdc.fifo.Buffer", "fifo.py")
+    before = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    reloaded = final.with_name("fifo-reloaded.ac")
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(reloaded)))
+    _verify_independent_reset_fifo_consumers(reloaded, tmp_path)
+    assert _tree(package) == before
 
 
 STRUCTURED_SHARED_RESET_FIFO = r"""
