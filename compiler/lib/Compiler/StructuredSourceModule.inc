@@ -894,6 +894,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         Value argument = block->addArgument(
             input.type, declaration.location(b.getContext(), source.path));
         values[input.name] = argument;
+        if (callable.syntax.marker == MarkerKind::Rule)
+          locals.insert(input.name);
         remember(argument, input.sourceKind);
         if (input.fixedBits)
           fixedValues.insert(argument);
@@ -998,6 +1000,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             SmallVector<Value> actuals;
             for (size_t index = 0; index < argCount; ++index) {
               AstNode actualNode = call.item("args", index);
+              if (callee.syntax.marker == MarkerKind::Rule &&
+                  callee.assignedFormals.contains(callee.inputs[index].name) &&
+                  actualNode.kind() == "Name" &&
+                  ruleStates.contains(actualNode.string("id")))
+                return mlir::emitError(actualNode.location(b.getContext(), source.path))
+                       << "an invoked Rule cannot bind writable state as a value port";
               auto value = expression(actualNode, callAt, decl.symbol,
                                       callValues, instances, inputTypes[index]);
               if (failed(value))
@@ -1577,6 +1585,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // authoritative fixed bits, the other passes the same boundary, so the
         // join is authoritative too and a later boundary accepts it.
         for (auto [index, name] : llvm::enumerate(merged)) {
+          if (name.starts_with("$"))
+            continue;
           Value &yes = trueValues[index], &no = falseValues[index];
           bool yesFixed = fixedValues.contains(yes);
           if (yesFixed == fixedValues.contains(no))
@@ -1616,6 +1626,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       // branch merge as ordinary locals. The keys are not Python Names.
       constexpr StringRef loopLive = "$loop.live";
       constexpr StringRef loopBreak = "$loop.break";
+      constexpr StringRef whileBroken = "$while.broken";
       struct LoopMarkers {
         Value yes;
         Value no;
@@ -1636,6 +1647,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           AstNode armStatement = suite.item(field, j);
           if (armStatement.kind() == "Pass" || docstring(armStatement))
             continue;
+          if (armStatement.kind() == "Return")
+            return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                   << "return in a Method/Rule branch is unsupported";
           if (loopMarkers) {
             Value live = armValues.lookup(loopLive);
             if (live != loopMarkers->yes) {
@@ -1853,6 +1867,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         StringRef variable;
         int64_t trips = 1;
         if (!isWhile) {
+          for (size_t k = 0; k < loopStatement.array("orelse").size(); ++k)
+            if (containsSourceWhile(loopStatement.item("orelse", k)))
+              return mlir::emitError(loopStatement.location(b.getContext(), source.path))
+                     << "source while in for else is unsupported";
           AstNode iter = loopStatement.child("iter");
           // range is the builtin, not a pycircuit marker: match it by Name.
           if (iter.kind() != "Call" || iter.child("func").kind() != "Name" ||
@@ -1950,9 +1968,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (size_t k = 0; trips && k < bodyNode.array("body").size(); ++k)
           if (failed(scan(bodyNode.item("body", k), true)))
             return failure();
-        if (isWhile && (hasBreak || hasContinue))
-          return error() << "structured while requires a unit-progress body "
-                            "without early exits";
         // Each entry sets the index from the ordinal. Its last assigned value
         // remains visible after the loop, including assignments before a break.
         Type ordinalType;
@@ -1989,7 +2004,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           initial.push_back(loopValues.lookup(name));
           resultTypes.push_back(loopValues.lookup(name).getType());
         }
-        resultTypes.push_back(bits(1, loopStatement, decl.symbol));
+        Type bit = bits(1, loopStatement, decl.symbol);
+        if (isWhile && hasBreak) {
+          // Carry explicit break separately from the condition becoming false.
+          // Both stop the loop, but only the former skips the source else.
+          auto initialBreak = constant(bit, 0, loopStatement, loopAt, decl.symbol);
+          if (failed(initialBreak))
+            return failure();
+          carried.push_back(whileBroken);
+          initial.push_back(*initialBreak);
+          resultTypes.push_back(bit);
+        }
+        resultTypes.push_back(bit);
         Operation *loop = createOp(
             loopAt, loopLoc, "sac.loop", initial, resultTypes,
             {loopAt.getNamedAttr("trip_count",
@@ -2095,8 +2121,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (*width == 0 || *width >= 63)
               return error() << "structured while expansion limit exceeded";
             auto literal = [&](Value value) -> std::optional<uint64_t> {
-              auto op = value.getDefiningOp<ac::BitsConstantOp>();
-              auto attr = op ? dyn_cast<ac::MathIntAttr>(op.getValue()) : ac::MathIntAttr();
+              auto op = value ? value.getDefiningOp<ac::BitsConstantOp>()
+                              : ac::BitsConstantOp();
+              auto attr = op ? ac::directBitsConstantInteger(op.getValue())
+                             : ac::MathIntAttr();
               uint64_t number = 0;
               if (!attr || attr.getCanonicalValue().getAsInteger(10, number))
                 return std::nullopt;
@@ -2116,6 +2144,57 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             Value running = constantBit(false);
             Value stopped = constantBit(true);
             bodyValues[whileStop] = running;
+            auto unitUpdate = [&](Value updated) {
+              auto step = updated.getDefiningOp<ac::BitsBinaryOp>();
+              return step && step.getOpcode() == (ascending ? "add" : "sub") &&
+                     ((step.getLhs() == counter && literal(step.getRhs()) == 1) ||
+                      (ascending && step.getRhs() == counter &&
+                       literal(step.getLhs()) == 1));
+            };
+            llvm::DenseMap<Value, bool> choices;
+            auto selectedBy = [](Value value) -> Operation * {
+              Operation *op = value ? value.getDefiningOp() : nullptr;
+              return op && op->getName().getStringRef() == "sac.if" ? op : nullptr;
+            };
+            auto simplify = [&](auto &&self, Value value, unsigned depth) -> Value {
+              while (Operation *select = selectedBy(value)) {
+                if (depth++ >= 128)
+                  return value;
+                Value test = self(self, select->getOperand(0), depth);
+                auto chosen = choices.find(test);
+                auto known = literal(test);
+                if (chosen == choices.end() && !known)
+                  return value;
+                bool taken = chosen != choices.end() ? chosen->second : *known != 0;
+                unsigned index = cast<OpResult>(value).getResultNumber();
+                value = select->getRegion(taken ? 0 : 1).front()
+                            .getTerminator()->getOperand(index);
+              }
+              return value;
+            };
+            auto progresses = [&](auto &&self, Value updated, Value broken,
+                                  unsigned depth) -> bool {
+              if (depth >= 128 ||
+                  failed(chargeLoopDescriptorWork(test, "structured while progress proof")))
+                return false;
+              updated = simplify(simplify, updated, 0);
+              broken = simplify(simplify, broken, 0);
+              if (unitUpdate(updated) || literal(broken) == 1)
+                return true;
+              Operation *selected = selectedBy(broken);
+              if (!selected)
+                selected = selectedBy(updated);
+              if (!selected)
+                return false;
+              Value test = simplify(simplify, selected->getOperand(0), 0);
+              if (!choices.try_emplace(test, true).second)
+                return false;
+              auto leave = llvm::scope_exit([&] { choices.erase(test); });
+              if (!self(self, updated, broken, depth + 1))
+                return false;
+              choices[test] = false;
+              return self(self, updated, broken, depth + 1);
+            };
             if (failed(emitRuleBranch(predicate->value, test, bodyAt, bodyValues,
                                       bodyLocals, [&](unsigned arm, OpBuilder &at,
                                                       RuleValues &scope) -> LogicalResult {
@@ -2126,11 +2205,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                   if (failed(emitRuleSuite(loopStatement, "body", 0, at, scope, bodyLocals)))
                     return failure();
                   Value updated = scope.lookup(carried[slot]);
-                  auto step = updated.getDefiningOp<ac::BitsBinaryOp>();
-                  if (!step || step.getOpcode() != (ascending ? "add" : "sub") ||
-                      !((step.getLhs() == counter && literal(step.getRhs()) == 1) ||
-                        (ascending && step.getRhs() == counter && literal(step.getLhs()) == 1)))
+                  Value broken = hasBreak ? scope.lookup(loopBreak) : running;
+                  if (!progresses(progresses, updated, broken, 0))
                     return unproved();
+                  if (hasBreak) {
+                    scope[whileStop] = broken;
+                    scope[whileBroken] = broken;
+                  }
                   return success();
                 })))
               return failure();
@@ -2163,21 +2244,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           recordValueInfo(std::move(facts));
           if (fixedValues.contains(initial[position]))
             fixedValues.insert(result);
-          loopValues[name] = result;
+          if (name != whileBroken)
+            loopValues[name] = result;
         }
         if (!loopStatement.array("orelse").empty()) {
           if (!hasBreak) {
             if (failed(emitRuleSuite(loopStatement, "orelse", 0, loopAt,
                                      loopValues, loopLocals)))
               return failure();
-          } else if (failed(emitRuleBranch(loop->getResults().back(), loopStatement,
-                                    loopAt, loopValues, loopLocals,
-                                    [&](unsigned arm, OpBuilder &at, RuleValues &scope) {
-            if (arm)
-              return success();
-            return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals);
-          })))
-            return failure();
+          } else {
+            Value control = isWhile ? loop->getResult(carried.size() - 1)
+                                    : loop->getResults().back();
+            if (failed(emitRuleBranch(control, loopStatement, loopAt, loopValues,
+                                      loopLocals, [&](unsigned arm, OpBuilder &at,
+                                                      RuleValues &scope) {
+                  if (arm == (isWhile ? 0 : 1))
+                    return success();
+                  return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals);
+                })))
+              return failure();
+          }
         }
         return success();
       };
@@ -2477,8 +2563,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     StringRef name = callee.declaration.string("name");
     if (auto cached = invokedRules.lookup(name))
       return cached;
-    if (callee.lexical || !callee.type || callee.inferResults ||
-        !callee.assignedFormals.empty())
+    if (callee.lexical || !callee.type || callee.inferResults)
       return error() << "an invoked Rule requires resolved value-only ports";
     if (!bindingInvokedRules.insert(name).second)
       return error() << "recursive invoked Rule '" << name << "'";

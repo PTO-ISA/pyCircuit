@@ -418,6 +418,26 @@ bool docstring(const AstNode &node) {
   return value.kind() == "Constant" && isa<StringAttr>(value.get("value"));
 }
 
+bool containsSourceWhile(const AstNode &node) {
+  if (node.kind() == "FunctionDef" || node.kind() == "Lambda")
+    return false;
+  if (node.kind() == "While")
+    return true;
+  for (NamedAttribute field : node.fields()) {
+    if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
+      if (child.getAs<StringAttr>("kind") &&
+          containsSourceWhile(node.child(field.getName().getValue())))
+        return true;
+    } else if (auto children = dyn_cast<ArrayAttr>(field.getValue()))
+      for (size_t index = 0; index < children.size(); ++index)
+        if (auto child = dyn_cast<DictionaryAttr>(children[index]);
+            child && child.getAs<StringAttr>("kind") &&
+            containsSourceWhile(node.item(field.getName().getValue(), index)))
+          return true;
+  }
+  return false;
+}
+
 std::string moduleName(DictionaryAttr owner) {
   std::string result = owner.getAs<StringAttr>("package").getValue().str();
   StringRef path = owner.getAs<StringAttr>("path").getValue();

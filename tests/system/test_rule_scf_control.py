@@ -248,18 +248,27 @@ def test_break_continue_and_loop_else_preserve_same_cycle_state(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "scf_control_bench.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "scf_control_bench.py", unit))
+    _ok(_compile(source, "scf_control_bench.py", unit, ir="sac"))
+    gfir = tmp_path / "gfir"
     final = tmp_path / "scf-control.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.scf_control_bench.ExerciseScfControl",
+            "--target",
+            "gfir",
             "-o",
-            str(final),
+            str(gfir),
         )
     )
+    assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert assembly.count("gfir.loop") == 2
+    assert assembly.count("break_if") == 2
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     # For contributes 0,0,0,2,5,9,54,54; while contributes
     # 80,81,81,84,88,8,8,8. A break suppresses loop-else, whereas a
@@ -405,14 +414,18 @@ def test_loop_else_boundary_values_and_snapshots_from_one_final(tmp_path):
     filename = "scf_else_boundaries.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit))
+    _ok(_compile(source, filename, unit, ir="sac"))
     final = tmp_path / "else-boundaries.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.scf_else_boundaries.ExerciseLoopElseBoundaries",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -493,16 +506,19 @@ def test_loop_else_rejections_preserve_published_unit(tmp_path, body, diagnostic
     suffix = "@ac.module\ndef Top(value: ac.u8) -> ac.u8:\n    return evaluate(value)\n"
     design.write_text(prefix + "    return value\n" + suffix)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit))
+    _ok(_compile(source, design.name, unit, ir="sac"))
     before = {
         p.relative_to(unit): p.read_bytes() for p in unit.rglob("*") if p.is_file()
     }
     final = tmp_path / "protected.ac"
-    _ok(_cli("link", str(unit), "--top", "checks.rejected_else.Top", "-o", str(final)))
+    _ok(_cli("link", "--ir", "structured", str(unit), "--top",
+             "checks.rejected_else.Top", "--target", "final", "-o", str(final)))
     final_before = final.read_bytes()
     design.write_text(prefix + body + suffix)
     rejected = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -760,9 +776,11 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     suffix = "@ac.module\ndef Top(value: ac.u8) -> ac.u8:\n    return evaluate(value)\n"
     design.write_text(prefix + "    return value\n" + suffix)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit))
+    ir = "sac" if diagnostic == "while" else None
+    _ok(_compile(source, design.name, unit, ir=ir))
     final = tmp_path / "protected.ac"
-    _ok(_cli("link", str(unit), "--top", "checks.else_admission.Top", "-o", str(final)))
+    _ok(_cli("link", *(("--ir", "structured", "--target", "final") if ir else ()), str(unit),
+             "--top", "checks.else_admission.Top", "-o", str(final)))
     for target in ("cpp", "verilog"):
         _ok(_cli("emit", str(final), "--target", target, "-o", str(tmp_path / target)))
     protected = [
@@ -775,6 +793,7 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     design.write_text(prefix + body + suffix)
     rejected = _cli(
         "compile",
+        *(("--ir", ir) if ir else ()),
         "-c",
         str(design),
         "--source-root",
@@ -786,7 +805,8 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
         "--replace",
     )
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
-    assert diagnostic in rejected.stderr, rejected.stderr
+    expected = "source while in for else is unsupported" if ir else diagnostic
+    assert expected in rejected.stderr, rejected.stderr
     if diagnostic in ("after Method/Rule return", "return contract"):
         # These existing contract diagnostics are attached to captured transport.
         assert "else_admission.transport.mlir" in rejected.stderr, rejected.stderr
