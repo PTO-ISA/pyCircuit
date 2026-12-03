@@ -120,13 +120,17 @@ LogicalResult verifyInitializer(Value root, Operation *site,
   return success();
 }
 
+struct FifoPaths {
+  llvm::SmallDenseSet<unsigned> pushes, pops, precedingPops;
+};
+
 struct BodyUses {
   SmallVector<std::pair<unsigned, uint64_t>> methods;
   SmallVector<unsigned> states, writes;
   SmallVector<unsigned> formalWrites;
   SmallVector<CallOp> forwardingCalls;
   llvm::SmallDenseSet<unsigned> childStates;
-  llvm::SmallDenseSet<unsigned> poppedFifos;
+  FifoPaths fifoPaths;
   uint64_t expandedWork = 0;
   uint64_t sampledControls = 0;
   uint64_t effects = 0;
@@ -145,7 +149,7 @@ private:
                           Value index, BodyUses *body, bool write);
   LogicalResult bindMethod(CallOp call, BodyUses &body);
   LogicalResult bindFifo(CallOp call, std::optional<unsigned> rule,
-                         llvm::SmallDenseSet<unsigned> &popped);
+                        FifoPaths *paths = nullptr);
   LogicalResult bindRawMemory(CallOp call, unsigned index);
   LogicalResult bindTransactionMemory(CallOp call, unsigned index, unsigned rule);
   LogicalResult verifyBody(Operation *owner, Block &block, BodyUses &uses,
@@ -423,7 +427,7 @@ LogicalResult ClockedAnalyzer::bindMethod(CallOp call, BodyUses &body) {
 }
 
 LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rule,
-                                       llvm::SmallDenseSet<unsigned> &popped) {
+                                       FifoPaths *paths) {
   auto interface = call.getInterfaceAttr();
   auto receiver = call.getReceiverAttr();
   if (!interface || !receiver)
@@ -450,19 +454,19 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   };
   auto inputs = call.getInputs().getTypes();
   auto outputs = call.getOutputs().getTypes();
-  auto duplicate = [&] { return call.emitOpError("FIFO direction has multiple drive bindings"); };
+  auto duplicate = [&] { return call.emitOpError("Queue physical port conflict"); };
   switch (*access) {
   case Access::RawIn:
     if (rule || !check(inputs, {false, true}) || !check(outputs, {false}))
       return call.emitOpError("raw_in requires graph signature (bit, element) -> bit");
-    if (fifo.rawInput || fifo.producer)
+    if (fifo.rawInput || !fifo.producers.empty())
       return duplicate();
     fifo.rawInput = call;
     break;
   case Access::RawOut:
     if (rule || !check(inputs, {false}) || !check(outputs, {false, true}))
       return call.emitOpError("raw_out requires graph signature (bit) -> (bit, element)");
-    if (fifo.rawOutput || fifo.consumer)
+    if (fifo.rawOutput || !fifo.consumers.empty())
       return duplicate();
     fifo.rawOutput = call;
     break;
@@ -473,19 +477,21 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   case Access::In:
     if (!rule || !check(inputs, {true}) || !outputs.empty())
       return call.emitOpError("in requires Rule signature (element) -> ()");
-    if (fifo.rawInput || fifo.producer)
+    if (fifo.rawInput || !paths->pushes.insert(found->second).second)
       return duplicate();
-    fifo.producer = *rule;
+    if (fifo.producers.empty() || fifo.producers.back() != *rule)
+      fifo.producers.push_back(*rule);
     plan.rules[*rule].requirements.push_back(
-        {found->second, true, popped.contains(found->second)});
+        {found->second, true, paths->precedingPops.contains(found->second)});
     break;
   case Access::Out:
     if (!rule || !inputs.empty() || !check(outputs, {true}))
       return call.emitOpError("out requires Rule signature () -> element");
-    if (fifo.rawOutput || fifo.consumer)
+    if (fifo.rawOutput || !paths->pops.insert(found->second).second)
       return duplicate();
-    fifo.consumer = *rule;
-    popped.insert(found->second);
+    if (fifo.consumers.empty() || fifo.consumers.back() != *rule)
+      fifo.consumers.push_back(*rule);
+    paths->precedingPops.insert(found->second);
     plan.rules[*rule].requirements.push_back({found->second, false, false});
     break;
   case Access::View:
@@ -511,7 +517,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
     return failure();
   if (isa<RuleOp>(owner) && failed(verifyAttributes(owner, {"sym_name", "function_type"})))
     return failure();
-  auto &popped = uses.poppedFifos;
+  auto &fifoPaths = uses.fifoPaths;
   for (BlockArgument argument : block.getArguments().drop_front(isLoop ? 1 : 0))
     if (failed(verifyValueType(hardware, argument.getType(), owner,
                                isa<RuleOp, MethodOp>(owner) ? 1 : 0)))
@@ -613,7 +619,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
             return failure();
           uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
         } else {
-          if (failed(bindFifo(call, rule, popped)))
+          if (failed(bindFifo(call, rule, &fifoPaths)))
             return failure();
         }
       } else if (failed(bindMethod(call, uses))) {
@@ -674,19 +680,28 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       size_t firstObservation = rule ? plan.rules[*rule].observations.size() : 0;
       size_t firstAssertion = rule ? plan.rules[*rule].assertions.size() : 0;
       size_t firstResource = rule ? plan.rules[*rule].requirements.size() : 0;
-      auto beforeBranch = popped;
+      if (failed(budget.debit(fifoPaths.pushes.size() + fifoPaths.pops.size() +
+                                  fifoPaths.precedingPops.size(), branch)))
+        return failure();
+      auto beforeBranch = fifoPaths;
       if (failed(verifyBody(branch, branch.getThenBody().front(), uses, rule)))
         return failure();
-      auto afterThen = std::move(popped);
-      popped = std::move(beforeBranch);
+      auto afterThen = std::move(fifoPaths);
+      fifoPaths = std::move(beforeBranch);
       if (failed(verifyBody(branch, branch.getElseBody().front(), uses, rule)))
         return failure();
-      // Later uses can count earlier pops only if both arms executed them.
-      auto afterElse = std::move(popped);
-      popped.clear();
-      for (unsigned fifo : afterThen)
-        if (afterElse.contains(fifo))
-          popped.insert(fifo);
+      // A later write can collide with either arm. Guaranteed prior pop
+      // credit, however, must be available through both arms.
+      if (failed(budget.debit(afterThen.pushes.size() + afterThen.pops.size() +
+                                  fifoPaths.precedingPops.size(), branch)))
+        return failure();
+      fifoPaths.pushes.insert(afterThen.pushes.begin(), afterThen.pushes.end());
+      fifoPaths.pops.insert(afterThen.pops.begin(), afterThen.pops.end());
+      llvm::SmallDenseSet<unsigned> precedingPops;
+      for (unsigned fifo : fifoPaths.precedingPops)
+        if (afterThen.precedingPops.contains(fifo))
+          precedingPops.insert(fifo);
+      fifoPaths.precedingPops = std::move(precedingPops);
       if (inLoop || uses.methods.size() != firstCall ||
           uses.sampledControls != earlierControls || uses.effects != earlierEffects ||
           (rule && (plan.rules[*rule].observations.size() != firstObservation ||
@@ -854,7 +869,9 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     return loop && !loop.getBody().front().getOps<WriteOp>().empty();
   };
   SmallVector<unsigned> writers(plan.variables.size(), 0);
-  bool hasOrderedFifo = false;
+  bool hasOrderedFifo = llvm::any_of(plan.fifos, [](const auto &fifo) {
+    return fifo.producers.size() > 1 || fifo.consumers.size() > 1;
+  });
   for (auto [index, body] : llvm::enumerate(ruleUses)) {
     auto &rule = plan.rules[index];
     for (auto [callee, calls] : body.methods)
@@ -924,45 +941,15 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     // The HWIR Queue wiring inventory covers every local transactional driver.
     // Keep each direction in this Module under the checked proposal contract.
     for (auto &fifo : plan.fifos) {
-      if (fifo.producer) {
-        if (fifo.downstreamPop && !fifo.rawOutput) {
-          unsigned index = &fifo - plan.fifos.data();
-          bool earlierPop = fifo.consumer == fifo.producer &&
-              llvm::any_of(plan.rules[*fifo.producer].requirements,
-                  [&](const StructuredRequirement &requirement) {
-                    return requirement.fifo == index && requirement.requiresReady &&
-                           requirement.ownPop;
-                  });
-          if (!fifo.consumer || (fifo.consumer == fifo.producer && !earlierPop))
-            return fifo.instance->emitOpError(
-                "ordered downstream FIFO ingress requires a raw recipient or prior consuming access");
-          if (earlierPop) {
-            auto rule = plan.rules[*fifo.producer].operation;
-            auto selected = rule.walk([&](CallOp call) {
-              auto use = plan.fifoCalls.find(call);
-              if (use == plan.fifoCalls.end() || use->second.fifo != index ||
-                  use->second.access != Access::Out)
-                return WalkResult::advance();
-              auto branch = dyn_cast<IfOp>(call->getParentOp());
-              if (!branch) return WalkResult::advance();
-              auto argument = dyn_cast<BlockArgument>(branch.getPredicate());
-              Value capture = argument && argument.getOwner() == &rule.getBody().front()
-                  ? rule.getCaptures()[argument.getArgNumber()] : Value{};
-              auto input = dyn_cast_if_present<BlockArgument>(capture);
-              if (!input || input.getOwner() != &module.getBody().front()) {
-                branch.emitOpError("selected own-pop credit requires a scalar Module input capture");
-                return WalkResult::interrupt();
-              }
-              return WalkResult::advance();
-            });
-            if (selected.wasInterrupted()) return failure();
-          }
-          fifo.localPopCredit = true;
-        }
-        plan.rules[*fifo.producer].sampled = true;
-      }
-      if (fifo.consumer)
-        plan.rules[*fifo.consumer].sampled = true;
+      // An unbound downstream direction receives the root's default-zero
+      // incoming route plus other Rules' admitted pops. The current Rule
+      // can count only earlier actual pop paths in its own ordered body.
+      fifo.localPopCredit = !fifo.producers.empty() &&
+                            fifo.downstreamPop && !fifo.rawOutput;
+      for (unsigned producer : fifo.producers)
+        plan.rules[producer].sampled = true;
+      for (unsigned consumer : fifo.consumers)
+        plan.rules[consumer].sampled = true;
     }
   }
   for (auto [index, rule] : llvm::enumerate(plan.rules)) {
@@ -1283,7 +1270,6 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
     return failure();
   methodUses.resize(plan.methods.size());
   ruleUses.resize(plan.rules.size());
-  llvm::SmallDenseSet<unsigned> popped;
   for (Operation &op : module.getBody().front()) {
     if (auto call = dyn_cast<CallOp>(op); call && call.getInterfaceAttr()) {
       auto receiver = call.getReceiverAttr();
@@ -1292,7 +1278,7 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
         if (failed(bindRawMemory(call, memory->second)))
           return failure();
       } else if (failed(verifyAttributes(call, {"receiver", "interface"})) ||
-                 failed(bindFifo(call, std::nullopt, popped))) {
+                 failed(bindFifo(call, std::nullopt))) {
         return failure();
       }
     } else if (auto read = dyn_cast<ReadOp>(op)) {

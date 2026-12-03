@@ -1054,7 +1054,14 @@ private:
         return failure();
     IRMapping mapping;
     StructuredCloner cloner(*package_, mapping);
-    auto copy = cloner.clone(*definition);
+    OwningOpRef<sac::ModuleOp> queueStatus;
+    if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
+      auto captured = captureStructuredQueueStatus(module);
+      if (failed(captured))
+        return failure();
+      queueStatus = std::move(*captured);
+    }
+    auto copy = cloner.clone(queueStatus ? *queueStatus->getOperation() : *definition);
     if (failed(copy)) return failure();
     if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
       DictionaryAttr owner = module.getSourceOwnerAttr();

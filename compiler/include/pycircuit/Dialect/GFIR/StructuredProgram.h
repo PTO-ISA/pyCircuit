@@ -31,9 +31,9 @@ struct StructuredFifo {
   bool downstreamPop;
   CallOp rawInput;
   CallOp rawOutput;
-  std::optional<unsigned> producer;
-  std::optional<unsigned> consumer;
-  /// Ordered producer receives the admitted pop of a distinct local Rule.
+  llvm::SmallVector<unsigned, 1> producers;
+  llvm::SmallVector<unsigned, 1> consumers;
+  /// Ordered producers share the incoming and admitted local pop routes.
   bool localPopCredit = false;
 };
 

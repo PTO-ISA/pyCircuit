@@ -248,9 +248,10 @@ LogicalResult verifyRequestInterface(
     return success();
   for (auto [index, ingress] : llvm::enumerate(clocked.fifos)) {
     const auto &egress = clocked.fifos[1 - index];
-    if (ingress.producer == offer && egress.consumer == consume && ingress.consumer &&
-        ingress.consumer == egress.producer && ingress.consumer != offer &&
-        ingress.consumer != consume &&
+    if (ingress.producers.size() == 1 && ingress.producers.front() == *offer &&
+        egress.consumers.size() == 1 && egress.consumers.front() == *consume &&
+        ingress.consumers.size() == 1 && ingress.consumers == egress.producers &&
+        ingress.consumers.front() != *offer && ingress.consumers.front() != *consume &&
         ac::areEquivalentHardwareTypes(ingress.element, request) &&
         ac::areEquivalentHardwareTypes(egress.element, response))
       return success();
@@ -427,9 +428,10 @@ private:
   LogicalResult describeFifoQuery(StructuredDefinition &definition,
                                   StructuredWire &wire, CallOp call,
                                   StructuredFifoUse use);
-  FailureOr<std::optional<unsigned>>
-  readyDependency(const StructuredDefinition &definition, const StructuredFifo &fifo,
-                  std::optional<unsigned> rule);
+  LogicalResult appendReadyDependencies(const StructuredDefinition &definition,
+                                        const StructuredFifo &fifo,
+                                        std::optional<unsigned> rule,
+                                        SmallVectorImpl<unsigned> &dependencies);
 
   mlir::ModuleOp package;
   ac::HardwareAnalysis hardware;
@@ -1144,22 +1146,25 @@ FailureOr<unsigned> Analyzer::findWire(const StructuredDefinition &definition,
   return site->emitOpError("unresolved field dependency in structured GFIR");
 }
 
-FailureOr<std::optional<unsigned>>
-Analyzer::readyDependency(const StructuredDefinition &definition,
-                           const StructuredFifo &fifo,
-                           std::optional<unsigned> rule) {
+LogicalResult Analyzer::appendReadyDependencies(
+    const StructuredDefinition &definition, const StructuredFifo &fifo,
+    std::optional<unsigned> rule, SmallVectorImpl<unsigned> &dependencies) {
   if (!fifo.downstreamPop)
-    return std::optional<unsigned>();
+    return success();
   if (fifo.rawOutput) {
     auto call = fifo.rawOutput;
     auto wire = findWire(definition, {call.getInputs().front(), {}}, call);
     if (failed(wire))
       return failure();
-    return std::optional<unsigned>(*wire);
+    dependencies.push_back(*wire);
+  } else {
+    if (failed(budget.debit(fifo.consumers.size(), fifo.instance)))
+      return failure();
+    for (unsigned consumer : fifo.consumers)
+      if (consumer != rule)
+        dependencies.push_back(definition.wires.size() + consumer);
   }
-  if (fifo.consumer && fifo.consumer != rule)
-    return std::optional<unsigned>(definition.wires.size() + *fifo.consumer);
-  return std::optional<unsigned>();
+  return success();
 }
 
 LogicalResult Analyzer::describeFifoQuery(StructuredDefinition &definition,
@@ -1172,11 +1177,9 @@ LogicalResult Analyzer::describeFifoQuery(StructuredDefinition &definition,
   else if (use.access == StructuredFifoAccess::Status && result != 0)
     query = result == 1 ? StructuredFifoQuery::Valid : StructuredFifoQuery::Data;
   if (query == StructuredFifoQuery::Ready) {
-    auto echo = readyDependency(definition, definition.clocked->fifos[use.fifo], {});
-    if (failed(echo))
+    if (failed(appendReadyDependencies(definition, definition.clocked->fifos[use.fifo],
+                                       {}, wire.dependencies)))
       return failure();
-    if (*echo)
-      wire.dependencies.push_back(**echo);
   }
   wire.fifoQuery = std::pair(use.fifo, query);
   return success();
@@ -1861,14 +1864,10 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         rule.dependencies.append(fields->second.begin(), fields->second.end());
       }
       for (const auto &requirement : rule.requirements) {
-        if (!requirement.requiresReady || requirement.ownPop)
-          continue;
-        auto dependency = readyDependency(
-            definition, definition.clocked->fifos[requirement.fifo], unsigned(index));
-        if (failed(dependency))
+        if (requirement.requiresReady &&
+            failed(appendReadyDependencies(definition, definition.clocked->fifos[requirement.fifo],
+                                           unsigned(index), rule.dependencies)))
           return failure();
-        if (*dependency)
-          rule.dependencies.push_back(**dependency);
       }
       llvm::sort(rule.dependencies);
       rule.dependencies.erase(std::unique(rule.dependencies.begin(),

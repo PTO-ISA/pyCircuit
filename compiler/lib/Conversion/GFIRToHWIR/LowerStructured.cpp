@@ -85,7 +85,8 @@ bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
   // One raw FIFO owns the only state update. Its native edge checks can
   // reject before commit without coordinating another storage endpoint.
   const auto &fifo = plan.fifos.front();
-  return fifo.rawInput && fifo.rawOutput && !fifo.producer && !fifo.consumer &&
+  return fifo.rawInput && fifo.rawOutput && fifo.producers.empty() &&
+         fifo.consumers.empty() &&
          !fifo.localPopCredit;
 }
 
