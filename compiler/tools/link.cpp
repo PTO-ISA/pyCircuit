@@ -2,10 +2,12 @@
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "Compiler/AnchorArtifact.h"
 #include "Compiler/SourceUnit.h"
+#include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/GFIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -645,6 +647,14 @@ mlir::LogicalResult runAnchor(const Options &options, mlir::MLIRContext &context
   return mlir::success();
 }
 
+bool looksSacUnit(mlir::ModuleOp unit) {
+  if (unit->hasAttr("sac.unit_kind") || unit->hasAttr("sac.stage"))
+    return true;
+  return llvm::any_of(unit.getBody()->getOperations(), [](mlir::Operation &op) {
+    return op.getName().getStringRef().starts_with("sac.");
+  });
+}
+
 // Read-only verification of an already published artifact: a linked program or
 // a source unit body/header pair. It emits no hardware, takes no lock, and
 // reuses the same native verifier the link and emit paths use, so "valid" means
@@ -692,6 +702,23 @@ mlir::LogicalResult runVerify(const Options &options,
                  << options.headers.front() << "'\n";
     return mlir::failure();
   }
+  if (looksSacUnit(*body) || looksSacUnit(*header)) {
+    if (mlir::failed(acir::compiler::verifyStructuredSourceUnit(
+            *body, *header, emitError)))
+      return mlir::failure();
+    if (options.unitOwnerOutput) {
+      auto bodyOwner =
+          (*body)->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+      auto headerOwner =
+          (*header)->getAttrOfType<mlir::DictionaryAttr>("ac.source_owner");
+      if (!bodyOwner || !headerOwner)
+        return emitError() << "SAC body or interface records no source owner";
+      if (!writeUnitOwners(*options.unitOwnerOutput, bodyOwner, headerOwner))
+        return mlir::failure();
+    }
+    return mlir::success();
+  }
+
   auto kind = (*body)->getAttrOfType<mlir::StringAttr>("ac.unit_kind");
   auto stage = (*body)->getAttrOfType<mlir::StringAttr>("ac.stage");
   if (!kind ||
@@ -731,7 +758,8 @@ int main(int argc, char **argv) {
 
   mlir::DialectRegistry dialects;
   dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect,
-                  mlir::arith::ArithDialect, mlir::func::FuncDialect>();
+                  acir::sac::SACDialect, mlir::arith::ArithDialect,
+                  mlir::func::FuncDialect>();
   mlir::MLIRContext context(dialects);
   context.loadAllAvailableDialects();
 

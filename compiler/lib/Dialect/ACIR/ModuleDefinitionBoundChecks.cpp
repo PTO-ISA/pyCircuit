@@ -275,8 +275,12 @@ LogicalResult verifySourceTemplateType(
     llvm::scope_exit cleanup([&] { active.erase(original); });
     auto error = [&] { return site->emitOpError(); };
     if (auto bits = dyn_cast<BitsType>(original)) {
-      if (failed(BitsType::verify(error, bits.getWidth())) ||
-          failed(expression(bits.getWidth(), depth + 1))) return failure();
+      auto width = bits.getWidthSpec();
+      if (failed(BitsType::verify(error, width)))
+        return failure();
+      if (auto symbolic = dyn_cast<StaticExprAttr>(width);
+          symbolic && failed(expression(symbolic, depth + 1)))
+        return failure();
     } else if (auto table = dyn_cast<TableType>(original)) {
       if (failed(TableType::verify(error, table.getShape(), table.getElementType()))) return failure();
       for (Attribute raw : table.getShape())
@@ -286,7 +290,7 @@ LogicalResult verifySourceTemplateType(
     if (failed(resolved)) return failure();
     Type value = *resolved;
     if (auto bits = dyn_cast<BitsType>(value)) {
-      if (!analysis.isStaticEvaluable(bits.getWidth(), bindings)) {
+      if (!analysis.isStaticEvaluable(bits.getWidthSpec(), bindings)) {
         closed = false;
         return success();
       }

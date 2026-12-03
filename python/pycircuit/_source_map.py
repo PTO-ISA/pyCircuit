@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ._generated_bundle import _read_generated_bundle, _reject_duplicate_keys
-from ._native_verify import native_helper
+from ._native_verify import _native_failure_detail, native_helper
 from ._publication import _PublicationError
 from ._publication_fs import _PublicationFileSystem
 
@@ -56,7 +56,7 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
             check=False,
         )
         if completed.returncode:
-            detail = " ".join((completed.stderr or completed.stdout).split())
+            detail = _native_failure_detail(completed, fold=True)
             raise _PublicationError(f"source map failed native verification: {detail}")
         try:
             native_path = json.loads(

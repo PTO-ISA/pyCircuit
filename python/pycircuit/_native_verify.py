@@ -46,6 +46,22 @@ def native_helper(kind: str) -> Path:
     )
 
 
+def _native_failure_detail(
+    completed: subprocess.CompletedProcess, *, fold: bool = False
+) -> str:
+    """Describe a failed native tool invocation.
+
+    A negative return code means the OS killed the tool with a signal (a
+    segfault, for example); stderr/stdout are usually empty then, so name the
+    signal instead of reporting an empty rejection.
+    """
+
+    if completed.returncode < 0:
+        return f"killed by signal {-completed.returncode}"
+    detail = completed.stderr.strip() or completed.stdout.strip()
+    return " ".join(detail.split()) if fold else detail
+
+
 def _strict_object(value: object, fields: set[str], what: str) -> dict[str, object]:
     if type(value) is not dict or set(value) != fields:
         raise _PublicationError(f"{what} report fields are not closed")
@@ -78,9 +94,7 @@ def _run(
             )
         # The native tools report over several lines; the driver's diagnostic
         # contract is one line, so the detail is folded into one.
-        detail = " ".join(
-            (completed.stderr.strip() or completed.stdout.strip()).split()
-        )
+        detail = _native_failure_detail(completed, fold=True)
         raise _PublicationError(f"{what} failed native verification: {detail}")
 
 

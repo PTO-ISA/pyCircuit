@@ -302,20 +302,21 @@ class ValueAvailabilityMaterializer {
     if (failed(budget.debit(24, site)))
       return failure();
     Builder b(site->getContext());
+    auto widthValue = ac::MathIntAttr::get(
+        site->getContext(), llvm::APSInt::getUnsigned(width));
+    auto bitWidth =
+        dyn_cast<ac::StaticExprAttr>(cast<ac::BitsType>(bit).getWidthSpec());
+    auto location = bitWidth ? bitWidth.getTree().get("location") : Attribute();
+    if (!location)
+      return Type(ac::BitsType::get(site->getContext(), widthValue));
     auto expression = b.getDictionaryAttr(
         {b.getNamedAttr("kind", b.getStringAttr("literal")),
          b.getNamedAttr(
              "value", b.getDictionaryAttr(
                           {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                           b.getNamedAttr(
-                               "value", ac::MathIntAttr::get(
-                                            site->getContext(),
-                                            llvm::APSInt(llvm::APInt(64, width),
-                                                         true)))})),
+                           b.getNamedAttr("value", widthValue)})),
          b.getNamedAttr("origin", origin),
-         b.getNamedAttr(
-             "location",
-             cast<ac::BitsType>(bit).getWidth().getTree().get("location"))});
+         b.getNamedAttr("location", location)});
     return Type(ac::BitsType::get(
         site->getContext(),
         ac::StaticExprAttr::get(site->getContext(), expression)));
@@ -869,17 +870,22 @@ class ValueAvailabilityMaterializer {
   }
   FailureOr<Value> integer(Operation *site, Type type, uint64_t number) {
     Builder b(site->getContext());
-    auto width = cast<ac::BitsType>(type).getWidth().getTree();
-    auto expression = b.getDictionaryAttr({
-        b.getNamedAttr("kind", b.getStringAttr("literal")),
-        b.getNamedAttr("value", b.getDictionaryAttr({
-            b.getNamedAttr("kind", b.getStringAttr("integer")),
-            b.getNamedAttr("value", ac::MathIntAttr::get(site->getContext(),
-                llvm::APSInt(llvm::APInt(64, number), true)))})),
-        b.getNamedAttr("origin", origin),
-        b.getNamedAttr("location", width.get("location"))});
+    auto integer = ac::MathIntAttr::get(site->getContext(),
+                                        llvm::APSInt::getUnsigned(number));
+    auto width = dyn_cast<ac::StaticExprAttr>(
+        cast<ac::BitsType>(type).getWidthSpec());
+    Attribute value = integer;
+    if (auto location = width ? width.getTree().get("location") : Attribute()) {
+      auto expression = b.getDictionaryAttr({
+          b.getNamedAttr("kind", b.getStringAttr("literal")),
+          b.getNamedAttr("value", b.getDictionaryAttr({
+              b.getNamedAttr("kind", b.getStringAttr("integer")),
+              b.getNamedAttr("value", integer)})),
+          b.getNamedAttr("origin", origin), b.getNamedAttr("location", location)});
+      value = ac::StaticExprAttr::get(site->getContext(), expression);
+    }
     auto *operation = create(site, ac::BitsConstantOp::getOperationName(), {},
-        {type}, {b.getNamedAttr("value", ac::StaticExprAttr::get(site->getContext(), expression))});
+        {type}, {b.getNamedAttr("value", value)});
     if (!operation) return failure();
     return operation->getResult(0);
   }

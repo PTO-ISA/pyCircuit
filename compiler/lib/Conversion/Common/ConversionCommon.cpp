@@ -17,17 +17,18 @@ ac::StaticExprAttr bitsLiteralAttribute(Type payload, DictionaryAttr occurrence,
   auto type = cast<ac::BitsType>(payload);
   auto literal = ac::MathIntAttr::get(
       context, llvm::APSInt(llvm::APInt(1, one ? 1 : 0), true));
-  auto tree = builder.getDictionaryAttr(
+  NamedAttrList fields(
       {builder.getNamedAttr("kind", builder.getStringAttr("literal")),
        builder.getNamedAttr(
            "value",
            builder.getDictionaryAttr(
                {builder.getNamedAttr("kind", builder.getStringAttr("integer")),
                 builder.getNamedAttr("value", literal)})),
-       builder.getNamedAttr("origin", occurrence),
-       builder.getNamedAttr("location",
-                            type.getWidth().getTree().get("location"))});
-  return ac::StaticExprAttr::get(context, tree);
+       builder.getNamedAttr("origin", occurrence)});
+  if (auto width = dyn_cast<ac::StaticExprAttr>(type.getWidthSpec()))
+    if (auto location = width.getTree().get("location"))
+      fields.set("location", location);
+  return ac::StaticExprAttr::get(context, fields.getDictionary(context));
 }
 
 bool charge(ac::detail::SourceCheckBudget &budget, Operation *site,

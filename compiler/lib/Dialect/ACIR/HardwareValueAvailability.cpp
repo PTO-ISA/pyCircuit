@@ -214,9 +214,10 @@ class AvailabilityProof {
       return key;
     }
     if (auto bits = dyn_cast<BitsType>(type)) {
-      auto logical = attributeKey(bits.getWidth());
+      auto logical = attributeKey(bits.getWidthSpec());
       if (invalid) return "invalid";
-      if (!analysis.isStaticEvaluable(bits.getWidth(), {})) return "bits-template:" + logical;
+      if (!analysis.isStaticEvaluable(bits.getWidthSpec(), {}))
+        return "bits-template:" + logical;
       auto width = analysis.getPackedWidth(type, {}, site);
       if (failed(width)) { invalid = true; return "invalid"; }
       return "bits:" + std::to_string(*width);
@@ -375,7 +376,10 @@ class AvailabilityProof {
         // Prepay the complete expression before asking the existing static
         // evaluator. An unbound expression proves nothing; evaluation errors
         // must remain proof failures rather than an unknown Boolean.
-        (void)attributeKey(bits.getValue().getTree());
+        if (auto expression = dyn_cast<StaticExprAttr>(bits.getValue()))
+          (void)attributeKey(expression.getTree());
+        else
+          (void)attributeKey(bits.getValue());
         if (invalid) return failure();
         if (analysis.isStaticEvaluable(bits.getValue(), {})) {
           auto evaluated = analysis.evaluateStatic(bits.getValue(), {}, bits);
@@ -771,10 +775,7 @@ class AvailabilityProof {
     auto op = wire(value).getDefiningOp<BitsConstantOp>();
     if (!op)
       return std::nullopt;
-    auto tree = op.getValue().getTree();
-    auto literal = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        literal ? literal.getAs<MathIntAttr>("value") : MathIntAttr();
+    auto integer = directBitsConstantInteger(op.getValue());
     if (!integer)
       return std::nullopt;
     return integer.getCanonicalValue().str();
@@ -1380,11 +1381,10 @@ class AvailabilityUses {
     auto index = get.getIndex().getDefiningOp<BitsConstantOp>();
     auto indexType = dyn_cast<BitsType>(get.getIndex().getType());
     if (!bit || !index || !indexType ||
-        !analysis.isStaticEvaluable(bit.getWidth(), {}) ||
-        !analysis.isStaticEvaluable(indexType.getWidth(), {}) ||
+        !analysis.isStaticEvaluable(bit.getWidthSpec(), {}) ||
+        !analysis.isStaticEvaluable(indexType.getWidthSpec(), {}) ||
         !analysis.isStaticEvaluable(table.getShape(), {})) return false;
-    auto literal = index.getValue().getTree().getAs<DictionaryAttr>("value");
-    auto integer = literal ? literal.getAs<MathIntAttr>("value") : MathIntAttr();
+    auto integer = directBitsConstantInteger(index.getValue());
     uint64_t ordinal;
     if (!integer || integer.getCanonicalValue().getAsInteger(10, ordinal))
       return false;

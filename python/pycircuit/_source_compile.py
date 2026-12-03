@@ -27,6 +27,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from ._native_verify import _native_failure_detail
 from ._publication import (
     _publication_lock_set,
     _publication_owner_source_unit,
@@ -132,15 +133,21 @@ def _depfile_text(target: Path, prerequisites: Sequence[Path]) -> str:
     return f"{_make_escape(str(target))}: {body}\n"
 
 
-def _receipt_text(*, package: str, source_path: str, stem: str) -> str:
+def _receipt_text(*, package: str, source_path: str, stem: str, ir: str) -> str:
+    structured = ir == "sac"
+    extension = "sac" if structured else "ac"
     return (
         json.dumps(
             {
-                "kind": "pycircuit-source-unit",
+                "kind": (
+                    "pycircuit-structured-source-unit"
+                    if structured
+                    else "pycircuit-source-unit"
+                ),
                 "source": {"package": package, "path": source_path},
                 "files": {
-                    "body": f"{stem}.ac",
-                    "interface": f"{stem}.interface.ac",
+                    "body": f"{stem}.{extension}",
+                    "interface": f"{stem}.interface.{extension}",
                     "depfile": f"{stem}.d",
                 },
             },
@@ -156,6 +163,7 @@ def _compile_source_unit(
     source_root: str | Path,
     package: str,
     native_compiler: str | Path,
+    ir: str = "acir",
     output: str | Path,
     interface_units: Sequence[str | Path] = (),
     replace: bool = False,
@@ -167,6 +175,9 @@ def _compile_source_unit(
     fs = filesystem or _PublicationFileSystem()
     destination = Path(output)
     compiler = Path(native_compiler)
+    if ir not in ("acir", "sac"):
+        raise _PublicationError("source IR must be acir or sac")
+    extension = "sac" if ir == "sac" else "ac"
 
     # Discovery reads the declared owners only to name the expected inputs. The
     # lock set below re-validates every owner and artifact under the lock, so a
@@ -228,12 +239,12 @@ def _compile_source_unit(
                     ),
                 )
                 views[key] = view
-                header_path = scratch / f"header_{index}.ac"
+                header_path = scratch / f"header_{index}.{extension}"
                 header_path.write_text(view.interface, encoding="utf-8")  # type: ignore[attr-defined]
                 header_paths.append(header_path)
 
-            body_path = scratch / f"{stem}.ac.tmp"
-            interface_path = scratch / f"{stem}.interface.ac.tmp"
+            body_path = scratch / f"{stem}.{extension}.tmp"
+            interface_path = scratch / f"{stem}.interface.{extension}.tmp"
             deps_path = scratch / "consumed.json"
             command = [
                 str(compiler),
@@ -243,6 +254,8 @@ def _compile_source_unit(
                 package,
                 "--path",
                 relative,
+                "--ir",
+                ir,
                 "--body-out",
                 str(body_path),
                 "--interface-out",
@@ -256,7 +269,7 @@ def _compile_source_unit(
                 command, text=True, capture_output=True, check=False
             )
             if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip()
+                detail = _native_failure_detail(completed)
                 raise _PublicationError(
                     f"native source compiler rejected the source: {detail}"
                 )
@@ -281,14 +294,16 @@ def _compile_source_unit(
 
             body_text = body_path.read_text(encoding="utf-8")
             interface_text = interface_path.read_text(encoding="utf-8")
-            depfile_text = _depfile_text(destination / f"{stem}.ac", prerequisites)
+            depfile_text = _depfile_text(
+                destination / f"{stem}.{extension}", prerequisites
+            )
             receipt_text = _receipt_text(
-                package=package, source_path=relative, stem=stem
+                package=package, source_path=relative, stem=stem, ir=ir
             )
 
             def build(stage: Path) -> None:
-                (stage / f"{stem}.ac").write_text(body_text, encoding="utf-8")
-                (stage / f"{stem}.interface.ac").write_text(
+                (stage / f"{stem}.{extension}").write_text(body_text, encoding="utf-8")
+                (stage / f"{stem}.interface.{extension}").write_text(
                     interface_text, encoding="utf-8"
                 )
                 (stage / f"{stem}.d").write_text(depfile_text, encoding="utf-8")
@@ -308,8 +323,8 @@ def _compile_source_unit(
     return _SourceCompileResult(
         destination=destination,
         owner=owner,
-        body=f"{stem}.ac",
-        interface=f"{stem}.interface.ac",
+        body=f"{stem}.{extension}",
+        interface=f"{stem}.interface.{extension}",
         depfile=f"{stem}.d",
         result=result,
     )

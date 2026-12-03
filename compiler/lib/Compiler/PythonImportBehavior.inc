@@ -50,18 +50,8 @@ FailureOr<Value> Importer::materializeMatchKey(const MatchPatternKey &key,
                     b.getContext(),
                     llvm::APSInt::getUnsigned(boolean.getValue() ? 1 : 0)))
               : key.value;
-  auto site = numericSite(key.site, ownerSymbol);
-  auto literal = ac::StaticExprAttr::get(
-      b.getContext(),
-      at.getDictionaryAttr(
-          {at.getNamedAttr("kind", at.getStringAttr("literal")),
-           at.getNamedAttr(
-               "value",
-               at.getDictionaryAttr(
-                   {at.getNamedAttr("kind", at.getStringAttr("integer")),
-                    at.getNamedAttr("value", code)})),
-           at.getNamedAttr("origin", site.origin),
-           at.getNamedAttr("location", site.sourceSpan)}));
+  auto literal =
+      bitsConstantLiteral(cast<ac::MathIntAttr>(code), key.site, ownerSymbol);
   auto value = createOp(at, key.site.location(b.getContext(), source.path),
                         ac::BitsConstantOp::getOperationName(), {},
                         TypeRange{type}, {at.getNamedAttr("value", literal)})
@@ -141,7 +131,8 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     return diagnostic()
            << "match signed or mathematical Integer selectors are unsupported";
   ac::HardwareAnalysis analysis(*body);
-  if (scalar && !analysis.isStaticEvaluable(scalar.getWidth(), {}))
+  if (scalar && !scalar.getLiteralWidth() &&
+      !analysis.isStaticEvaluable(scalar.getWidth(), {}))
     return diagnostic() << "match selector requires a closed positive width";
   auto width = analysis.getPackedWidth(subject->getType(), {},
                                        at.getInsertionBlock()->getParentOp());

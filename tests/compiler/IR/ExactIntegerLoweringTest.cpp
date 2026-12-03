@@ -120,11 +120,8 @@ protected:
     if (!op)
       return llvm::APInt(width(value), 0);
     if (auto c = mlir::dyn_cast<ac::BitsConstantOp>(op)) {
-      auto text = c.getValue()
-                      .getTree()
-                      .getAs<mlir::DictionaryAttr>("value")
-                      .getAs<ac::MathIntAttr>("value")
-                      .getCanonicalValue();
+      auto text =
+          ac::directBitsConstantInteger(c.getValue()).getCanonicalValue();
       return integer(text).zextOrTrunc(width(value));
     }
     if (auto resize = mlir::dyn_cast<ac::BitsResizeOp>(op)) {

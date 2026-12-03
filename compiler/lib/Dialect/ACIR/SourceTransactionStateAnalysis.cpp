@@ -963,7 +963,8 @@ private:
              expr.getTree().getAs<StringAttr>("kind").getValue() == "literal";
     };
     if (auto bits = dyn_cast<BitsType>(type))
-      closed = literal(bits.getWidth());
+      closed = bits.getLiteralWidth() ||
+               literal(dyn_cast_or_null<StaticExprAttr>(bits.getWidthSpec()));
     else if (auto table = dyn_cast<TableType>(type)) {
       closed = true;
       for (Attribute dimension : table.getShape())

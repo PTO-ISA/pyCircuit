@@ -41,7 +41,7 @@ LogicalResult predicate(const HardwareAnalysis &analysis, Value value,
   // text — stays with stateControlPredicate; only the width-dependence on
   // a legal unbound parameter defers here.
   if (auto bits = dyn_cast<BitsType>(value.getType())) {
-    if (!analysis.isStaticEvaluable(bits.getWidth(), bindings)) {
+    if (!analysis.isStaticEvaluable(bits.getWidthSpec(), bindings)) {
       if (!requireResolved && site->getParentOfType<ModuleOp>())
         return success();
       return site->emitOpError()
@@ -118,7 +118,7 @@ FailureOr<Type> selectedPayloadType(const HardwareAnalysis &analysis,
     // while an evaluable-but-failing expression is illegal and rejects.
     auto indexCarrier = cast<BitsType>(indices[nextIndex].getType());
     bool widthEvaluable =
-        analysis.isStaticEvaluable(indexCarrier.getWidth(), bindings);
+        analysis.isStaticEvaluable(indexCarrier.getWidthSpec(), bindings);
     if (widthEvaluable || requireResolved ||
         !operation->getParentOfType<ModuleOp>()) {
       auto indexWidth = analysis.getPackedWidth(indices[nextIndex].getType(),
@@ -505,9 +505,9 @@ FailureOr<Type> detail::resolveSourceBranchResultType(
     if (failed(pay(1)) || failed(reserveOne(validated))) return failure();
     if (auto bits = dyn_cast<BitsType>(frame.type)) {
       if (failed(pay(1))) return failure();
-      auto width = bits.getWidth();
-      auto tree = width ? width.getTree() : DictionaryAttr();
-      coldGrammarCalls += !tree || !detail::isVerifiedStaticExpressionGrammar(tree);
+      if (auto width = dyn_cast<StaticExprAttr>(bits.getWidthSpec()))
+        coldGrammarCalls +=
+            !detail::isVerifiedStaticExpressionGrammar(width.getTree());
     }
     validated.push_back(frame.type);
     stack.pop_back();
@@ -590,7 +590,7 @@ FailureOr<Type> detail::resolveSourceBranchResultType(
   if (failed(pay(nativeWork, nativeBytes))) return failure();
   for (Type type : validated) {
     if (auto bits = dyn_cast<BitsType>(type)) {
-      if (failed(BitsType::verify(error, bits.getWidth()))) return failure();
+      if (failed(BitsType::verify(error, bits.getWidthSpec()))) return failure();
     } else if (auto enumeration = dyn_cast<EnumType>(type)) {
       if (failed(EnumType::verify(error, enumeration.getName()))) return failure();
     } else if (auto record = dyn_cast<StructType>(type)) {

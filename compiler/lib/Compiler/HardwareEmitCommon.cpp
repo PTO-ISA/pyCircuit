@@ -1146,14 +1146,18 @@ FailureOr<std::string> HardwareEmitContext::staticValue(ac::StaticExprAttr expr,
   return staticTree(*this, expr.getTree(), site, false);
 }
 bool HardwareEmitContext::isClosedStatic(
-    ac::StaticExprAttr expr, const ac::HardwareBindings &bindings) const {
+    Attribute expr, const ac::HardwareBindings &bindings) const {
+  if (isa_and_nonnull<ac::MathIntAttr>(expr))
+    return true;
   return closedStatic(expr, bindings, this,
                       bindings.owner ? bindings.owner : package.operator->());
 }
 FailureOr<std::string>
-HardwareEmitContext::staticRtlValue(ac::StaticExprAttr expr,
+HardwareEmitContext::staticRtlValue(Attribute expr,
                                     Operation *site) const {
-  return staticTree(*this, expr.getTree(), site, true);
+  if (auto integer = dyn_cast<ac::MathIntAttr>(expr))
+    return integer.getCanonicalValue().str();
+  return staticTree(*this, cast<ac::StaticExprAttr>(expr).getTree(), site, true);
 }
 FailureOr<std::string>
 HardwareEmitContext::staticValue(ac::StaticExprAttr expr,

@@ -115,7 +115,7 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
     };
     for (NamedAttribute attr : operation->getAttrs())
       if (failed(checkAttribute(attr.getValue(), 0))) return failure();
-    auto nonnegative = [&](StaticExprAttr expression, StringRef description) -> LogicalResult {
+    auto nonnegative = [&](Attribute expression, StringRef description) -> LogicalResult {
       if (!analysis.isStaticEvaluable(expression, bindings)) return success();
       auto value = analysis.evaluateStatic(expression, bindings, operation);
       auto integer = succeeded(value) ? dyn_cast<MathIntAttr>(*value) : MathIntAttr();

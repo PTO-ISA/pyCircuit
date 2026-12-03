@@ -56,7 +56,7 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
   std::function<LogicalResult(Type)> syntax;
   syntax = [&](Type type) -> LogicalResult {
     if (auto bits = dyn_cast<BitsType>(type))
-      return BitsType::verify(error, bits.getWidth());
+      return BitsType::verify(error, bits.getWidthSpec());
     if (auto table = dyn_cast<TableType>(type)) {
       if (failed(TableType::verify(error, table.getShape(),
                                    table.getElementType())))
@@ -172,10 +172,10 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
       return (requireResolved || shapeClosed) && *elementClosed;
     }
     if (auto bits = dyn_cast<BitsType>(*resolved)) {
-      if (failed(StaticExprAttr::verify(error, bits.getWidth().getTree())))
+      if (failed(BitsType::verify(error, bits.getWidthSpec())))
         return failure();
       if (!requireResolved &&
-          !analysis.isStaticEvaluable(bits.getWidth(), bindings))
+          !analysis.isStaticEvaluable(bits.getWidthSpec(), bindings))
         return false;
     }
     if (failed(analysis.getPackedWidth(*resolved, bindings, queue)))

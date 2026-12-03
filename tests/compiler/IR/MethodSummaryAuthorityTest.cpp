@@ -2084,7 +2084,7 @@ TEST_F(MethodSummaryAuthorityTest,
   const mlir::Type invalidTypes[] = {
       StructType::get(&context, builder.getStringAttr("MissingStruct")),
       EnumType::get(&context, builder.getStringAttr("MissingEnum")),
-      BitsType::get(&context, zero.getValueAttr())};
+      BitsType::get(&context, cast<StaticExprAttr>(zero.getValue()))};
   const Path unusedTypes[] = {
       {std::string("owners"), 0u, std::string("type")},
       {std::string("autonomous"), 1u, std::string("captures"), 1u,

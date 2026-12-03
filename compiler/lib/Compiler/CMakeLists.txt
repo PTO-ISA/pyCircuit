@@ -23,6 +23,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   TableQueryStages.cpp
   LINK_LIBRARIES
     ACIRDialect
+    SACDialect
     ACIRAnalysis
     GFIRValidation
     HWIRValidation

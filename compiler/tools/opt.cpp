@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/TransactionalContracts.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Conversion/ACIRToGFIR.h"
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "pycircuit/Transforms/Passes.h"
@@ -18,8 +19,8 @@
 int main(int argc, char **argv) {
   mlir::DialectRegistry dialects;
   dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect,
-                  mlir::arith::ArithDialect, mlir::func::FuncDialect,
-                  mlir::scf::SCFDialect>();
+                  acir::sac::SACDialect, mlir::arith::ArithDialect,
+                  mlir::func::FuncDialect, mlir::scf::SCFDialect>();
   acir::registerGFIRValidationPasses();
   acir::registerHWIRValidationPasses();
   acir::registerACIRPasses();

@@ -28,8 +28,8 @@ getSourcePredicateIdentityInput(Value value, const HardwareAnalysis &hardware) {
     return Value();
   HardwareBindings bindings;
   bindings.owner = extract->getParentOfType<ModuleOp>();
-  if (!hardware.isStaticEvaluable(input.getWidth(), bindings) ||
-      !hardware.isStaticEvaluable(output.getWidth(), bindings))
+  if (!hardware.isStaticEvaluable(input.getWidthSpec(), bindings) ||
+      !hardware.isStaticEvaluable(output.getWidthSpec(), bindings))
     return Value();
   auto inputWidth = hardware.getPackedWidth(input, bindings, extract);
   auto outputWidth = hardware.getPackedWidth(output, bindings, extract);
@@ -71,7 +71,7 @@ getSourceLiteralPredicate(Value value, const HardwareAnalysis &hardware) {
     return BoolAttr();
   HardwareBindings bindings;
   bindings.owner = literal->getParentOfType<ModuleOp>();
-  if (!hardware.isStaticEvaluable(cast<BitsType>(value.getType()).getWidth(),
+  if (!hardware.isStaticEvaluable(cast<BitsType>(value.getType()).getWidthSpec(),
                                   bindings) ||
       !hardware.isStaticEvaluable(literal.getValue(), bindings))
     return BoolAttr();
@@ -370,7 +370,7 @@ private:
     if (!budget.depth(depth) || failed(chargeTypeSpelling(budget, type)))
       return failure();
     if (auto bits = dyn_cast<BitsType>(type))
-      return metadata(bits.getWidth(), depth + 1);
+      return metadata(bits.getWidthSpec(), depth + 1);
     if (auto table = dyn_cast<TableType>(type)) {
       if (failed(metadata(table.getShape(), depth + 1)))
         return failure();
@@ -404,7 +404,7 @@ private:
       return false;
     HardwareBindings bindings;
     bindings.owner = definition;
-    if (!hardware.isStaticEvaluable(bits.getWidth(), bindings))
+    if (!hardware.isStaticEvaluable(bits.getWidthSpec(), bindings))
       return false;
     auto width = hardware.getPackedWidth(type, bindings, definition);
     return succeeded(width) && *width == 1;
@@ -1351,9 +1351,10 @@ private:
       return failure();
     auto emit = [&] { return declaration->emitOpError(); };
     if (auto bits = dyn_cast<BitsType>(type)) {
-      if (failed(preflight(bits.getWidth(), depth + 1)))
+      auto width = bits.getWidthSpec();
+      if (failed(preflight(width, depth + 1)))
         return failure();
-      return BitsType::verify(emit, bits.getWidth());
+      return BitsType::verify(emit, width);
     }
     if (auto record = dyn_cast<StructType>(type))
       return StructType::verify(emit, record.getName());
@@ -1410,7 +1411,7 @@ private:
       return false;
     HardwareBindings bindings;
     bindings.owner = declaration;
-    if (!hardware.isStaticEvaluable(bits.getWidth(), bindings))
+    if (!hardware.isStaticEvaluable(bits.getWidthSpec(), bindings))
       return false;
     auto width = hardware.getPackedWidth(type, bindings, declaration);
     return succeeded(width) && *width == 1;

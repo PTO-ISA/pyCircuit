@@ -48,13 +48,23 @@ parseCanonicalMathInt(StringRef spelling,
 
 namespace detail {
 
+bool hasCompactStructuredSource(Operation *operation) {
+  auto unit = dyn_cast<mlir::ModuleOp>(operation);
+  if (!unit)
+    unit = operation->getParentOfType<mlir::ModuleOp>();
+  return unit && unit->getAttrOfType<UnitAttr>("sac.compact") &&
+         unit->getAttrOfType<StringAttr>("sac.unit_kind");
+}
+
 LogicalResult verifyDeclarationMetadata(Operation *operation,
                                         DictionaryAttr owner,
                                         DictionaryAttr origin,
                                         StringAttr role) {
   auto emitError = [&] { return operation->emitOpError(); };
   if (failed(verifySourceOwner(owner, emitError)) ||
-      failed(verifyOccurrence(origin, emitError)))
+      ((!hasCompactStructuredSource(operation) ||
+        operation->hasAttr("ac.origin")) &&
+       failed(verifyOccurrence(origin, emitError))))
     return failure();
   if (!role ||
       (role.getValue() != "definition" && role.getValue() != "import_snapshot"))

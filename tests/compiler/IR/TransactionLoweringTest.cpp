@@ -1036,7 +1036,7 @@ protected:
 };
 
 mlir::Value extractChain(mlir::OpBuilder &builder, mlir::Value input,
-                         mlir::Operation *before, StaticExprAttr low,
+                         mlir::Operation *before, mlir::Attribute low,
                          unsigned count = 1, mlir::Type output = {}) {
   builder.setInsertionPoint(before);
   if (!output)
@@ -1488,7 +1488,7 @@ TEST_F(TransactionLoweringTest,
     auto byte = body.getArgument(0).getType();
     auto exemplar = *body.getOps<BitsConstantOp>().begin();
     auto literal = [&](unsigned value) {
-      mlir::NamedAttrList tree(exemplar.getValue().getTree());
+      mlir::NamedAttrList tree(cast<StaticExprAttr>(exemplar.getValue()).getTree());
       tree.set("value", builder.getDictionaryAttr({
           builder.getNamedAttr("kind", builder.getStringAttr("integer")),
           builder.getNamedAttr("value", MathIntAttr::get(&context,
@@ -1992,7 +1992,8 @@ TEST_F(TransactionLoweringTest,
   auto *mapped = builder.create(map);
   auto *local = new mlir::Block;
   mapped->getRegion(0).push_back(local);
-  local->addArgument(BitsType::get(&context, one), mapped->getLoc());
+  local->addArgument(BitsType::get(&context, cast<StaticExprAttr>(one)),
+                     mapped->getLoc());
   auto element =
       local->addArgument(next.getResult().getType(), mapped->getLoc());
   builder.setInsertionPointToEnd(local);
@@ -2047,7 +2048,8 @@ TEST_F(TransactionLoweringTest,
   auto *local = new mlir::Block;
   mapped->getRegion(0).push_back(local);
   auto ordinal =
-      local->addArgument(BitsType::get(&context, one), mapped->getLoc());
+      local->addArgument(BitsType::get(&context, cast<StaticExprAttr>(one)),
+                         mapped->getLoc());
   auto element =
       local->addArgument(next.getResult().getType(), mapped->getLoc());
   builder.setInsertionPointToEnd(local);
@@ -3403,7 +3405,8 @@ TEST_F(TransactionLoweringTest,
             ? mlir::Type(TableType::get(&context,
                                         builder.getArrayAttr({one.getValue()}),
                                         inputs[layout->sourceInputCount]))
-            : mlir::Type(BitsType::get(&context, zero.getValue()));
+            : mlir::Type(BitsType::get(
+                  &context, cast<StaticExprAttr>(zero.getValue())));
     provider->setAttr("function_type",
                       mlir::TypeAttr::get(builder.getFunctionType(
                           inputs, oldType.getResults())));

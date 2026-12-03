@@ -24,6 +24,7 @@ struct NumericValue {
 struct NumericLoweringSite {
   mlir::Location location;
   mlir::DictionaryAttr origin, sourceSpan;
+  bool compactConstants = false;
 };
 
 enum class SelectArm { Then, Else };

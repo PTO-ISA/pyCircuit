@@ -94,6 +94,7 @@ def compile_command(
     output: str | Path,
     package_prefix: str = "",
     interface_units: Sequence[str | Path] = (),
+    ir: str = "acir",
     replace: bool = False,
 ) -> _SourceCompileResult:
     """``pycircuit compile``: one source into one published source unit."""
@@ -105,6 +106,7 @@ def compile_command(
         source_root=source_root,
         package=package_prefix,
         native_compiler=_native_helper("source-unit"),
+        ir=ir,
         output=output,
         interface_units=tuple(interface_units),
         replace=replace,
@@ -350,7 +352,7 @@ def link_command(
                 command, text=True, capture_output=True, check=False
             )
             if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip()
+                detail = _native_verify._native_failure_detail(completed)
                 raise _DriverError(f"native link rejected the unit set: {detail}")
             if not report.is_file() or (target == "final" and not program.is_file()):
                 raise _DriverError("native link produced no program or owner report")

@@ -74,6 +74,10 @@ int compareSite(DictionaryAttr left, DictionaryAttr right) {
 
   DictionaryAttr leftLocation = left.getAs<DictionaryAttr>("location");
   DictionaryAttr rightLocation = right.getAs<DictionaryAttr>("location");
+  if (bool(leftLocation) != bool(rightLocation))
+    return leftLocation ? 1 : -1;
+  if (!leftLocation)
+    return 0;
   int path = compareBytes(leftLocation.getAs<StringAttr>("path").getValue(),
                           rightLocation.getAs<StringAttr>("path").getValue());
   if (path)
@@ -109,7 +113,11 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
   if (!declaration || !target)
     return emitError() << "namespace target has no declaration: " << target;
   if (isa<ac::TypeAliasOp, ac::ConstantOp, ac::StructOp, ac::EnumOp,
-          ac::ModuleOp, ac::ModuleImportOp>(declaration))
+          ac::ModuleOp, ac::ModuleImportOp>(declaration) ||
+      // A SAC interface publishes its module as `sac.module.import`. It is
+      // classified by registered name: this layer carries no SAC operation
+      // classes.
+      declaration->getName().getStringRef() == "sac.module.import")
     return success();
   if (auto helper = dyn_cast<func::FuncOp>(declaration)) {
     auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");
@@ -142,6 +150,7 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
              : ArrayAttr();
   if (!owner || !interfaces || !exports || !importBindings)
     return emitError() << "interface namespace metadata is incomplete";
+  bool compact = hasCompactStructuredSource(header);
 
   StringAttr previousExport;
   for (auto [index, raw] : llvm::enumerate(exports)) {
@@ -151,6 +160,7 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
         entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
     auto site = entry ? entry.getAs<DictionaryAttr>("site") : DictionaryAttr();
     if (!entry || entry.size() != 3 || !name || !target || !site ||
+        (!compact && !site.get("location")) ||
         failed(verifyPythonAstIdentifier(name.getValue(), true, emitError)) ||
         failed(verifyNamespaceSite(site, emitError, owner)))
       return emitError() << "ac.exports[" << index
@@ -174,6 +184,7 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
         entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
     auto site = entry ? entry.getAs<DictionaryAttr>("site") : DictionaryAttr();
     if (!entry || entry.size() != 4 || !source || !name || !target || !site ||
+        (!compact && !site.get("location")) ||
         failed(ac::detail::verifySourceOwner(source, emitError)) ||
         !llvm::is_contained(interfaces, source) ||
         failed(verifyPythonAstIdentifier(name.getValue(), false, emitError)) ||

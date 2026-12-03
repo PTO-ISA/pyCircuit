@@ -30,29 +30,28 @@ class Equations {
   StaticExprAttr literal(uint64_t n) {
     if (failed(budget.debit(128, circuit.source)))
       valid = false;
-    auto provenance = bit.getWidth().getTree();
     auto number = MathIntAttr::get(b.getContext(),
                                    llvm::APSInt(llvm::APInt(64, n), true));
-    return StaticExprAttr::get(
-        b.getContext(),
-        b.getDictionaryAttr(
-            {b.getNamedAttr("kind", b.getStringAttr("literal")),
-             b.getNamedAttr(
-                 "value",
-                 b.getDictionaryAttr(
-                     {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                      b.getNamedAttr("value", number)})),
-             b.getNamedAttr("origin", circuit.source->getAttr("occurrence")),
-             b.getNamedAttr("location", provenance.get("location"))}));
+    NamedAttrList tree;
+    tree.set("kind", b.getStringAttr("literal"));
+    tree.set("value", b.getDictionaryAttr(
+                          {b.getNamedAttr("kind", b.getStringAttr("integer")),
+                           b.getNamedAttr("value", number)}));
+    return withProvenance(tree);
+  }
+  StaticExprAttr withProvenance(NamedAttrList &tree) {
+    tree.set("origin", circuit.source->getAttr("occurrence"));
+    if (auto width = dyn_cast<StaticExprAttr>(bit.getWidthSpec()))
+      if (auto location = width.getTree().get("location"))
+        tree.set("location", location);
+    return StaticExprAttr::get(b.getContext(), tree.getDictionary(b.getContext()));
   }
   StaticExprAttr expression(StringRef kind, ArrayRef<NamedAttribute> fields) {
     if (failed(budget.debit(128 + 32 * fields.size(), circuit.source)))
       valid = false;
     NamedAttrList tree(fields);
     tree.set("kind", b.getStringAttr(kind));
-    tree.set("origin", circuit.source->getAttr("occurrence"));
-    tree.set("location", bit.getWidth().getTree().get("location"));
-    return StaticExprAttr::get(b.getContext(), tree.getDictionary(b.getContext()));
+    return withProvenance(tree);
   }
   StaticExprAttr arithmetic(StringRef op, StaticExprAttr lhs, StaticExprAttr rhs) {
     return expression("binary", {b.getNamedAttr("operator", b.getStringAttr(op)),

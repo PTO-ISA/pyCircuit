@@ -134,7 +134,7 @@ def ACIR_MathToBitsOp : ACIR_Op<"math.to_bits"> {
 
 def ACIR_BitsConstantOp : ACIR_Op<"bits.constant", [Pure]> {
   let summary = "Create one known fixed-width hardware bit vector";
-  let arguments = (ins ACIR_StaticExprAttr:$value);
+  let arguments = (ins AnyAttrOf<[ACIR_MathIntAttr, ACIR_StaticExprAttr]>:$value);
   let results = (outs ACIR_BitsType:$result);
   let hasVerifier = 1;
 }

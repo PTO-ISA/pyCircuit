@@ -1,4 +1,6 @@
 #include "SourceUnit.h"
+#include "StructuredSource.h"
+#include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "PythonImportRecords.h"
 #include "SourceRuleWrites.h"
@@ -8,7 +10,13 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassInstrumentation.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
 
@@ -43,7 +51,305 @@ private:
   SourceImportCapture &capture;
 };
 
+LogicalResult verifyStructuredHelper(func::FuncOp helper, ModuleOp unit) {
+  auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");
+  auto owner = helper->getAttrOfType<DictionaryAttr>("ac.source_owner");
+  auto origin = helper->getAttrOfType<DictionaryAttr>("ac.origin");
+  auto role = helper->getAttrOfType<StringAttr>("ac.declaration_role");
+  auto parameters = helper->getAttrOfType<ArrayAttr>("ac.parameters");
+  auto constraints = helper->getAttrOfType<ArrayAttr>("ac.result_constraints");
+  auto captures = helper->getAttrOfType<ArrayAttr>("ac.capture_types");
+  auto form = helper->getAttrOfType<StringAttr>("ac.return_form");
+  if (!kind || kind.getValue() != "value" || !parameters || !constraints ||
+      !captures || !form ||
+      failed(ac::detail::verifyDeclarationMetadata(helper, owner, origin, role)))
+    return helper.emitOpError() << "structured value helper has invalid source "
+                                   "contract metadata";
+  FunctionType signature = helper.getFunctionType();
+  if (signature.getNumInputs() != parameters.size() + captures.size() ||
+      signature.getNumResults() != constraints.size() || constraints.size() > 1 ||
+      form.getValue() != (constraints.empty() ? "none" : "single"))
+    return helper.emitOpError() << "structured value helper signature and "
+                                   "contract cardinality differ";
+  if (helper.isExternal()) {
+    if (!role || role.getValue() != "import_snapshot")
+      return helper.emitOpError()
+             << "external helper must be an import snapshot";
+    return success();
+  }
+  if (!role || role.getValue() != "definition" ||
+      owner != unit->getAttrOfType<DictionaryAttr>("ac.source_owner"))
+    return helper.emitOpError() << "helper definition has a different owner";
+  if (helper->hasAttr("ac.lexical_owner") || !captures.empty())
+    return helper.emitOpError() << "the public SAC helper slice is top-level and "
+                                   "capture-free";
+  if (!helper.getBody().hasOneBlock() || helper.getBody().front().empty())
+    return helper.emitOpError() << "helper definition requires one body block";
+
+  for (auto [index, raw] : llvm::enumerate(parameters)) {
+    auto parameter = dyn_cast<DictionaryAttr>(raw);
+    auto name = parameter ? parameter.getAs<StringAttr>("name") : StringAttr();
+    auto symbol = FlatSymbolRefAttr::get(helper.getContext(), helper.getSymName());
+    if (!name || failed(ac::detail::verifyRequiredSourceParameter(
+                         raw, name, owner, symbol, helper, "SAC value helper")))
+      return failure();
+  }
+
+  LogicalResult status = success();
+  helper.walk([&](Operation *operation) {
+    if (operation == helper.getOperation())
+      return WalkResult::advance();
+    if (auto call = dyn_cast<func::CallOp>(operation)) {
+      auto target = dyn_cast_or_null<func::FuncOp>(
+          SymbolTable::lookupSymbolIn(unit, call.getCalleeAttr()));
+      if (!target || target.getFunctionType() != call.getCalleeType()) {
+        status = call.emitOpError() << "structured helper call has no exact "
+                                       "visible function signature";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    }
+    if (isa<func::ReturnOp>(operation)) {
+      if (operation->getParentRegion() != &helper.getBody() ||
+          operation != &helper.getBody().front().back())
+        status = operation->emitOpError() << "helper return must be final";
+      return failed(status) ? WalkResult::interrupt() : WalkResult::advance();
+    }
+    if (isa<ac::YieldOp, sac::YieldOp>(operation)) {
+      if (operation->getParentRegion() == &helper.getBody() ||
+          operation != &operation->getBlock()->back())
+        status = operation->emitOpError() << "helper nested yield is invalid";
+      return failed(status) ? WalkResult::interrupt() : WalkResult::advance();
+    }
+    StringRef name = operation->getName().getStringRef();
+    if (name == "sac.if" || name == "sac.struct.set" ||
+        name == "sac.table.set" ||
+        ac::detail::isCombinationalHardwareOperation(operation))
+      return WalkResult::advance();
+    status = operation->emitOpError()
+             << "operation is not pure structured helper vocabulary";
+    return WalkResult::interrupt();
+  });
+  return status;
+}
+
+LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
+                                         ac::detail::EmitError emitError) {
+  auto kind = unit->getAttrOfType<StringAttr>("sac.unit_kind");
+  auto stage = unit->getAttrOfType<StringAttr>("sac.stage");
+  StringRef expected = interface ? "interface" : "implementation";
+  if (!kind || kind.getValue() != expected || !stage ||
+      stage.getValue() != "source" ||
+      !unit->getAttrOfType<ArrayAttr>("sac.exports") ||
+      !unit->getAttrOfType<ArrayAttr>("sac.imports") ||
+      !unit->getAttrOfType<ArrayAttr>("sac.import_bindings"))
+    return emitError() << "SAC unit requires a source stage, " << expected
+                       << " kind, exports, imports and import bindings";
+
+  for (Operation &operation : unit.getBody()->getOperations()) {
+    StringRef name = operation.getName().getStringRef();
+    bool allowed = name == "ac.struct" || name == "ac.enum" ||
+                   name == "ac.type_alias";
+    allowed |= interface ? name == "sac.module.import" || name == "func.func"
+                         : name == "sac.module" || name == "ac.constant" ||
+                               name == "func.func";
+    if (!allowed)
+      return operation.emitError() << "operation is outside the SAC " << expected
+                                   << " unit's closed top-level set";
+    if (auto helper = dyn_cast<func::FuncOp>(operation))
+      if (failed(verifyStructuredHelper(helper, unit)))
+        return failure();
+  }
+
+  static constexpr StringRef forbidden[] = {
+      "ac.state",          "ac.state.read",   "ac.state.write",
+      "ac.method",         "ac.method.call",  "ac.transaction",
+      "ac.branch",         "ac.formal.write", "ac.expect",
+      "ac.observe",        "ac.instance",     "ac.collection",
+      "ac.rule",           "ac.system"};
+  LogicalResult result = success();
+  unit->walk([&](Operation *operation) {
+    StringRef name = operation->getName().getStringRef();
+    if (llvm::is_contained(forbidden, name) ||
+        name.starts_with("ac.value.") || name.starts_with("ac.math.") ||
+        name.starts_with("ac.source.")) {
+      operation->emitError() << "legacy source/routed operation is forbidden in "
+                                "a SAC unit";
+      result = failure();
+    }
+  });
+  return result;
+}
+
+// The occurrence of a published module is its export site.
+DictionaryAttr exportOccurrence(StringAttr symbol, ArrayAttr exports,
+                                OpBuilder &builder) {
+  auto target = FlatSymbolRefAttr::get(builder.getContext(), symbol.getValue());
+  auto path = builder.getArrayAttr({});
+  if (exports)
+    for (Attribute raw : exports) {
+      auto entry = dyn_cast<DictionaryAttr>(raw);
+      auto site = entry ? entry.getAs<DictionaryAttr>("site") : DictionaryAttr();
+      if (entry && entry.getAs<FlatSymbolRefAttr>("target") == target &&
+          site.getAs<ArrayAttr>("ast_path"))
+        path = site.getAs<ArrayAttr>("ast_path");
+    }
+  return builder.getDictionaryAttr(
+      {builder.getNamedAttr("expansion", builder.getArrayAttr({})),
+       builder.getNamedAttr("site",
+                            builder.getDictionaryAttr({
+                                builder.getNamedAttr("ast_path", path),
+                                builder.getNamedAttr("definition", target),
+                            }))});
+}
+
 } // namespace
+
+void stripStructuredProvenance(ModuleOp module) {
+  AttrTypeReplacer replacer;
+  replacer.addReplacement([](ac::BitsType bits) -> std::optional<Type> {
+    // Old structured units may still have sourced widths in their signatures.
+    if (!isa<ac::MathIntAttr>(bits.getWidthSpec()))
+      if (auto literal = bits.getLiteralWidth())
+        return ac::BitsType::get(bits.getContext(), literal);
+    return std::nullopt;
+  });
+  replacer.addReplacement([](DictionaryAttr dictionary)
+                             -> std::optional<Attribute> {
+    SmallVector<NamedAttribute> fields;
+    for (NamedAttribute field : dictionary) {
+      // Custom dictionaries may have similarly named scalar data.
+      StringRef name = field.getName().getValue();
+      auto value = dyn_cast<DictionaryAttr>(field.getValue());
+      if (value &&
+          ((name == "location" && value.getAs<StringAttr>("path") &&
+            value.getAs<IntegerAttr>("line")) ||
+           (name == "origin" && value.getAs<DictionaryAttr>("site") &&
+            value.getAs<ArrayAttr>("expansion"))))
+        continue;
+      fields.push_back(field);
+    }
+    if (fields.size() == dictionary.size())
+      return std::nullopt;
+    return DictionaryAttr::get(dictionary.getContext(), fields);
+  });
+  module->walk([&](Operation *operation) {
+    operation->removeAttr("ac.origin");
+    if (auto constant = dyn_cast<ac::BitsConstantOp>(operation))
+      if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
+        if (auto integer = ac::directBitsConstantInteger(expression))
+          constant->setAttr("value", integer);
+    StringRef name = operation->getName().getStringRef();
+    if (name == "sac.effect" || name == "gfir.effect")
+      operation->removeAttr("location");
+  });
+  replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
+                                       /*replaceLocs=*/false,
+                                       /*replaceTypes=*/true);
+}
+
+FailureOr<OwningOpRef<ModuleOp>>
+extractStructuredSourceInterface(ModuleOp body) {
+  auto exports = body->getAttrOfType<ArrayAttr>("sac.exports");
+  if (exports) {
+    StringSet<> names;
+    for (Attribute raw : exports) {
+      auto entry = dyn_cast<DictionaryAttr>(raw);
+      auto name = entry ? entry.getAs<StringAttr>("name") : StringAttr();
+      auto target =
+          entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
+      if (!name || !target || !names.insert(name.getValue()).second)
+        return body.emitOpError(
+            "sac.exports requires unique name/target entries");
+    }
+  }
+  OwningOpRef<ModuleOp> interface(cast<ModuleOp>(body->clone()));
+  (*interface)->setAttr("sac.unit_kind",
+                        StringAttr::get(body.getContext(), "interface"));
+  interface->getBody()->getOperations().clear();
+  OpBuilder builder(body.getContext());
+  builder.setInsertionPointToEnd(interface->getBody());
+  auto owner = body->getAttrOfType<DictionaryAttr>("ac.source_owner");
+  for (Operation &operation : body.getBody()->getOperations()) {
+    StringRef name = operation.getName().getStringRef();
+    if (name == "ac.struct" || name == "ac.enum" ||
+        name == "ac.type_alias" || name == "func.func") {
+      // Public pure helpers carry their already verified definitions in the
+      // interface.  Consumers can therefore type-check a real func.call while
+      // the linker retains only the provider's definition in the closed package.
+      builder.insert(operation.clone());
+      continue;
+    }
+    if (name != "sac.module")
+      continue;
+    bool clocked = false;
+    operation.walk([&](Operation *nested) {
+      StringRef nestedName = nested->getName().getStringRef();
+      clocked |= nestedName == "sac.state" || nestedName == "sac.queue" ||
+                 nestedName == "sac.memory" || nestedName == "sac.rule" ||
+                 nestedName == "sac.method";
+    });
+    SmallVector<Attribute> methods;
+    Region &region = operation.getRegion(0);
+    if (!region.empty())
+      for (Operation &nested : region.front()) {
+        if (nested.getName().getStringRef() != "sac.method")
+          continue;
+        auto methodType = nested.getAttrOfType<TypeAttr>("function_type");
+        auto methodName = nested.getAttrOfType<StringAttr>("sym_name");
+        auto signature = methodType
+                             ? dyn_cast<FunctionType>(methodType.getValue())
+                             : FunctionType();
+        if (!methodName || !signature)
+          return nested.emitOpError(
+              "sac.method requires a name and a function type");
+        auto argumentNames = nested.getAttrOfType<ArrayAttr>("argument_names");
+        if (!argumentNames) {
+          if (signature.getNumInputs() != 0)
+            return nested.emitOpError(
+                "explicit method arguments require argument_names for SAC "
+                "interface extraction");
+          argumentNames = builder.getArrayAttr({});
+        }
+        if (argumentNames.size() != signature.getNumInputs())
+          return nested.emitOpError(
+              "method argument_names do not match its signature");
+        methods.push_back(builder.getDictionaryAttr(
+            {builder.getNamedAttr("name", methodName),
+             builder.getNamedAttr("type", methodType),
+             builder.getNamedAttr("argument_names", argumentNames),
+             builder.getNamedAttr(
+                 "guard", builder.getBoolAttr(nested.getNumRegions() > 1 &&
+                                              !nested.getRegion(1).empty()))}));
+      }
+    OperationState state(operation.getLoc(), "sac.module.import");
+    state.addAttributes(
+        {builder.getNamedAttr("sym_name",
+                              operation.getAttrOfType<StringAttr>("sym_name")),
+         builder.getNamedAttr(
+             "function_type", operation.getAttrOfType<TypeAttr>("function_type")),
+         builder.getNamedAttr(
+             "input_names", operation.getAttrOfType<ArrayAttr>("input_names")),
+         builder.getNamedAttr(
+             "output_names", operation.getAttrOfType<ArrayAttr>("output_names")),
+         builder.getNamedAttr("kind",
+                              builder.getStringAttr(clocked ? "clocked" : "pure")),
+         builder.getNamedAttr("methods", builder.getArrayAttr(methods)),
+         // The import is the published declaration of this unit's module. It
+         // carries the same owner, role and occurrence as every exported
+         // declaration, so a consumer registry admits it without the body.
+         builder.getNamedAttr("ac.source_owner", owner),
+         builder.getNamedAttr("ac.declaration_role",
+                              builder.getStringAttr("definition"))});
+    if (!body->hasAttr("sac.compact"))
+      state.addAttribute(
+          "ac.origin",
+          exportOccurrence(operation.getAttrOfType<StringAttr>("sym_name"),
+                           exports, builder));
+    builder.create(state);
+  }
+  return std::move(interface);
+}
 
 FailureOr<SourceUnitArtifacts>
 compilePythonSourceUnit(ModuleOp transport, DictionaryAttr sourceOwner,
@@ -97,6 +403,72 @@ compilePythonSourceUnit(ModuleOp transport, DictionaryAttr sourceOwner,
     return failure();
   return SourceUnitArtifacts{std::move(body), std::move(interface),
                              std::move(capture.text)};
+}
+
+FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
+    ModuleOp transport, DictionaryAttr sourceOwner,
+    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError) {
+  if (failed(ac::detail::verifySourceOwner(sourceOwner, emitError)))
+    return failure();
+  OwningOpRef<ModuleOp> body(cast<ModuleOp>(transport->clone()));
+  // SourceMemoryBindingsAnalysis reads this marker when it constructs the same
+  // Importer used by the legacy pipeline.  It is consumed by LowerPythonSource
+  // and never appears in either published SAC artifact.
+  (*body)->setAttr("sac.request", UnitAttr::get(transport.getContext()));
+  PassManager lowering(transport.getContext());
+  lowering.addPass(detail::createAnalyzeRuleWritesPass());
+  lowering.addPass(detail::createInferSourceBindingsPass(sourceOwner, headers));
+  lowering.addPass(detail::createLowerPythonSourcePass(sourceOwner, headers));
+  if (failed(lowering.run(*body)))
+    return failure();
+  // The binding pass snapshots the trusted memory Modules beside the source to
+  // resolve their signatures. A structured unit lowers every allocation to one
+  // sac.memory and publishes none of those; snapshots of imported declarations
+  // stay for the linker.
+  for (StringRef kind : {"sync_mem", "sync_mem_dp", "byte_mem"}) {
+    auto builtin = headers.lookupBuiltin(kind);
+    if (!builtin.symbol)
+      continue;
+    Operation *snapshot = SymbolTable::lookupSymbolIn(*body, builtin.symbol);
+    if (!snapshot)
+      continue;
+    if (auto role = snapshot->getAttrOfType<StringAttr>("ac.declaration_role");
+        role && role.getValue() == "import_snapshot")
+      snapshot->erase();
+  }
+  (*body)->setAttr("sac.compact", UnitAttr::get(body->getContext()));
+  stripStructuredProvenance(*body);
+  if (failed(verify(*body)) ||
+      failed(verifyStructuredSourceUnit(*body, /*interface=*/false, emitError)))
+    return failure();
+  auto interface = extractStructuredSourceInterface(*body);
+  if (failed(interface))
+    return failure();
+  if (failed(verify(interface->get())) ||
+      failed(verifyStructuredSourceUnit(interface->get(), /*interface=*/true,
+                                        emitError)))
+    return failure();
+  return SourceUnitArtifacts{std::move(body), std::move(*interface),
+                             std::nullopt};
+}
+
+LogicalResult verifyStructuredSourceUnit(ModuleOp body, ModuleOp interface,
+                                         ac::detail::EmitError emitError) {
+  if (failed(verify(body)) || failed(verify(interface)) ||
+      failed(verifyStructuredSourceUnit(body, /*interface=*/false, emitError)) ||
+      failed(verifyStructuredSourceUnit(interface, /*interface=*/true,
+                                        emitError)))
+    return failure();
+
+  auto expected = extractStructuredSourceInterface(body);
+  if (failed(expected))
+    return failure();
+  if (!OperationEquivalence::isEquivalentTo(
+          (*expected)->getOperation(), interface.getOperation(),
+          OperationEquivalence::IgnoreLocations))
+    return interface.emitOpError(
+        "SAC interface is stale or differs from the body-derived interface");
+  return success();
 }
 
 } // namespace acir::compiler

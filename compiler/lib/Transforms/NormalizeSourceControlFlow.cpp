@@ -472,12 +472,8 @@ struct Normalizer {
       return std::nullopt;
     // Optional knowledge must not emit a diagnostic for an unresolved generic
     // parameter or substitute a parameter's default as its actual value.
-    auto tree = constant.getValue().getTree();
-    auto kind = tree.getAs<StringAttr>("kind");
-    auto literal = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        literal ? literal.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
-    if (!kind || kind.getValue() != "literal" || !integer)
+    auto integer = ac::directBitsConstantInteger(constant.getValue());
+    if (!integer)
       return std::nullopt;
     ac::HardwareAnalysis hardware(package);
     ac::HardwareBindings bindings;

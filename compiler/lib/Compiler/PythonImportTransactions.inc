@@ -3580,6 +3580,16 @@ FailureOr<std::optional<Value>> Importer::sourceEffectExpression(
       activeSourceEffects->states) {
     auto found = activeSourceEffects->states->find(node.string("id"));
     if (found != activeSourceEffects->states->end()) {
+      if (structuredSource) {
+        Value handle = values.lookup(node.string("id"));
+        if (!handle || !isa<ac::StateType>(handle.getType()))
+          handle = found->second.op->getResult(0);
+        auto read = createOp(
+            at, node.location(b.getContext(), source.path), "sac.load", {handle},
+            TypeRange{found->second.type}, {});
+        rememberState(read->getResult(0), found->second);
+        return std::optional<Value>(read->getResult(0));
+      }
       auto path = trueValue(node, at, owner);
       if (failed(path))
         return failure();

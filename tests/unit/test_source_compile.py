@@ -68,6 +68,16 @@ sys.stderr.write("native compiler rejected the source\\n")
 sys.exit(1)
 """
 
+# A native tool killed by a signal (e.g. a segfault) leaves no diagnostic on
+# stderr or stdout; the driver must name the signal instead of reporting an
+# empty rejection.
+KILLS_SELF = """\
+import os
+import signal
+
+os.kill(os.getpid(), signal.SIGSEGV)
+"""
+
 WRITES_NOTHING = """\
 sys.exit(0)
 """
@@ -299,6 +309,20 @@ def test_native_failure_publishes_nothing_and_preserves_existing_bytes(
     assert {
         entry.name: entry.read_bytes() for entry in (units / "types").iterdir()
     } == before
+
+
+def test_native_compiler_killed_by_a_signal_names_the_signal(tmp_path: Path) -> None:
+    root, units = _workspace(tmp_path)
+    with pytest.raises(
+        _PublicationError, match=r"rejected the source: killed by signal 11$"
+    ):
+        _compile_source_unit(
+            root / "types.py",
+            source_root=root,
+            package="demo",
+            native_compiler=_fake_compiler(tmp_path, KILLS_SELF, "segv"),
+            output=units / "types",
+        )
 
 
 def test_native_compiler_must_produce_both_artifacts(tmp_path: Path) -> None:

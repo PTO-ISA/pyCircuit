@@ -193,7 +193,42 @@ if ((node.kind() == "Constant" || sourceLiteral) && expected && !isa<ac::BitsTyp
 if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
     !sourceLiteral && plainAccessPath(node)) {
   StringRef root = assignmentRoot(node);
-  if (!queryBound(root) && values.contains(root)) {
+  // A structured ordered body binds state names to their !ac.state handles.
+  // Route those roots through the ordinary attribute descent instead: the
+  // base name resolves through sourceEffectExpression to a sac.load payload,
+  // and the field projection applies to that payload struct.
+  if (!queryBound(root) && values.contains(root) &&
+      !(structuredSource &&
+        isa<ac::StateType>(values.lookup(root).getType()))) {
+    // A structured module graph binds queue names to !ac.queue handles;
+    // their ready/valid/data views are one status call per read.
+    if (structuredSource &&
+        isa<ac::QueueType>(values.lookup(root).getType()) &&
+        node.kind() == "Attribute") {
+      StringRef view = node.string("attr");
+      unsigned index = view == "ready" ? 0 : view == "valid" ? 1
+                       : view == "data" ? 2 : 3;
+      if (index < 3) {
+        Type queueType = values.lookup(root).getType();
+        Type payload = cast<ac::QueueType>(queueType).getPayload();
+        Type readyType = bits(1, node, ownerSymbol);
+        SmallVector<Type> results{readyType, readyType, payload};
+        FunctionType status =
+            FunctionType::get(b.getContext(), {queueType}, results);
+        Operation *call = createOp(
+            at, node.location(b.getContext(), source.path), "sac.call",
+            {values.lookup(root)}, results,
+            {at.getNamedAttr("interface", at.getStringAttr("status")),
+             at.getNamedAttr("function_type", TypeAttr::get(status)),
+             at.getNamedAttr("operandSegmentSizes",
+                             b.getDenseI32ArrayAttr({1, 0}))},
+            0);
+        // Queue status lanes are authoritative outputs, like module ports.
+        for (Value result : call->getResults())
+          fixedValues.insert(result);
+        return call->getResult(index);
+      }
+    }
     auto path = resolveAccessPath(node, values.lookup(root).getType(), ownerSymbol);
     if (failed(path)) return failure();
     return readAccessPath(*path, at, ownerSymbol, values, instances, captures);
@@ -284,7 +319,9 @@ if (node.kind() == "Subscript") {
     ac::HardwareAnalysis analysis(*body);
     // A symbolic slice still has fixed-bit authority. Range/value facts need
     // concrete widths and remain absent until actual binding proves them.
-    if (!analysis.isStaticEvaluable(cast<ac::BitsType>(shape->type).getWidth(), {}) ||
+    auto type = cast<ac::BitsType>(shape->type);
+    if ((!type.getLiteralWidth() &&
+         !analysis.isStaticEvaluable(type.getWidth(), {})) ||
         !analysis.isStaticEvaluable(shape->low, {})) {
       remember(result, std::nullopt);
       fixedValues.insert(result);

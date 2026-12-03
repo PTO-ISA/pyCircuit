@@ -269,6 +269,9 @@ public:
   mlir::FailureOr<mlir::Attribute>
   evaluateStatic(StaticExprAttr expression, const HardwareBindings &bindings,
                  mlir::Operation *site) const override;
+  mlir::FailureOr<mlir::Attribute>
+  evaluateStatic(mlir::Attribute value, const HardwareBindings &bindings,
+                 mlir::Operation *site) const;
   /// Substitute static actuals without changing immutable source provenance.
   mlir::Attribute substituteAttribute(mlir::Attribute attribute,
                                       const HardwareBindings &bindings) const;

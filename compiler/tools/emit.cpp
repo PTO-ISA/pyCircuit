@@ -148,13 +148,8 @@ int main(int argc, char **argv) {
   // behavior. Do not invent a runtime knownness/range proof in this driver.
   auto knownNonzeroLiteral = [](Value value) {
     if (auto constant = value.getDefiningOp<acir::ac::BitsConstantOp>()) {
-      auto tree = constant.getValue().getTree();
-      auto kind = tree.getAs<StringAttr>("kind");
-      auto literal = tree.getAs<DictionaryAttr>("value");
-      auto number = literal ? literal.getAs<acir::ac::MathIntAttr>("value")
-                            : acir::ac::MathIntAttr();
-      return kind && kind.getValue() == "literal" && number &&
-             number.getCanonicalValue() != "0";
+      auto number = acir::ac::directBitsConstantInteger(constant.getValue());
+      return number && number.getCanonicalValue() != "0";
     }
     if (auto constant = value.getDefiningOp<acir::ac::BitsConstant4Op>()) {
       StringRef pattern = constant.getPattern();

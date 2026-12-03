@@ -91,22 +91,27 @@ LogicalResult verifyNamespaceImports(ModuleOp header,
     FlatSymbolRefAttr published =
         registry.lookupExport(providerModule, name.getValue());
     auto location = site.getAs<DictionaryAttr>("location");
+    auto bindingError = [&](StringRef message) {
+      auto diagnostic = emitError();
+      diagnostic << message;
+      if (location)
+        diagnostic << " at "
+                   << location.getAs<StringAttr>("path").getValue() << ':'
+                   << integerValue(location, "line") << ':'
+                   << integerValue(location, "column");
+      return diagnostic;
+    };
     if (!published) {
-      emitError() << "import at "
-                  << location.getAs<StringAttr>("path").getValue() << ':'
-                  << integerValue(location, "line") << ':'
-                  << integerValue(location, "column")
-                  << " requests unpublished name '" << name.getValue()
-                  << "' from provider '" << providerModule << "'";
+      bindingError("import") << " requests unpublished name '"
+                             << name.getValue() << "' from provider '"
+                             << providerModule << "'";
       return failure();
     }
     if (published != target) {
-      emitError() << "stale import binding at "
-                  << location.getAs<StringAttr>("path").getValue() << ':'
-                  << integerValue(location, "line") << ':'
-                  << integerValue(location, "column") << " for provider '"
-                  << providerModule << "', name '" << name.getValue()
-                  << "': expected " << target << ", published " << published;
+      bindingError("stale import binding")
+          << " for provider '" << providerModule << "', name '"
+          << name.getValue() << "': expected " << target << ", published "
+          << published;
       return failure();
     }
   }

@@ -432,7 +432,7 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     return error() << "table shapes must match";
   };
   auto width = [&](BitsType t, uint64_t expected) -> LogicalResult {
-    if (!requireResolved && !isStaticEvaluable(t.getWidth(), bindings))
+    if (!requireResolved && !isStaticEvaluable(t.getWidthSpec(), bindings))
       return success();
     auto w = getPackedWidth(t, bindings, op);
     if (failed(w))
@@ -591,7 +591,7 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
       return failure();
     if (requireResolved ||
         (isStaticEvaluable(input.getShape(), bindings) &&
-         isStaticEvaluable(read.getIndex().getType().getWidth(), bindings)))
+         isStaticEvaluable(read.getIndex().getType().getWidthSpec(), bindings)))
       return verifySourceIndex(read.getIndex(), input, bindings, op);
   } else if (auto get = dyn_cast<TableGetOp>(op)) {
     if (failed(equal(get.getInput().getType().getElementType(),

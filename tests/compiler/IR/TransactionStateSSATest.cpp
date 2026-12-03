@@ -2371,7 +2371,7 @@ TEST_F(TransactionStateSSATest,
     ASSERT_TRUE(file);
     auto child = module(*file, "Child");
     auto literal = *child.getBody().front().getOps<BitsConstantOp>().begin();
-    auto leaf = literal.getValue();
+    auto leaf = cast<StaticExprAttr>(literal.getValue());
     constexpr unsigned depth = 140; // Beyond the analysis's depth-128 policy.
     if (graph == 0) {
       mlir::Type nested = literal.getResult().getType();
@@ -2577,7 +2577,8 @@ TEST_F(TransactionStateSSATest,
     auto file = parse();
     ASSERT_TRUE(file);
     auto child = module(*file, "Child");
-    auto base = first<BitsConstantOp>(child.getBody()).getValue();
+    auto base = cast<StaticExprAttr>(
+        first<BitsConstantOp>(child.getBody()).getValue());
     auto tree = base.getTree();
     if (graph != 2) {
       auto value = tree.getAs<mlir::DictionaryAttr>("value");
@@ -2630,7 +2631,8 @@ TEST_F(TransactionStateSSATest,
   auto file = parse();
   ASSERT_TRUE(file);
   auto child = module(*file, "Child");
-  auto base = first<BitsConstantOp>(child.getBody()).getValue();
+  auto base = cast<StaticExprAttr>(
+      first<BitsConstantOp>(child.getBody()).getValue());
   mlir::NamedAttrList fields(base.getTree());
   fields.set("kind", builder.getStringAttr("reference"));
   fields.erase("value");

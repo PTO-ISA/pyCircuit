@@ -100,7 +100,11 @@ LogicalResult verifyRequiredSourceParameter(Attribute raw,
       parameter ? parameter.getAs<DictionaryAttr>("origin") : DictionaryAttr();
   auto location = parameter ? parameter.getAs<DictionaryAttr>("location")
                             : DictionaryAttr();
-  if (!parameter || parameter.size() != 6 || !name || !expectedName ||
+  bool compact = hasCompactStructuredSource(diagnosticOperation);
+  bool checkOrigin = !compact || (parameter && parameter.get("origin"));
+  bool checkLocation = !compact || (parameter && parameter.get("location"));
+  if (!parameter || parameter.size() != 4u + checkOrigin + checkLocation ||
+      !parameter.getAs<DictionaryAttr>("constraint") || !name || !expectedName ||
       name != expectedName || !binding ||
       binding.getValue() != "positional_or_keyword" ||
       failed(verifyDefaultStructure(defaultValue, error)) ||
@@ -111,12 +115,12 @@ LogicalResult verifyRequiredSourceParameter(Attribute raw,
   if (!definition || failed(verifySourceOwner(sourceOwner, error)))
     return error() << description
                    << " requires a canonical definition and valid SourceOwner";
-  if (failed(verifyOccurrence(origin, error)) ||
-      failed(verifyOriginDefinition(origin, definition, description,
-                                    error)) ||
-      failed(verifySourceSpan(location, error)))
+  if ((checkOrigin && (failed(verifyOccurrence(origin, error)) ||
+                       failed(verifyOriginDefinition(
+                           origin, definition, description, error)))) ||
+      (checkLocation && failed(verifySourceSpan(location, error))))
     return failure();
-  if (location.getAs<StringAttr>("path") !=
+  if (location && location.getAs<StringAttr>("path") !=
       sourceOwner.getAs<StringAttr>("path"))
     return error() << description
                    << " parameter path differs from "
