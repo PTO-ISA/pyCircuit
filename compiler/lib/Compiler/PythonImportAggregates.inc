@@ -1146,6 +1146,35 @@ FailureOr<Value> Importer::tableUpdate(Value table, Value index,
     if (failed(selected))
       return failure();
     value = *selected;
+  } else if (structuredSource) {
+    // Mask the selected field against this row's own old field. Rebuilding a
+    // whole row read through the index would poison unrelated fields on X/Z.
+    SmallVector<std::pair<Value, DictionaryAttr>> parents;
+    Value previous = old;
+    for (Attribute fieldName : fieldPath) {
+      auto field = accessField(previous.getType(),
+                               cast<StringAttr>(fieldName).getValue());
+      if (failed(field))
+        return failure();
+      auto read = readAccessField(previous, *field, node, nested);
+      if (failed(read))
+        return failure();
+      parents.push_back({previous, *field});
+      previous = *read;
+    }
+    auto selected = select(equal, next, previous, node, nested, symbol);
+    if (failed(selected))
+      return failure();
+    rememberStructField(*selected, parents.back().second, node);
+    value = *selected;
+    for (auto [parent, field] : llvm::reverse(parents)) {
+      auto updated = replaceField(parent, field.getAs<StringAttr>("name").getValue(),
+                                  value, node, nested, symbol,
+                                  /*preserveProjectionWitnesses=*/false);
+      if (failed(updated))
+        return failure();
+      value = *updated;
+    }
   } else {
     // The index equality masks data only; the source owner enable is separate.
     // Use each current element as the base so untouched fields never read

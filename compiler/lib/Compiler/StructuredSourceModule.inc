@@ -1377,6 +1377,29 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (!ruleStates.contains(name))
           return updateAssignment(*access, *converted, statement, at,
                                   decl.symbol, values);
+        auto path = ArrayRef<TypedAccessStep>(access->steps);
+        if (isa<ac::TableType>(rootType) && !path.front().field &&
+            path.size() > 1 &&
+            llvm::all_of(path.drop_front(),
+                         [](const TypedAccessStep &step) { return bool(step.field); })) {
+          auto &index = access->steps.front();
+          if (failed(bindAccessIndex(*access, index, at, decl.symbol, values,
+                                     instances)))
+            return failure();
+          Value handle = values.lookup(name);
+          auto loc = statement.location(b.getContext(), source.path);
+          auto snapshot = createOp(at, loc, "sac.load", {handle}, {rootType}, {})
+                              ->getResult(0);
+          SmallVector<Attribute> rowFields;
+          for (const TypedAccessStep &step : path.drop_front())
+            rowFields.push_back(step.field.getAs<StringAttr>("name"));
+          auto updated = tableUpdate(snapshot, index.index, *converted,
+                                     rowFields, statement, at, decl.symbol);
+          if (failed(updated))
+            return failure();
+          createOp(at, loc, "sac.store", {handle, *updated}, {}, {});
+          return success();
+        }
         SmallVector<Attribute> fields;
         SmallVector<Value> operands{values.lookup(name), *converted};
         for (auto &step : access->steps) {
