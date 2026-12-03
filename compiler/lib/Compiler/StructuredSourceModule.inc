@@ -248,6 +248,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("source_kind",
                          at.getStringAttr(table ? "table" : "nominal"))});
     recordSourceSite("ac.instance", decl.symbol, statement, at.getStringAttr(name));
+    ac::HardwareBindings bindings;
+    bindings.owner = module;
+    if (failed(ac::detail::verifyClosedStateInitializer(
+            analysis, *exactInitial, bindings, state)))
+      return failure();
     states[name] = {name.str(), *type, *exactInitial, state, statement};
     stateHandles[name] = state->getResult(0);
   }
@@ -2406,6 +2411,32 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
     return success();
   };
 
+  llvm::StringMap<BindingBoundary> ordinaryBoundaries;
+  auto emitOrdinaryModuleStatement = [&](size_t ordinal) -> LogicalResult {
+    llvm::StringSet<> protectedNames;
+    for (const Port &input : mergedInputs)
+      protectedNames.insert(input.name);
+    for (const auto &state : states)
+      protectedNames.insert(state.first());
+    for (const auto &instance : instanceHandles)
+      protectedNames.insert(instance.first());
+    for (const auto &binding : moduleValues)
+      if (isa<ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(
+              binding.second.getType()))
+        protectedNames.insert(binding.first());
+    auto values = expressionValues();
+    if (failed(moduleStatement(decl, ordinal, at, values, ordinaryBoundaries,
+                               instances, protectedNames)))
+      return failure();
+    for (const auto &entry : values) {
+      if (protectedNames.contains(entry.first()))
+        continue;
+      moduleValues[entry.first()] = entry.second;
+      moduleLocals.insert(entry.first());
+    }
+    return success();
+  };
+
   SmallVector<Value> moduleOutputs;
   bool moduleReturned = false;
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
@@ -2431,6 +2462,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       continue;
     if (moduleReturned)
       return error() << "SAC module return must be the final statement";
+    if (statement.kind() == "If" || statement.kind() == "Match") {
+      if (failed(emitOrdinaryModuleStatement(i)))
+        return failure();
+      continue;
+    }
     if (statement.kind() == "Return") {
       moduleReturned = true;
       AstNode result = statement.child("value");
@@ -2458,6 +2494,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
     if (statement.kind() == "Assign" &&
         statement.array("targets").size() == 1) {
       AstNode target = statement.item("targets", 0);
+      if (target.kind() == "Attribute" || target.kind() == "Subscript") {
+        if (failed(emitOrdinaryModuleStatement(i)))
+          return failure();
+        continue;
+      }
       SmallVector<AstNode> targets;
       if (target.kind() == "Tuple")
         for (size_t index = 0; index < target.array("elts").size(); ++index)
@@ -2468,13 +2509,16 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         if (leaf.kind() != "Name")
           return error() << "SAC module locals require Name targets";
         else if (states.contains(leaf.string("id")) ||
+                 instanceHandles.contains(leaf.string("id")) ||
                  instances.contains(leaf.string("id")) ||
                  boundHardwareIdentity(leaf.string("id")))
-          return error() << "SAC module local shadows a declared binding";
+          return mlir::emitError(leaf.location(b.getContext(), source.path))
+                 << "a Module local cannot rebind a declared owner, "
+                    "instance or imported binding";
         else if (moduleValues.contains(leaf.string("id")) &&
                  !moduleLocals.contains(leaf.string("id")))
-          return error()
-                 << "SAC module locals require fresh Names or rebound locals";
+          return mlir::emitError(leaf.location(b.getContext(), source.path))
+                 << "a Module local cannot rebind an input or allocation";
       AstNode rhs = statement.child("value");
       if (auto *callable = templateRule(rhs)) {
         auto results = emitTemplateRule(rhs, *callable, /*useResults=*/true);
@@ -2556,7 +2600,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         if (failed(call))
           return failure();
         results.assign(call->begin(), call->end());
-        if (call->size() == targets.size() + 1)
+        if (target.kind() == "Name" && call->size() == 2)
           instanceHandles[targets.front().string("id")] = call->front();
       } else {
         auto value = expression(rhs, at, decl.symbol, values, instances);

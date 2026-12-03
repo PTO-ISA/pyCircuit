@@ -1013,7 +1013,8 @@ private:
   FailureOr<Type> portType(const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<ac::StaticExprAttr> staticExpr(const AstNode &node,
                                            FlatSymbolRefAttr owner,
-                                           const llvm::StringMap<Value> *locals = nullptr);
+                                           const llvm::StringMap<Value> *locals = nullptr,
+                                           bool recordSource = true);
   FailureOr<SliceShape> resolveSlice(const AstNode &slice, Type base,
                                      FlatSymbolRefAttr owner);
   bool concatCall(const AstNode &node) const;
@@ -2578,15 +2579,17 @@ LogicalResult Importer::stageEnums() {
 
 FailureOr<ac::StaticExprAttr>
 Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
-                     const llvm::StringMap<Value> *locals) {
+                     const llvm::StringMap<Value> *locals, bool recordSource) {
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};
     llvm::append_range(fields, payload);
-    fields.push_back(
-        b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)));
-    fields.push_back(
-        b.getNamedAttr("location", sourceSpan(b, source.path, node)));
+    if (recordSource) {
+      fields.push_back(
+          b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)));
+      fields.push_back(
+          b.getNamedAttr("location", sourceSpan(b, source.path, node)));
+    }
     return ac::StaticExprAttr::get(b.getContext(), b.getDictionaryAttr(fields));
   };
   if (locals && node.kind() == "Name") {
@@ -2633,8 +2636,8 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
                                           : StringRef();
     if (opcode.empty())
       return error() << "unsupported static binary operator";
-    auto lhs = staticExpr(node.child("left"), ownerSymbol, locals);
-    auto rhs = staticExpr(node.child("right"), ownerSymbol, locals);
+    auto lhs = staticExpr(node.child("left"), ownerSymbol, locals, recordSource);
+    auto rhs = staticExpr(node.child("right"), ownerSymbol, locals, recordSource);
     if (failed(lhs) || failed(rhs))
       return failure();
     SmallVector<NamedAttribute> fields{
@@ -2703,7 +2706,10 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     if (!fixedAnnotation(elementNode) && !nominalAnnotation(elementNode))
       return error() << "table element requires explicitly unsigned bits or "
                         "nominal struct/enum";
-    auto extent = staticExpr(tuple.item("elts", 0), ownerSymbol);
+    // One Structured Table shape must have the same type everywhere within
+    // the module, including input/output annotations and update candidates.
+    auto extent = staticExpr(tuple.item("elts", 0), ownerSymbol,
+                             /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     auto element = portType(tuple.item("elts", 1), ownerSymbol);
     if (failed(extent) || failed(element))
       return failure();
