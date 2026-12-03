@@ -366,6 +366,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     Type payload;
   };
   SmallVector<PendingQueueSides, 0> pendingQueueSides;
+  llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values)
       -> FailureOr<SmallVector<Value>> {
@@ -530,7 +531,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                              llvm::StringMap<Value> &callValues)
       -> FailureOr<Value> {
     AstNode function = call.child("func");
-    auto payload = portType(function.child("slice"), decl.symbol);
+    AstNode annotation = function.child("slice");
+    auto payload = portType(annotation, decl.symbol);
     if (failed(payload))
       return failure();
     ac::StaticExprAttr depthExpr, latencyExpr;
@@ -612,7 +614,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(segments))});
     pendingQueueSides.push_back({queue, sides, *payload});
-    return queue->getResult(0);
+    Value handle = queue->getResult(0);
+    queuePayloadAnnotations.try_emplace(handle, annotation);
+    return handle;
   };
 
   // A storage memory allocation declares one sac.memory resource:
@@ -1320,6 +1324,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           continue;
         }
         values[capture.first] = argument;
+        if (auto annotation = queuePayloadAnnotations.lookup(capture.second))
+          queuePayloadAnnotations.try_emplace(argument, annotation);
         if (!stateHandles.contains(capture.first)) {
           auto facts = valueInfo(capture.second);
           facts.value = argument;
@@ -1592,6 +1598,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                    b.getDenseI32ArrayAttr(
                        {1, static_cast<int32_t>(argCount)}))},
               0);
+          if (methodName == "status")
+            for (Value control : invocation->getResults().take_front(2))
+              fixedValues.insert(control);
+          if (invocation->getNumResults()) {
+            if (auto annotation = queuePayloadAnnotations.lookup(receiverValue)) {
+              Value result = invocation->getResults().back();
+              remember(result, annotationKind(annotation));
+              if (fixedAnnotation(annotation))
+                fixedValues.insert(result);
+            }
+          }
           return std::optional<SmallVector<Value>>(
               llvm::map_to_vector(invocation->getResults(),
                                   [](Value value) { return value; }));

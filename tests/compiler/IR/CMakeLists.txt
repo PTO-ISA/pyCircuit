@@ -179,13 +179,19 @@ add_acir_api_test(ACIRSourceIdentifierTests SourceIdentifierTest.cpp SourceIdent
   SourceIdentityContractsTest.cpp)
 target_link_libraries(ACIRSourceIdentifierTests PRIVATE Threads::Threads)
 set(_module_loop_ir "${CMAKE_BINARY_DIR}/tests/compiler/module_loop.ac")
+set(_module_loop_linked "${CMAKE_BINARY_DIR}/tests/compiler/module-loop-structured/linked")
+set(_module_loop_prepare "${PYCIRCUIT_REPO_ROOT}/cmake/prepare_output.py")
 file(GLOB _source_driver_files CONFIGURE_DEPENDS "${PYCIRCUIT_REPO_ROOT}/python/pycircuit/*.py")
 add_custom_command(OUTPUT "${_module_loop_ir}"
+  BYPRODUCTS "${_module_loop_linked}/gfir.json" "${_module_loop_linked}/design.gfir.mlir"
+  COMMAND "${Python3_EXECUTABLE}" "${_module_loop_prepare}" "${_module_loop_linked}"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare_module_loop.py"
     --repo "${PYCIRCUIT_REPO_ROOT}"
     --source-compiler "$<TARGET_FILE:pycircuit-source-unit>"
-    --linker "$<TARGET_FILE:pycircuit-link>" --output "${_module_loop_ir}"
-  DEPENDS pycircuit-source-unit pycircuit-link prepare_module_loop.py
+    --linker "$<TARGET_FILE:pycircuit-link>"
+    --opt "$<TARGET_FILE:pycircuit-opt>" --output "${_module_loop_ir}"
+  DEPENDS pycircuit-source-unit pycircuit-link pycircuit-opt prepare_module_loop.py
+    "${_module_loop_prepare}"
     "${PYCIRCUIT_REPO_ROOT}/tests/fixtures/historical_examples/module_loop/child.py"
     "${PYCIRCUIT_REPO_ROOT}/tests/fixtures/historical_examples/module_loop/module_loop.py"
     ${_source_driver_files} VERBATIM)
