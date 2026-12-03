@@ -534,6 +534,103 @@ def test_structured_link_publishes_verified_final_for_both_emitters(
     assert final.read_bytes() == design
 
 
+@pytest.mark.skipif(os.name == "nt", reason='Windows filenames cannot contain "')
+def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "counter.py").write_text(
+        "import pycircuit as ac\n\n"
+        "@ac.module\n"
+        "def Counter(clock: ac.u1, reset: ac.u1, step: ac.u8) -> ac.u8:\n"
+        "    return step\n",
+        encoding="utf-8",
+    )
+    for name in ('a".py', "a-.py"):
+        (source / name).write_text("# Admitted empty unit.\n", encoding="utf-8")
+    units = []
+    for index, name in enumerate(("counter.py", 'a".py', "a-.py")):
+        unit = tmp_path / f"unit-{index}"
+        _cli(
+            "compile",
+            "--ir", "sac",
+            "-c", str(source / name),
+            "--source-root", str(source),
+            "--package-prefix", "saved",
+            "-o", str(unit),
+        )
+        units.append(str(unit))
+    binding = ("--ir", "structured", "--top", "saved.counter.Counter")
+    package, reversed_order = tmp_path / "gfir", tmp_path / "reversed"
+    for target, inputs in ((package, units), (reversed_order, list(reversed(units)))):
+        _cli("link", *binding, *inputs, "--target", "gfir", "-o", str(target))
+    portable = tmp_path / "portable"
+    shutil.copytree(package, portable)
+    names = {"gfir.json", "design.gfir.mlir"}
+    before = {name: (portable / name).read_bytes() for name in names}
+    assert {name: (reversed_order / name).read_bytes() for name in names} == before
+    owners = json.loads(before["gfir.json"])["sources"]
+    assert owners == [
+        {"source": {"package": "saved", "path": path}}
+        for path in ("a-.py", 'a".py', "counter.py")
+    ]
+    shutil.rmtree(source)
+    for unit in (*map(Path, units), package, reversed_order):
+        shutil.rmtree(unit)
+
+    final = tmp_path / "final.ac"
+    saved = ("link", "--from-gfir", str(portable))
+    _cli(*saved, "--verify-only")
+    _cli(*saved, "--target", "final", "-o", str(final))
+    published = final.read_bytes()
+    for option in (
+        ("--top", "saved.counter.Counter"),
+        ("--target", "final"),
+        ("--reset-semantics", "strict"),
+        ("--parameters", "absent.json"),
+    ):
+        _cli(*saved, "--verify-only", *option, expected=2)
+    assert {name: (portable / name).read_bytes() for name in names} == before
+
+    for change, diagnostic in (
+        ("owners", "source owners do not match"),
+        ("duplicate", "invalid or repeated source owner"),
+        ("root", "structured design does not match"),
+        ("missing", "structured program file set is not closed"),
+        ("extra", "structured program file set is not closed"),
+    ):
+        broken = tmp_path / change
+        shutil.copytree(portable, broken)
+        if change in {"owners", "duplicate", "root"}:
+            record = json.loads(before["gfir.json"])
+            if change == "owners":
+                record["sources"].pop()
+            elif change == "duplicate":
+                record["sources"].append(record["sources"][0])
+            else:
+                record["root"] = "@saved.counter.Other"
+            (broken / "gfir.json").write_text(json.dumps(record), encoding="utf-8")
+        elif change == "missing":
+            (broken / "design.gfir.mlir").unlink()
+        else:
+            (broken / "unlisted.ac").write_text("unlisted", encoding="utf-8")
+        outcome = _cli(
+            "link",
+            "--from-gfir", str(broken),
+            "--target", "final", "-o", str(final), "--replace",
+            expected=1,
+        )
+        assert diagnostic in outcome.stderr
+        native = subprocess.run(
+            [
+                str(_native() / "bin/pycircuit-link"),
+                "--verify-only", "--design", str(broken),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert native.returncode != 0 and diagnostic in native.stderr
+        assert final.read_bytes() == published
+
+
 def test_emit_rejections_preserve_managed_and_unmanaged_outputs(tmp_path: Path) -> None:
     source = tmp_path / "source"
     shutil.copytree(FIXTURE / "src", source)
