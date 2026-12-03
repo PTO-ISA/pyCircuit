@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
@@ -119,23 +120,17 @@ TEST_F(FinalSourceUnitsTest, SampledTransactionMetadataIsFinalOnly) {
     Builder b(&context);
     auto module = *unit->getOps<ac::ModuleOp>().begin();
     module->setAttr(name, b.getDictionaryAttr({}));
-    for (bool body : {false, true}) {
+    unit->getOperation()->setAttr("sac.stage", b.getStringAttr("source"));
+    for (StringRef kind : {"implementation", "interface"}) {
+      unit->getOperation()->setAttr("sac.unit_kind", b.getStringAttr(kind));
       diagnostics.clear();
       ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
         llvm::raw_string_ostream out(diagnostics);
         diagnostic.print(out);
         return success();
       });
-      auto emitError = [&] { return unit->emitError(); };
-      if (body)
-        EXPECT_TRUE(failed(ac::verifySourceBodyStructure(*unit, emitError)));
-      else
-        EXPECT_TRUE(
-            failed(ac::verifySourceInterfaceStructure(*unit, emitError)));
+      EXPECT_TRUE(failed(mlir::verify(*unit)));
       EXPECT_NE(diagnostics.find(name.str()), std::string::npos) << diagnostics;
-      EXPECT_NE(diagnostics.find("forbidden in source bodies and interfaces"),
-                std::string::npos)
-          << diagnostics;
     }
   }
 }

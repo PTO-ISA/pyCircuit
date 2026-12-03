@@ -54,9 +54,8 @@ LogicalResult SourceMemoryBindingsAnalysis::initialize(
     inputs->headerStorage.emplace_back(cast<ModuleOp>(header->clone()));
     views.push_back(*inputs->headerStorage.back());
   }
-  auto registry = SourceHeaderRegistry::create(operation->getContext(), views,
-                                                error,
-                                                operation->hasAttr("sac.request"));
+  auto registry =
+      SourceHeaderRegistry::create(operation->getContext(), views, error);
   if (failed(registry))
     return failure();
   inputs->headers = std::make_unique<SourceHeaderRegistry>(std::move(*registry));
@@ -122,9 +121,8 @@ public:
         views.push_back(*parsed);
         ownedHeaders.push_back(std::move(parsed));
       }
-      auto registry = SourceHeaderRegistry::create(
-          operation.getContext(), views, error,
-          operation->hasAttr("sac.request"));
+      auto registry =
+          SourceHeaderRegistry::create(operation.getContext(), views, error);
       if (failed(registry)) {
         signalPassFailure();
         return;

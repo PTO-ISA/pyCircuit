@@ -57,7 +57,7 @@ public:
          ac::detail::EmitError emitError);
   static mlir::FailureOr<SourceHeaderRegistry>
   create(mlir::MLIRContext *context, llvm::ArrayRef<mlir::ModuleOp> headers,
-         ac::detail::EmitError emitError, bool structured = false);
+         ac::detail::EmitError emitError);
 
   mlir::FailureOr<ac::detail::ResolvedRecordView>
   resolveRecord(mlir::FlatSymbolRefAttr symbol) const;

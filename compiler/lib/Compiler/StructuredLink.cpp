@@ -870,8 +870,7 @@ private:
       }
     }
     if (requireOwningDefinitions && hasNamespaceImports &&
-        failed(SourceHeaderRegistry::create(context, headers, emitError,
-                                            /*structured=*/true)))
+        failed(SourceHeaderRegistry::create(context, headers, emitError)))
       return failure();
     // Every import snapshot must resolve to the owning definition of the
     // explicitly supplied units and equal it. A single published unit is

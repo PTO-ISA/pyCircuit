@@ -236,7 +236,7 @@ SourceHeaderRegistry::create(ArrayRef<ModuleOp> headers,
 
 FailureOr<SourceHeaderRegistry>
 SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
-                             ac::detail::EmitError emitError, bool structured) {
+                             ac::detail::EmitError emitError) {
   SourceHeaderRegistry registry;
   if (!context)
     return emitError() << "source header registry requires an MLIRContext";
@@ -413,10 +413,7 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
   llvm::StringMap<DictionaryAttr> moduleReexports;
   SmallVector<Operation *> snapshots;
   for (ModuleOp header : headers) {
-    auto structure = structured
-                         ? ac::verifyStructuredSourceInterfaceStructure(
-                               header, emitError)
-                         : ac::verifySourceInterfaceStructure(header, emitError);
+    auto structure = ac::verifyStructuredSourceInterfaceStructure(header, emitError);
     if (failed(structure))
       return failure();
     DictionaryAttr owner = structure->owner;

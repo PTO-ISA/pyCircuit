@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
     }
   }
   auto registry = acir::compiler::SourceHeaderRegistry::create(
-      &context, headers, emitError, /*structured=*/true);
+      &context, headers, emitError);
   if (mlir::failed(registry))
     return 1;
   mlir::Builder builder(&context);
