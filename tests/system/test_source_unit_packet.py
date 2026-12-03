@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +146,17 @@ def _run_transport_text(
 def _assert_diagnostic_failure(completed: subprocess.CompletedProcess[str]) -> None:
     assert completed.returncode > 0, completed.stderr
     assert completed.stderr.strip(), "native rejection must emit a diagnostic"
+
+
+def test_ordinary_helper_capture_without_python_type_parameters(tmp_path: Path) -> None:
+    source = tmp_path / "helper.py"
+    source.write_text("def helper() -> bool:\n    return True\n", encoding="utf-8")
+    captured = _capture_source_file(source, source_root=tmp_path)
+    transport = _emit_source_transport(captured).replace(", type_params = []", "")
+    assert "type_params" not in transport
+    completed = _run_transport_text(tmp_path, transport, source_path=source.name)
+    assert completed.returncode == 0, completed.stderr
+    assert "func.func @demo.helper.helper" in (tmp_path / "mutated.sac").read_text()
 
 
 def _compile_packet(tmp_path: Path, source_root: Path) -> UnitResult:
@@ -397,16 +409,26 @@ def test_malformed_keyword_node_fails_with_diagnostic_not_crash(
         "    value: bool\n"
         "    def __init__(self, value: bool):\n"
         "        self.value = value\n",
-        "class Generic[T]:\n"
-        "    value: bool\n"
-        "    def __init__(self, value: bool):\n"
-        "        self.value = value\n",
+        pytest.param(
+            "class Generic[T]:\n"
+            "    value: bool\n"
+            "    def __init__(self, value: bool):\n"
+            "        self.value = value\n",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12), reason="generic Python syntax requires Python 3.12"
+            ),
+        ),
         "class InitializedField:\n"
         "    value: bool = False\n"
         "    def __init__(self, value: bool):\n"
         "        self.value = value\n",
         "@decorate\ndef helper() -> bool:\n    return True\n",
-        "def helper[T]() -> bool:\n    return True\n",
+        pytest.param(
+            "def helper[T]() -> bool:\n    return True\n",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12), reason="generic Python syntax requires Python 3.12"
+            ),
+        ),
         "class ExtraField:\n"
         "    value: bool\n"
         "    def __init__(self, value: bool):\n"
