@@ -8,6 +8,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/Twine.h"
 
+#include <algorithm>
 #include <deque>
 
 using namespace mlir;
@@ -24,6 +25,9 @@ struct ScopedValue {
 struct Occurrence {
   sac::ModuleOp module;
   std::string path;
+  Occurrence *parent = nullptr;
+  StringAttr instanceName;
+  ArrayAttr observationOwner;
   DenseMap<Value, Occurrence *> receivers;
   DenseMap<Value, ScopedValue> aliases;
   IRMapping graph;
@@ -101,7 +105,8 @@ LogicalResult TransactionClosure::enumerate(Occurrence &scope) {
     if (failed(budget.debit(16, instance)))
       return failure();
     auto path = (Twine(scope.path) + "." + instance.getSymName()).str();
-    scopes.emplace_back(Occurrence{cast<sac::ModuleOp>(callee), std::move(path)});
+    scopes.emplace_back(Occurrence{cast<sac::ModuleOp>(callee), std::move(path),
+                                  &scope, instance.getSymNameAttr()});
     scope.receivers.try_emplace(instance.getHandle(), &scopes.back());
   }
   for (auto instance : body.getOps<sac::InstanceOp>()) {
@@ -259,6 +264,21 @@ LogicalResult TransactionClosure::cloneBlock(Occurrence &scope, Block &old,
       if (failed(value(scope, mapping, operand)))
         return failure();
     auto *cloned = at.cloneWithoutRegions(op, mapping);
+    // The physical instance disappears, but the observation still belongs to
+    // the actual receiver of this ordered execution, not the caller's alias.
+    if (auto effect = dyn_cast<sac::EffectOp>(op);
+        effect && effect.getKind() != "assert" && scope.parent) {
+      if (!scope.observationOwner) {
+        SmallVector<Attribute> path;
+        for (auto *owner = &scope; owner->parent; owner = owner->parent)
+          path.push_back(owner->instanceName);
+        if (failed(budget.debit(path.size(), effect)))
+          return failure();
+        std::reverse(path.begin(), path.end());
+        scope.observationOwner = builder.getArrayAttr(path);
+      }
+      cloned->setAttr("logical_owner", scope.observationOwner);
+    }
     for (auto [sourceRegion, targetRegion] : llvm::zip_equal(op.getRegions(), cloned->getRegions())) {
       for (Block &block : sourceRegion) {
         auto &target = targetRegion.emplaceBlock();

@@ -45,6 +45,7 @@ using EmitError = llvm::function_ref<mlir::InFlightDiagnostic()>;
 struct ObservationLocalKey {
   mlir::DictionaryAttr identity;
   mlir::DictionaryAttr owner;
+  mlir::ArrayAttr flattenedPath;
   mlir::StringAttr reportName;
 };
 /// Statement Method/transaction bodies own source-effect placement; every
@@ -243,6 +244,8 @@ mlir::LogicalResult verifyUseID(mlir::DictionaryAttr value,
                                 EmitError emitError);
 mlir::LogicalResult verifyCheckID(mlir::DictionaryAttr value,
                                   EmitError emitError);
+mlir::LogicalResult verifyFlattenedObservationPath(mlir::ArrayAttr path,
+                                                    EmitError emitError);
 mlir::LogicalResult verifyObservationID(mlir::DictionaryAttr value,
                                         EmitError emitError);
 mlir::LogicalResult verifyProofScope(mlir::DictionaryAttr value,

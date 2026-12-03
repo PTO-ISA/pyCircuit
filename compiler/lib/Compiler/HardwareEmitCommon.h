@@ -147,6 +147,9 @@ struct ObservationEmissionOccurrence {
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> path;
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> logicalOwnerPath;
 };
+mlir::FailureOr<std::string>
+observationInstance(const ObservationEmissionOccurrence &occurrence);
+
 struct ObservationEmissionPlan {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<ObservationEmissionSite>>
       definitions;

@@ -1408,6 +1408,8 @@ LogicalResult EffectOp::verify() {
     return emitOpError("effect requires a Rule or Method body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("effects are forbidden in guards");
+  if ((*this)->hasAttr("logical_owner"))
+    return emitOpError("logical owner is assigned by transaction closure");
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())

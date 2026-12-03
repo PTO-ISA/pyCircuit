@@ -608,7 +608,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
       if ((!isArm && !isLoop && !isa<RuleOp, MethodOp>(owner)) ||
-          failed(verifyAttributes(effect, {"kind", "message", "spec"})))
+          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner"})))
         return effect.emitOpError("effect requires an ordered Rule or Method body");
       ++uses.effects;
       if (effect.getKind() == "assert") {
@@ -1161,9 +1161,11 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         assertionOccurrences.push_back(occurrence);
         return;
       }
+      auto flattenedOwner = effect.getLogicalOwnerAttr();
       if (effect.getKind() == "report") {
         auto name = effect.getSpecAttr().getAs<StringAttr>("name").getValue();
-        if (!reportNames[logicalReceiver].insert(name).second) {
+        auto reportOwner = flattenedOwner ? flattenedOwner : logicalReceiver;
+        if (!reportNames[reportOwner].insert(name).second) {
           effectStatus = effect.emitOpError("report name must be unique within logical owner: ")
                          << name;
           return;
@@ -1173,15 +1175,18 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         effectStatus = effect.emitOpError("observation slot inventory exceeds Runtime capacity");
         return;
       }
-      auto id = builder.getDictionaryAttr({
+      NamedAttrList identity({
           builder.getNamedAttr("registration", registration),
           builder.getNamedAttr("site", occurrence),
           builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(rule.observations.size())),
           builder.getNamedAttr("invocation", empty),
           builder.getNamedAttr("owner", builder.getDictionaryAttr({
               builder.getNamedAttr("instance_path", empty)}))});
+      if (flattenedOwner)
+        identity.append("flattened_owner", flattenedOwner);
       rule.observations.push_back(
-          {effect, id, location(effect), static_cast<unsigned>(firstSlot)});
+          {effect, identity.getDictionary(builder.getContext()), location(effect),
+           static_cast<unsigned>(firstSlot)});
       firstSlot += slots;
     };
     add(plan, rule.operation);

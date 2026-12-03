@@ -2475,6 +2475,24 @@ observationSiteMetadataJson(ac::SourceObserveOp observe) {
       observe);
 }
 FailureOr<std::string>
+observationInstance(const ObservationEmissionOccurrence &occurrence) {
+  std::string path = "root";
+  for (auto [operation, lane] : occurrence.logicalOwnerPath) {
+    auto name = operation->getAttrOfType<StringAttr>("instance_name");
+    if (!name)
+      return operation->emitOpError() << "instance has no name";
+    path += "/" + name.getValue().str();
+    if (isa<ac::CollectionOp>(operation))
+      path += "[" + std::to_string(lane) + "]";
+  }
+  auto id = occurrence.site.op->getAttrOfType<DictionaryAttr>("ac.observation_id");
+  if (auto suffix = id.getAs<ArrayAttr>("flattened_owner"))
+    for (Attribute component : suffix)
+      path += "/" + cast<StringAttr>(component).getValue().str();
+  return path;
+}
+
+FailureOr<std::string>
 cppObservationRunnerMetadata(HardwareEmitContext &context) {
   auto plan = buildObservationPlan(context);
   auto root = observationRoot(context);
@@ -2498,21 +2516,13 @@ cppObservationRunnerMetadata(HardwareEmitContext &context) {
         emissionMetadataJson(identity.get("registration"), observe);
     auto site = observationSiteMetadataJson(observe);
     auto spec = emissionMetadataJson(observe.getSpec(), observe);
-    if (failed(registration) || failed(site) || failed(spec))
+    auto instance = observationInstance(entry);
+    if (failed(registration) || failed(site) || failed(spec) || failed(instance))
       return failure();
-    std::string instance = "root";
-    for (auto [operation, lane] : entry.logicalOwnerPath) {
-      auto name = operation->getAttrOfType<StringAttr>("instance_name");
-      if (!name)
-        return operation->emitOpError() << "instance has no name";
-      instance += "/" + name.getValue().str();
-      if (isa<ac::CollectionOp>(operation))
-        instance += "[" + std::to_string(lane) + "]";
-    }
     auto report = observe.getSpec().getAs<StringAttr>("name");
     out << "    {" << entry.ordinal << ", "
         << cppMetadataString(observe.getKind()) << ", "
-        << cppMetadataString(instance) << ", "
+        << cppMetadataString(*instance) << ", "
         << cppMetadataString(*registration) << ", " << cppMetadataString(*site)
         << ", " << cppMetadataString(*spec) << ", "
         << (entry.site.carriesValue ? "true" : "false") << ", "

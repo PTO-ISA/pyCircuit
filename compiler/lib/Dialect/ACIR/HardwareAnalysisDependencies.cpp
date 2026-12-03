@@ -33,6 +33,7 @@ struct Engine {
   struct LocalReport {
     SourceObserveOp observe;
     StringAttr name;
+    ArrayAttr flattenedPath;
     SmallVector<InstanceOp, 0> ownerPath;
   };
   struct CompletedModule {
@@ -605,13 +606,16 @@ struct Engine {
       if (observe.getKind() != "report")
         continue;
       auto name = observe.getSpec().getAs<StringAttr>("name");
+      auto flattenedPath = observe->getAttrOfType<DictionaryAttr>("ac.observation_id")
+                               .getAs<ArrayAttr>("flattened_owner");
       for (const auto &prior : reports) {
         if (failed(charge(
                 detail::SourceCheckBudget::add(
                     2, std::max(prior.ownerPath.size(), owner->path.size())),
                 observe)))
           return failure();
-        if (prior.name == name && ArrayRef<InstanceOp>(prior.ownerPath) ==
+        if (prior.name == name && prior.flattenedPath == flattenedPath &&
+            ArrayRef<InstanceOp>(prior.ownerPath) ==
                                       ArrayRef<InstanceOp>(owner->path))
           return observe.emitOpError()
                  << "duplicate report name at logical owner";
@@ -625,7 +629,7 @@ struct Engine {
               observe)))
         return failure();
       reports.push_back(
-          {observe, name,
+          {observe, name, flattenedPath,
            SmallVector<InstanceOp, 0>(owner->path.begin(), owner->path.end())});
     }
     if (failed(charge(detail::SourceCheckBudget::add(
@@ -965,6 +969,7 @@ struct Engine {
                   report.observe)))
             return failure();
           if (local.name == report.name &&
+              local.flattenedPath == report.flattenedPath &&
               ArrayRef<InstanceOp>(local.ownerPath) == suffix)
             return report.observe->emitOpError()
                    << "duplicate report name at logical owner across instances";

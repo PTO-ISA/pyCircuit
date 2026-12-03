@@ -822,6 +822,13 @@ LogicalResult EffectOp::verify() {
     owner = owner->getParentOp();
   if (!isa_and_nonnull<RuleOp, MethodOp>(owner))
     return emitOpError("effect requires an ordered Rule or Method body");
+  if (auto logicalOwner = getLogicalOwnerAttr()) {
+    if (getKind() == "assert")
+      return emitOpError("only an observation can carry a flattened owner path");
+    if (failed(ac::detail::verifyFlattenedObservationPath(
+            logicalOwner, [&] { return emitOpError(); })))
+      return failure();
+  }
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())

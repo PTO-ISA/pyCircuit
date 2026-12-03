@@ -275,17 +275,11 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
     auto name = observe.getSpec().getAs<StringAttr>("name");
     if (!name)
       return observe.emitOpError() << "report observation has no name";
-    std::string instance = "root";
-    for (auto [operation, lane] : occurrence.logicalOwnerPath) {
-      auto allocation = operation->getAttrOfType<StringAttr>("instance_name");
-      if (!allocation)
-        return operation->emitOpError() << "instance has no name";
-      instance += "/" + allocation.getValue().str();
-      if (isa<ac::CollectionOp>(operation))
-        instance += "[" + std::to_string(lane) + "]";
-    }
+    auto instance = observationInstance(occurrence);
+    if (failed(instance))
+      return failure();
     reports.push_back(
-        {occurrence.ordinal, std::move(instance), name.getValue().str()});
+        {occurrence.ordinal, std::move(*instance), name.getValue().str()});
   }
   llvm::sort(reports, [](const ReportOutput &left, const ReportOutput &right) {
     return std::tie(left.instance, left.name) <
@@ -478,20 +472,14 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
         emissionMetadataJson(identity.get("registration"), observe);
     auto site = observationSiteMetadataJson(observe);
     auto spec = emissionMetadataJson(observe.getSpec(), observe);
-    if (failed(registration) || failed(site) || failed(spec))
+    auto instance = observationInstance(occurrence);
+    if (failed(registration) || failed(site) || failed(spec) || failed(instance))
       return failure();
-    std::string instance = "root";
-    for (auto [operation, lane] : occurrence.logicalOwnerPath) {
-      auto name = operation->getAttrOfType<StringAttr>("instance_name");
-      instance += "/" + name.getValue().str();
-      if (isa<ac::CollectionOp>(operation))
-        instance += "[" + std::to_string(lane) + "]";
-    }
     // Escape authored metadata before inserting format slots. No source text
     // is reserved as a placeholder: event names and literals may contain it.
     std::string record =
         displayLiteral("{\"kind\":" + jsonString(observe.getKind()) +
-                       ",\"instance\":" + jsonString(instance) +
+                       ",\"instance\":" + jsonString(*instance) +
                        ",\"registration\":" + jsonString(*registration) +
                        ",\"site\":" + jsonString(*site) +
                        ",\"evaluation_epoch\":\"") +
