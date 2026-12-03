@@ -1014,6 +1014,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
 
   auto &methods = sourceMethods[decl.node.string("name")];
+  SmallVector<std::pair<StringRef, ValueHelperDecl *>> lexicalHelpers;
   std::function<FailureOr<StringAttr>(SourceCallableDecl &)> bindInvokedRule;
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
@@ -1046,12 +1047,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         Value argument = block->addArgument(
             capture.second.getType(), capture.second.getLoc());
         StringRef captureName = capture.first;
+        if (!lexicalHelpers.empty() &&
+            !isa<ac::StateType, ac::ModuleRefType, ac::QueueType,
+                 ac::PrimitiveType>(argument.getType()))
+          helperCaptureBindings[block].try_emplace(capture.second, argument);
         if (captureName.ends_with(kInstanceHandleSuffix)) {
           ruleInstances[captureName.drop_back(sizeof(kInstanceHandleSuffix) - 1)] =
               argument;
           continue;
         }
-        values[capture.first] = argument;
+        if (!captureName.empty())
+          values[captureName] = argument;
         if (!isMethod && llvm::any_of(callable.inputs, [&](const Port &input) {
               return input.name == capture.first;
             }))
@@ -2990,6 +2996,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (used.contains(name) && !formalNames.contains(name))
         captures.push_back({name.str() + kInstanceHandleSuffix,
                            instanceHandles.lookup(name)});
+    // A helper closes over its declaration-time SSA values. A caller can
+    // use the helper after a local Name has been rebound to a different SSA
+    // value, so carry the original binding separately from authored Names.
+    for (auto [name, helper] : lexicalHelpers) {
+      if (!used.contains(name) || formalNames.contains(name) || moduleValues.contains(name))
+        continue;
+      if (failed(lowerValueHelper(*helper)))
+        return failure();
+      for (const auto &capture : helper->captures)
+        if (llvm::none_of(captures, [&](const auto &existing) {
+              return existing.second == capture.second;
+            }))
+          captures.push_back({{}, capture.second});
+    }
     SmallVector<Type> captureTypes;
     for (const auto &capture : captures)
       captureTypes.push_back(capture.second.getType());
@@ -3099,6 +3119,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode statement = decl.node.item("body", i);
     if (statement.kind() == "FunctionDef") {
+      if (statement.array("decorator_list").empty()) {
+        if (failed(declareValueHelper(statement, decl.symbol, moduleValues)))
+          return failure();
+        auto name = statement.string("name");
+        auto key = (Twine(decl.symbol.getValue()) + "." + name).str();
+        lexicalHelpers.emplace_back(name, valueHelpers.find(key)->second.get());
+        continue;
+      }
       // A Rule whose results are inferred must be bound before its first
       // module-level read, using the lexical environment at its definition.
       if (hasDecorator(statement, "rule")) {
@@ -3361,6 +3389,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode declaration = decl.node.item("body", i);
     if (declaration.kind() != "FunctionDef" ||
+        declaration.array("decorator_list").empty() ||
         registeredLexicalRules.contains(declaration.string("name")))
       continue;
     if (failed(emitLexicalCallable(declaration)))

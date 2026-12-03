@@ -61,6 +61,7 @@ LogicalResult verifyStructuredHelper(func::FuncOp helper, ModuleOp unit) {
   auto constraints = helper->getAttrOfType<ArrayAttr>("ac.result_constraints");
   auto captures = helper->getAttrOfType<ArrayAttr>("ac.capture_types");
   auto form = helper->getAttrOfType<StringAttr>("ac.return_form");
+  auto lexical = helper->getAttrOfType<FlatSymbolRefAttr>("ac.lexical_owner");
   if (!kind || kind.getValue() != "value" || !parameters || !constraints ||
       !captures || !form ||
       failed(ac::detail::verifyDeclarationMetadata(helper, owner, origin, role)))
@@ -73,7 +74,8 @@ LogicalResult verifyStructuredHelper(func::FuncOp helper, ModuleOp unit) {
     return helper.emitOpError() << "structured value helper signature and "
                                    "contract cardinality differ";
   if (helper.isExternal()) {
-    if (!role || role.getValue() != "import_snapshot")
+    if (!role || role.getValue() != "import_snapshot" ||
+        helper->hasAttr("ac.lexical_owner") || !captures.empty())
       return helper.emitOpError()
              << "external helper must be an import snapshot";
     return success();
@@ -81,9 +83,23 @@ LogicalResult verifyStructuredHelper(func::FuncOp helper, ModuleOp unit) {
   if (!role || role.getValue() != "definition" ||
       owner != unit->getAttrOfType<DictionaryAttr>("ac.source_owner"))
     return helper.emitOpError() << "helper definition has a different owner";
-  if (helper->hasAttr("ac.lexical_owner") || !captures.empty())
-    return helper.emitOpError() << "the public SAC helper slice is top-level and "
-                                   "capture-free";
+  if (helper->hasAttr("ac.lexical_owner")) {
+    auto module = lexical ? dyn_cast_or_null<sac::ModuleOp>(
+        SymbolTable::lookupSymbolIn(unit, lexical)) : sac::ModuleOp();
+    StringRef name = helper.getSymName();
+    if (!module || module.getSourceOwner() != owner ||
+        !name.consume_front(lexical.getValue()) || !name.consume_front(".") ||
+        name.empty() || name.contains('.') || !helper.isPrivate())
+      return helper.emitOpError("invalid SAC lexical helper owner");
+    for (auto [ordinal, raw] : llvm::enumerate(captures)) {
+      auto type = dyn_cast<TypeAttr>(raw);
+      if (!type || type.getValue() != signature.getInput(parameters.size() + ordinal) ||
+          isa<ac::ModuleRefType, ac::StateType, ac::QueueType, ac::PrimitiveType>(type.getValue()))
+        return helper.emitOpError("SAC lexical helper requires typed data captures");
+    }
+  } else if (!captures.empty()) {
+    return helper.emitOpError("public SAC helper must be capture-free");
+  }
   if (!helper.getBody().hasOneBlock() || helper.getBody().front().empty())
     return helper.emitOpError() << "helper definition requires one body block";
 
@@ -147,6 +163,7 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
     return emitError() << "SAC unit requires a source stage, " << expected
                        << " kind, exports, imports and import bindings";
 
+  bool hasLexicalHelpers = false;
   for (Operation &operation : unit.getBody()->getOperations()) {
     StringRef name = operation.getName().getStringRef();
     bool allowed = name == "ac.struct" || name == "ac.enum" ||
@@ -160,9 +177,11 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
     if (!allowed)
       return operation.emitError() << "operation is outside the SAC " << expected
                                    << " unit's closed top-level set";
-    if (auto helper = dyn_cast<func::FuncOp>(operation))
+    if (auto helper = dyn_cast<func::FuncOp>(operation)) {
       if (failed(verifyStructuredHelper(helper, unit)))
         return failure();
+      hasLexicalHelpers |= helper->hasAttr("ac.lexical_owner");
+    }
   }
 
   static constexpr StringRef forbidden[] = {
@@ -172,6 +191,9 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
       "ac.observe",        "ac.instance",     "ac.collection",
       "ac.rule",           "ac.system"};
   LogicalResult result = success();
+  std::optional<SymbolTable> symbols;
+  if (hasLexicalHelpers)
+    symbols.emplace(unit);
   unit->walk([&](Operation *operation) {
     StringRef name = operation->getName().getStringRef();
     if (llvm::is_contained(forbidden, name) ||
@@ -181,6 +203,22 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
                                 "a SAC unit";
       result = failure();
     }
+    if (!symbols)
+      return;
+    auto call = dyn_cast<func::CallOp>(operation);
+    auto target = call ? dyn_cast_or_null<func::FuncOp>(symbols->lookup(call.getCallee()))
+                       : func::FuncOp();
+    auto lexical = target ? target->getAttrOfType<FlatSymbolRefAttr>("ac.lexical_owner")
+                          : FlatSymbolRefAttr();
+    if (!lexical)
+      return;
+    auto module = call->getParentOfType<sac::ModuleOp>();
+    auto function = call->getParentOfType<func::FuncOp>();
+    if ((module && lexical.getValue() == module.getSymName()) ||
+        (function && lexical == function->getAttr("ac.lexical_owner")))
+      return;
+    call.emitOpError("SAC lexical helper is private to its Module");
+    result = failure();
   });
   return result;
 }
@@ -292,6 +330,8 @@ extractStructuredSourceInterface(ModuleOp body) {
   auto owner = body->getAttrOfType<DictionaryAttr>("ac.source_owner");
   for (Operation &operation : body.getBody()->getOperations()) {
     StringRef name = operation.getName().getStringRef();
+    if (isa<func::FuncOp>(operation) && operation.hasAttr("ac.lexical_owner"))
+      continue;
     if (name == "ac.struct" || name == "ac.enum" ||
         name == "ac.type_alias" || name == "func.func") {
       // Public pure helpers carry their already verified definitions in the

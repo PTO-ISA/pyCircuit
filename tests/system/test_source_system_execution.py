@@ -3692,7 +3692,7 @@ def OrderedBindings():
 """
     )
     unit = tmp_path / "ordered unit"
-    _ok(_compile(source, design.name, unit))
+    _ok(_compile(source, design.name, unit, ir="sac"))
     receipt = json.loads((unit / "unit.json").read_text())
     from pycircuit._source_capture import _capture_source_file
     from pycircuit._source_transport import _emit_source_transport
@@ -3709,6 +3709,8 @@ def OrderedBindings():
         _run(
             [
                 compiler,
+                "--ir",
+                "sac",
                 "--capture",
                 str(capture),
                 "--package",
@@ -3716,65 +3718,50 @@ def OrderedBindings():
                 "--path",
                 design.name,
                 "--body-out",
-                str(stages / "body.ac"),
+                str(stages / "body.sac"),
                 "--interface-out",
-                str(stages / "interface.ac"),
+                str(stages / "interface.sac"),
                 "--deps-out",
                 str(stages / "deps.json"),
             ]
         )
     )
     for kind in ("body", "interface"):
-        assert (stages / (kind + ".ac")).read_bytes() == (
+        assert (stages / (kind + ".sac")).read_bytes() == (
             unit / receipt["files"][kind]
         ).read_bytes()
-    typed = stages / "body.ac"
-    assert '"ac.method"' in typed.read_text()
+    typed = stages / "body.sac"
+    assert "func.call" in typed.read_text()
+    assert "ac.lexical_owner" in typed.read_text()
+    assert "ac.lexical_owner" not in (stages / "interface.sac").read_text()
     _ok(
         _run(
             [
                 str(_install() / "bin/pycircuit-opt"),
                 str(typed),
                 "-o",
-                str(stages / "verified-source-body.ac"),
+                str(stages / "verified-source-body.sac"),
             ]
         )
     )
-    before_lowering = stages / "transaction-input.ac"
-    after_lowering = stages / "transaction-output.ac"
+    package = stages / "structured"
     final = tmp_path / "ordered.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
     _ok(
-        _run(
-            [
-                linker,
-                "--body",
-                str(typed),
-                "--header",
-                str(stages / "interface.ac"),
-                "--top",
-                "checks.ordered.OrderedBindings",
-                "--target",
-                "final",
-                "--transaction-input-out",
-                str(before_lowering),
-                "--transaction-output-out",
-                str(after_lowering),
-                "--output",
-                str(final),
-            ]
+        _cli(
+            "link", str(unit), "--ir", "structured",
+            "--top", "checks.ordered.OrderedBindings",
+            "--target", "gfir", "-o", str(package),
         )
     )
-    assert '"ac.method.call"' in before_lowering.read_text()
-    assert '"ac.method.call"' not in after_lowering.read_text()
-    assert "ac.sampled_admission" in after_lowering.read_text()
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final)))
+    assert "func.call" not in (package / "design.gfir.mlir").read_text()
+    assert "ac.sampled_admission" in final.read_text()
     artifacts = (
         capture,
         typed,
-        stages / "interface.ac",
-        before_lowering,
-        after_lowering,
+        stages / "interface.sac",
+        package / "design.gfir.mlir",
+        package / "gfir.json",
         final,
     )
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
