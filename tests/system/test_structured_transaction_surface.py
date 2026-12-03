@@ -440,3 +440,18 @@ def Owner():
     rejected = parse(changed)
     assert rejected.returncode != 0
     assert diagnostic in rejected.stderr
+
+
+@pytest.mark.parametrize("collision", ["state", "instance"])
+def test_saved_gfir_rejects_state_name_collisions(
+    tmp_path: Path, transaction_packages: dict[str, Path], collision: str
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    if collision == "state":
+        pattern, replacement = r"^( +gfir\.var @current init [^\n]*)$", r"\1\n\1"
+    else:
+        pattern, replacement = r"gfir\.instance @other of ", "gfir.instance @current of "
+    assembly, count = re.subn(pattern, replacement, assembly, flags=re.M)
+    assert count == 1
+    _reject(tmp_path, package, assembly, "redefinition of symbol named 'current'")

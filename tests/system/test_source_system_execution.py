@@ -3457,6 +3457,49 @@ def test_conditional_method_system_candidates_and_effects_from_one_final_artifac
     ] == digests
 
 
+@pytest.mark.parametrize(
+    "mutation, diagnostic",
+    [
+        ("duplicate", "duplicate allocation occurrence identity"),
+        ("foreign", "source effect owner allocation occurrence definition"),
+    ],
+)
+def test_final_method_effects_authenticate_the_actual_instance_occurrence(
+    tmp_path: Path, mutation: str, diagnostic: str
+) -> None:
+    final, _, _ = _conditional_method_program(tmp_path)
+    original = final.read_text(encoding="utf-8")
+
+    def site(name: str) -> re.Match[str]:
+        instance_marker = f'instance_name = "{name}", occurrence = '
+        found = re.search(re.escape(instance_marker) + r"(\{[^\n]*?\}), parameters = ", original)
+        assert found
+        return found
+
+    right = site("right")
+    if mutation == "duplicate":
+        left = site("left")
+        changed = original[:right.start(1)] + left[1] + original[right.end(1):]
+    else:
+        false_owner = re.sub(
+            r"definition = @[\w.]+",
+            "definition = @checks.method_conditional_provider.ConditionalCounter",
+            right[1],
+        )
+        assert false_owner != right[1] and original.count(right[1]) > 1
+        # Keep all physically referenced identities mutually equal. Only the
+        # declaration that claims to own this occurrence is false.
+        changed = original.replace(right[1], false_owner)
+    tampered = tmp_path / "wrong-instance-owner.ac"
+    tampered.write_text(changed, encoding="utf-8")
+    rejected = _run(
+        [os.environ["PYCIRCUIT_OPT"], str(tampered), "--ac-verify-hardware"]
+    )
+    assert rejected.returncode != 0
+    assert diagnostic in rejected.stderr
+    assert final.read_text(encoding="utf-8") == original
+
+
 def test_conditional_method_four_state_effects_and_system_rollback(tmp_path):
     final, assembly, receipt = _conditional_method_program(tmp_path, probe=True)
     artifacts = (final, assembly, receipt)
