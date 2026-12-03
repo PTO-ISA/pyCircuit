@@ -192,6 +192,57 @@ endmodule
     )
 
 
+def test_structured_for_preserves_source_scf_control_columns(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    filename = "scf_for_control_bench.py"
+    shutil.copy2(FIXTURE / filename, source)
+    unit = tmp_path / "unit"
+    _ok(_compile(source, filename, unit, ir="sac"))
+    final = tmp_path / "for-control.ac"
+    _ok(
+        _cli(
+            "link", "--ir", "structured", str(unit),
+            "--top", "checks.scf_for_control_bench.ExerciseScfForControl",
+            "--target", "final", "-o", str(final),
+        )
+    )
+    digest = hashlib.sha256(final.read_bytes()).hexdigest()
+    before = 3
+    columns = []
+    # These are the original scf_control_bench for contribution and binder
+    # columns, with the accumulated total driven only by that contribution.
+    for amount, last in zip((0, 0, 0, 2, 5, 9, 54, 54), (0, 1, 2, 3, 4, 5, 5, 5)):
+        total = (before + amount) & 255
+        columns.append((before, amount, last, total))
+        before = total
+    transcripts = []
+    for target in ("cpp", "verilog"):
+        target_root = tmp_path / target
+        target_root.mkdir()
+        binary = _bundle(final, target_root, target)
+        for workers in (1, 2) if target == "cpp" else (1,):
+            arguments = (
+                ["--cycles", "8", "--workers", str(workers)]
+                if target == "cpp"
+                else ["+cycles=8"]
+            )
+            records = _records(_ok(_run([str(binary), *arguments], timeout=30)))
+            events = [
+                row
+                for row in records
+                if row["kind"] == "log" and row["spec"]["event"] == "scf for"
+            ]
+            assert [
+                tuple(int(v["value"]) for v in row["values"]) for row in events
+            ] == [column for column in columns for _ in range(2)]
+            assert [int(row["evaluation_epoch"]) for row in events] == list(range(16))
+            _assert_closed_observation_identities(records)
+            transcripts.append([row for row in records if row["kind"] != "result"])
+    assert transcripts[0] == transcripts[1] == transcripts[2]
+    assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
 def test_break_continue_and_loop_else_preserve_same_cycle_state(tmp_path):
     source = tmp_path / "scf sources"
     source.mkdir()

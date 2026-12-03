@@ -1369,6 +1369,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          occurrence, location, {}});
   };
 
+      auto ruleLocalBoundary = [&](const AstNode &statement, StringRef name)
+          -> FailureOr<BindingBoundary> {
+        AstNode annotation = statement.child("annotation");
+        auto type = portType(annotation, decl.symbol);
+        if (failed(type))
+          return failure();
+        return BindingBoundary{
+            Port{name.str(), *type, annotation, annotationKind(annotation),
+                 fixedAnnotation(annotation)},
+            true};
+      };
+
       using RuleValues = llvm::StringMap<Value>;
       using RuleLocals = llvm::StringSet<>;
       using RuleArm = llvm::function_ref<LogicalResult(unsigned, OpBuilder &,
@@ -1593,6 +1605,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           StringRef armName = armTarget.string("id");
           AstNode armRhs = armStatement.child("value");
           if (ruleStates.contains(armName)) {
+            if (annotated)
+              return error() << "persistent state cannot be redeclared in a Rule";
             auto converted = lowerBoundExpression(
                 armRhs, ownerBoundary(ruleStates.lookup(armName)), armAt, decl.symbol,
                 armValues, instances);
@@ -1609,6 +1623,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             continue;
           }
           auto armValue = [&]() -> FailureOr<Value> {
+            if (annotated) {
+              auto declared = ruleLocalBoundary(armStatement, armName);
+              if (failed(declared))
+                return failure();
+              return lowerBoundExpression(armRhs, *declared, armAt, decl.symbol,
+                                          armValues, instances);
+            }
             if (armRhs.kind() == "Call") {
               auto invocation = methodCall(armRhs, armAt, armValues);
               if (failed(invocation))
@@ -1725,19 +1746,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             return failure();
         if (rebound.contains(variable))
           return error() << "a structured loop cannot rebind its variable";
-        // A rebound state is stored in place; a rebound local that is bound
-        // before the loop is carried.
+        // State is stored in place. Only locals bound before the loop are
+        // carried across iterations; new declarations stay in the body.
         SmallVector<StringRef> carried;
         SmallVector<StringRef> reboundNames;
         for (const auto &entry : rebound)
           reboundNames.push_back(entry.first());
         llvm::sort(reboundNames);
         for (StringRef name : reboundNames) {
-          if (ruleStates.contains(name))
+          if (ruleStates.contains(name) || !loopValues.contains(name))
             continue;
-          if (!loopValues.contains(name))
-            return error() << "a loop-rebound local '" << name
-                           << "' must be bound before the loop";
           carried.push_back(name);
         }
         llvm::sort(carried);
@@ -1774,6 +1792,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         Operation *index = createOp(
             bodyAt, loopLoc, "sac.ordinal", {ordinal},
             {bits(ordinalWidth, target, decl.symbol)}, {});
+        remember(index->getResult(0), ac::detail::ValueKind::Integer,
+                 IntegerInterval{llvm::APSInt::getUnsigned(0),
+                                 llvm::APSInt::getUnsigned(std::max<int64_t>(1, trips))});
         std::optional<Value> outerVariable;
         if (loopValues.contains(variable)) {
           outerVariable = loopValues.lookup(variable);
@@ -1825,13 +1846,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         if (!loopStatement.array("orelse").empty()) {
           if (trips) {
+            auto number = ac::MathIntAttr::get(
+                b.getContext(), llvm::APSInt::getUnsigned(trips - 1));
             auto *lastOrdinal = createOp(loopAt, loopLoc, "ac.bits.constant", {},
                                          index->getResultTypes(),
-                                         {loopAt.getNamedAttr(
-                                             "value", ac::MathIntAttr::get(
-                                                 b.getContext(),
-                                                 llvm::APSInt::getUnsigned(trips - 1)))});
+                                         {loopAt.getNamedAttr("value", number)});
             loopValues[variable] = lastOrdinal->getResult(0);
+            remember(loopValues.lookup(variable), ac::detail::ValueKind::Integer,
+                     IntegerInterval{llvm::APSInt::getUnsigned(trips - 1),
+                                     llvm::APSInt::getUnsigned(trips)},
+                     number);
           }
           if (failed(emitRuleBranch(loop->getResults().back(), loopStatement,
                                     loopAt, loopValues, loopLocals,
@@ -2093,14 +2117,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return error() << "Rule local cannot rebind a captured input";
         std::optional<BindingBoundary> declared;
         if (statement.kind() == "AnnAssign") {
-          auto type = portType(statement.child("annotation"), decl.symbol);
-          if (failed(type))
+          auto boundary = ruleLocalBoundary(statement, name);
+          if (failed(boundary))
             return failure();
-          declared = BindingBoundary{
-              Port{name.str(), *type, statement.child("annotation"),
-                   annotationKind(statement.child("annotation")),
-                   fixedAnnotation(statement.child("annotation"))},
-              true};
+          declared = *boundary;
         }
         if (rhs.kind() == "Call" && !declared) {
           auto invocation = methodCall(rhs, inside, values);
