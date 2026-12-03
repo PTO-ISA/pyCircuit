@@ -591,7 +591,9 @@ def _read_control_owner(paths: _Paths, fs: _PublicationFileSystem) -> dict[str, 
 
 def _require_initialized_control(paths: _Paths, fs: _PublicationFileSystem) -> None:
     if fs.kind(paths.control) != "directory":
-        raise _PublicationError("unmanaged publication input is not accepted")
+        raise _PublicationError(
+            f"unmanaged publication input is not accepted: {paths.destination}"
+        )
     fs.assert_no_symlink_chain(paths.control)
     if fs.kind(paths.owner) != "file" or fs.kind(paths.lock) != "file":
         raise _PublicationError("publication input control is not initialized")
