@@ -618,32 +618,158 @@ def _fifo_scoreboard(
     return observations
 
 
-@pytest.mark.parametrize("generic", [False, True], ids=["packet", "generic_packet"])
-def test_fifo_system_saved_anchor_independent_scoreboard(
-    tmp_path, monkeypatch, generic
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_GENERIC_FIFO_ANCHOR"
-        if generic
-        else "PYCIRCUIT_TEST_FIFO_ANCHOR"
-    )
-    fixture = (
-        "PublishGenericFIFOSystemForIndependentScoreboard"
-        if generic
-        else "PublishFIFOSystemForIndependentScoreboard"
-    )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-    monkeypatch.delenv(variable)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+STRUCTURED_FIFO_SYSTEM = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.scoreboard.Packet">
+!t = !ac.type_param<@pycircuit.__builtins__.dffe, "T">
+#owner = {package = "cdc", path = "scoreboard.py"}
+#site = {site = {definition = @cdc.scoreboard.Top, ast_path = []}, expansion = []}
+#span = {path = "scoreboard.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {sym_name = "cdc.scoreboard.Packet", ac.source_owner = #owner,
+    fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}]} : () -> ()
+  "ac.module.import"() {
+    sym_name = "pycircuit.__builtins__.dffe", source_owner = {package = "pycircuit", path = "__builtins__.py"},
+    parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !bit, !t, !t, !t) -> !t,
+    input_names = ["clk", "rst", "en", "d", "init", "reset_value"], output_names = ["q"],
+    semantic_kind = "hardware", primitive_kind = "dffe", ac.register_contract = 3 : i64,
+    dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]
+  } : () -> ()
+@MONITORS@
+  gfir.module @cdc.scoreboard.Top(%wclk: !bit, %rclk: !bit, %rst: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["write_clock", "pyc_clk", "pyc_rst"],
+        output_names = [], domains = ["W", "R"]} {
+    %zero = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+    %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+@LANES@
+    gfir.yield
+  }
+  gfir.root @cdc.scoreboard.Top kind "system" {
+    domains = [{name = "W", edge = "rising", clock = {input = 0 : i64}, reset = {input = 2 : i64}},
+      {name = "R", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}],
+    system_samples = {inputs = [0 : i32, 1 : i32, 2 : i32], rows = [@ROWS@], origin = #site, location = #span}
+  }
+}
+"""
+
+
+def _fifo_monitor(symbol, event, size):
+    words = [f"data{index}" for index in range(size)]
+    capture_names = ["valid", *words, "clock"]
+    capture_types = ["!bit", *(["!word"] * size), "!bit"]
+    args = ", ".join(f"%{name}: {type_}" for name, type_ in zip(capture_names, capture_types))
+    formal = ", ".join(f"%arg_{name}: {type_}" for name, type_ in zip(capture_names, capture_types))
+    inputs = ", ".join(f"%{name}" for name in capture_names)
+    signature = ", ".join(capture_types)
+    values = ", ".join([*(f"%arg_{name}" for name in words), "%arg_clock", "%inactive"])
+    value_types = ", ".join(capture_types[1:] + ["!bit"])
+    items = ", ".join(f'{{kind = "value", ordinal = {i} : i32}}' for i in range(size + 2))
+    return f"""
+  gfir.module @cdc.scoreboard.{symbol}({args}) -> ()
+      attributes {{source_owner = #owner, input_names = {json.dumps(capture_names)},
+        output_names = [], domains = ["default"], reset_kind = "async"}} {{
+    "gfir.rule"({inputs}) ({{
+    ^bb0({formal}):
+      gfir.guard %arg_valid : !bit
+      %inactive = "ac.bits.constant"() {{value = #ac.math_int<0>}} : () -> !bit
+      gfir.effect log({values}) {{spec = {{level = "info", event = "{event}", items = [{items}]}}}} : ({value_types})
+      gfir.yield
+    }}) {{sym_name = "publish", function_type = ({signature}) -> ()}} : ({signature}) -> ()
+    gfir.yield
+  }}
+"""
+
+
+FIFO_FORWARD_PUSH = """
+  gfir.module @cdc.scoreboard.ForwardPush(%valid: !bit, %data: !word, %clock: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["valid", "data", "clock"], output_names = [], domains = ["default"]} {
+    gfir.instance @fifo of @cdc.scoreboard.Push {domains = {default = "default"}}
+    gfir.call @fifo(%valid, %data, %clock) : (!bit, !word, !bit) -> ()
+    gfir.yield
+  }
+"""
+
+
+def _fifo_system_lane(lane, instance, *, zero_payload, capacity, scalar, forward=False):
+    writer = "ForwardPush" if forward else "Push"
+    datum = "%zero" if zero_payload else f"%{lane}_sequence"
+    if scalar:
+        payload_type = "!word"
+        payload = ""
+        value = datum
+        read = ""
+        pop = f"%{lane}_head"
+        monitor = "ScalarPop"
+        fields = "!word"
+    else:
+        payload_type = "!packet"
+        value = f"%{lane}_packet"
+        checksum = "%zero" if zero_payload else f"%{lane}_checksum"
+        payload = f"""
+    %{lane}_checksum = "ac.bits.unary"(%{lane}_sequence) {{opcode = "not"}} : (!word) -> !word
+    {value} = "ac.struct.create"({datum}, {checksum}) : (!word, !word) -> !packet
+"""
+        read = f"""
+    %{lane}_data = "ac.struct.get"(%{lane}_head) {{field = "sequence"}} : (!packet) -> !word
+    %{lane}_tag = "ac.struct.get"(%{lane}_head) {{field = "checksum"}} : (!packet) -> !word
+"""
+        pop = f"%{lane}_data, %{lane}_tag"
+        monitor = "PacketPop"
+        fields = "!word, !word"
+    return f"""
+    %{lane}_sequence = "gfir.register"(%wclk, %rst, %{lane}_write, %{lane}_next, %zero, %zero) {{
+      instance_name = "{lane}_sequence",
+      occurrence = {{site = {{definition = @cdc.scoreboard.Top, ast_path = [{{kind = "field", name = "{lane}_sequence"}}]}}, expansion = []}},
+      callee = @pycircuit.__builtins__.dffe,
+      type_arguments = [!word], edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"
+    }} : (!bit, !bit, !bit, !word, !word, !word) -> !word
+    %{lane}_next = "ac.bits.binary"(%{lane}_sequence, %one) {{opcode = "add"}} : (!word, !word) -> !word
+{payload}
+    %{lane}_head, %{lane}_write, %{lane}_read = "gfir.async_fifo"(%wclk, %rclk, %rst, %rst, {value}, %yes, %yes) {{
+      instance_name = "{lane}_cdc", occurrence = {{site = {{definition = @cdc.scoreboard.Top, ast_path = [{{kind = "field", name = "{lane}"}}]}}, expansion = []}},
+      depth = {capacity} : i64, write_domain = "W", read_domain = "R", write_edge = "posedge",
+      read_edge = "posedge", write_reset_polarity = "high", read_reset_polarity = "high"
+    }} : (!bit, !bit, !bit, !bit, {payload_type}, !bit, !bit) -> ({payload_type}, !bit, !bit)
+{read}
+    gfir.instance @{instance} of @cdc.scoreboard.{writer} {{domains = {{default = "W"}}}}
+    gfir.call @{instance}(%{lane}_write, %{lane}_sequence, %wclk) : (!bit, !word, !bit) -> ()
+    gfir.instance @{lane}_pop of @cdc.scoreboard.{monitor} {{domains = {{default = "R"}}}}
+    gfir.call @{lane}_pop(%{lane}_read, {pop}, %rclk) : (!bit, {fields}, !bit) -> ()
+"""
+
+
+def _saved_fifo_system(tmp_path, *, zero_payload, mixed=False, bound=False):
+    rows, _ = _fifo_rows()
+    samples = ", ".join(json.dumps("".join(map(str, row))) for row in rows)
+    monitors = _fifo_monitor("Push", "fifo push", 1) + _fifo_monitor("PacketPop", "fifo pop", 2)
+    lanes = _fifo_system_lane("packet", "generic_fifo", zero_payload=zero_payload, capacity=4, scalar=False)
+    if mixed:
+        monitors += _fifo_monitor("ScalarPop", "scalar fifo pop", 1)
+        if bound:
+            monitors += FIFO_FORWARD_PUSH
+        lanes += _fifo_system_lane(
+            "scalar", "scalar_fifo", zero_payload=True, capacity=8 if bound else 4,
+            scalar=True, forward=bound,
         )
+    assembly = (
+        STRUCTURED_FIFO_SYSTEM.replace("@MONITORS@", monitors)
+        .replace("@LANES@", lanes).replace("@ROWS@", samples)
     )
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, assembly, "cdc.scoreboard.Top", "scoreboard.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    final = tmp_path / "fifo.ac"
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
+    assert _tree(anchor) == original
+    return final
+
+
+@pytest.mark.parametrize("generic", [False, True], ids=["packet", "generic_packet"])
+def test_fifo_system_saved_gfir_independent_scoreboard(tmp_path, generic):
+    final = _saved_fifo_system(tmp_path, zero_payload=generic)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     traces = [
         _fifo_scoreboard(records, zero_payload=generic)
@@ -654,38 +780,8 @@ def test_fifo_system_saved_anchor_independent_scoreboard(
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["same_depth", "bound_depths"])
-def test_mixed_actual_fifo_saved_anchor_independent_scoreboards(
-    tmp_path, monkeypatch, bound
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_BOUND_ACTUAL_FIFO_ANCHOR"
-        if bound
-        else "PYCIRCUIT_TEST_MIXED_ACTUAL_FIFO_ANCHOR"
-    )
-    fixture = (
-        "PublishBoundActualFIFOSystemForIndependentScoreboards"
-        if bound
-        else "PublishMixedActualFIFOSystemForIndependentScoreboards"
-    )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                f"--gtest_filter=StateResetValueTest.{fixture}",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "mixed_fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def test_mixed_actual_fifo_saved_gfir_independent_scoreboards(tmp_path, bound):
+    final = _saved_fifo_system(tmp_path, zero_payload=True, mixed=True, bound=bound)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     traces = []
     for records in _system_target_records(final, tmp_path):
