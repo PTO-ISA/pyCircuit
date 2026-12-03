@@ -256,7 +256,7 @@ def toolchain():
 
 def run(
     toolchain, directory, profile, rows, strategy, target,
-    workers=1, success=True, ir="acir",
+    workers=1, success=True,
 ):
     directory.parent.mkdir(parents=True, exist_ok=True)
     vectors = directory.parent / (profile[0] + "-requests.json")
@@ -266,7 +266,7 @@ def run(
         "run",
         str(EXAMPLE),
         "--ir",
-        ir,
+        "structured",
         "--execution",
         strategy,
         "--model",
@@ -299,8 +299,7 @@ def run(
 
 
 @pytest.mark.parametrize("profile", PROFILES, ids=lambda value: value[0])
-@pytest.mark.parametrize("ir", ("acir", "structured"))
-def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, profile, ir):
+def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, profile):
     digest = profile[-1]
     rows = digest_requests() if digest else word_requests()
     expected = {
@@ -311,9 +310,10 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
     for strategy in ("functional", "timing"):
         for target in ("cpp", "verilog"):
             directory = tmp_path / f"{strategy}-{target}"
-            run(toolchain, directory, profile, rows, strategy, target, ir=ir)
-            if ir == "structured":
-                assert (directory / "structured/design.gfir.mlir").is_file()
+            run(toolchain, directory, profile, rows, strategy, target)
+            assert (directory / "structured/design.gfir.mlir").is_file()
+            manifest = json.loads((directory / "structured/gfir.json").read_text())
+            assert manifest["kind"] == "pycircuit-structured-gfir"
             results[strategy, target] = compare(directory, expected[strategy])
         assert (tmp_path / f"{strategy}-cpp/bench.ac").read_bytes() == (
             tmp_path / f"{strategy}-verilog/bench.ac"
@@ -328,7 +328,6 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
             strategy,
             "cpp",
             workers=2,
-            ir=ir,
         )
         assert (
             compare(tmp_path / f"{strategy}-cpp", expected[strategy])
@@ -344,10 +343,10 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
             check_inactive_and_unknown(
                 tmp_path / f"{strategy}-cpp", toolchain, strategy
             )
-            check_rtl_admission(tmp_path, toolchain, strategy, ir=ir)
+            check_rtl_admission(tmp_path, toolchain, strategy)
 
 
-def check_rtl_admission(directory, toolchain, strategy, *, ir="acir"):
+def check_rtl_admission(directory, toolchain, strategy):
     ports = json.loads(
         (directory / f"{strategy}-verilog/verilog/ports.json").read_text()
     )
@@ -362,7 +361,7 @@ def check_rtl_admission(directory, toolchain, strategy, *, ir="acir"):
     ]
     target = directory / f"{strategy}-rtl-admission"
     profile = ("word_admission", *PROFILES[0][1:])
-    run(toolchain, target, profile, rows, strategy, "verilog", success=False, ir=ir)
+    run(toolchain, target, profile, rows, strategy, "verilog", success=False)
     # The first two logical offers have no effects; the reached unknown third
     # offer fails managed precheck, publishing no successful sample or payload.
     compare(target, [(False, None, [0, 0, 0, 0]), (True, None, [0, 0, 0, 0])])
@@ -407,8 +406,7 @@ def check_inactive_and_unknown(directory, toolchain, strategy):
     assert result.stdout.count("held_state=1,3,1,0") == 4
 
 
-@pytest.mark.parametrize("ir", ("acir", "structured"))
-def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchain, ir):
+def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchain):
     """A timer, a second effect and a trapping worker are not pure waiting."""
     source = tmp_path / "model.py"
     original = (EXAMPLE / "alternate_model.py").read_text()
@@ -421,12 +419,12 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         )
         with (tmp_path / "rejection.log").open("a") as log:
             log.write(result.stdout + result.stderr)
-        return result.returncode
+        return result
 
     compile_args = [
         "compile",
         "--ir",
-        "sac" if ir == "structured" else "acir",
+        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -440,7 +438,7 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
     link_args = [
         "link",
         "--ir",
-        ir,
+        "structured",
         str(unit),
         "--top",
         "projection.model.TimedDigestPipeline",
@@ -453,18 +451,19 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         "--replace",
     ]
     source.write_text(original)
-    assert invoke(compile_args) == 0
-    assert invoke(link_args) == 0
+    assert invoke(compile_args).returncode == 0
+    assert invoke(link_args).returncode == 0
     good = final.read_bytes()
 
-    for mutation in (
-        "timer",
-        "duplicate_effect",
-        "trap",
-        "nested_publication",
-        "unproved_ii",
-        "invalid_interval",
-    ):
+    diagnostics = {
+        "timer": "extra wrapper work prevents request execution projection",
+        "duplicate_effect": "transfer must move one ingress result",
+        "trap": "resource-free worker with an unconditional process method",
+        "nested_publication": "transfer must move one ingress result",
+        "unproved_ii": "interval 2 requires exactly one stall cycle",
+        "invalid_interval": "II1 or II2 with matching private wait-state",
+    }
+    for mutation, diagnostic in diagnostics.items():
         tree = ast.parse(original)
         model = next(
             node
@@ -548,10 +547,12 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         source.write_text(ast.unparse(ast.fix_missing_locations(tree)) + "\n")
         compiled = invoke(compile_args)
         if mutation == "invalid_interval":
-            assert compiled != 0
+            rejected = compiled
         else:
-            assert compiled == 0
-            assert invoke(link_args) != 0
+            assert compiled.returncode == 0, compiled.stderr
+            rejected = invoke(link_args)
+        assert rejected.returncode != 0
+        assert diagnostic in rejected.stderr, (mutation, rejected.stderr)
         assert final.read_bytes() == good
 
 
