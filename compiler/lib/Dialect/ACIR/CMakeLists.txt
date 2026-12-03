@@ -115,7 +115,6 @@ add_acir_library(ACIRAnalysis SOURCES
   HardwareWorkPartition.cpp
   PackageVerification.cpp
   SourceHelperAnalysis.cpp
-  SourceMethodAnalysis.cpp
   SourceMethodResolution.cpp
   SourceTransactionSummary.cpp
   CollectionAnalysis.cpp

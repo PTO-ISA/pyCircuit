@@ -384,52 +384,10 @@ struct SourceRegistrationEntryView {
 mlir::FailureOr<std::optional<SourceRegistrationEntryView>>
 getSourceRegistrationEntry(SourceTransactionOp transaction);
 
-struct SourceMethodSummary {
-  bool mayBlock = true;
-  llvm::SmallVector<mlir::SymbolRefAttr> callees;
-};
-
-/// Facts derived from the current typed operations, never imported proof flags.
-/// Body and interface views share call closure, recursion and totality proof.
-/// Publication derivation remains a separate fallible request.
-class SourceMethodSummariesAnalysis {
-public:
-  explicit SourceMethodSummariesAnalysis(mlir::Operation *package);
-  /// The caller supplies native-verified canonical declarations, after checking
-  /// primitive catalog authority, snapshot equality and interface dependencies.
-  /// The lookup callback is borrowed only during this synchronous construction.
-  SourceMethodSummariesAnalysis(
-      llvm::ArrayRef<mlir::Operation *> moduleDeclarations,
-      SourceModuleLookup lookup);
-  bool isValid() const { return valid; }
-  const SourceMethodSummary *lookup(SourceMethodOp method) const;
-  const SourceMethodSummary *lookup(mlir::SymbolRefAttr method) const;
-  bool isTotal(SourceTransactionOp transaction) const;
-
-  /// Fallible direct publication facts; independent of totality admission.
-  /// The cache, including failures, belongs to this analysis of the current IR.
-  mlir::FailureOr<mlir::DictionaryAttr>
-  getPublicationSummary(ModuleOp definition);
-  mlir::FailureOr<bool> requiresTransactionPublication(ModuleOp definition);
-
-private:
-  llvm::DenseMap<mlir::Attribute, SourceMethodSummary> methods;
-  llvm::DenseMap<mlir::Operation *, bool> transactions;
-  llvm::DenseMap<mlir::Operation *, mlir::DictionaryAttr> publicationSummaries;
-  mlir::Operation *package = nullptr;
-  bool valid = false;
-};
-
 /// Check closed schema and local scope without consulting provider bodies.
 mlir::LogicalResult
 verifySourceTransactionSummary(mlir::Operation *moduleDeclaration,
                                mlir::DictionaryAttr summary);
-
-/// Require the exact canonical summary rederived from the current provider.
-mlir::LogicalResult
-verifyPublishedTransactionSummary(ModuleOp definition,
-                                  mlir::DictionaryAttr published,
-                                  SourceMethodSummariesAnalysis &analysis);
 
 } // namespace acir::ac
 

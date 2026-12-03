@@ -295,3 +295,25 @@ def test_saved_state_initializer_and_reset_contracts(
         )
     assembly = assembly[:state.start()] + replacement + assembly[state.end():]
     _reject(tmp_path, package, assembly, diagnostic)
+
+
+def test_saved_method_rejects_a_recursive_call_in_a_dead_arm(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    method = re.search(r"gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n", assembly)
+    assert method, assembly
+    dead_arm = (
+        '      %never = "ac.bits.constant"() <{value = #ac.math_int<0>}> '
+        ': () -> !ac.bits<1>\n'
+        '      gfir.if %never : !ac.bits<1> -> () {\n'
+        f'        %recursive = gfir.call self["step"]({method[1]}) '
+        ': (!ac.bits<8>) -> !ac.bits<8>\n'
+        '        gfir.yield\n'
+        '      } else {\n'
+        '        gfir.yield\n'
+        '      }\n'
+    )
+    assembly = assembly[:method.end()] + dead_arm + assembly[method.end():]
+    _reject(tmp_path, package, assembly, "recursive GFIR methods are unsupported")
