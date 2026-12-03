@@ -1,5 +1,6 @@
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
+#include "SampledResetMasks.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -96,6 +97,14 @@ private:
   ac::StaticExprAttr literal(uint64_t value);
   Type bits(unsigned width);
   DictionaryAttr occurrence(StringRef kind, unsigned ordinal);
+  StringRef storagePrimitive() const {
+    return program.registeredClocks ? "pycircuit.__builtins__.dffe_policy"
+                                    : "pycircuit.__builtins__.dffe";
+  }
+  StringRef resetKind() const {
+    auto kind = source->getAttrOfType<StringAttr>("reset_kind");
+    return kind ? kind.getValue() : "sync";
+  }
   LogicalResult addPrimitive(StringRef kind);
   Value constant(bool one);
   Value binary(StringRef opcode, Value left, Value right);
@@ -243,7 +252,9 @@ Type ClockedMaterializer::bits(unsigned width) {
 }
 
 LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
-  std::string name = ("pycircuit.__builtins__." + kind).str();
+  bool explicitStorage = kind == "dffe" && program.registeredClocks;
+  std::string name = kind == "dffe" ? storagePrimitive().str()
+                                     : ("pycircuit.__builtins__." + kind).str();
   for (Operation &op : *package.getBody()) {
     auto symbol = op.getAttrOfType<StringAttr>("sym_name");
     if (!symbol || symbol.getValue() != name)
@@ -270,6 +281,10 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
   SmallVector<StringRef> outputNames = fifo
       ? SmallVector<StringRef>{"ready", "valid", "data", "local_capacity"}
       : SmallVector<StringRef>{"q"};
+  if (explicitStorage) {
+    inputs.push_back(payload);
+    inputNames.push_back("reset_value");
+  }
   if (memory) {
     // Keep the canonical primitive's address and byte-mask widths symbolic.
     auto provenance = literal(0).getTree();
@@ -350,7 +365,7 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
           builder.getNamedAttr("name", builder.getStringAttr(parameter)),
           builder.getNamedAttr("type", TypeAttr::get(ac::MathIntType::get(builder.getContext())))}));
   }
-  make(ac::ModuleImportOp::getOperationName(), {}, {}, {
+  auto *imported = make(ac::ModuleImportOp::getOperationName(), {}, {}, {
       builder.getNamedAttr("sym_name", builder.getStringAttr(name)),
       builder.getNamedAttr("semantic_kind", builder.getStringAttr("hardware")),
       builder.getNamedAttr("source_owner", builder.getDictionaryAttr({
@@ -363,6 +378,8 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
       builder.getNamedAttr("type_parameters", builder.getStrArrayAttr({"T"})),
       builder.getNamedAttr("primitive_kind", builder.getStringAttr(kind)),
       builder.getNamedAttr("dependency_summary", builder.getArrayAttr(dependencies))});
+  if (explicitStorage)
+    imported->setAttr("ac.register_contract", builder.getI64IntegerAttr(3));
   return success();
 }
 
@@ -811,6 +828,10 @@ LogicalResult ClockedMaterializer::makeModule() {
   state.addAttribute("ac.domain_inputs", builder.getDictionaryAttr({
       builder.getNamedAttr("clock", builder.getI64IntegerAttr(sourceInputs - 2)),
       builder.getNamedAttr("reset", builder.getI64IntegerAttr(sourceInputs - 1))}));
+  if (program.registeredClocks) {
+    state.addAttribute("ac.domain_params", builder.getStrArrayAttr({"default"}));
+    state.addAttribute("ac.default_domain", builder.getStringAttr("default"));
+  }
   state.addRegion();
   target = cast<ac::ModuleOp>(builder.create(state));
   auto *body = new Block;
@@ -880,12 +901,18 @@ LogicalResult ClockedMaterializer::allocate() {
     SmallVector<NamedAttribute> attrs{
         builder.getNamedAttr("instance_name", var.getSymNameAttr()),
         builder.getNamedAttr("occurrence", occurrence("state", index)),
-        builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), "pycircuit.__builtins__.dffe")),
+        builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), storagePrimitive())),
         builder.getNamedAttr("parameters", builder.getArrayAttr({})),
         builder.getNamedAttr("type_arguments", builder.getArrayAttr({
             TypeAttr::get(table ? table.getElementType() : type)}))};
     if (table)
       attrs.push_back(builder.getNamedAttr("shape", table.getShape()));
+    if (program.registeredClocks)
+      attrs.append({
+          builder.getNamedAttr("edge", builder.getStringAttr("posedge")),
+          builder.getNamedAttr("reset_kind", builder.getStringAttr(resetKind())),
+          builder.getNamedAttr("reset_polarity", builder.getStringAttr("high")),
+          builder.getNamedAttr("init_kind", builder.getStringAttr("explicit"))});
     states.push_back(make(table ? ac::CollectionOp::getOperationName()
                                  : ac::InstanceOp::getOperationName(), {}, {type}, attrs));
     candidates.push_back(states.back()->getResult(0));
@@ -942,6 +969,9 @@ LogicalResult ClockedMaterializer::cloneGraph() {
       state.addAttribute("type_arguments", builder.getArrayAttr({}));
       state.addAttribute("occurrence", occurrence("child", graphOperations.size()));
       planned = plannedCalls.lookup(&op);
+      if (planned && program.registeredClocks)
+        state.addAttribute("ac.domain_bindings", builder.getDictionaryAttr({
+            builder.getNamedAttr("default", builder.getStringAttr("default"))}));
       if (!planned) {
         for (const auto &child : program.definitions) {
           auto module = child.module;
@@ -2226,11 +2256,20 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   operation.addAttribute("ac.required_checks", builder.getArrayAttr(context.checks));
   NamedAttrList admission({
       builder.getNamedAttr("clock_capture", builder.getI64IntegerAttr(clockCapture)),
-      builder.getNamedAttr("reset_capture", builder.getI64IntegerAttr(clockCapture + 1)),
       builder.getNamedAttr("fire_result", builder.getI64IntegerAttr(fireResult)),
       builder.getNamedAttr("controls", builder.getArrayAttr(context.controls)),
       builder.getNamedAttr("body_checks", builder.getArrayAttr(bodyChecks)),
       builder.getNamedAttr("observations", builder.getArrayAttr(observations))});
+  if (program.registeredClocks) {
+    auto reset = builder.getDictionaryAttr({
+        builder.getNamedAttr("capture", builder.getI64IntegerAttr(clockCapture + 1)),
+        builder.getNamedAttr("kind", builder.getStringAttr(resetKind())),
+        builder.getNamedAttr("polarity", builder.getStringAttr("high"))});
+    admission.append("edge", builder.getStringAttr("posedge"));
+    admission.append("resets", builder.getArrayAttr({reset}));
+  } else {
+    admission.append("reset_capture", builder.getI64IntegerAttr(clockCapture + 1));
+  }
   if (!context.requirements.empty())
     admission.append("requirements", builder.getArrayAttr(context.requirements));
   if (!context.resources.empty())
@@ -2599,6 +2638,8 @@ LogicalResult ClockedMaterializer::bindStorage() {
     }
     SmallVector<Value> inputs{clock, reset, enable, data,
                               graph.lookup(var.getInitial())};
+    if (program.registeredClocks)
+      inputs.push_back(graph.lookup(var.getInitial()));
     if (auto table = dyn_cast<ac::TableType>(var.getInitial().getType()))
       for (unsigned control = 0; control < 3; ++control)
         inputs[control] = make(ac::TableSplatOp::getOperationName(), {inputs[control]},
@@ -2651,6 +2692,9 @@ LogicalResult ClockedMaterializer::run() {
       failed(lowerRules()) || failed(bindGraph()) || failed(bindStorage()) ||
       failed(bindObservations()) || failed(bindTransactionWiring()))
     return failure();
+  if (program.registeredClocks)
+    for (auto rule : target.getBody().front().getOps<ac::RuleOp>())
+      addSampledResetMask(rule);
   bindQueueWiring();
   return success();
 }

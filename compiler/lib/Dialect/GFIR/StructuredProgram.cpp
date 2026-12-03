@@ -382,6 +382,7 @@ public:
 
 private:
   llvm::StringMap<std::pair<unsigned, unsigned>> explicitInputs;
+  llvm::StringMap<ClockSourceOp> derivedInputs;
   LogicalResult verifyDefinition(ModuleOp module, bool clocked);
   FailureOr<StructuredDefinition> analyzeDefinition(ModuleOp module);
   LogicalResult bindOrderedMethods(StructuredDefinition &definition,
@@ -426,8 +427,14 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
                                        "input_names", "output_names", "domains",
-                                       "ac.port_domains"})))
+                                       "ac.port_domains", "reset_kind"})))
     return failure();
+  if (Attribute raw = module->getAttr("reset_kind")) {
+    auto kind = dyn_cast<StringAttr>(raw);
+    if (!clocked || !result.registeredClocks || !kind ||
+        (kind.getValue() != "sync" && kind.getValue() != "async"))
+      return module.emitOpError("reset_kind requires a clocked Module in a derived clock graph");
+  }
   Attribute rawDomains = module->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   bool explicitRoot = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
@@ -440,6 +447,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (explicitInputs.count(clock.getDomain()) ||
         !derivedDomains.insert(clock.getDomain()).second)
       return clock.emitOpError("repeated clock domain name");
+    derivedInputs.try_emplace(clock.getDomain(), clock);
   }
   if (module->hasAttr("ac.port_domains") &&
       (!explicitRoot || (body->getOps<AsyncRegOp>().empty() &&
@@ -505,7 +513,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (explicitRoot && inheritsClock) {
       auto binding = instance->getAttrOfType<DictionaryAttr>("domains");
       auto name = binding ? binding.getAs<StringAttr>("default") : StringAttr();
-      if (!binding || binding.size() != 1 || !name || !explicitInputs.count(name.getValue()))
+      if (!binding || binding.size() != 1 || !name ||
+          (!explicitInputs.count(name.getValue()) && !derivedDomains.contains(name.getValue())))
         return instance.emitOpError("clocked child requires an explicit named domain binding");
     } else if (auto raw = instance->getAttr("domains")) {
       auto binding = dyn_cast<DictionaryAttr>(raw);
@@ -1476,9 +1485,23 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         call, definition.firstClockedCallNode() + definition.clockedCalls.size() - 1);
     if (definition.explicitDomains) {
       auto name = receiver->getAttrOfType<DictionaryAttr>("domains").getAs<StringAttr>("default");
-      auto [clock, reset] = explicitInputs.lookup(name.getValue());
-      auto clockWire = findWire(definition, {body.getArgument(clock), {}}, call);
-      auto resetWire = findWire(definition, {body.getArgument(reset), {}}, call);
+      StringRef resetDomain = name.getValue();
+      llvm::SmallDenseSet<Operation *> visited;
+      Value clock;
+      while (auto derived = derivedInputs.lookup(resetDomain)) {
+        if (failed(budget.debit(1, derived)))
+          return failure();
+        if (!visited.insert(derived).second)
+          return derived.emitOpError("cyclic clock domains lack an external reset");
+        if (!clock)
+          clock = derived.getResult();
+        resetDomain = derived.getSourceDomain();
+      }
+      auto [clockIndex, resetIndex] = explicitInputs.lookup(resetDomain);
+      if (!clock)
+        clock = body.getArgument(clockIndex);
+      auto clockWire = findWire(definition, {clock, {}}, call);
+      auto resetWire = findWire(definition, {body.getArgument(resetIndex), {}}, call);
       if (failed(clockWire) || failed(resetWire))
         return failure();
       prepare.domainInputs = std::pair<unsigned, unsigned>{*clockWire, *resetWire};
@@ -1807,6 +1830,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
     clockedModules.erase(top);
   if (clockedModules.contains(top) != detail::hasGeneratedDomain(result.root))
     return result.root.emitOpError("generated domain must match the selected Module's domains");
+  result.registeredClocks = !top.getBody().front().getOps<ClockSourceOp>().empty();
   for (auto module : modules)
     if (failed(verifyDefinition(module, clockedModules.contains(module))))
       return failure();

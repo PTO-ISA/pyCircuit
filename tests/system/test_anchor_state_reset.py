@@ -2472,6 +2472,7 @@ STRUCTURED_DERIVED_CLOCK = r"""
 #consumer = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
 module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
   "ac.module.import"() {sym_name = "pycircuit.__builtins__.dff", source_owner = {package = "pycircuit", path = "__builtins__.py"}, parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !t, !t, !t) -> !t, input_names = ["clk", "rst", "d", "init", "reset_value"], output_names = ["q"], semantic_kind = "hardware", primitive_kind = "dff", ac.register_contract = 3 : i64, dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]} : () -> ()
+@CHILD_DEFINITIONS@
   gfir.module @cdc.divider.Top(%limit: !count, %clock: !bit, %reset: !bit, %guard: !bit) -> (!state, !state, !count)
       attributes {source_owner = #owner, input_names = ["limit", "clock", "reset", "guard"], output_names = ["divider", "child_q", "echo"], domains = ["D", "S"], ac.port_domains = {inputs = {guard = "S"}, outputs = {child_q = "S"}}} {
     %initial = "ac.bits.constant"() {value = #ac.math_int<@INIT@>} : () -> !state
@@ -2490,11 +2491,7 @@ module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
     %next_phase = "ac.bits.binary"(%phase, %hit) {opcode = "xor"} : (!bit, !bit) -> !bit
     %next = "ac.bits.concat"(%next_phase, %next_count) : (!bit, !count) -> !state
     %slow = "gfir.clock_source"(%phase) {domain = "S", source_domain = "D", occurrence = #source} : (!bit) -> !bit
-    %child = "gfir.register"(%slow, %reset, %child_next, %zero_state, %zero_state)
-        {instance_name = "consumer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #consumer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
-        : (!bit, !bit, !state, !state, !state) -> !state
-    %child_inc = "ac.bits.binary"(%child, %one_state) {opcode = "add"} : (!state, !state) -> !state
-    %child_next = "ac.bits.select"(%guard, %child_inc, %child) : (!bit, !state, !state) -> !state
+@CHILD_CALL@
     gfir.yield %q, %child, %limit : !state, !state, !count
   }
   gfir.root @cdc.divider.Top kind "module" {domains = [{name = "D", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}]}
@@ -2502,9 +2499,53 @@ module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
 """
 
 
-@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
-def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_high):
-    assembly = STRUCTURED_DERIVED_CLOCK.replace("@INIT@", "256" if initial_high else "0")
+REGISTERED_COUNTER_BODY = r"""
+    %child = "gfir.register"(%slow, %reset, %child_next, %zero_state, %zero_state)
+        {instance_name = "consumer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #consumer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
+        : (!bit, !bit, !state, !state, !state) -> !state
+    %child_inc = "ac.bits.binary"(%child, %one_state) {opcode = "add"} : (!state, !state) -> !state
+    %child_next = "ac.bits.select"(%guard, %child_inc, %child) : (!bit, !state, !state) -> !state
+"""
+
+
+SAMPLED_COUNTER_MODULES = r"""
+  gfir.module @cdc.divider.Counter(%guard: !bit) -> (!state)
+      attributes {source_owner = #owner, input_names = ["guard"], output_names = ["q"], domains = ["default"], reset_kind = "async"} {
+    %zero = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !state
+    gfir.var @value init %zero : !state
+    "gfir.rule"(%guard) ({
+    ^bb0(%enable: !bit):
+      gfir.guard %enable : !bit
+      %old = gfir.read @value : !state
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !state
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!state, !state) -> !state
+      "gfir.write"(%next) {state = @value} : (!state) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = (!bit) -> ()} : (!bit) -> ()
+    %q = gfir.read @value : !state
+    gfir.yield %q : !state
+  }
+  gfir.module @cdc.divider.Forward(%guard: !bit) -> (!state)
+      attributes {source_owner = #owner, input_names = ["guard"], output_names = ["q"], domains = ["default"]} {
+    gfir.instance @counter of @cdc.divider.Counter {domains = {default = "default"}}
+    %q = gfir.call @counter(%guard) : (!bit) -> !state
+    gfir.yield %q : !state
+  }
+"""
+
+
+def _structured_registered_clock(tmp_path, initial_high, *, hierarchical):
+    child = (
+        '    gfir.instance @forward of @cdc.divider.Forward {domains = {default = "S"}}\n'
+        '    %child = gfir.call @forward(%guard) : (!bit) -> !state'
+        if hierarchical
+        else REGISTERED_COUNTER_BODY
+    )
+    assembly = (
+        STRUCTURED_DERIVED_CLOCK.replace("@INIT@", "256" if initial_high else "0")
+        .replace("@CHILD_DEFINITIONS@", SAMPLED_COUNTER_MODULES if hierarchical else "")
+        .replace("@CHILD_CALL@", child)
+    )
     design = tmp_path / "divider.gfir.mlir"
     design.write_text(assembly, encoding="utf-8")
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -2516,7 +2557,14 @@ def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_
     assert '"ac.clock.source"' in hardware
     assert "ac.routed_contract" not in hardware
     _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    return optimizer, assembly, final
 
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_high):
+    optimizer, assembly, final = _structured_registered_clock(
+        tmp_path, initial_high, hierarchical=False
+    )
     invalid = tmp_path / "unregistered-clock.gfir.mlir"
     invalid.write_text(
         assembly.replace('"gfir.clock_source"(%phase)', '"gfir.clock_source"(%guard)'),
@@ -2526,7 +2574,21 @@ def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_
     assert rejected.returncode == 1, rejected.stdout + rejected.stderr
     assert "clock source:" in rejected.stderr
 
-    rows = _derived_clock_rows(initial_high, late_fault=False)
+    _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(
+        initial_high, late_fault=False
+    ))
+
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_structured_registered_clock_hierarchy_rolls_back(tmp_path, initial_high):
+    _, _, final = _structured_registered_clock(tmp_path, initial_high, hierarchical=True)
+    hardware = final.read_text(encoding="utf-8")
+    assert 'ac.domain_bindings = {default = "S"}' in hardware
+    assert "reset_masked = true" in hardware
+    _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(initial_high))
+
+
+def _verify_derived_clock_consumers(final, tmp_path, rows):
     cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
     _build_native_probe(final, tmp_path, DERIVED_CLOCK_CPP.replace("PYC_ROWS", cpp_rows))
     for mode in ("managed", "physical"):
@@ -2539,7 +2601,8 @@ def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_
             generated, bench, tmp_path / f"{mode}.vvp", "derived_clock_probe"
         )
         assert "DERIVED_CLOCK_OK" in transcript
-        assert "PYCIRCUIT_PHYSICAL_FAULT" not in transcript
+        faults = int(mode == "physical" and any(row[-1] for row in rows))
+        assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == faults
 
 
 @pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
@@ -2581,32 +2644,7 @@ def test_programmable_derived_clock_cascades_and_rolls_back(
         )
     )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
-    rows = _derived_clock_rows(initial_high)
-    cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
-    _build_native_probe(
-        final, tmp_path, DERIVED_CLOCK_CPP.replace("PYC_ROWS", cpp_rows)
-    )
-    for mode in ("managed", "physical"):
-        generated = tmp_path / mode
-        _ok(
-            _cli(
-                "emit",
-                str(final),
-                "--target",
-                "verilog",
-                "--rtl-mode",
-                mode,
-                "-o",
-                str(generated),
-            )
-        )
-        bench = tmp_path / f"{mode}.sv"
-        bench.write_text(_derived_clock_rtl(rows, physical=mode == "physical"))
-        transcript = _simulate_rtl(
-            generated, bench, tmp_path / f"{mode}.vvp", "derived_clock_probe"
-        )
-        assert "DERIVED_CLOCK_OK" in transcript
-        assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == int(mode == "physical")
+    _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(initial_high))
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
     assert original == {
         p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()

@@ -241,6 +241,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     module->setAttr("ac.domain_clock_inputs", builder.getDictionaryAttr(clocks));
     if (Attribute ports = source->getAttr("ac.port_domains"))
       module->setAttr("ac.port_domains", ports);
+  } else if (program.registeredClocks) {
+    module->setAttr("ac.domain_params", builder.getArrayAttr({}));
   }
   llvm::DenseMap<unsigned, Value> inputCompanions;
   llvm::DenseMap<unsigned, Value> fieldInputCompanions;
@@ -310,6 +312,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addAttribute("occurrence",
                          instanceOccurrence(source, instance,
                                             found->second.ordinal, builder));
+      if (program.registeredClocks && child->clocked)
+        state.addAttribute("ac.domain_bindings", instance->getAttr("domains"));
     } else {
       state.addTypes(operation.getResultTypes());
       if (!isa<gfir::YieldOp>(operation))
