@@ -631,6 +631,50 @@ def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Pat
         assert final.read_bytes() == published
 
 
+def test_installed_default_rejects_retired_paths_and_legacy_unit_receipt(tmp_path):
+    source = tmp_path / "counter.py"
+    source.write_text(
+        "import pycircuit as ac\n"
+        "@ac.module\n"
+        "def Counter(value: ac.u8) -> ac.u8:\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    final = tmp_path / "counter.ac"
+    root = "retire.counter.Counter"
+    _cli(
+        "compile", "-c", str(source), "--source-root", str(tmp_path),
+        "--package-prefix", "retire", "-o", str(unit),
+    )
+    receipt_path = unit / "unit.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["kind"] == "pycircuit-structured-source-unit"
+    assert (unit / receipt["files"]["body"]).suffix == ".sac"
+    _cli("link", str(unit), "--top", root, "-o", str(final))
+    original = final.read_bytes()
+    assert b'ac.stage = "final"' in original
+    result = _cli("link", "--from-anchor", str(unit), "--verify-only", expected=2)
+    assert "--from-anchor" in result.stderr
+
+    receipt["kind"] = "pycircuit-source-unit"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    result = _cli(
+        "link", str(unit), "--top", root, "-o", str(final), "--replace", expected=1,
+    )
+    assert "recompile with SAC" in result.stderr
+    assert final.read_bytes() == original
+
+    optimizer = _native() / "bin" / ("pycircuit-opt.exe" if os.name == "nt" else "pycircuit-opt")
+    result = subprocess.run(
+        [str(optimizer), "--help"], text=True, capture_output=True, check=True,
+    )
+    assert "--gfir-to-hwir" in result.stdout
+    assert "--ac-verify-hardware" in result.stdout
+    for retired in ("--ac-route-transactions", "--ac-lower-transactions", "--ac-verify-routed"):
+        assert retired not in result.stdout
+
+
 def test_emit_rejections_preserve_managed_and_unmanaged_outputs(tmp_path: Path) -> None:
     source = tmp_path / "source"
     shutil.copytree(FIXTURE / "src", source)
