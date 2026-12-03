@@ -11,6 +11,30 @@ provider closures. Its public build driver emits C++ and Verilog from each
 same linked design; the generated boundary carries values and numerical effects
 while an external consumer retains scheduling and architectural state ownership.
 
+## Publishing final HWIR from SAC
+
+```sh
+pycircuit compile --ir sac -c src/counter.py --source-root src --package-prefix demo -o units/counter
+pycircuit link --ir structured units/counter --top demo.counter.Counter --target final -o counter.ac
+pycircuit emit counter.ac --target cpp -o cpp
+pycircuit emit counter.ac --target verilog -o rtl
+```
+
+Structured final linking verifies the GFIR package and its design digest, lowers
+that design to HWIR, and atomically publishes the verified final file with the
+same logical root owner. Use `--target gfir` to retain `gfir.json` and
+`design.gfir.mlir` for inspection. Structured linking defaults to the GFIR
+directory when `--target` is omitted. The default compile and link IR is ACIR.
+
+```sh
+pycircuit link --from-gfir gfir --verify-only
+pycircuit link --from-gfir gfir --target final -o counter.ac
+```
+
+Both commands verify a private snapshot of the closed GFIR directory. They can
+read a published directory or a portable copy of its two files. The final mode
+builds HWIR directly from that directory.
+
 ## Selecting execution strategy
 
 The [shared execution extension](shared-functional-timing-model.md) lets one

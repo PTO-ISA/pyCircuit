@@ -41,6 +41,7 @@ def _environment() -> dict[str, str]:
             "PYCIRCUIT_EMITTER": str(native / "bin/pycircuit-emit"),
         }
     )
+    environment.setdefault("PYCIRCUIT_OPT", str(native / "bin/pycircuit-opt"))
     package_root = str(ROOT / "python")
     environment["PYTHONPATH"] = os.pathsep.join(
         item for item in (package_root, environment.get("PYTHONPATH", "")) if item
@@ -438,6 +439,80 @@ def test_public_emit_uses_saved_final_for_both_targets_and_runs_installed_runtim
         # does not infer correctness from cross-backend agreement.
         events.write_text(run.stdout, encoding="utf-8")
         _assert_design_top_events(events.read_bytes())
+
+
+def test_structured_link_publishes_verified_final_for_both_emitters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = ROOT / "examples/hello_counter/hello_counter.py"
+    unit = tmp_path / "counter-unit"
+    _cli(
+        "compile",
+        "--ir",
+        "sac",
+        "-c",
+        str(source),
+        "--source-root",
+        str(source.parent),
+        "--package-prefix",
+        "structured_public",
+        "-o",
+        str(unit),
+    )
+    link = (
+        "link",
+        "--ir",
+        "structured",
+        str(unit),
+        "--top",
+        "structured_public.hello_counter.HelloCounter",
+    )
+    gfir = tmp_path / "gfir"
+    _cli(*link, "--target", "gfir", "-o", str(gfir))
+    design = (gfir / "design.gfir.mlir").read_bytes()
+    manifest = json.loads((gfir / "gfir.json").read_text(encoding="utf-8"))
+    assert manifest["design"]["sha256"] == hashlib.sha256(design).hexdigest()
+
+    final = tmp_path / "final.ac"
+    link_final = (*link, "--target", "final", "-o", str(final))
+    _cli(*link_final)
+    baseline = final.read_bytes()
+    _cli(*link_final, "--replace")
+    assert final.read_bytes() == baseline
+
+    _cli("link", "--from-gfir", str(gfir), "--verify-only")
+    saved_link = ("--target", "final", "-o", str(final), "--replace")
+    _cli("link", "--from-gfir", str(gfir), *saved_link)
+    assert final.read_bytes() == baseline
+
+    portable = tmp_path / "portable-gfir"
+    shutil.copytree(gfir, portable)
+    _cli("link", "--from-gfir", str(portable), "--verify-only")
+    manifest["design"]["sha256"] = "0" * 64
+    (portable / "gfir.json").write_text(json.dumps(manifest), encoding="utf-8")
+    failed = _cli("link", "--from-gfir", str(portable), *saved_link, expected=1)
+    assert "structured design does not match gfir.json" in failed.stderr
+    assert final.read_bytes() == baseline
+
+    for target in ("cpp", "verilog"):
+        output = tmp_path / target
+        _emit(final, target, output)
+        assert _receipt(output)["entry_source"] == {
+            "package": "structured_public",
+            "path": "hello_counter.py",
+        }
+
+    with monkeypatch.context() as selection:
+        selection.setenv("PYCIRCUIT_OPT", str(tmp_path / "missing-optimizer"))
+        failed = _cli(*link_final, "--replace", expected=1)
+        assert "PYCIRCUIT_OPT" in failed.stderr
+        assert final.read_bytes() == baseline
+
+    # A valid GFIR with the same owner cannot impersonate a published final.
+    final.write_bytes(design)
+    failed = _cli(*link_final, "--replace", expected=1)
+    assert "expected a final HWIR file" in failed.stderr
+    assert final.read_bytes() == design
 
 
 def test_emit_rejections_preserve_managed_and_unmanaged_outputs(tmp_path: Path) -> None:

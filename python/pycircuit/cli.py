@@ -87,6 +87,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
             replace=args.replace,
             target=args.target,
             from_anchor=args.from_anchor,
+            from_gfir=args.from_gfir,
             verify_only=args.verify_only,
         )
     except (
@@ -257,10 +258,10 @@ def main(argv: list[str] | None = None) -> int:
 
     link_program = sub.add_parser(
         "link",
-        help="Link an explicitly listed unit closure into one verified final design.",
+        help="Link an explicitly listed unit closure into a verified design.",
     )
     link_program.add_argument("--execution", choices=("timing", "functional"))
-    link_program.add_argument("--ir", choices=("acir", "structured"), default="acir")
+    link_program.add_argument("--ir", choices=("acir", "structured"))
     link_program.add_argument(
         "units",
         nargs="*",
@@ -281,17 +282,24 @@ def main(argv: list[str] | None = None) -> int:
     link_program.add_argument(
         "-o",
         dest="output",
-        help="Final artifact file or saved anchor directory",
+        help="Final artifact file, Structured GFIR directory, or saved anchor directory",
     )
     link_program.add_argument(
         "--replace",
         action="store_true",
         help="Republish the target under the same owner and definition",
     )
-    link_program.add_argument("--target", choices=("final", "anchor"), default=None)
     link_program.add_argument(
+        "--target",
+        choices=("final", "gfir", "anchor"),
+        default=None,
+        help="Output stage (default: final for acir, gfir for structured)",
+    )
+    saved_program = link_program.add_mutually_exclusive_group()
+    saved_program.add_argument(
         "--from-anchor", help="Reload a self-contained saved anchor"
     )
+    saved_program.add_argument("--from-gfir", help="Reload a Structured GFIR directory")
     link_program.add_argument("--verify-only", action="store_true")
     link_program.set_defaults(fn=_cmd_link)
 
@@ -372,7 +380,12 @@ def main(argv: list[str] | None = None) -> int:
         project.set_defaults(fn=_cmd_project)
     args = p.parse_args(argv)
     if args.cmd == "link":
-        if args.from_anchor is None:
+        saved_option = None
+        if args.from_gfir is not None:
+            saved_option = "--from-gfir"
+        elif args.from_anchor is not None:
+            saved_option = "--from-anchor"
+        if saved_option is None:
             missing = []
             if not args.units:
                 missing.append("units")
@@ -391,23 +404,23 @@ def main(argv: list[str] | None = None) -> int:
             or args.reset_semantics is not None
         ):
             link_program.error(
-                "--from-anchor forbids units, --top, --parameters and --reset-semantics"
+                f"{saved_option} forbids units, --top, --parameters and --reset-semantics"
             )
         if args.verify_only:
             if (
-                args.from_anchor is None
+                saved_option is None
                 or args.output is not None
                 or args.target is not None
                 or args.replace
             ):
                 link_program.error(
-                    "--verify-only requires --from-anchor and forbids output and transformation options"
+                    "--verify-only requires --from-anchor or --from-gfir and forbids output and transformation options"
                 )
-        elif args.from_anchor is not None and (
+        elif saved_option is not None and (
             args.target != "final" or args.output is None
         ):
             link_program.error(
-                "--from-anchor refinement requires --target final and -o"
+                f"{saved_option} refinement requires --target final and -o"
             )
     try:
         return args.fn(args)

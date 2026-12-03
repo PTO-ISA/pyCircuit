@@ -2,6 +2,7 @@
 #include "Compiler/StructuredLink.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "Compiler/AnchorArtifact.h"
+#include "Compiler/ArtifactDigest.h"
 #include "Compiler/SourceUnit.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/GFIRPackageValidation.h"
@@ -56,6 +57,7 @@ struct Options {
   std::optional<std::string> transactionInputOutput;
   std::optional<std::string> transactionOutputOutput;
   bool verifyOnly = false;
+  bool requireFinal = false;
 };
 
 // Minimal strict JSON string escaping for the private report channels. The
@@ -107,7 +109,8 @@ bool parseOptions(int argc, char **argv, Options &options) {
         arg != "--target" && arg != "--output" &&
         arg != "--glue-output" && arg != "--entry-owner-out" &&
         arg != "--unit-owner-out" && arg != "--transaction-input-out" &&
-        arg != "--transaction-output-out" && arg != "--verify-only") {
+        arg != "--transaction-output-out" && arg != "--verify-only" &&
+        arg != "--require-final") {
       llvm::errs() << "error: unknown option '" << arg << "'\n";
       return false;
     }
@@ -117,6 +120,14 @@ bool parseOptions(int argc, char **argv, Options &options) {
         return false;
       }
       options.verifyOnly = true;
+      continue;
+    }
+    if (arg == "--require-final") {
+      if (options.requireFinal) {
+        llvm::errs() << "error: duplicate --require-final\n";
+        return false;
+      }
+      options.requireFinal = true;
       continue;
     }
     if (++i == argc || llvm::StringRef(argv[i]).starts_with("--")) {
@@ -169,6 +180,11 @@ bool parseOptions(int argc, char **argv, Options &options) {
                !setOnce(options.transactionOutputOutput, value, arg)) {
       return false;
     }
+  }
+
+  if (options.requireFinal && (!options.verifyOnly || !options.design)) {
+    llvm::errs() << "error: --require-final requires --verify-only with --design\n";
+    return false;
   }
 
   const bool structured = options.ir && *options.ir == "structured";
@@ -618,7 +634,7 @@ mlir::LogicalResult runLink(const Options &options, mlir::MLIRContext &context,
       auto originalBody = llvm::MemoryBuffer::getFile(options.bodies[i]);
       auto originalHeader = llvm::MemoryBuffer::getFile(options.headers[i]);
       if (!originalBody || !originalHeader) return mlir::failure();
-      provenance.push_back({units.back(), acir::compiler::anchorSha256((*originalBody)->getBuffer()),
+      provenance.push_back({units.back(), acir::compiler::artifactSha256((*originalBody)->getBuffer()),
                             (*originalHeader)->getBuffer().str()});
     }
   }
@@ -702,7 +718,7 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   llvm::raw_string_ostream json(manifest);
   json << "{\"kind\":\"pycircuit-structured-gfir\",\"root\":"
        << jsonString(root) << ",\"design\":{\"path\":\"design.gfir.mlir\",\"sha256\":"
-       << jsonString(acir::compiler::anchorSha256(result)) << "},\"sources\":[";
+       << jsonString(acir::compiler::artifactSha256(result)) << "},\"sources\":[";
   for (size_t i = 0; i < units.size(); ++i) {
     auto owner = units[i].body->getAttrOfType<mlir::DictionaryAttr>(
         "ac.source_owner");
@@ -716,10 +732,10 @@ mlir::LogicalResult runStructuredLink(const Options &options,
     if (i) json << ',';
     json << "{\"source\":" << ownerText << ",\"body\":"
          << jsonString(options.bodies[i]) << ",\"body_sha256\":"
-         << jsonString(acir::compiler::anchorSha256((*body)->getBuffer()))
+         << jsonString(acir::compiler::artifactSha256((*body)->getBuffer()))
          << ",\"interface\":" << jsonString(options.headers[i])
          << ",\"interface_sha256\":"
-         << jsonString(acir::compiler::anchorSha256((*header)->getBuffer()))
+         << jsonString(acir::compiler::artifactSha256((*header)->getBuffer()))
          << '}';
   }
   json << "]}\n";
@@ -831,6 +847,8 @@ mlir::LogicalResult runVerify(const Options &options,
     if (filesystemError)
       return emitError() << "cannot inspect design path: "
                          << filesystemError.message();
+    if (options.requireFinal && structuredDirectory)
+      return emitError() << "expected a final HWIR file";
     std::optional<StructuredManifestExpectation> manifest;
     if (structuredDirectory) {
       llvm::SmallString<256> path(artifactPath);
@@ -846,7 +864,13 @@ mlir::LogicalResult runVerify(const Options &options,
       llvm::errs() << "error: cannot parse artifact '" << artifactPath << "'\n";
       return mlir::failure();
     }
-    if (structuredDirectory || looksStructuredPackage(*input)) {
+    const bool structured = structuredDirectory || looksStructuredPackage(*input);
+    if (options.requireFinal) {
+      auto stage = (*input)->getAttrOfType<mlir::StringAttr>("ac.stage");
+      if (structured || !stage || stage.getValue() != "final")
+        return emitError() << "expected a final HWIR file with ac.stage=final";
+    }
+    if (structured) {
       auto root = acir::compiler::verifyStructuredPackage(*input, emitError);
       if (mlir::failed(root))
         return mlir::failure();
@@ -855,7 +879,7 @@ mlir::LogicalResult runVerify(const Options &options,
         if (!design)
           return emitError() << "cannot read structured design for hash verification";
         std::string actualHash =
-            acir::compiler::anchorSha256((*design)->getBuffer());
+            acir::compiler::artifactSha256((*design)->getBuffer());
         std::string actualRoot = "@" + root->getSymName().str();
         if (actualHash != manifest->designHash ||
             actualRoot != manifest->root)
