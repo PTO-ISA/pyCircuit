@@ -10,36 +10,17 @@
 
 using namespace mlir;
 namespace acir::ac {
-const detail::PackageStagePolicy &detail::PackageStagePolicy::routed() {
-  static const PackageStagePolicy policy = {
-      .stageRequired = true,
-      .stageValue = "routed",
-      .admitRoutedLogicalStateByName = true,
-      .rejectUnloweredInstanceBindings = true,
-      .requireExternalContract = true,
-      .requireImplementedImports = false,
-      .anchorProvenanceTopLevelOnly = false,
-      .rejectUnloweredTransactions = false,
-      .combinationalExternalAdmission = true,
-  };
-  return policy;
-}
 const detail::PackageStagePolicy &detail::PackageStagePolicy::hardware() {
   static const PackageStagePolicy policy = {
-      .stageRequired = false,
-      .stageValue = "final",
-      .admitRoutedLogicalStateByName = false,
-      .rejectUnloweredInstanceBindings = false,
       .requireExternalContract = false,
       .requireImplementedImports = true,
-      .anchorProvenanceTopLevelOnly = true,
       .rejectUnloweredTransactions = true,
       .combinationalExternalAdmission = false,
   };
   return policy;
 }
 LogicalResult detail::verifyHardwarePackageStage(
-    const HardwareAnalysis &analysis, const PackageStagePolicy &policy) {
+    const HardwareAnalysis &analysis) {
   auto package = analysis.getPackage();
   if (package->hasAttr("ac.transactional"))
     return package.emitOpError()
@@ -51,20 +32,13 @@ LogicalResult detail::verifyHardwarePackageStage(
     return system->hasAttr("ac.entry_boundary");
   });
   if (package->hasAttr("ac.unit_kind") ||
-      (policy.stageRequired
-           ? !stage || stage.getValue() != policy.stageValue
-           : rawStage && (!stage || stage.getValue() != policy.stageValue))) {
-    if (policy.stageRequired)
-      return package.emitOpError()
-             << "routed verification requires ac.stage = routed";
+      (rawStage && (!stage || stage.getValue() != "final"))) {
     return package.emitOpError()
            << "executable hardware verification requires final hardware; routed packages require state refinement";
   }
-  // Shared unconditionally by both stages: a package under routed
-  // verification, an entry boundary or a retained routed contract must carry
-  // the regenerated marker (4, or 5 with an entry boundary); final packages
-  // re-validate it rather than trusting the routed pass.
-  if ((policy.stageRequired || boundary || package->hasAttr("ac.routed_contract")) &&
+  // Final packages with an entry boundary or a retained routed-contract
+  // marker must pass marker validation on load.
+  if ((boundary || package->hasAttr("ac.routed_contract")) &&
       (!marker || !marker.getType().isSignlessInteger(64) ||
        (marker.getInt() != 7 && marker.getValue() != (boundary ? 5 : 4))))
     return package.emitOpError()
@@ -97,8 +71,7 @@ LogicalResult detail::verifyHardwarePackageStage(
     // HWIR rejects every routed logical-state interface unconditionally,
     // including retained dead regions; source state forms stay rejected by
     // their own declaration contract.
-    if (!policy.admitRoutedLogicalStateByName &&
-        operation != package.getOperation() &&
+    if (operation != package.getOperation() &&
         isa<acir::LogicalStateOpInterface,
             acir::LogicalStateUpdateOpInterface>(operation)) {
       operation->emitOpError()
@@ -109,7 +82,7 @@ LogicalResult detail::verifyHardwarePackageStage(
     // declaration cannot leak into the executable primitive catalog.
     bool logicalCDC = isCDCPrimitive(operation) ||
                       isCDCInstance(dyn_cast<InstanceOp>(operation));
-    if (logicalCDC && (!policy.admitRoutedLogicalStateByName || !domainProfile)) {
+    if (logicalCDC) {
       operation->emitOpError()
           << "logical CDC requires the current routed resource profile";
       return WalkResult::interrupt();
@@ -128,8 +101,7 @@ LogicalResult detail::verifyHardwarePackageStage(
       }
     }
     if (operation->hasAttr("ac.anchor_provenance") &&
-        (!policy.anchorProvenanceTopLevelOnly ||
-         operation != package.getOperation())) {
+        operation != package.getOperation()) {
       operation->emitOpError()
           << "ac.anchor_provenance belongs only to the top-level final package";
       return WalkResult::interrupt();
@@ -138,34 +110,7 @@ LogicalResult detail::verifyHardwarePackageStage(
       operation->emitOpError() << "ac.routed_contract belongs only to the top-level package";
       return WalkResult::interrupt();
     }
-    if (policy.rejectUnloweredInstanceBindings && isa<InstanceOp>(operation) &&
-        (operation->hasAttr("ac.source_unbound_push") ||
-         operation->hasAttr("ac.source_unbound_pop") ||
-         operation->hasAttr("ac.source_memory") ||
-         operation->hasAttr("ac.payload_constraint"))) {
-      operation->emitOpError() << "unlowered source resource binding cannot cross the routed boundary";
-      return WalkResult::interrupt();
-    }
-    if (!policy.admitRoutedLogicalStateByName ||
-        operation == package.getOperation() ||
-        isa<ModuleOp, ModuleImportOp, StructOp, EnumOp, SystemOp, InstanceOp,
-            CollectionOp, RuleOp, YieldOp, SourceExpectOp, SourceObserveOp,
-            CDCRefinementOp, ClockSourceOp>(operation) ||
-        isCombinationalHardwareOperation(operation))
-      return WalkResult::advance();
-    // Closed routed admission: exactly the two concrete operations the GFIR
-    // dialect registers (see GFIROps.td). Generic construction can build
-    // unregistered raw IR with a forged gfir.* name, so the registered
-    // status and the full name are both required; no interface, callback,
-    // namespace or third-party dialect can extend this list, and no
-    // dialect pointer is dereferenced before native verification.
-    mlir::OperationName name = operation->getName();
-    if (name.isRegistered() &&
-        (name.getStringRef() == "gfir.state" ||
-         name.getStringRef() == "gfir.state.update"))
-      return WalkResult::advance();
-    operation->emitOpError() << "operation outside closed routed hardware package";
-    return WalkResult::interrupt();
+    return WalkResult::advance();
   });
   return failure(closed.wasInterrupted());
 }

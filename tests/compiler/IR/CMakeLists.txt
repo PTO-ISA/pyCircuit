@@ -30,7 +30,6 @@ function(add_acir_api_test target)
 endfunction()
 
 add_acir_api_test(ACIRSourceValueSemanticsTests SourceValueSemanticsTest.cpp)
-add_acir_api_test(ACIRLogicalStateInterfacesTests LogicalStateInterfacesTest.cpp)
 # Containment probes: each links exactly one layer target; no archives
 # above that layer may appear on the resolved link line (verify-layering).
 add_executable(ACIRGFIRStandaloneTests GFIRStandaloneTest.cpp)
@@ -76,7 +75,6 @@ target_link_libraries(HWIRValidationStandaloneTests PRIVATE
   HWIRValidation GTest::gtest_main)
 add_test(NAME HWIRValidationStandaloneTests COMMAND HWIRValidationStandaloneTests)
 set_tests_properties(HWIRValidationStandaloneTests PROPERTIES LABELS "api;gate;nightly")
-target_link_libraries(ACIRLogicalStateInterfacesTests PRIVATE PycircuitStateInterfaces GFIRDialect ACIRAnalysis)
 add_acir_api_test(ACIRExactIntegerLoweringTests ExactIntegerLoweringTest.cpp)
 target_link_libraries(ACIRExactIntegerLoweringTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRFixedUnsignedDivRemLoweringTests FixedUnsignedDivRemLoweringTest.cpp)
@@ -214,7 +212,7 @@ add_custom_target(check-pycircuit
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
     HWIRValidationStandaloneTests
-    ACIRLogicalStateInterfacesTests ACIRSourceSymbolicBoundaryTests
+    ACIRSourceSymbolicBoundaryTests
   USES_TERMINAL VERBATIM)
 if(TARGET pyc6_runtime)
   # Source gates link generated DUTs against the Runtime archive from this build.

@@ -56,7 +56,7 @@ public:
       if (failed(rawPreflight()))
         return failure();
     }
-    if (failed(verifyHardwarePackageStage(analysis, policy))) return failure();
+    if (failed(verifyHardwarePackageStage(analysis))) return failure();
     {
       NativeSourceCheckScope native(analysis, validation, budget, nativeChecks);
       // Establish the builtin package's own ODS/trait/custom shape before any
@@ -146,8 +146,7 @@ public:
       plan.managedSampling |= system->hasAttr("ac.managed_sampling");
     // Named domains need storage endpoints even without source checks so
     // physical event batches and public port metadata share one inventory.
-    bool finalEvents = policy.stageValue == "final" &&
-                       usesNamedHardwareDomains(package);
+    bool finalEvents = usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
     if (!plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))
