@@ -598,7 +598,7 @@ Value Importer::helperCapture(Value original, Block *block, Location location) {
   // Source branches are transparent lexical regions. Their arms may use an
   // ordinary instance output captured by the enclosing Method/Rule block;
   // no new branch argument or synthetic source binding is required.
-  if (isa<ac::SourceBranchOp, sac::IfOp, sac::LoopOp>(ownerOp))
+  if (isa<sac::IfOp, sac::LoopOp>(ownerOp))
     return helperCapture(original, ownerOp->getBlock(), location);
   if (isa<ac::RuleOp>(ownerOp)) {
     auto *parentBlock = ownerOp->getBlock();

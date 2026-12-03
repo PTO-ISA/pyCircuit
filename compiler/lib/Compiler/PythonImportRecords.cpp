@@ -307,7 +307,6 @@ struct BranchStatementContext {
   FlatSymbolRefAttr symbol;
   llvm::StringMap<Instance *> &instances;
   ModuleStatementContext *module = nullptr;
-  SourceEffectContext *effects = nullptr;
 };
 
 // One entry of the rule result suffix that a source instrumentation site
@@ -377,7 +376,6 @@ struct PreparedNominalJoin {
   Type resultType;
   std::optional<BindingBoundary> resultBoundary;
 };
-using PreparedBranchJoin = std::variant<PreparedScalarJoin, PreparedNominalJoin>;
 struct EnumMemberRef {
   ac::EnumType type;
   StringAttr member;
@@ -852,8 +850,7 @@ private:
   FailureOr<BranchEnvironment>
   joinBranches(const NumericValue &condition, const BranchEnvironment &incoming,
                const BranchEnvironment &yes, const BranchEnvironment &no,
-               const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
-               ac::SourceBranchOp sourceBranch = {});
+               const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner);
   LogicalResult propagateClosed(Value result, ac::detail::ValueOpcode opcode,
                                 ArrayRef<Value> operands, const AstNode &node);
   LogicalResult recordClosed(Value result, Attribute constant,
@@ -925,9 +922,7 @@ private:
   LogicalResult matchStatement(const AstNode &statement, OpBuilder &at,
                                FlatSymbolRefAttr owner,
                                BranchEnvironment &environment,
-                               llvm::StringSet<> &owners,
-      llvm::function_ref<LogicalResult(const AstNode &, OpBuilder &, BranchEnvironment &)> emitArm = {},
-      llvm::StringMap<Instance *> *sourceInstances = nullptr);
+                               llvm::StringSet<> &owners);
   LogicalResult ifStatement(
       const AstNode &statement, OpBuilder &at, BranchEnvironment &environment,
       const BranchStatementContext &context,
@@ -1940,8 +1935,7 @@ bool Importer::hasUnchangedIncomingBinding(StringRef name,
 FailureOr<BranchEnvironment> Importer::joinBranches(
     const NumericValue &condition, const BranchEnvironment &incoming,
     const BranchEnvironment &yes, const BranchEnvironment &no,
-    const AstNode &node, OpBuilder &at, FlatSymbolRefAttr ownerSymbol,
-    ac::SourceBranchOp sourceBranch) {
+    const AstNode &node, OpBuilder &at, FlatSymbolRefAttr ownerSymbol) {
   BranchEnvironment joined;
   joined.boundaries = incoming.boundaries;
   joined.ambient = incoming.ambient;
@@ -1973,15 +1967,6 @@ FailureOr<BranchEnvironment> Importer::joinBranches(
       }
       joined.boundaries[item.first()] = item.second;
     }
-  // The rich join variant needs an explicit inline capacity with LLVM 22.
-  // Keep upstream's zero-inline-storage policy; larger joins grow dynamically.
-  SmallVector<PreparedBranchJoin, 0> prepared;
-  SmallVector<StringRef> resultNames;
-  std::optional<OpBuilder> thenAt, elseAt;
-  if (sourceBranch) {
-    thenAt.emplace(OpBuilder::atBlockEnd(&sourceBranch.getThenRegion().front()));
-    elseAt.emplace(OpBuilder::atBlockEnd(&sourceBranch.getElseRegion().front()));
-  }
   auto joinBinding = [&](StringRef name, Value yesValue) -> LogicalResult {
     auto opposite = no.values.find(name);
     if (opposite == no.values.end())
@@ -1992,20 +1977,8 @@ FailureOr<BranchEnvironment> Importer::joinBranches(
     }
     Value noValue = opposite->second;
     auto binding = joined.boundaries.find(name);
-    if (sourceBranch && (!isa<ac::BitsType>(yesValue.getType()) ||
-                         !isa<ac::BitsType>(noValue.getType()))) {
-      auto nominal = prepareNominalJoin(
-          yesValue, noValue,
-          binding == joined.boundaries.end()
-              ? std::nullopt : std::optional<BindingBoundary>(binding->second),
-          node, *thenAt, *elseAt, ownerSymbol);
-      if (failed(nominal)) return failure();
-      prepared.emplace_back(std::move(*nominal));
-      resultNames.push_back(name);
-      return success();
-    }
-    if (sourceBranch || (isa<ac::BitsType>(yesValue.getType()) &&
-                         isa<ac::BitsType>(noValue.getType()))) {
+    if (isa<ac::BitsType>(yesValue.getType()) &&
+        isa<ac::BitsType>(noValue.getType())) {
       auto a = sourceChoice(yesValue, node);
       auto c = sourceChoice(noValue, node);
       if (failed(a) || failed(c))
@@ -2014,26 +1987,20 @@ FailureOr<BranchEnvironment> Importer::joinBranches(
           condition, *a, *c,
           binding == joined.boundaries.end()
               ? std::nullopt : std::optional<BindingBoundary>(binding->second),
-          node, sourceBranch ? *thenAt : at, sourceBranch ? *elseAt : at,
-          ownerSymbol);
+          node, at, at, ownerSymbol);
       if (failed(scalar))
         return failure();
-      if (sourceBranch) {
-        prepared.push_back(std::move(*scalar));
-        resultNames.push_back(name);
-      } else {
-        auto selected = select(condition.value, scalar->whenTrue,
-                               scalar->whenFalse, node, at, ownerSymbol);
-        if (failed(selected))
-          return failure();
-        auto value = finishScalarJoin(*selected, *scalar, condition, node, at,
-                                      ownerSymbol);
-        if (failed(value))
-          return failure();
-        joined.values[name] = *value;
-        if (binding == joined.boundaries.end())
-          joined.boundaries[name] = inferredBoundary(name, *value, node);
-      }
+      auto selected = select(condition.value, scalar->whenTrue,
+                             scalar->whenFalse, node, at, ownerSymbol);
+      if (failed(selected))
+        return failure();
+      auto value = finishScalarJoin(*selected, *scalar, condition, node, at,
+                                    ownerSymbol);
+      if (failed(value))
+        return failure();
+      joined.values[name] = *value;
+      if (binding == joined.boundaries.end())
+        joined.boundaries[name] = inferredBoundary(name, *value, node);
       return success();
     }
     if (binding != joined.boundaries.end()) {
@@ -2065,86 +2032,9 @@ FailureOr<BranchEnvironment> Importer::joinBranches(
     joined.values[name] = *value;
     return success();
   };
-  if (sourceBranch) {
-    // The two arm environments have separate existing copy fees. Reserve the
-    // temporary join facts and arm/yield/result handles before allocation.
-    TableQueryCharge charge;
-    std::string reason;
-    uint64_t resultCount = 0;
-    for (const auto &item : yes.values) {
-      if (failed(chargeLoopDescriptorWork(node, "source join binding measurement")))
-        return failure();
-      if (no.values.contains(item.first()) &&
-          !hasUnchangedIncomingBinding(item.first(), incoming, yes, no))
-        ++resultCount;
-    }
-    constexpr uint64_t resultSlots = (sizeof(PreparedBranchJoin) + 7) / 8 + 5;
-    bool fits = TableQueryBudget::addProduct(charge, TableQueryResource::Slots,
-                                             resultCount, resultSlots) &&
-                TableQueryBudget::addProduct(charge, TableQueryResource::Work,
-                                             resultCount, 4);
-    if (!fits || !queryBudget.reserve(charge, reason))
-      return mlir::emitError(node.location(b.getContext(), source.path))
-             << "source branch result preparation: "
-             << (fits ? reason : "result storage counter exhausted");
-    SmallVector<StringRef> names;
-    names.reserve(resultCount);
-    prepared.reserve(resultCount);
-    resultNames.reserve(resultCount);
-    for (const auto &item : yes.values) {
-      if (!no.values.contains(item.first()))
-        continue;
-      if (hasUnchangedIncomingBinding(item.first(), incoming, yes, no)) {
-        if (failed(joinBinding(item.first(), item.second)))
-          return failure();
-      } else {
-        names.push_back(item.first());
-      }
-    }
-    llvm::sort(names);
-    for (StringRef name : names)
-      if (failed(joinBinding(name, yes.values.lookup(name))))
-        return failure();
-    SmallVector<Value> trueValues, falseValues;
-    SmallVector<Type> resultTypes;
-    for (const PreparedBranchJoin &join : prepared)
-      std::visit([&](const auto &payload) {
-        trueValues.push_back(payload.whenTrue);
-        falseValues.push_back(payload.whenFalse);
-        resultTypes.push_back(payload.resultType);
-      }, join);
-    auto loc = node.location(b.getContext(), source.path);
-    createOp(*thenAt, loc, ac::YieldOp::getOperationName(), trueValues, {}, {});
-    createOp(*elseAt, loc, ac::YieldOp::getOperationName(), falseValues, {}, {});
-    OperationState state(loc, ac::SourceBranchOp::getOperationName());
-    state.addOperands(sourceBranch.getCondition());
-    state.addTypes(resultTypes);
-    state.addAttributes(sourceBranch->getAttrs());
-    state.addRegion()->takeBody(sourceBranch.getThenRegion());
-    state.addRegion()->takeBody(sourceBranch.getElseRegion());
-    Operation *complete = at.create(state);
-    sourceBranch.erase();
-    for (auto [index, name] : llvm::enumerate(resultNames)) {
-      auto value = std::visit([&](const auto &payload) -> FailureOr<Value> {
-        using Join = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Join, PreparedScalarJoin>)
-          return finishScalarJoin(complete->getResult(index), payload, condition,
-                                  node, at, ownerSymbol);
-        else
-          return finishNominalJoin(complete->getResult(index), payload, node,
-                                   at, ownerSymbol);
-      }, prepared[index]);
-      if (failed(value))
-        return failure();
-      joined.values[name] = *value;
-      if (!joined.boundaries.contains(name))
-        joined.boundaries[name] = inferredBoundary(name, *value, node);
-    }
-  } else {
-    for (const auto &item : yes.values)
-      if (failed(joinBinding(item.first(), item.second)))
-        return failure();
-  }
+  for (const auto &item : yes.values)
+    if (failed(joinBinding(item.first(), item.second)))
+      return failure();
   for (const auto &item : incoming.writes) {
     auto value = select(condition.value, yes.writes.lookup(item.first()),
                         no.writes.lookup(item.first()), node, at, ownerSymbol);

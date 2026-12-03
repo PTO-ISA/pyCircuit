@@ -255,13 +255,10 @@ Importer::prepareMatch(const AstNode &statement, OpBuilder &at,
 LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
                                        FlatSymbolRefAttr ownerSymbol,
                                        BranchEnvironment &environment,
-                                       llvm::StringSet<> &owners,
-    llvm::function_ref<LogicalResult(const AstNode &, OpBuilder &, BranchEnvironment &)> emitArm,
-    llvm::StringMap<Instance *> *sourceInstances) {
+                                       llvm::StringSet<> &owners) {
   BranchEnvironment incoming = environment;
   llvm::StringMap<Instance *> noInstances;
-  auto &instances = sourceInstances          ? *sourceInstances
-                    : activeModuleStatements ? activeModuleStatements->instances
+  auto &instances = activeModuleStatements ? activeModuleStatements->instances
                     : activeRule && activeRule->instances
                         ? *activeRule->instances
                         : noInstances;
@@ -270,38 +267,6 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     return failure();
   auto *syntax = &prepared->arms;
   auto &predicates = prepared->predicates;
-  auto subjectSite = statement.child("subject");
-  if (emitArm) {
-    std::function<LogicalResult(size_t, OpBuilder &, BranchEnvironment &)> lower;
-    lower = [&](size_t index, OpBuilder &at, BranchEnvironment &environment) -> LogicalResult {
-      if (index == syntax->size()) return success();
-      const auto &arm = (*syntax)[index];
-      if (arm.catchAll) return emitArm(arm.originalSite, at, environment);
-      if (failed(chargeLoopDescriptorWork(arm.originalSite, "source match branch")) ||
-          failed(reserveSourceEnvironmentCopies(arm.originalSite, environment))) return failure();
-      auto predicate = predicateView(predicates[index], arm.originalSite, ownerSymbol);
-      if (failed(predicate)) return failure();
-      auto branch = cast<ac::SourceBranchOp>(createOp(at,
-          arm.originalSite.location(b.getContext(), source.path),
-          ac::SourceBranchOp::getOperationName(), {predicate->value}, {},
-          {at.getNamedAttr("occurrence", sourceOccurrence(at, ownerSymbol, arm.originalSite)),
-           at.getNamedAttr("ac.condition_location", sourceSpan(at, source.path, subjectSite))}, 2));
-      branch.getThenRegion().push_back(new Block());
-      branch.getElseRegion().push_back(new Block());
-      OpBuilder thenAt = OpBuilder::atBlockEnd(&branch.getThenRegion().front());
-      OpBuilder elseAt = OpBuilder::atBlockEnd(&branch.getElseRegion().front());
-      BranchEnvironment yes = environment, no = environment;
-      if (failed(emitArm(arm.originalSite, thenAt, yes)) ||
-          failed(lower(index + 1, elseAt, no))) return failure();
-      auto joined = joinBranches(*predicate, environment, yes, no, arm.originalSite,
-                                  at, ownerSymbol, branch);
-      if (failed(joined)) return failure();
-      environment = std::move(*joined);
-      return success();
-    };
-    environment = std::move(incoming);
-    return lower(0, at, environment);
-  }
   SmallVector<BranchEnvironment> environments;
   Value remaining;
   if (incoming.continuation) {
@@ -2340,112 +2305,29 @@ LogicalResult Importer::ifStatement(
     const BranchStatementContext &context,
     llvm::function_ref<LogicalResult(const AstNode &, StringRef, OpBuilder &,
                                      BranchEnvironment &)> emitArm) {
-  bool transactional = context.effects != nullptr;
-  std::string reason;
-  if (transactional && !queryBudget.enter(reason))
-    return mlir::emitError(statement.location(b.getContext(), source.path))
-           << "source branch: " << reason;
-  auto leave = llvm::scope_exit([&] {
-    if (transactional)
-      queryBudget.leave();
-  });
-  if (transactional &&
-      failed(chargeLoopDescriptorWork(statement, "source branch statement")))
-    return failure();
-  auto guard = [&]() {
-    bool wasPure = context.effects && context.effects->pureExpression;
-    if (context.effects)
-      context.effects->pureExpression = true;
-    auto restore = llvm::scope_exit([&] {
-      if (context.effects)
-        context.effects->pureExpression = wasPure;
-    });
-    return expression(statement.child("test"), at, context.symbol,
-                      environment.values, context.instances);
-  }();
+  auto guard = expression(statement.child("test"), at, context.symbol,
+                          environment.values, context.instances);
   if (failed(guard))
     return failure();
   auto predicate = predicateView(*guard, statement.child("test"), context.symbol);
   if (failed(predicate))
     return failure();
-  if (transactional) {
-    // Source captures retain their declaration authority before any arm copies.
-    // Ordinary Module entries seed their boundaries in moduleStatement instead.
-    for (const auto &binding : environment.values) {
-      if (environment.boundaries.contains(binding.first()))
-        continue;
-      TableQueryCharge charge;
-      bool fits = TableQueryBudget::add(charge, TableQueryResource::Slots, 16) &&
-                  TableQueryBudget::add(charge, TableQueryResource::Work, 2) &&
-                  TableQueryBudget::addProduct(
-                      charge, TableQueryResource::ConstantBytes, 2,
-                      binding.first().size());
-      for (const AstStep &step : statement.path)
-        fits &= TableQueryBudget::add(charge, TableQueryResource::Slots, 8) &&
-                TableQueryBudget::add(charge, TableQueryResource::Work, 1) &&
-                TableQueryBudget::add(charge, TableQueryResource::ConstantBytes,
-                                      step.field.size());
-      if (!fits || !queryBudget.reserve(charge, reason))
-        return mlir::emitError(statement.location(b.getContext(), source.path))
-               << "source branch capture binding: "
-               << (fits ? reason : "binding storage counter exhausted");
-      environment.boundaries[binding.first()] =
-          inferredBoundary(binding.first(), binding.second, statement);
-    }
-  }
-  // Keep the existing transaction empty-else optimization and ordinary copy
-  // policy. Both paths hand immutable entry/arm environments to one join.
-  bool unchangedElse = transactional && statement.array("orelse").empty();
-  if ((transactional || context.module) &&
-      failed(reserveSourceEnvironmentCopies(statement, environment, nullptr,
-                                             nullptr, unchangedElse ? 1 : 2)))
+  if (context.module &&
+      failed(reserveSourceEnvironmentCopies(statement, environment)))
     return failure();
-  BranchEnvironment yes = environment;
-  std::optional<BranchEnvironment> materializedElse;
-  if (!unchangedElse)
-    materializedElse.emplace(environment);
-  const BranchEnvironment &no = unchangedElse ? environment : *materializedElse;
-  ac::SourceBranchOp branch;
-  OpBuilder thenAt = at, elseAt = at;
-  if (transactional) {
-    TableQueryCharge charge;
-    bool fits = TableQueryBudget::add(charge, TableQueryResource::Occurrences, 1) &&
-                TableQueryBudget::add(charge, TableQueryResource::Operations, 4) &&
-                TableQueryBudget::add(charge, TableQueryResource::Slots, 12) &&
-                TableQueryBudget::add(charge, TableQueryResource::Work, 4);
-    if (!fits || !queryBudget.reserve(charge, reason))
-      return mlir::emitError(statement.location(b.getContext(), source.path))
-             << "source branch construction: "
-             << (fits ? reason : "operation storage counter exhausted");
-    branch = cast<ac::SourceBranchOp>(createOp(
-        at, statement.location(b.getContext(), source.path),
-        ac::SourceBranchOp::getOperationName(), {predicate->value}, {},
-        {at.getNamedAttr("occurrence", sourceOccurrence(at, context.symbol, statement)),
-         at.getNamedAttr("ac.condition_location",
-                         sourceSpan(at, source.path, statement.child("test")))}, 2));
-    branch.getThenRegion().push_back(new Block());
-    branch.getElseRegion().push_back(new Block());
-    thenAt = OpBuilder::atBlockEnd(&branch.getThenRegion().front());
-    elseAt = OpBuilder::atBlockEnd(&branch.getElseRegion().front());
-  } else if (environment.continuation) {
+  BranchEnvironment yes = environment, no = environment;
+  if (environment.continuation) {
     auto opposite = checkNot(*guard, statement, at, context.symbol);
     if (failed(opposite) ||
         failed(enterCheckBranch(yes, *guard, statement, at, context.symbol)) ||
-        failed(enterCheckBranch(*materializedElse, *opposite, statement, at,
-                                context.symbol)))
+        failed(enterCheckBranch(no, *opposite, statement, at, context.symbol)))
       return failure();
-    thenAt = at;
-    elseAt = at;
   }
-  if (failed(emitArm(statement, "body", thenAt, yes)) ||
-      (!unchangedElse &&
-       failed(emitArm(statement, "orelse", elseAt, *materializedElse))))
-    return failure();
-  if (transactional &&
-      failed(reserveSourceEnvironmentCopies(statement, environment, &yes, &no)))
+  if (failed(emitArm(statement, "body", at, yes)) ||
+      failed(emitArm(statement, "orelse", at, no)))
     return failure();
   auto joined = joinBranches(*predicate, environment, yes, no, statement, at,
-                              context.symbol, branch);
+                             context.symbol);
   if (failed(joined))
     return failure();
   environment = std::move(*joined);
