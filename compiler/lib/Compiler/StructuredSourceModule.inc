@@ -238,8 +238,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             !llvm::APSInt(integer.getCanonicalValue()).isZero())
           return value;
         fixedValues.insert(source);
-        if (extract->use_empty())
+        if (extract->use_empty()) {
+          forgetValueFacts(value);
           extract->erase();
+        }
         return source;
       }
       if (!isa<ac::StructCreateOp, ac::TableCreateOp, ac::TableSplatOp>(op))
