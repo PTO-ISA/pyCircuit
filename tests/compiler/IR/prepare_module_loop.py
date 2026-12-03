@@ -16,7 +16,6 @@ output.parent.mkdir(parents=True, exist_ok=True)
 work = output.parent / "module-loop-structured"
 units = work / "units"
 units.mkdir(parents=True, exist_ok=True)
-linked = work / "linked"
 source = repo / "tests/fixtures/historical_examples/module_loop"
 env = os.environ.copy()
 env.update(
@@ -24,6 +23,7 @@ env.update(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.opt,
 )
 
 
@@ -46,8 +46,6 @@ for name in ("child", "module_loop"):
         "--package-prefix",
         "example_loop",
         *imports,
-        "--ir",
-        "sac",
         "-o",
         units / name,
         "--replace",
@@ -58,20 +56,7 @@ run(
     units / "module_loop",
     "--top",
     "example_loop.module_loop.Top",
-    "--ir",
-    "structured",
     "-o",
-    linked,
+    output,
     "--replace",
-)
-subprocess.run(
-    [
-        args.opt,
-        str(linked / "design.gfir.mlir"),
-        "--gfir-to-hwir",
-        "--ac-verify-hardware",
-        "-o",
-        str(output),
-    ],
-    check=True,
 )

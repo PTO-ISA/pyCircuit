@@ -94,7 +94,7 @@ def authenticate_check_metadata(manifest, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("repo", "source-compiler", "linker", "cxx", "scratch"):
+    for name in ("repo", "source-compiler", "linker", "optimizer", "cxx", "scratch"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--phase", choices=("prepare", "verify"), required=True)
     args = parser.parse_args()
@@ -122,6 +122,7 @@ def main():
         PYTHONDONTWRITEBYTECODE="1",
         PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
         PYCIRCUIT_LINKER=args.linker,
+        PYCIRCUIT_OPT=args.optimizer,
     )
     commands_path = evidence / "commands.json"
     commands = json.loads(commands_path.read_text()) if args.phase == "verify" else []

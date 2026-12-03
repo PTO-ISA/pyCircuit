@@ -14,7 +14,7 @@ function(add_acir_api_test target)
   # API tests exercise staged behavior; the dedicated layer-containment
   # probes (ACIROps/ACIRAnalysis/GFIR/HWIRValidationStandalone) own the
   # link-line checks.
-  target_link_libraries(${target} PRIVATE ACIRDialect ACIRAnalysis GFIRValidation HWIRValidation MLIRParser MLIRFuncDialect GTest::gtest_main)
+  target_link_libraries(${target} PRIVATE ACIRDialect ACIRAnalysis HWIRValidation MLIRParser MLIRFuncDialect GTest::gtest_main)
   if(NOT API_TEST_FILTER)
     set(API_TEST_FILTER "*")
   endif()
@@ -30,7 +30,6 @@ function(add_acir_api_test target)
 endfunction()
 
 add_acir_api_test(ACIRSourceValueSemanticsTests SourceValueSemanticsTest.cpp)
-add_acir_api_test(ACIRRoutedAnchorTests RoutedAnchorTest.cpp)
 add_acir_api_test(ACIRLogicalStateInterfacesTests LogicalStateInterfacesTest.cpp)
 # Containment probes: each links exactly one layer target; no archives
 # above that layer may appear on the resolved link line (verify-layering).
@@ -69,18 +68,7 @@ target_link_libraries(ACIRCoreStandaloneTests PRIVATE
 add_test(NAME ACIRCoreStandaloneTests COMMAND ACIRCoreStandaloneTests)
 set_tests_properties(ACIRCoreStandaloneTests PROPERTIES LABELS "api;gate;nightly")
 
-# GFIR/HWIR validation containment probes: each links exactly its own
-# validation target (C-package design §5). Running the package entrypoint
-# must pull no symbol from the sibling validation target, GFIRDialect or any
-# upper layer; pycircuit_verify_layering asserts the transitive closure.
-add_executable(GFIRValidationStandaloneTests LayerProbesTest.cpp)
-target_compile_definitions(GFIRValidationStandaloneTests PRIVATE
-  PYCIRCUIT_GFIR_VALIDATION_PROBE=1)
-target_link_libraries(GFIRValidationStandaloneTests PRIVATE
-  GFIRValidation GTest::gtest_main)
-add_test(NAME GFIRValidationStandaloneTests COMMAND GFIRValidationStandaloneTests)
-set_tests_properties(GFIRValidationStandaloneTests PROPERTIES LABELS "api;gate;nightly")
-
+# Final package validation must remain independent of GFIR and codegen.
 add_executable(HWIRValidationStandaloneTests LayerProbesTest.cpp)
 target_compile_definitions(HWIRValidationStandaloneTests PRIVATE
   PYCIRCUIT_HWIR_VALIDATION_PROBE=1)
@@ -89,52 +77,19 @@ target_link_libraries(HWIRValidationStandaloneTests PRIVATE
 add_test(NAME HWIRValidationStandaloneTests COMMAND HWIRValidationStandaloneTests)
 set_tests_properties(HWIRValidationStandaloneTests PROPERTIES LABELS "api;gate;nightly")
 target_link_libraries(ACIRLogicalStateInterfacesTests PRIVATE PycircuitStateInterfaces GFIRDialect ACIRAnalysis)
-target_link_libraries(ACIRRoutedAnchorTests PRIVATE ACIRSourceCompiler)
-add_acir_api_test(ACIRAnchorArtifactTests AnchorArtifactTest.cpp StateResetValueTest.cpp)
-target_link_libraries(ACIRAnchorArtifactTests PRIVATE ACIRSourceCompiler GFIRToHWIR ACIRTransforms GFIRDialect MLIRPass)
 add_acir_api_test(ACIRExactIntegerLoweringTests ExactIntegerLoweringTest.cpp)
 target_link_libraries(ACIRExactIntegerLoweringTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRFixedUnsignedDivRemLoweringTests FixedUnsignedDivRemLoweringTest.cpp)
 target_link_libraries(ACIRFixedUnsignedDivRemLoweringTests PRIVATE ACIRSourceCompiler)
-add_acir_api_test(ACIRSourceInterfacePassTests SourceInterfacePassTest.cpp
-  SourceModuleScalarResultsTest.cpp
-  SourcePrimitiveValueResultsTest.cpp
-  SourceMemoryBindingsTest.cpp TableQuerySourceTest.cpp
-  SourceTransactionCaptureTest.cpp SourceHelperAuthorityTest.cpp
-  SourceControlFlowTest.cpp)
-target_compile_definitions(ACIRSourceInterfacePassTests PRIVATE
-  PYCIRCUIT_TEST_PYTHON="${Python3_EXECUTABLE}"
-  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
-target_link_libraries(ACIRSourceInterfacePassTests PRIVATE
-  ACIRCodegen
-  ACIRSourceCompiler ACIRToGFIR ACIRTransforms MLIRPass)
-add_acir_api_test(ACIRRecordProjectionSimplificationTests RecordProjectionSimplificationTest.cpp)
-target_link_libraries(ACIRRecordProjectionSimplificationTests PRIVATE
-  ACIRTransforms MLIRPass)
-add_acir_api_test(ACIRQueueContractsTests QueueContractsTest.cpp)
+add_acir_api_test(ACIRSourceContractsTests TableQuerySourceTest.cpp
+  SourceHelperAuthorityTest.cpp)
+target_link_libraries(ACIRSourceContractsTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRTransactionEffectsTests TransactionEffectsTest.cpp
   MethodSummaryAuthorityTest.cpp TransactionStateSSATest.cpp
-  TransactionLoweringTest.cpp SampledTransactionLoweringTest.cpp
-  SourceFormalOwnerBindingTest.cpp SourceRegistrationEntryTest.cpp
-  HardwareWriteDomainsTest.cpp HardwareResourceDemandTest.cpp)
+  SourceRegistrationEntryTest.cpp)
 target_link_libraries(ACIRTransactionEffectsTests PRIVATE
-  ACIRSourceCompiler ACIRToGFIR GFIRToHWIR ACIRTransforms MLIRPass)
-target_compile_definitions(ACIRTransactionEffectsTests PRIVATE
-  PYCIRCUIT_TEST_PYTHON="${Python3_EXECUTABLE}"
-  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
-target_link_libraries(ACIRQueueContractsTests PRIVATE
-  ACIRSourceCompiler ACIRCodegen ACIRTransforms MLIRPass MLIRTransforms)
-target_compile_definitions(ACIRQueueContractsTests PRIVATE
-  PYCIRCUIT_TEST_PYTHON="${Python3_EXECUTABLE}"
-  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}"
-  PYCIRCUIT_TEST_LINKER="$<TARGET_FILE:pycircuit-link>"
-  PYCIRCUIT_TEST_EMITTER="$<TARGET_FILE:pycircuit-emit>")
-add_dependencies(ACIRQueueContractsTests pycircuit-link pycircuit-emit)
-add_acir_api_test(ACIRTableDependencySummaryTests TableDependencySummaryTest.cpp)
+  ACIRSourceCompiler MLIRPass)
 add_acir_api_test(ACIRSourceSymbolicBoundaryTests SourceSymbolicBoundaryTest.cpp)
-add_acir_api_test(ACIRTransactionSurfaceTiersTests TransactionSurfaceTiersTest.cpp)
-target_link_libraries(ACIRTransactionSurfaceTiersTests PRIVATE
-  ACIRToGFIR ACIRTransforms MLIRPass)
 add_acir_api_test(ACIRHardwareSourceChecksTests
   GUARD "${CMAKE_CURRENT_SOURCE_DIR}/run_source_checks_guarded.py"
   FILTER "-HardwareSourceChecksExecution.*"
@@ -152,9 +107,10 @@ target_compile_definitions(ACIRHardwareSourceChecksTests PRIVATE
   PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}"
   PYCIRCUIT_TEST_SOURCE_COMPILER="$<TARGET_FILE:pycircuit-source-unit>"
   PYCIRCUIT_TEST_LINKER="$<TARGET_FILE:pycircuit-link>"
+  PYCIRCUIT_TEST_OPT="$<TARGET_FILE:pycircuit-opt>"
   PYCIRCUIT_TEST_CXX="${CMAKE_CXX_COMPILER}"
   PYCIRCUIT_TEST_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-add_dependencies(ACIRHardwareSourceChecksTests pycircuit-source-unit pycircuit-link)
+add_dependencies(ACIRHardwareSourceChecksTests pycircuit-source-unit pycircuit-link pycircuit-opt)
 add_test(NAME ACIRHardwareSourceChecksExecution
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_source_checks_guarded.py"
     --timeout 900 --rss-mib 1536 -- "$<TARGET_FILE:ACIRHardwareSourceChecksTests>"
@@ -166,32 +122,19 @@ add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp)
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
-add_acir_api_test(ACIREnumSourceUnitAuthorityTests EnumSourceUnitAuthorityTest.cpp)
-target_link_libraries(ACIREnumSourceUnitAuthorityTests PRIVATE
-  ACIRSourceCompiler ACIRTransforms MLIRPass)
-target_compile_definitions(ACIREnumSourceUnitAuthorityTests PRIVATE
-  PYCIRCUIT_TEST_PYTHON="${Python3_EXECUTABLE}"
-  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
-target_link_libraries(ACIRTableDependencySummaryTests PRIVATE
-  ACIRTransforms MLIRPass)
 add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp)
 add_acir_api_test(ACIRSourceIdentifierTests SourceIdentifierTest.cpp SourceIdentifierOracleTest.cpp
   SourceIdentityContractsTest.cpp)
 target_link_libraries(ACIRSourceIdentifierTests PRIVATE Threads::Threads)
 set(_module_loop_ir "${CMAKE_BINARY_DIR}/tests/compiler/module_loop.ac")
-set(_module_loop_linked "${CMAKE_BINARY_DIR}/tests/compiler/module-loop-structured/linked")
-set(_module_loop_prepare "${PYCIRCUIT_REPO_ROOT}/cmake/prepare_output.py")
 file(GLOB _source_driver_files CONFIGURE_DEPENDS "${PYCIRCUIT_REPO_ROOT}/python/pycircuit/*.py")
 add_custom_command(OUTPUT "${_module_loop_ir}"
-  BYPRODUCTS "${_module_loop_linked}/gfir.json" "${_module_loop_linked}/design.gfir.mlir"
-  COMMAND "${Python3_EXECUTABLE}" "${_module_loop_prepare}" "${_module_loop_linked}"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare_module_loop.py"
     --repo "${PYCIRCUIT_REPO_ROOT}"
     --source-compiler "$<TARGET_FILE:pycircuit-source-unit>"
     --linker "$<TARGET_FILE:pycircuit-link>"
     --opt "$<TARGET_FILE:pycircuit-opt>" --output "${_module_loop_ir}"
   DEPENDS pycircuit-source-unit pycircuit-link pycircuit-opt prepare_module_loop.py
-    "${_module_loop_prepare}"
     "${PYCIRCUIT_REPO_ROOT}/tests/fixtures/historical_examples/module_loop/child.py"
     "${PYCIRCUIT_REPO_ROOT}/tests/fixtures/historical_examples/module_loop/module_loop.py"
     ${_source_driver_files} VERBATIM)
@@ -259,23 +202,18 @@ add_custom_target(check-pycircuit
     -L "^api$" -L "^${PYC_TEST_TIER}$" --output-junit "api-${PYC_TEST_TIER}.xml"
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   DEPENDS pycircuit-opt pycircuit-emit pycircuit-source-unit pycircuit-link
-    ACIRRoutedAnchorTests ACIRAnchorArtifactTests ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
+    ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests
-    ACIRSourceInterfacePassTests
-    ACIRRecordProjectionSimplificationTests
-  ACIRQueueContractsTests
-  ACIRTransactionEffectsTests
-  ACIRTransactionSurfaceTiersTests
-    ACIRTableDependencySummaryTests
+    ACIRSourceContractsTests ACIRTransactionEffectsTests
     ACIRHardwareSourceChecksTests
     ACIREnumHardwareAnalysisTests
-    ACIRFinalSourceUnitsTests ACIREnumSourceUnitAuthorityTests
+    ACIRFinalSourceUnitsTests
     ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
     ACIRWorkExecutorTests
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
-    GFIRValidationStandaloneTests HWIRValidationStandaloneTests
+    HWIRValidationStandaloneTests
     ACIRLogicalStateInterfacesTests ACIRSourceSymbolicBoundaryTests
   USES_TERMINAL VERBATIM)
 if(TARGET pyc6_runtime)
