@@ -127,7 +127,6 @@ private:
   Value joinStateEnables(Value previous, Value next);
   Value known(Value value, bool high);
   Value rawStatementPath();
-  Value fifoPopUnion(unsigned fifo, std::optional<unsigned> excludedRule = {});
   FailureOr<unsigned> addControl(StringRef kind, Operation *site, Value raw);
   LogicalResult lowerFifo(gfir::CallOp call,
                          const gfir::StructuredFifoUse &use,
@@ -217,8 +216,7 @@ private:
   IRMapping graph;
   SmallVector<Operation *> fifos, memories, states;
   SmallVector<Value> grants, candidates, intents, fifoData;
-  SmallVector<Value> fifoIncomingPops, fifoPushPaths;
-  SmallVector<SmallVector<std::pair<unsigned, Value>>> fifoPopProposals;
+  SmallVector<Value> fifoIncomingPops, fifoPopPaths, fifoPushPaths;
   SmallVector<unsigned> fifoIncomingOrder;
   SmallVector<Attribute> queueWriters, externalPops;
   llvm::DenseMap<unsigned, Value> selectAvailability;
@@ -552,14 +550,6 @@ Value ClockedMaterializer::rawStatementPath() {
   for (Value ancestor : llvm::reverse(sampled->rawAncestors))
     path = binary("and", path, ancestor);
   return binary("and", path, one);
-}
-
-Value ClockedMaterializer::fifoPopUnion(unsigned fifo, std::optional<unsigned> excludedRule) {
-  Value path = fifoIncomingPops[fifo];
-  for (auto [rule, proposal] : fifoPopProposals[fifo])
-    if (rule != excludedRule)
-      path = path ? binary("or", path, proposal) : proposal;
-  return path;
 }
 
 FailureOr<unsigned> ClockedMaterializer::addControl(StringRef kind, Operation *site,
@@ -1011,7 +1001,7 @@ LogicalResult ClockedMaterializer::allocate() {
     intents.push_back(none);
   }
   fifoData.resize(fifos.size());
-  fifoPopProposals.resize(fifos.size());
+  fifoPopPaths.resize(fifos.size());
   fifoPushPaths.resize(fifos.size());
   sampledEnables.resize(states.size());
   return success();
@@ -2220,7 +2210,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     if (plan.fifos[fifo].localPopCredit) {
       // Consumers of the current FIFO have been scheduled first. The current
       // Rule's previous pops enter readiness separately as raw paths.
-      external = fifoPopUnion(fifo, index);
+      external = fifoPopPaths[fifo] ? fifoPopPaths[fifo] : fifoIncomingPops[fifo];
       for (unsigned consumer : plan.fifos[fifo].consumers)
         if (consumer != index && !sampledRules[consumer]) {
           rule.emitOpError("missing verified distinct FIFO pop path");
@@ -2655,7 +2645,11 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (const auto &proposal : context.queueProposals) {
     Value selected = lowered->getResult(proposal.pathResult);
     if (!proposal.data) {
-      fifoPopProposals[proposal.fifo].emplace_back(index, selected);
+      // Extend the same path consumed by later Rules and by the physical FIFO.
+      // This proposal is appended after its own Rule's readiness was computed.
+      Value &path = fifoPopPaths[proposal.fifo];
+      Value prior = path ? path : fifoIncomingPops[proposal.fifo];
+      path = prior ? binary("or", prior, selected) : selected;
       continue;
     }
     Value &path = fifoPushPaths[proposal.fifo];
@@ -2945,9 +2939,9 @@ LogicalResult ClockedMaterializer::bindStorage() {
     Value outputReady = fifo.consumers.empty() ? none : grants[fifo.consumers.front()];
     if (sampledQueues) {
       inputValid = fifoPushPaths[index] ? fifoPushPaths[index] : fifoIdle;
-      outputReady = fifoPopUnion(index);
+      outputReady = fifoPopPaths[index] ? fifoPopPaths[index] : fifoIncomingPops[index];
       if ((!fifo.producers.empty() && !fifoPushPaths[index]) ||
-          (!fifo.consumers.empty() && fifoPopProposals[index].empty()))
+          (!fifo.consumers.empty() && !fifoPopPaths[index]))
         return source.emitOpError("FIFO wiring requires sampled transactional writers");
       if (!outputReady)
         outputReady = fifoIdle;
