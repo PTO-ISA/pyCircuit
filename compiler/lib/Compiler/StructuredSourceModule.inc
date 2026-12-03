@@ -735,7 +735,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   auto lowerStructuredReturn = [&](AstNode node, llvm::StringMap<Value> &values)
       -> FailureOr<SmallVector<Value>> {
     SmallVector<Value> outputs;
-    bool namedMapping = decl.returnShape == ReturnShape::Mapping;
+    const bool namedMapping = decl.returnShape == ReturnShape::Mapping;
     if (decl.returnShape == ReturnShape::None) {
       if (node && !(node.kind() == "Constant" &&
                     isa<UnitAttr>(node.get("value"))))
@@ -788,8 +788,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(results))
           return failure();
         if (results->size() != 1)
-          return error() << "a Rule with several results cannot be one "
-                            "element of a tuple module return";
+          return error() << "a Rule with several results cannot supply one "
+                            "Module output";
         value = results->front();
       } else if (moduleCall(element)) {
         // A child evaluation whose single output is this Module's output.

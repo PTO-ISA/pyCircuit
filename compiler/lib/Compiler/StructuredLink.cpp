@@ -763,7 +763,6 @@ private:
   }
 
   LogicalResult admit(bool requireOwningDefinitions) {
-    DenseSet<Attribute> owners;
     for (StructuredLinkUnit unit : units) {
       if (!unit.body || !unit.header)
         return emitError() << "structured link requires body/interface pairs";
@@ -772,7 +771,7 @@ private:
           failed(verify(unit.body)) || failed(verify(unit.header)))
         return failure();
       auto owner = unit.body->getAttrOfType<DictionaryAttr>("ac.source_owner");
-      if (!owners.insert(owner).second)
+      if (!admittedOwners_.insert(owner).second)
         return unit.body.emitOpError("duplicate SAC source owner in link input");
       auto expected = extractStructuredSourceInterface(unit.body);
       if (failed(expected))
@@ -850,12 +849,8 @@ private:
   }
 
   void request(Operation *definition) {
-    if (selected_.insert(definition).second) {
+    if (selected_.insert(definition).second)
       worklist_.push_back(definition);
-      auto owner = operationOwners_.find(definition);
-      if (owner != operationOwners_.end())
-        usedOwners_.insert(owner->second);
-    }
   }
 
   LogicalResult requestModule(StringRef name, Operation &use) {
@@ -1154,7 +1149,9 @@ private:
     package_ = OwningOpRef<ModuleOp>(ModuleOp::create(root_.getLoc()));
     (*package_)->setAttr("gfir.contract", builder.getI64IntegerAttr(1));
     (*package_)->setAttr("gfir.profile", builder.getStringAttr("pycircuit-v1"));
-    SmallVector<Attribute> owners(usedOwners_.begin(), usedOwners_.end());
+    // Preserve ownership for all admitted source units, including facades and
+    // empty units. Only selected definitions are emitted into the package.
+    SmallVector<Attribute> owners(admittedOwners_.begin(), admittedOwners_.end());
     llvm::sort(owners, [](Attribute left, Attribute right) {
       return ac::detail::compareClosedSourceStructure(left, right) < 0;
     });
@@ -1214,7 +1211,7 @@ private:
   DenseSet<Attribute> constantSymbols_;
   DenseSet<Operation *> selected_;
   SmallVector<Operation *> worklist_;
-  DenseSet<Attribute> usedOwners_;
+  DenseSet<Attribute> admittedOwners_;
   DenseMap<Operation *, unsigned> emissionState_;
   bool emissionFailed_ = false;
   sac::ModuleOp root_;
