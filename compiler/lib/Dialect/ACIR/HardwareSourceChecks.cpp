@@ -103,11 +103,9 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
         return WalkResult::advance();
       // SourceExpect's own verifier authenticates authored assertions and the
       // generated range/knownness obligations. They are all diagnostic sinks.
-      if (isa<SourceExpectOp, SourceObserveOp, YieldOp, SourcePredicateOp>(
-              operation) ||
+      if (isa<SourceExpectOp, SourceObserveOp, YieldOp>(operation) ||
           operation->getName().getStringRef() == "scf.yield" ||
           operation->getName().getStringRef() == "scf.if" ||
-          isa<SourceBranchOp>(operation) ||
           detail::isCombinationalHardwareOperation(operation))
         return WalkResult::advance();
       (void)reject(operation);
@@ -207,28 +205,17 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (isa<SourceObserveOp>(user))
         continue;
-      if (isa<SourceBranchOp>(user) ||
-          user->getName().getStringRef() == "scf.if") {
+      if (user->getName().getStringRef() == "scf.if") {
         if (failed(diagnosticBranch(user)))
           return failure();
         continue;
       }
-      if (isa<RuleOp, SourceTransactionOp, SourceMethodOp>(user)) {
-        unsigned argument = index;
-        if (isa<SourceTransactionOp>(user)) {
-          if (index < 2)
-            return reject(user);
-          argument -= 2;
-        } else if (auto method = dyn_cast<SourceMethodOp>(user)) {
-          // A Method declaration's operands bind lexical captures, not authored
-          // hardware call arguments. Its regions put those after formals.
-          argument += method.getFunctionType().getNumInputs();
-        }
+      if (isa<RuleOp>(user)) {
         for (Region &region : user->getRegions()) {
           if (!region.hasOneBlock() ||
-              argument >= region.front().getNumArguments())
+              index >= region.front().getNumArguments())
             return reject(user);
-          if (failed(push(region.front().getArgument(argument), endpoint.path,
+          if (failed(push(region.front().getArgument(index), endpoint.path,
                           user)))
             return failure();
         }
@@ -236,23 +223,12 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (isa<YieldOp>(user) || user->getName().getStringRef() == "scf.yield") {
         Operation *owner = user->getParentOp();
-        if (isa<ModuleOp, SourceMethodOp>(owner))
-          return reject(user);
-        if (auto transaction = dyn_cast<SourceTransactionOp>(owner))
-          if (user->getParentRegion() == &transaction.getGuard())
-            return reject(user);
-        if (!isa<RuleOp, SourceTransactionOp, SourceBranchOp, TableMapOp,
-                 TableMatchOp>(owner) &&
+        if (!isa<RuleOp, TableMapOp, TableMatchOp>(owner) &&
             owner->getName().getStringRef() != "scf.if")
           return reject(user);
         if (index >= owner->getNumResults())
           return reject(user);
         if (failed(push(owner->getResult(index), endpoint.path, user)))
-          return failure();
-        continue;
-      }
-      if (isa<SourcePredicateOp>(user)) {
-        if (failed(push(user->getResult(0), {}, user)))
           return failure();
         continue;
       }

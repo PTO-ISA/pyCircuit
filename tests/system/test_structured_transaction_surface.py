@@ -6,10 +6,11 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
-from test_public_emit import _cli
+from test_public_emit import _cli, _environment, _native
 
 pytestmark = pytest.mark.system
 
@@ -201,3 +202,30 @@ def test_saved_transaction_surface_rejects_a_wide_register_clock(
     )
     assert count == 1
     _reject(tmp_path, package, assembly, "explicit register pin type")
+
+
+def test_final_receipts_reject_retired_source_ir(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    final = transaction_packages["Clocked"].parent / "Clocked.ac"
+    contents = final.read_text(encoding="utf-8")
+    inputs = re.search(r"^\s*\^bb\d+\((%\w+): !ac\.bits<1>[^\n]*\):", contents, re.M)
+    assert inputs, contents
+    retired = (
+        f'\n    %legacy_predicate = "ac.source.predicate"({inputs[1]})'
+        " : (!ac.bits<1>) -> i1"
+    )
+    tampered = tmp_path / "retired-source-op.ac"
+    tampered.write_text(contents[:inputs.end()] + retired + contents[inputs.end():], encoding="utf-8")
+    native = _native() / "bin"
+    commands = (
+        [native / "pycircuit-opt", tampered, "--ac-verify-hardware"],
+        [native / "pycircuit-emit", tampered, "--target", "cpp"],
+        [native / "pycircuit-emit", tampered, "--target", "verilog"],
+    )
+    for command in commands:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, env=_environment()
+        )
+        assert result.returncode != 0
+        assert "retired Source ACIR operation cannot enter final hardware" in result.stderr

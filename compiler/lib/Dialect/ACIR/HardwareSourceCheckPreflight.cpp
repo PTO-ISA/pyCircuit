@@ -1452,14 +1452,6 @@ private:
           if (failed(verifyLogicalStateDeclarationBinding(logical, &analysis,
                                                            &local, &budget)))
             return failure();
-        } else if (auto source = dyn_cast<acir::ac::SourceStateOp>(&op)) {
-          // Source ac.state declarations do not implement the routed
-          // logical-state interface; their source binding (the identical
-          // declarationBoundChecks plus closed-initializer set the native
-          // verify ran) is this catalog's declaration row since the B2
-          // step-2 transaction family moved it off the native verifier.
-          if (failed(verifyLogicalStateSourceBinding(source)))
-            return failure();
         }
       }
       // Retained definitions keep their lexically-definite semantic checks

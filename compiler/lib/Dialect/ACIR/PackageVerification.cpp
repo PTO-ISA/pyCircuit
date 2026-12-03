@@ -7,6 +7,7 @@
 #include "HardwareValueAvailability.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Interfaces/LogicalStateInterfaces.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 namespace acir::ac {
@@ -45,6 +46,17 @@ LogicalResult detail::verifyHardwarePackageStage(
            << "unsupported or missing ac.routed_contract; regenerate the routed artifact";
   bool domainProfile = marker && marker.getInt() == 7;
   auto closed = package.walk([&](Operation *operation) {
+    StringRef name = operation->getName().getStringRef();
+    if (llvm::StringSwitch<bool>(name)
+            .Cases({"ac.transaction", "ac.method", "ac.method.call", "ac.branch",
+                    "ac.state", "ac.state.read", "ac.state.write",
+                    "ac.formal.write", "ac.queue.pop", "ac.queue.peek",
+                    "ac.queue.push", "ac.source.index", "ac.source.predicate"},
+                   true)
+            .Default(false)) {
+      operation->emitOpError("retired Source ACIR operation cannot enter final hardware");
+      return WalkResult::interrupt();
+    }
     auto module = dyn_cast<ModuleOp>(operation);
     bool structuredDomains = module && !marker && stage &&
                              stage.getValue() == "final" &&
