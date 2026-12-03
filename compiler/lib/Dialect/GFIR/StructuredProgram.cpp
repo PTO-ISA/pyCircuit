@@ -59,10 +59,12 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
   return success();
 }
 
-bool isStructuredLeaf(Type type) {
-  if (auto table = dyn_cast<ac::TableType>(type))
-    return table.getShape().size() == 1 &&
+bool isStructuredLeaf(Type type, unsigned maxTableRank) {
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    const size_t rank = table.getShape().size();
+    return rank > 0 && rank <= maxTableRank &&
            isa<ac::BitsType, ac::StructType, ac::EnumType>(table.getElementType());
+  }
   return isa<ac::BitsType, ac::EnumType>(type);
 }
 
@@ -921,8 +923,11 @@ LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) 
     return failure();
   auto &ids = definition.valueWires[value];
   auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
+  // Ordered Table queries use rank-two Table views and row maps internally.
+  const unsigned maxTableRank =
+      isa_and_nonnull<ac::TableViewOp, ac::TableMapOp>(value.getDefiningOp()) ? 2 : 1;
   for (const auto &leaf : *leaves) {
-    if (!detail::isStructuredLeaf(leaf.type) || leaf.width == 0 ||
+    if (!detail::isStructuredLeaf(leaf.type, maxTableRank) || leaf.width == 0 ||
         leaf.width > std::numeric_limits<unsigned>::max() - leaf.low)
       return site->emitOpError("structured value has an unsupported packed leaf");
     auto add = [&](ac::FieldPath path, bool tableField) -> LogicalResult {

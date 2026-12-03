@@ -941,10 +941,6 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
   for (auto [index, rule] : llvm::enumerate(plan.rules)) {
     if (!rule.sampled)
       continue;
-    if (llvm::any_of(rule.states, [&](unsigned index) {
-          return isa<ac::TableType>(plan.variables[index].getInitial().getType());
-        }))
-      return rule.operation.emitOpError("sampled guards require scalar or Struct state");
     if (rule.requirements.empty())
       continue;
     auto invalid = rule.operation.walk([&](Operation *op) {

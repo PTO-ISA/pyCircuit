@@ -13,7 +13,7 @@ bool isCombinational(mlir::Operation *op);
 mlir::LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                          mlir::Operation *op,
                                          llvm::StringRef scope);
-bool isStructuredLeaf(mlir::Type type);
+bool isStructuredLeaf(mlir::Type type, unsigned maxTableRank = 1);
 mlir::FailureOr<StructuredWritePath>
 describeStateFields(const ac::HardwareAnalysis &hardware,
                     ac::detail::SourceCheckBudget &budget, mlir::Type type,
