@@ -97,7 +97,7 @@ def compile_command(
     output: str | Path,
     package_prefix: str = "",
     interface_units: Sequence[str | Path] = (),
-    ir: str = "acir",
+    ir: str = "sac",
     replace: bool = False,
 ) -> _SourceCompileResult:
     """``pycircuit compile``: one source into one published source unit."""
@@ -461,7 +461,7 @@ def link_command(
     """
 
     if ir is None:
-        ir = "structured" if from_gfir is not None else "acir"
+        ir = "acir" if from_anchor is not None or target == "anchor" else "structured"
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
     if execution not in (None, "timing", "functional"):
@@ -502,7 +502,7 @@ def link_command(
             units,
             top=top,
             output=output,
-            target=target or "gfir",
+            target=target or "final",
             reset_semantics=reset_semantics or "strict",
             execution=execution,
             parameters=parameters,
@@ -622,7 +622,13 @@ def link_command(
             ],
             filesystem=fs,
         ) as locks:
-            command = [str(harness), "--reset-semantics", reset_semantics]
+            command = [
+                str(harness),
+                "--ir",
+                "acir",
+                "--reset-semantics",
+                reset_semantics,
+            ]
             if execution is not None:
                 command += ["--execution", execution]
             if parameter_bindings:

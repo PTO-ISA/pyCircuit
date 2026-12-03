@@ -47,7 +47,7 @@ def run_command(
     *,
     source: str,
     target: str,
-    ir: str = "acir",
+    ir: str = "structured",
     build_dir: str | None,
     toolchain: str | None,
     cycles: int | None,
@@ -158,6 +158,7 @@ def run_command(
                 if line.startswith(key + ":")
             ]
             if key == "PYC_EXAMPLE_IR" and not found:
+                # Earlier runs without a recorded selection used Source ACIR.
                 found = ["acir"]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(

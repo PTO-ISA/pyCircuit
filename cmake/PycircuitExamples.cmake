@@ -39,11 +39,11 @@ function(pycircuit_add_example name)
   cmake_language(DEFER CALL pycircuit_label_example_tests)
   cmake_parse_arguments(EX "" "TOP;PACKAGE;ENTRY_SOURCE;DRIVER;RUNNER;TIMEOUT_SECONDS;CYCLES;SYSTEM_TOP;SYSTEM_ENTRY_SOURCE;SYSTEM_CYCLES;SYSTEM_TIMEOUT_SECONDS" "SOURCES;MODEL_SOURCES;SYSTEM_SOURCES;PROVIDER_UNITS" ${ARGN})
   if(NOT PYC_EXAMPLE_IR)
-    set(PYC_EXAMPLE_IR acir)
+    set(PYC_EXAMPLE_IR structured)
   endif()
   set(_body_extension ac)
   set(_interface_extension interface.ac)
-  set(_source_ir_args)
+  set(_source_ir_args --ir acir)
   if(PYC_EXAMPLE_IR STREQUAL "structured")
     if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
        (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
@@ -263,7 +263,8 @@ function(pycircuit_add_example name)
         ${_helpers} VERBATIM)
   else()
     add_custom_command(OUTPUT "${_final}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir acir
+        ${_execution_args} -o "${_final}" --replace
       DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
   endif()
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")

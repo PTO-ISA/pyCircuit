@@ -259,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Republish the target under the same owner and artifact kind",
     )
-    compile_units.add_argument("--ir", choices=("acir", "sac"), default="acir")
+    compile_units.add_argument("--ir", choices=("sac", "acir"), default="sac")
     compile_units.set_defaults(fn=_cmd_compile)
 
     link_program = sub.add_parser(
@@ -267,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Link an explicitly listed unit closure into a verified design.",
     )
     link_program.add_argument("--execution", choices=("timing", "functional"))
-    link_program.add_argument("--ir", choices=("acir", "structured"))
+    link_program.add_argument(
+        "--ir", choices=("structured", "acir"), help="IR pipeline (default: structured)"
+    )
     link_program.add_argument(
         "units",
         nargs="*",
@@ -299,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         "--target",
         choices=("final", "gfir", "anchor"),
         default=None,
-        help="Output stage (default: final for acir, gfir for structured)",
+        help="Output stage (default: final)",
     )
     saved_program = link_program.add_mutually_exclusive_group()
     saved_program.add_argument(
@@ -319,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser(
         "run", help="Build and simulate a closed source system.", allow_abbrev=False
     )
-    run.add_argument("--ir", choices=("acir", "structured"), default="acir")
+    run.add_argument("--ir", choices=("structured", "acir"), default="structured")
     run.add_argument("--execution", choices=("functional", "timing"))
     run.add_argument("--model", help="Declared model entry for a typed request stream")
     run.add_argument(
@@ -373,7 +375,9 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
         project.add_argument("source")
-        project.add_argument("--ir", choices=("acir", "structured"), default="acir")
+        project.add_argument(
+            "--ir", choices=("structured", "acir"), default="structured"
+        )
         project.add_argument("--toolchain")
         project.add_argument("--timeout", type=int, default=180)
         if name == "verify":
