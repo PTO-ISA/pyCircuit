@@ -1,4 +1,4 @@
-"""Real Python Packet sources compile through the isolated source native harness."""
+"""Real Packet sources and private captures compile through the SAC producer."""
 
 from __future__ import annotations
 
@@ -15,9 +15,42 @@ from pycircuit._source_transport import _emit_source_transport
 
 pytestmark = pytest.mark.system
 
-ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = ROOT / "tests/system/fixtures/record_source_units"
-CANONICAL_PACKET = ROOT / "tests/integration/fixtures/source_language/packet.py"
+PACKET = """\
+import pycircuit as ac
+
+@ac.struct
+class Request:
+    value: ac.u8 = 0
+    valid: bool = False
+
+@ac.struct
+class Pair:
+    left: ac.u8 = 1
+    right: ac.u8 = 2
+
+def default_request() -> Request:
+    return Request()
+
+def default_pair() -> Pair:
+    return Pair()
+"""
+
+CONSUMER = """\
+import pycircuit as ac
+from demo.packet import Pair, Request, default_pair, default_request
+
+def read_defaults() -> ac.u8:
+    return default_request().value + default_pair().left
+
+def keyword_request() -> Request:
+    return Request(valid=True, value=7)
+
+def read_value() -> ac.u8:
+    return Request(valid=True, value=9).value
+
+def read_left() -> ac.u8:
+    return Pair(right=20, left=10).left
+"""
 
 
 @dataclass(frozen=True)
@@ -51,8 +84,8 @@ def _compile_unit(
 ) -> UnitResult:
     captured = _capture_source_file(source, source_root=source_root)
     transport = output_root / f"{source.stem}.transport.mlir"
-    body = output_root / f"{source.stem}.body.mlir"
-    interface = output_root / f"{source.stem}.interface.mlir"
+    body = output_root / f"{source.stem}.sac"
+    interface = output_root / f"{source.stem}.interface.sac"
     transport.write_text(_emit_source_transport(captured), encoding="utf-8")
     command = [
         str(_configured_harness()),
@@ -77,7 +110,9 @@ def _compile_unit(
 
 def _prepare_sources(tmp_path: Path) -> Path:
     source_root = tmp_path / "source"
-    shutil.copytree(FIXTURES, source_root)
+    source_root.mkdir()
+    (source_root / "packet.py").write_text(PACKET, encoding="utf-8")
+    (source_root / "consumer.py").write_text(CONSUMER, encoding="utf-8")
     return source_root
 
 
@@ -89,8 +124,8 @@ def _run_transport_text(
     headers: tuple[Path, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     transport = tmp_path / "mutated.transport.mlir"
-    body = tmp_path / "mutated.body.mlir"
-    interface = tmp_path / "mutated.interface.mlir"
+    body = tmp_path / "mutated.sac"
+    interface = tmp_path / "mutated.interface.sac"
     transport.write_text(transport_text, encoding="utf-8")
     command = [
         str(_configured_harness()),
@@ -127,7 +162,7 @@ def test_canonical_source_record_produces_body_and_interface(
 ) -> None:
     source_root = tmp_path / "canonical"
     source_root.mkdir()
-    shutil.copy2(CANONICAL_PACKET, source_root / "packet.py")
+    (source_root / "packet.py").write_text(PACKET, encoding="utf-8")
 
     packet = _compile_unit(
         source_root / "packet.py", source_root=source_root, output_root=tmp_path
@@ -137,8 +172,13 @@ def test_canonical_source_record_produces_body_and_interface(
     assert packet.body.is_file()
     assert packet.interface.is_file()
     interface = packet.interface.read_text(encoding="utf-8")
-    assert "demo.packet.Request" in interface
-    assert "demo.packet.Request.__init__" in interface
+    assert 'ac.struct "demo.packet.Request"' in interface
+    assert "demo.packet.default_request" in interface
+    assert "ac.struct.create" in interface
+    assert "ac.bits.constant" in interface
+    body = packet.body.read_text(encoding="utf-8")
+    assert "ac.struct.create" in body
+    assert "demo.packet.Pair" in body and "demo.packet.default_pair" in body
 
 
 def test_header_only_consumer_uses_defaults_kwargs_constructor_body_and_field_read(
@@ -167,9 +207,13 @@ def test_header_only_consumer_uses_defaults_kwargs_constructor_body_and_field_re
     assert "demo.packet.Request" in interface
     assert "ac.struct.create" in interface
     assert "ac.struct.get" in interface
-    assert "demo.consumer.default_request" in interface
+    assert "demo.consumer.read_defaults" in interface
     assert "demo.consumer.keyword_request" in interface
     assert "demo.consumer.read_value" in interface
+    body = consumer.body.read_text(encoding="utf-8")
+    assert "ac.struct.create" in body and "ac.struct.get" in body
+    assert "call @demo.packet.default_request" in body
+    assert "call @demo.packet.default_pair" in body
     assert saved_transport.read_text(encoding="utf-8") == consumer.transport.read_text(
         encoding="utf-8"
     )
@@ -178,12 +222,12 @@ def test_header_only_consumer_uses_defaults_kwargs_constructor_body_and_field_re
 @pytest.mark.parametrize(
     "expression, expected_terms",
     [
-        ("Request(unknown=1)", ("unknown", "keyword")),
-        ("Request(True, valid=False)", ("duplicate", "valid")),
-        ("Request(False, 1, 2)", ("too many", "positional")),
-        ("Required()", ("missing", "value")),
-        ("Modes(positional=1, keyword=2)", ("positional", "keyword")),
-        ("Modes(1, 2)", ("keyword", "positional")),
+        ("Request(unknown=1)", ("unknown", "field")),
+        ("Request(valid=True, valid=False)", ("duplicate", "field")),
+        ("Request(False, 1, 2)", ("named", "fields")),
+        ("Request()", ("imported", "every field")),
+        ("Request(valid=True, value=True)", ("unsigned boundary hardware type mismatch",)),
+        ("Request(valid=False, value=256)", ("integer interval is not proven",)),
     ],
 )
 def test_constructor_binding_errors_fail_at_native_import(
@@ -193,7 +237,7 @@ def test_constructor_binding_errors_fail_at_native_import(
     packet = _compile_packet(tmp_path, source_root)
     failing = source_root / "failing.py"
     failing.write_text(
-        "from .packet import Modes, Request, Required\n\n"
+        "from demo.packet import Request\n\n"
         "def construct() -> Request:\n"
         f"    return {expression}\n",
         encoding="utf-8",
@@ -208,7 +252,8 @@ def test_constructor_binding_errors_fail_at_native_import(
 
     assert result.completed.returncode != 0
     diagnostic = result.completed.stderr.lower()
-    assert all(term in diagnostic for term in expected_terms), diagnostic
+    assert all(term.lower() in diagnostic for term in expected_terms), diagnostic
+    assert not result.body.exists() and not result.interface.exists()
 
 
 @pytest.mark.parametrize(
@@ -283,7 +328,7 @@ def test_malformed_keyword_node_fails_with_diagnostic_not_crash(
     packet = _compile_packet(tmp_path, source_root)
     consumer = source_root / "malformed_keyword.py"
     consumer.write_text(
-        "from .packet import Request\n\n"
+        "from demo.packet import Request\n\n"
         "def construct() -> Request:\n"
         "    return Request(valid=True)\n",
         encoding="utf-8",
@@ -414,10 +459,9 @@ def test_dependencies_and_snapshots_are_canonical_under_reversed_import_order(
     source_root.mkdir()
     for stem in ("a", "z"):
         (source_root / f"{stem}.py").write_text(
-            f"class {stem.upper()}:\n"
-            "    value: bool\n"
-            "    def __init__(self, value: bool):\n"
-            "        self.value = value\n",
+            "import pycircuit as ac\n"
+            f"@ac.struct\nclass {stem.upper()}:\n"
+            "    value: bool\n",
             encoding="utf-8",
         )
     a = _compile_unit(
@@ -430,8 +474,8 @@ def test_dependencies_and_snapshots_are_canonical_under_reversed_import_order(
     assert z.completed.returncode == 0, z.completed.stderr
     ordered = source_root / "ordered.py"
     ordered.write_text(
-        "from .z import Z\n"
-        "from .a import A\n\n"
+        "from demo.z import Z\n"
+        "from demo.a import A\n\n"
         "def make() -> A:\n"
         "    return A(value=True)\n",
         encoding="utf-8",
@@ -445,9 +489,9 @@ def test_dependencies_and_snapshots_are_canonical_under_reversed_import_order(
     )
 
     assert result.completed.returncode == 0, result.completed.stderr
-    interface = result.interface.read_text(encoding="utf-8")
-    assert interface.index('path = "a.py"') < interface.index('path = "z.py"')
-    assert interface.index("demo.a.A") < interface.index("demo.z.Z")
+    body = result.body.read_text(encoding="utf-8")
+    assert body.index('path = "a.py"') < body.index('path = "z.py"')
+    assert body.index("demo.a.A") < body.index("demo.z.Z")
 
 
 @pytest.mark.parametrize(
