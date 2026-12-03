@@ -451,7 +451,8 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
     auto next = create(builder, loc, ac::BitsBinaryOp::getOperationName(),
                        {current, one(counterType)}, {counterType},
                        {builder.getNamedAttr("opcode", builder.getStringAttr("add"))})->getResult(0);
-    sac::StoreOp::create(builder, loc, counter, next, ValueRange{}, ArrayAttr());
+    sac::StoreOp::create(builder, loc, counter, next, ValueRange{}, ArrayAttr(),
+                         ArrayAttr());
     sac::YieldOp::create(builder, loc, call(plan.process, {packet}, execute.getArgument(3)).getOutputs());
   }
   auto snapshot = beginRule("__pyc_execution_snapshot", {}, plan.snapshot.getFunctionType().getResults());

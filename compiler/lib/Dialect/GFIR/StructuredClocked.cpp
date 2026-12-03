@@ -312,7 +312,7 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
 LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target,
                                           Value value, Value index,
                                           BodyUses *body, bool write) {
-  if (failed(verifyAttributes(op, write ? ArrayRef<StringRef>{"state", "fields"}
+  if (failed(verifyAttributes(op, write ? ArrayRef<StringRef>{"state", "fields", "row_fields"}
                                        : ArrayRef<StringRef>{"state"})))
     return failure();
   auto found = variables.find(target.getValue());
@@ -345,12 +345,21 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     auto table = dyn_cast<ac::TableType>(type);
     if (!table || !isa<ac::BitsType>(index.getType()))
       return op->emitOpError("indexed state write requires Table and Bits index");
-    if (plan.writePaths.contains(op) &&
+    auto rowFields = op->getAttrOfType<ArrayAttr>("row_fields");
+    if (rowFields && table.getShape().size() != 1)
+      return op->emitOpError("indexed row fields require a rank-one Table");
+    if (!rowFields && plan.writePaths.contains(op) &&
         (table.getShape().size() != 1 || !isa<ac::BitsType>(table.getElementType())))
       return op->emitOpError("indexed field writes require a rank-one Bits Table");
     if (failed(hardware.verifySourceIndex(index, table, {}, op)))
       return failure();
     type = table.getElementType();
+    if (rowFields) {
+      auto path = describeStateFields(hardware, budget, type, rowFields, op);
+      if (failed(path))
+        return failure();
+      type = path->types.back();
+    }
   }
   if (!ac::areEquivalentHardwareTypes(value.getType(), type))
     return op->emitOpError("state access payload type does not match its target");
@@ -887,8 +896,8 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
         if (auto write = dyn_cast<WriteOp>(op)) {
           if (auto state = plan.stateAccesses.find(write);
               state != plan.stateAccesses.end() && shared(state->second) &&
-              (write.getIndex() || write->getParentOfType<LoopOp>())) {
-            write.emitOpError("shared state requires directly sampled whole or field writes");
+              write->getParentOfType<LoopOp>()) {
+            write.emitOpError("shared state requires directly sampled writes outside loops");
             return WalkResult::interrupt();
           }
         } else if (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&

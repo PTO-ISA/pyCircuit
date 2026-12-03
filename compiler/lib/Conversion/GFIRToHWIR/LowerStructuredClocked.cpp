@@ -65,6 +65,8 @@ private:
   struct StateWriteDomain {
     ArrayRef<Attribute> fields;
     Value mask;
+    ArrayRef<Attribute> rowFields = {};
+    bool indexed = false;
   };
 
   struct StateWrite {
@@ -161,7 +163,9 @@ private:
   LogicalResult lowerOrdinal(gfir::OrdinalBitsOp converted, IRMapping &mapping,
                              std::optional<uint64_t> ordinal);
   LogicalResult snapshotEffect(gfir::EffectOp effect, IRMapping &mapping);
-  FailureOr<Value> indexedWrite(Value previous, Value index, Value replacement);
+  Value splatTable(Value value, ac::TableType table);
+  FailureOr<SmallVector<Value, 2>> indexedWrite(Value previous, Value index,
+       Value replacement, ArrayAttr rowFields = {}, Value path = {});
   LogicalResult bindStorage();
   LogicalResult bindObservations();
   struct MethodPlace {
@@ -455,7 +459,8 @@ FailureOr<Value> ClockedMaterializer::composeState(
         if (domain.fields.empty())
           selected.push_back(domain);
         else if (domain.fields.front() == name)
-          selected.push_back({domain.fields.drop_front(), domain.mask});
+          selected.push_back({domain.fields.drop_front(), domain.mask,
+                              domain.rowFields, domain.indexed});
       }
       Value oldField = project(previous);
       if (selected.empty()) {
@@ -468,9 +473,41 @@ FailureOr<Value> ClockedMaterializer::composeState(
     }
     return make(ac::StructCreateOp::getOperationName(), fields, {type})->getResult(0);
   }
-  if (llvm::any_of(domains, [](const auto &domain) { return !domain.fields.empty(); }) ||
-      (isa<ac::TableType>(type) && domains.size() != 1))
-    return source.emitOpError("cannot compose overlapping Table write domains");
+  if (llvm::any_of(domains, [](const auto &domain) { return !domain.fields.empty(); }))
+    return source.emitOpError("write domain has fields beyond its Struct payload");
+  if (auto table = dyn_cast<ac::TableType>(type);
+      table && (domains.size() != 1 || domains.front().indexed)) {
+    auto size = hardware.getTableSize(table, {}, source);
+    if (failed(size))
+      return failure();
+    SmallVector<Value> inputs{previous, candidate, splatTable(enable, table)};
+    for (const auto &domain : domains)
+      inputs.push_back(domain.indexed ? domain.mask : splatTable(domain.mask, table));
+    OperationState operation(source.getLoc(), ac::TableMapOp::getOperationName());
+    operation.addOperands(inputs);
+    operation.addTypes({type});
+    operation.addAttribute("shape", table.getShape());
+    operation.addAttribute("operandSegmentSizes",
+                           builder.getDenseI32ArrayAttr({static_cast<int32_t>(inputs.size()), 0}));
+    operation.addRegion();
+    auto *map = builder.create(operation);
+    auto *body = new Block;
+    map->getRegion(0).push_back(body);
+    body->addArgument(bits(std::max(1u, llvm::Log2_64_Ceil(*size))), source.getLoc());
+    auto oldRow = body->addArgument(table.getElementType(), source.getLoc());
+    auto newRow = body->addArgument(table.getElementType(), source.getLoc());
+    auto enabled = body->addArgument(bit, source.getLoc());
+    SmallVector<StateWriteDomain> rowDomains;
+    for (const auto &domain : domains)
+      rowDomains.push_back({domain.rowFields, body->addArgument(bit, source.getLoc())});
+    OpBuilder::InsertionGuard insertion(builder);
+    builder.setInsertionPointToEnd(body);
+    auto row = composeState(oldRow, newRow, enabled, rowDomains);
+    if (failed(row))
+      return failure();
+    make(ac::YieldOp::getOperationName(), {*row}, {});
+    return map->getResult(0);
+  }
   Value mask = domains.front().mask;
   for (const auto &domain : domains.drop_front())
     mask = binary("or", mask, domain.mask);
@@ -1211,18 +1248,31 @@ LogicalResult ClockedMaterializer::bindGraph() {
   return success();
 }
 
-FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
-                                                   Value replacement) {
+Value ClockedMaterializer::splatTable(Value value, ac::TableType table) {
+  auto type = ac::TableType::get(builder.getContext(), table.getShape(), value.getType());
+  return make(ac::TableSplatOp::getOperationName(), {value}, {type}, {
+      builder.getNamedAttr("shape", table.getShape())})->getResult(0);
+}
+
+FailureOr<SmallVector<Value, 2>> ClockedMaterializer::indexedWrite(
+    Value previous, Value index, Value replacement, ArrayAttr rowFields, Value path) {
   auto table = cast<ac::TableType>(previous.getType());
   auto size = hardware.getTableSize(table, {}, source);
   auto indexWidth = hardware.getPackedWidth(index.getType(), {}, source);
   if (failed(size) || failed(indexWidth))
     return failure();
   OperationState state(source.getLoc(), ac::TableMapOp::getOperationName());
-  state.addOperands({previous, index, replacement});
   state.addTypes({table});
   state.addAttribute("shape", table.getShape());
-  state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
+  if (path) {
+    state.addOperands({previous, splatTable(index, table),
+                       splatTable(replacement, table), splatTable(path, table)});
+    state.addTypes({ac::TableType::get(builder.getContext(), table.getShape(), bit)});
+    state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({4, 0}));
+  } else {
+    state.addOperands({previous, index, replacement});
+    state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
+  }
   state.addRegion();
   auto *mapped = builder.create(state);
   auto *body = new Block;
@@ -1233,6 +1283,9 @@ FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
   Value old = body->addArgument(table.getElementType(), source.getLoc());
   Value actual = body->addArgument(index.getType(), source.getLoc());
   Value value = body->addArgument(replacement.getType(), source.getLoc());
+  Value rowPath;
+  if (path)
+    rowPath = body->addArgument(bit, source.getLoc());
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPointToEnd(body);
   Type comparedType = *indexWidth > ordinalWidth ? index.getType() : ordinalType;
@@ -1249,9 +1302,19 @@ FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
   actual = widen(actual);
   Value equal = make(ac::BitsCompareOp::getOperationName(), {ordinal, actual}, {bit}, {
       builder.getNamedAttr("predicate", builder.getStringAttr("eq"))})->getResult(0);
-  Value next = merge(old, equal, value);
-  make(ac::YieldOp::getOperationName(), {next}, {});
-  return mapped->getResult(0);
+  if (!rowFields)
+    rowFields = builder.getArrayAttr({});
+  Value next = make(ac::ValueMergeOp::getOperationName(), {old, equal, value},
+      {old.getType(), bit}, {
+          builder.getNamedAttr("paths", builder.getArrayAttr({rowFields})),
+          builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})
+      ->getResult(0);
+  SmallVector<Value, 2> yielded{next};
+  if (rowPath)
+    yielded.push_back(binary("and", rowPath, equal));
+  make(ac::YieldOp::getOperationName(), yielded, {});
+  return SmallVector<Value, 2>(mapped->getResults().begin(),
+                               mapped->getResults().end());
 }
 
 FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
@@ -1402,10 +1465,11 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
         auto &current = local[place->slot];
         Value value = nested.lookup(write.getValue());
         if (place->index) {
-          auto next = indexedWrite(project(current, place->projection), place->index, value);
+          auto next = indexedWrite(project(current, place->projection), place->index,
+                                   value, write.getRowFieldsAttr());
           if (failed(next))
             return failure();
-          value = *next;
+          value = next->front();
         }
         if (place->projection)
           value = make(ac::ValueMergeOp::getOperationName(), {current, one, value},
@@ -1922,14 +1986,13 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       unsigned target = writeTarget;
       Value value = mapping.lookup(write.getValue());
       localIntents[target] = one;
-      if (sampled && target < stateWriterCounts.size() && stateWriterCounts[target] > 1) {
-        if (write.getIndex())
-          return write.emitOpError("shared state requires a whole or field write domain");
-        ArrayRef<Attribute> selectedFields;
-        if (path != plan.writePaths.end())
-          selectedFields = path->second.fields.getValue();
+      bool shared = sampled && target < stateWriterCounts.size() &&
+                    stateWriterCounts[target] > 1;
+      ArrayRef<Attribute> selectedFields;
+      if (path != plan.writePaths.end())
+        selectedFields = path->second.fields.getValue();
+      if (shared && !write.getIndex())
         sampled->stateWrites.push_back({target, {selectedFields, rawStatementPath()}});
-      }
       if (groupedWrite) {
         fieldTarget = target;
         fields.push_back(path->second.fields);
@@ -1942,10 +2005,22 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
           for (auto [field, type] : llvm::zip(path->second.fields, path->second.types))
             previous = make(ac::StructGetOp::getOperationName(), {previous}, {type}, {
                 builder.getNamedAttr("field", field)})->getResult(0);
-        auto next = indexedWrite(previous, mapping.lookup(write.getIndex()), value);
+        auto rowFields = write.getRowFieldsAttr();
+        Value rawPath;
+        if (shared) {
+          rawPath = rawStatementPath();
+          for (Value guard : sampled->rootGuards)
+            rawPath = binary("and", rawPath, guard);
+        }
+        auto next = indexedWrite(previous, mapping.lookup(write.getIndex()),
+                                 value, rowFields, rawPath);
         if (failed(next))
           return failure();
-        value = *next;
+        value = next->front();
+        if (shared)
+          sampled->stateWrites.push_back({target, {
+              selectedFields, next->back(),
+              rowFields ? rowFields.getValue() : ArrayRef<Attribute>{}, true}});
       }
       if (path != plan.writePaths.end())
         value = make(ac::ValueMergeOp::getOperationName(), {local[target], one, value},
@@ -2503,6 +2578,12 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       for (Attribute field : write.domain.fields)
         selectors.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("field", field)}));
+      if (write.domain.indexed)
+        selectors.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("index", builder.getI64IntegerAttr(0))}));
+      for (Attribute field : write.domain.rowFields)
+        selectors.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("field", field)}));
       writeDomains.push_back(builder.getDictionaryAttr({
           builder.getNamedAttr("candidate", builder.getI64IntegerAttr(candidate->second)),
           builder.getNamedAttr("selectors", builder.getArrayAttr(selectors)),
@@ -2510,8 +2591,9 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       Value mask = write.domain.mask;
       // A top-level guard is a prerequisite of the final fire even when it
       // follows this write. Expose these constraints to the disjointness proof.
-      for (Value guard : context.rootGuards)
-        mask = binary("and", mask, guard);
+      if (!write.domain.indexed)
+        for (Value guard : context.rootGuards)
+          mask = binary("and", mask, guard);
       yielded.push_back(mask);
     }
   }
@@ -2594,9 +2676,11 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       sampledEnables[state] = enable;
     }
   }
-  for (auto [ordinal, write] : llvm::enumerate(context.stateWrites))
-    stateContributions[write.state].back().domains.push_back(
-        {write.domain.fields, lowered->getResult(firstDomainMask + ordinal)});
+  for (auto [ordinal, write] : llvm::enumerate(context.stateWrites)) {
+    auto exported = write.domain;
+    exported.mask = lowered->getResult(firstDomainMask + ordinal);
+    stateContributions[write.state].back().domains.push_back(exported);
+  }
   for (auto [receiver, candidate] : childCandidates) {
     childRoutes[receiver].data = lowered->getResult(candidate);
     childRoutes[receiver].enable = lowered->getResult(candidate + 1);

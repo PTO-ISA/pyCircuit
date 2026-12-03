@@ -571,6 +571,11 @@ LogicalResult WriteOp::verify() {
     return emitOpError("requires an ordered Rule or Method body");
   if (getIndex() && !isa<ac::BitsType>(getIndex().getType()))
     return emitOpError("dynamic table index must have a Bits type");
+  if (auto fields = getRowFieldsAttr())
+    if (!getIndex() || fields.empty() || llvm::any_of(fields, [](Attribute field) {
+          return cast<StringAttr>(field).getValue().empty();
+        }))
+      return emitOpError("row fields require one index and nonempty names");
   if (auto fields = getFieldsAttr())
     if (fields.empty() || llvm::any_of(fields, [](Attribute field) {
           return cast<StringAttr>(field).getValue().empty();

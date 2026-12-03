@@ -1608,40 +1608,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (!ruleStates.contains(name))
           return updateAssignment(*access, *converted, statement, at,
                                   decl.symbol, values);
-        auto path = ArrayRef<TypedAccessStep>(access->steps);
-        if (isa<ac::TableType>(rootType) && !path.front().field &&
-            path.size() > 1 &&
-            llvm::all_of(path.drop_front(),
-                         [](const TypedAccessStep &step) { return bool(step.field); })) {
-          auto &index = access->steps.front();
-          if (failed(bindAccessIndex(*access, index, at, decl.symbol, values,
-                                     instances)))
-            return failure();
-          Value handle = values.lookup(name);
-          auto loc = statement.location(b.getContext(), source.path);
-          auto snapshot = createOp(at, loc, "sac.load", {handle}, {rootType}, {})
-                              ->getResult(0);
-          SmallVector<Attribute> rowFields;
-          for (const TypedAccessStep &step : path.drop_front())
-            rowFields.push_back(step.field.getAs<StringAttr>("name"));
-          auto updated = tableUpdate(snapshot, index.index, *converted,
-                                     rowFields, statement, at, decl.symbol);
-          if (failed(updated))
-            return failure();
-          createOp(at, loc, "sac.store", {handle, *updated}, {}, {});
-          return success();
-        }
-        SmallVector<Attribute> fields;
+        SmallVector<Attribute> fields, rowFields;
         SmallVector<Value> operands{values.lookup(name), *converted};
         for (auto &step : access->steps) {
           if (step.field) {
-            // sac.store applies the field path before the Table indices.
-            if (operands.size() > 2)
-              return error() << "a projected state store cannot follow a "
-                             "Table index with a field";
-            fields.push_back(step.field.getAs<StringAttr>("name"));
+            auto &path = operands.size() == 2 ? fields : rowFields;
+            path.push_back(step.field.getAs<StringAttr>("name"));
             continue;
           }
+          if (!rowFields.empty())
+            return error() << "an indexed state store supports one Table projection";
           if (failed(bindAccessIndex(*access, step, at, decl.symbol, values,
                                      instances)))
             return failure();
@@ -1650,6 +1626,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         SmallVector<NamedAttribute> attrs;
         if (!fields.empty())
           attrs.push_back(at.getNamedAttr("fields", at.getArrayAttr(fields)));
+        if (!rowFields.empty())
+          attrs.push_back(at.getNamedAttr("row_fields", at.getArrayAttr(rowFields)));
         createOp(at, statement.location(b.getContext(), source.path),
                  "sac.store", operands, {}, attrs);
         return success();

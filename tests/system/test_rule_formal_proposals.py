@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+from pathlib import Path
 
 import pytest
 from test_source_system_execution import (
@@ -12,12 +14,158 @@ from test_source_system_execution import (
     _bundle,
     _cli,
     _compile,
+    _install,
     _ok,
     _records,
     _run,
 )
 
 pytestmark = pytest.mark.system
+
+
+def _run_address_grants_rtl(rtl: Path, tmp_path: Path):
+    testbench = tmp_path / "address_grants_rtl.sv"
+    testbench.write_text(
+        """\
+module address_grants_rtl;
+  logic clk=0, rst=0, permit=0, i=0, j=1, allow=1;
+  logic [2:0] phase=0;
+  logic [7:0] a=17, b=34;
+  wire [63:0] result;
+  wire complete, sampling_error, error;
+  pyc_root dut(.req_a(1'b1), .req_b(1'b1), .i(i), .j(j),
+    .write_a(a), .write_b(b), .allow(allow), .result(result),
+    .pyc_7079635f636c6b(clk), .pyc_7079635f727374(rst),
+    .pyc_phase(phase), .pyc_root_commit_ok(permit),
+    .pyc_check_complete(complete), .pyc_sampling_error(sampling_error),
+    .pyc_local_error(error));
+
+  task automatic prepare(input logic expected_error);
+    #1; phase=1; #1;
+    if (complete !== 1 || sampling_error !== 0 || error !== expected_error)
+      $fatal(1, "incorrect prepared checks: %b/%b/%b", complete,sampling_error,error);
+  endtask
+  task automatic commit;
+    permit=1; phase=2; #1; phase=0; permit=0; #1;
+  endtask
+  task automatic discard;
+    permit=0; phase=3; #1; phase=0; #1;
+  endtask
+  task automatic check_value(input logic [63:0] expected);
+    if (result !== expected) $fatal(1, "expected %h, got %h",expected,result);
+  endtask
+
+  initial begin
+    #1; permit=1; phase=4; #1; commit();
+    prepare(0); check_value(64'h1122); commit();
+    clk=1; prepare(0); check_value(64'h1122); discard();
+    prepare(0); check_value(64'h1122); commit();
+    clk=0; a=51; b=68; prepare(0); check_value(64'h11ee22dd11223344); commit();
+    clk=1; allow=0; prepare(1); discard();
+    allow=1; prepare(0); check_value(64'h11ee22dd11223344); commit();
+    clk=0; prepare(0); check_value(64'h33cc44bb33443344); commit();
+    // A collision at the same address denies only the second Rule's write.
+    i=0; j=0; a=85; b=102; clk=1; prepare(0); commit();
+    clk=0; prepare(0); check_value(64'h55aa44bb55445566); discard();
+    $display("ADDRESS_GRANTS_RTL_OK"); $finish;
+  end
+endmodule
+""",
+        encoding="utf-8",
+    )
+    build = tmp_path / "verilated"
+    _ok(_run([
+        "verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-BLKANDNBLK", "--top-module",
+        "address_grants_rtl", "--Mdir", str(build),
+        str(_install() / "include/verilog/dffe.v"), str(rtl / "design_top.sv"),
+        *map(str, sorted((rtl / "sources").rglob("*.v"))), str(testbench),
+    ]))
+    assert "ADDRESS_GRANTS_RTL_OK" in _ok(_run([str(build / "Vaddress_grants_rtl")]))
+
+
+def test_table_field_writers_obey_their_address_grants(tmp_path):
+    test_inputs = Path(__file__).resolve().parents[1] / "compiler/lit/Source/Inputs"
+    fixture = test_inputs / "source_check_execution/address_grants.py"
+    source = tmp_path / fixture.name
+    shutil.copyfile(fixture, source)
+    unit = tmp_path / "unit"
+    _ok(_compile(tmp_path, source.name, unit))
+    top = "checks.address_grants.Top"
+    gfir = tmp_path / "gfir"
+    _ok(_cli("link", str(unit), "--top", top, "--target", "gfir", "-o", str(gfir)))
+    assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert assembly.count("gfir.var @entries") == 1
+    assert assembly.count("row_fields") == 4
+    assert "ac.sampled_admission" not in assembly and "ac.table.map" not in assembly
+
+    final = tmp_path / "final.ac"
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+    install = _install()
+    assembly = final.read_text(encoding="utf-8")
+    field_a = 'selectors = [{index = 0 : i64}, {field = "a"}]'
+    field_b = 'selectors = [{index = 0 : i64}, {field = "b"}]'
+    assert assembly.count(field_a) == assembly.count(field_b) == 2
+    forged = tmp_path / "wrong-field.ac"
+    forged.write_text(assembly.replace(field_a, field_b, 1), encoding="utf-8")
+    validation = _run([str(install / "bin/pycircuit-opt"), str(forged), "--ac-verify-hardware"])
+    assert validation.returncode != 0
+    assert "selected-write data/mask does not share the exact address and selected field" in validation.stderr
+
+    rtl = tmp_path / "rtl"
+    _ok(_cli("emit", str(final), "--target", "verilog", "-o", str(rtl)))
+    _run_address_grants_rtl(rtl, tmp_path)
+    emitted = tmp_path / "cpp"
+    _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(emitted)))
+    sources = sorted(emitted.rglob("*.cpp"))
+    sources = [part for part in sources if part.name != "simulation_main.cpp"]
+    assert sources
+    runner = tmp_path / "address-oracle"
+    _ok(_run([
+        os.environ.get("CXX", "c++"), "-std=c++20", "-O0", "-pthread", "-DT3_CASE=6",
+        f"-I{install / 'include'}", f"-I{emitted}",
+        str(test_inputs / "source-check-execution.cpp"), *map(str, sources),
+        str(install / "lib/libpyc6_runtime.a"), "-o", str(runner),
+    ]))
+    traces = [_ok(_run([str(runner), workers])) for workers in ("1", "2")]
+    assert traces[0] == traces[1]
+    assert "DIRECT address-domains-owner-check-suffix-discard-clock-rollback" in traces[0]
+    rows = {fields[1]: fields[2:] for fields in map(str.split, traces[0].splitlines())
+            if fields[:1] == ["ROW"]}
+    expected = {
+        "address-low": (1, 0x1122),
+        "address-rise": (2, 0x1122),
+        "address-observe": (3, 0x11EE22DD11223344),
+        "address-host-reset": (1, 0x3344),
+        "address-observe-reset": (2, 0x33CC44BB33443344),
+    }
+    for label, (epoch, value) in expected.items():
+        row = rows[label]
+        assert row[:4] == ["1", str(epoch), "0", "-"]
+        assert row[8:] == ["1", f"{value:064b}"]
+    for label in ("address-failure", "address-terminal"):
+        row = rows[label]
+        assert row[:3] == ["3", "3", "3"] and row[8:] == ["0", "-"]
+        assert bytes.fromhex(row[3]).decode() == "source_check_failed"
+        assert bytes.fromhex(row[4]).decode() == "address grant suffix"
+        assert bytes.fromhex(row[5]).decode() == "root"
+        location = json.loads(bytes.fromhex(row[6]))
+        assert location["path"] == fixture.name
+        check = json.loads(bytes.fromhex(row[7]))
+        assert check["check"]["site"]["definition"] == top
+    assert rows["address-failure"][6:8] == rows["address-terminal"][6:8]
+
+    original = final.read_bytes()
+    invalid = fixture.read_text(encoding="utf-8").replace(
+        "grant_b = req_b & (~grant_a | (i != j))", "grant_b = req_b",
+    )
+    assert invalid != source.read_text(encoding="utf-8")
+    source.write_text(invalid, encoding="utf-8")
+    bad_unit = tmp_path / "bad-unit"
+    _ok(_compile(tmp_path, source.name, bad_unit))
+    rejected = _cli("link", str(bad_unit), "--top", top, "-o", str(final), "--replace")
+    assert rejected.returncode != 0
+    assert "unordered writers have a possible field/address collision" in rejected.stderr
+    assert final.read_bytes() == original
 
 
 def test_partial_table_formals_preserve_rows_and_unknown_payloads(tmp_path):

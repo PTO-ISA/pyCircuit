@@ -189,7 +189,8 @@ def SAC_StoreOp : SAC_Op<"store", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Write a transaction candidate, nested field or indexed row";
   let arguments = (ins ACIR_StateType:$state, AnyType:$value,
-      Variadic<ACIR_BitsType>:$indices, OptionalAttr<StrArrayAttr>:$fields);
+      Variadic<ACIR_BitsType>:$indices, OptionalAttr<StrArrayAttr>:$fields,
+      OptionalAttr<StrArrayAttr>:$row_fields);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

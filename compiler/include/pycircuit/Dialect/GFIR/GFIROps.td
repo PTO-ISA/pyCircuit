@@ -143,7 +143,8 @@ def GFIR_WriteOp : GFIR_Op<"write", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Update a transaction candidate, nested field or indexed row";
   let arguments = (ins FlatSymbolRefAttr:$state, AnyType:$value,
-      Optional<AnyType>:$index, OptionalAttr<StrArrayAttr>:$fields);
+      Optional<AnyType>:$index, OptionalAttr<StrArrayAttr>:$fields,
+      OptionalAttr<StrArrayAttr>:$row_fields);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

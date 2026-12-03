@@ -982,6 +982,12 @@ LogicalResult StoreOp::verify() {
     return emitOpError("requires an ordered Rule, Method, If, Match or Loop body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("state stores are forbidden in guards");
+  if (auto fields = getRowFieldsAttr())
+    if (getIndices().size() != 1 || fields.empty() ||
+        llvm::any_of(fields, [](Attribute field) {
+          return cast<StringAttr>(field).getValue().empty();
+        }))
+      return emitOpError("row fields require one index and nonempty names");
   if (auto fields = getFieldsAttr())
     if (fields.empty() || llvm::any_of(fields, [](Attribute field) {
           return cast<StringAttr>(field).getValue().empty();
