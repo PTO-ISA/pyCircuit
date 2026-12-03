@@ -1012,7 +1012,8 @@ private:
   FailureOr<ModuleDecl> signature(const AstNode &node);
   FailureOr<Type> portType(const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<ac::StaticExprAttr> staticExpr(const AstNode &node,
-                                           FlatSymbolRefAttr owner);
+                                           FlatSymbolRefAttr owner,
+                                           const llvm::StringMap<Value> *locals = nullptr);
   FailureOr<SliceShape> resolveSlice(const AstNode &slice, Type base,
                                      FlatSymbolRefAttr owner);
   bool concatCall(const AstNode &node) const;
@@ -2576,7 +2577,8 @@ LogicalResult Importer::stageEnums() {
 }
 
 FailureOr<ac::StaticExprAttr>
-Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol) {
+Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
+                     const llvm::StringMap<Value> *locals) {
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};
@@ -2587,6 +2589,20 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol) {
         b.getNamedAttr("location", sourceSpan(b, source.path, node)));
     return ac::StaticExprAttr::get(b.getContext(), b.getDictionaryAttr(fields));
   };
+  if (locals && node.kind() == "Name") {
+    if (Value value = locals->lookup(node.string("id"))) {
+      auto facts = valueInfo(value);
+      auto integer = dyn_cast_or_null<ac::MathIntAttr>(facts.closedSourceConstant);
+      if (!integer || facts.sourceKind != ac::detail::ValueKind::Integer ||
+          fixedValues.contains(value))
+        return error() << "a range bound requires a closed Integer value";
+      auto literal = b.getDictionaryAttr({
+          b.getNamedAttr("kind", b.getStringAttr("integer")),
+          b.getNamedAttr("value", integer)});
+      NamedAttribute field = b.getNamedAttr("value", literal);
+      return wrap("literal", field);
+    }
+  }
   if (node.kind() == "Constant" || sourceConstant(node)) {
     DictionaryAttr value = node.kind() == "Constant"
                                ? staticValue(b, node.get("value"), error)
@@ -2617,8 +2633,8 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol) {
                                           : StringRef();
     if (opcode.empty())
       return error() << "unsupported static binary operator";
-    auto lhs = staticExpr(node.child("left"), ownerSymbol);
-    auto rhs = staticExpr(node.child("right"), ownerSymbol);
+    auto lhs = staticExpr(node.child("left"), ownerSymbol, locals);
+    auto rhs = staticExpr(node.child("right"), ownerSymbol, locals);
     if (failed(lhs) || failed(rhs))
       return failure();
     SmallVector<NamedAttribute> fields{
@@ -3509,12 +3525,18 @@ FailureOr<Value> Importer::expression(
         return mlir::emitError(node.location(b.getContext(), source.path))
                << "a Rule read as a value requires exactly one result: '"
                << name << "'";
-      return createOp(at, node.location(b.getContext(), source.path),
-                      "sac.result", {}, {rule->second.results.front()},
-                      {at.getNamedAttr("rule",
-                                       FlatSymbolRefAttr::get(b.getContext(), name)),
-                       at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
-          ->getResult(0);
+      Value result =
+          createOp(at, node.location(b.getContext(), source.path),
+                   "sac.result", {}, {rule->second.results.front()},
+                   {at.getNamedAttr("rule",
+                                    FlatSymbolRefAttr::get(b.getContext(), name)),
+                    at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
+              ->getResult(0);
+      const Port &output = rule->second.resultContracts.front();
+      remember(result, output.sourceKind);
+      if (output.fixedBits)
+        fixedValues.insert(result);
+      return result;
     }
   }
   if (node.kind() == "Name" &&

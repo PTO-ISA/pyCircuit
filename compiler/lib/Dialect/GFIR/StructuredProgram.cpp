@@ -1413,10 +1413,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
           (module.getSymName() != result.root.getCalleeAttr().getValue() ||
            !detail::hasGeneratedDomain(result.root)))
         return rule.operation->emitOpError("assertions require the selected generated-default-domain root");
-      if (!rule.observations.empty() &&
-          (module.getSymName() != result.root.getCalleeAttr().getValue() ||
-           result.root.getKind() != "system"))
-        return rule.operation->emitOpError("observations require the selected closed System root");
+      if (!rule.observations.empty() && result.root.getKind() != "system")
+        return rule.operation->emitOpError("observations require a closed System");
     }
     for (auto [index, rule] : llvm::enumerate(definition.clocked->rules))
       rules.try_emplace(rule.operation.getSymName(), index);

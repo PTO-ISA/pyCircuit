@@ -83,6 +83,8 @@ def _compile_link(source: Path, output: Path, package: str) -> Path:
     for name in ("types.py", "counter.py", "design_top.py"):
         command = [
             "compile",
+            "--ir",
+            "sac",
             "-c",
             str(source / name),
             "--source-root",
@@ -102,6 +104,10 @@ def _compile_link(source: Path, output: Path, package: str) -> Path:
     final = output / "final.ac"
     _cli(
         "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         *(str(by_name[name]) for name in ("types.py", "counter.py", "design_top.py")),
         "--top",
         f"{package}.design_top.DesignTop",
@@ -320,6 +326,8 @@ def Top(input: ac.u5, pyc_696e707574: ac.bits[65]) -> tuple[ac.u5, Packet]:
     unit, final = tmp_path / "unit", tmp_path / "final.ac"
     _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -329,7 +337,18 @@ def Top(input: ac.u5, pyc_696e707574: ac.bits[65]) -> tuple[ac.u5, Packet]:
         "-o",
         str(unit),
     )
-    _cli("link", str(unit), "--top", "ports.layout.Top", "-o", str(final))
+    _cli(
+        "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
+        str(unit),
+        "--top",
+        "ports.layout.Top",
+        "-o",
+        str(final),
+    )
     maps = []
     for target in ("cpp", "verilog"):
         output = tmp_path / target

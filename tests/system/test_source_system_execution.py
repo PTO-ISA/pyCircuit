@@ -114,7 +114,9 @@ def _source(
     return source
 
 
-def _compile(source: Path, filename: str, output: Path, providers=()):
+def _compile(
+    source: Path, filename: str, output: Path, providers=(), *, ir: str | None = None
+):
     arguments = [
         "compile",
         "-c",
@@ -128,6 +130,8 @@ def _compile(source: Path, filename: str, output: Path, providers=()):
     ]
     for provider in providers:
         arguments += ["-I", str(provider)]
+    if ir:
+        arguments += ["--ir", ir]
     return _cli(*arguments)
 
 
@@ -3867,6 +3871,8 @@ def test_public_run_builds_and_executes_closed_system(tmp_path, target):
     result = _cli(
         "run",
         str(source),
+        "--ir",
+        "structured",
         "--target",
         target,
         "--toolchain",
@@ -3883,6 +3889,8 @@ def test_public_run_builds_and_executes_closed_system(tmp_path, target):
         failed = _cli(
             "run",
             str(source),
+            "--ir",
+            "structured",
             "--target",
             target,
             "--toolchain",
@@ -3914,6 +3922,8 @@ def test_parallel_public_run_backends_keep_independent_default_builds(tmp_path):
                 "pycircuit.cli",
                 "run",
                 str(source),
+                "--ir",
+                "structured",
                 "--target",
                 target,
                 "--toolchain",
@@ -3959,6 +3969,8 @@ def test_public_run_rejects_a_reusable_module_bundle(tmp_path):
     result = _cli(
         "run",
         str(source),
+        "--ir",
+        "structured",
         "--toolchain",
         str(_install()),
         "--build-dir",
