@@ -538,6 +538,7 @@ def link_command(
     reset_semantics = reset_semantics or "strict"
     if reset_semantics not in ("strict", "if_one"):
         raise _DriverError("reset semantics must be strict or if_one")
+    parameter_bindings = _read_parameter_bindings(parameters)
     fs = filesystem or _PublicationFileSystem()
     destination = Path(output)
     harness = _native_helper("design")
