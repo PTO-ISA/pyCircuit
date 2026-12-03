@@ -312,7 +312,9 @@ extractStructuredSourceInterface(ModuleOp body) {
     Region &region = operation.getRegion(0);
     if (!region.empty())
       for (Operation &nested : region.front()) {
-        if (nested.getName().getStringRef() != "sac.method")
+        if (nested.getName().getStringRef() != "sac.method" ||
+            SymbolTable::getSymbolVisibility(&nested) ==
+                SymbolTable::Visibility::Private)
           continue;
         auto methodType = nested.getAttrOfType<TypeAttr>("function_type");
         auto methodName = nested.getAttrOfType<StringAttr>("sym_name");
@@ -333,13 +335,16 @@ extractStructuredSourceInterface(ModuleOp body) {
         if (argumentNames.size() != signature.getNumInputs())
           return nested.emitOpError(
               "method argument_names do not match its signature");
-        methods.push_back(builder.getDictionaryAttr(
+        NamedAttrList method(
             {builder.getNamedAttr("name", methodName),
              builder.getNamedAttr("type", methodType),
              builder.getNamedAttr("argument_names", argumentNames),
              builder.getNamedAttr(
                  "guard", builder.getBoolAttr(nested.getNumRegions() > 1 &&
-                                              !nested.getRegion(1).empty()))}));
+                                              !nested.getRegion(1).empty()))});
+        if (auto kinds = nested.getAttrOfType<DictionaryAttr>("result_kinds"))
+          method.set("result_kinds", kinds);
+        methods.push_back(method.getDictionary(builder.getContext()));
       }
     OperationState state(operation.getLoc(), "sac.module.import");
     state.addAttributes(

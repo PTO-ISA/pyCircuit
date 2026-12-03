@@ -2599,18 +2599,23 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
 
     provider = tmp_path / "tuple provider"
     consumer = tmp_path / "tuple consumer"
-    _ok(_compile(source, "multi_output_provider.py", provider))
+    _ok(_compile(source, "multi_output_provider.py", provider, ir="sac"))
     provider_receipt = json.loads((provider / "unit.json").read_text())
     interface = provider / provider_receipt["files"]["interface"]
     contract = next(
         line
         for line in interface.read_text().splitlines()
-        if 'sym_name = "checks.multi_output_provider.StatefulTuple"' in line
+        if line.strip().startswith(
+            "sac.module.import @checks.multi_output_provider.StatefulTuple("
+        )
     )
     assert 'output_names = ["result_0", "result_1", "result_2"]' in contract
-    assert 'ac.return_form = "tuple"' in contract
-    assert contract.count('source_kind = "nominal"') == 2
-    assert contract.count('source_kind = "fixed_bits"') >= 1
+    assert (
+        '-> (!ac.struct<"checks.multi_output_provider.Header">, '
+        '!ac.struct<"checks.multi_output_provider.Payload">, !ac.bits<1>)'
+        in contract
+    )
+    assert 'result_kinds = {result_2 = "fixed_bits"}' in contract
 
     provider_source = source / "multi_output_provider.py"
     body = provider / provider_receipt["files"]["body"]
@@ -2622,7 +2627,7 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     body.rename(hidden_body)
     depfile.rename(hidden_depfile)
     try:
-        _ok(_compile(source, "multi_output_bench.py", consumer, [provider]))
+        _ok(_compile(source, "multi_output_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden_body.rename(body)
         hidden_depfile.rename(depfile)
@@ -2641,6 +2646,10 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",

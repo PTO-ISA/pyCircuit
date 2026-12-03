@@ -832,8 +832,10 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (!rule.assertions.empty() || !rule.observations.empty()) {
       auto unsupported = rule.operation.walk([&](Operation *op) {
         bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (loopWritesState(op) || (isa<CallOp>(op) && !resource)) {
-          op->emitOpError("effect Rule requires direct resources and value-only loops");
+        if (loopWritesState(op) ||
+            (isa<CallOp>(op) && !resource && !plan.methodCalls.contains(op))) {
+          op->emitOpError("effect Rule requires local Methods, direct resources "
+                          "and value-only loops");
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -1088,9 +1090,12 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     }
     for (auto [ordinal, observation] : llvm::enumerate(rule.observations)) {
       auto effect = observation.operation;
-      if (effect.getKind() == "report" &&
-          !reportNames.insert(effect.getSpecAttr().getAs<StringAttr>("name").getValue()).second)
-        return effect.emitOpError("report name is already used for this logical owner");
+      if (effect.getKind() == "report") {
+        auto name = effect.getSpecAttr().getAs<StringAttr>("name").getValue();
+        if (!reportNames.insert(name).second)
+          return effect.emitOpError("report name must be unique within logical owner: ")
+                 << name;
+      }
       uint64_t slots = std::max<std::size_t>(1, effect.getValues().size());
       if (slots > std::numeric_limits<unsigned>::max() - firstSlot)
         return effect.emitOpError("observation slot inventory exceeds Runtime capacity");

@@ -749,7 +749,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // The source reads a Rule name as that Rule's value for this cycle. Each
   // declared Rule result is one sac.result in the module graph.
   auto ruleResults = [&](const AstNode &element) -> bool {
-    return element.kind() == "Name" && rules.contains(element.string("id"));
+    if (element.kind() != "Name")
+      return false;
+    auto found = rules.find(element.string("id"));
+    return found != rules.end() && found->second.lexical;
   };
   auto lowerRuleResults = [&](const AstNode &element)
       -> FailureOr<SmallVector<Value>> {
@@ -859,6 +862,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
 
   auto &methods = sourceMethods[decl.node.string("name")];
+  std::function<FailureOr<StringAttr>(SourceCallableDecl &)> bindInvokedRule;
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
                             bool isMethod,
@@ -962,7 +966,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           if (method != own.end()) {
             if (failed(refusePure(/*memory=*/false)))
               return failure();
-            const SourceCallableDecl &callee = method->second;
+            SourceCallableDecl &callee = method->second;
+            StringAttr interface = callAt.getStringAttr(methodName);
+            if (callee.syntax.marker == MarkerKind::Rule) {
+              auto internal = bindInvokedRule(callee);
+              if (failed(internal))
+                return failure();
+              interface = *internal;
+            }
             size_t argCount = call.array("args").size();
             if (argCount != callee.inputs.size() ||
                 !call.array("keywords").empty())
@@ -990,8 +1001,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                 callAt, call.location(b.getContext(), source.path),
                 "sac.call", actuals, callee.results,
                 {callAt.getNamedAttr("self", callAt.getUnitAttr()),
-                 callAt.getNamedAttr("interface",
-                                     callAt.getStringAttr(methodName)),
+                 callAt.getNamedAttr("interface", interface),
                  callAt.getNamedAttr("function_type", TypeAttr::get(callType)),
                  callAt.getNamedAttr(
                      "operandSegmentSizes",
@@ -1236,13 +1246,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                         target->getName().getStringRef() != "sac.module.import"))
           target = headers.lookupDeclaration(refType.getModule());
         FunctionType methodType;
+        DictionaryAttr methodResultKinds;
         if (target && target->getName().getStringRef() == "sac.module") {
           for (Operation &op : target->getRegion(0).front())
             if (op.getName().getStringRef() == "sac.method" &&
+                SymbolTable::getSymbolVisibility(&op) !=
+                    SymbolTable::Visibility::Private &&
                 op.getAttrOfType<StringAttr>("sym_name").getValue() ==
                     methodName) {
               methodType = cast<FunctionType>(
                   op.getAttrOfType<TypeAttr>("function_type").getValue());
+              methodResultKinds = op.getAttrOfType<DictionaryAttr>("result_kinds");
               break;
             }
         } else if (target &&
@@ -1254,6 +1268,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               auto type = entry.getAs<TypeAttr>("type");
               if (name && type && name.getValue() == methodName) {
                 methodType = cast<FunctionType>(type.getValue());
+                methodResultKinds = entry.getAs<DictionaryAttr>("result_kinds");
                 break;
               }
             }
@@ -1295,6 +1310,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  b.getDenseI32ArrayAttr(
                      {1, static_cast<int32_t>(argCount)}))},
             0);
+        for (auto [ordinal, result] : llvm::enumerate(invocation->getResults())) {
+          if (!isa<ac::BitsType>(result.getType()))
+            continue;
+          auto kind = methodResultKinds
+                          ? methodResultKinds.getAs<StringAttr>(std::to_string(ordinal))
+                          : StringAttr();
+          if (kind && kind.getValue() == "boolean")
+            remember(result, ac::detail::ValueKind::Boolean);
+          else if (kind && kind.getValue() == "integer")
+            remember(result, ac::detail::ValueKind::Integer);
+          else
+            fixedValues.insert(result);
+        }
         return std::optional<SmallVector<Value>>(
             llvm::map_to_vector(invocation->getResults(),
                                 [](Value value) { return value; }));
@@ -2057,9 +2085,27 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
           if (callable.results.size() != callable.resultContracts.size())
             return error() << "Rule result contracts differ in count";
-          // A multi-result Rule returns an ordered Tuple, evaluated one
-          // element per declared result.
-          if (callable.results.size() != 1) {
+          // An explicitly Tuple-shaped return is unpacked even with a single
+          // field (whose hardware type might itself be an aggregate).
+          if (callable.returnShape == ReturnShape::Tuple) {
+            if (valueNode.kind() == "Call") {
+              auto invocation = methodCall(valueNode, inside, values);
+              if (failed(invocation))
+                return failure();
+              if (invocation->has_value()) {
+                auto &results = **invocation;
+                if (results.size() != callable.results.size())
+                  return error() << "returned call results differ from the "
+                                    "declared Tuple";
+                for (auto [result, type] : llvm::zip(results, callable.results)) {
+                  auto exact = exactType(result, type, valueNode, inside);
+                  if (failed(exact))
+                    return failure();
+                  yielded.push_back(*exact);
+                }
+                continue;
+              }
+            }
             if (valueNode.kind() != "Tuple" ||
                 valueNode.array("elts").size() != callable.results.size())
               return error() << "a multi-result Rule returns an ordered Tuple "
@@ -2206,6 +2252,45 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       createOp(inside, declaration.location(b.getContext(), source.path),
                "sac.yield", yielded, {}, {});
       return success();
+  };
+
+  // An explicitly called global Rule evaluates within the caller's
+  // transaction. Its typed body is shared across that Module's call sites.
+  llvm::StringMap<StringAttr> invokedRules;
+  llvm::StringSet<> bindingInvokedRules;
+  bindInvokedRule = [&](SourceCallableDecl &callee) -> FailureOr<StringAttr> {
+    StringRef name = callee.declaration.string("name");
+    if (auto cached = invokedRules.lookup(name))
+      return cached;
+    if (callee.lexical || !callee.type || callee.inferResults ||
+        !callee.assignedFormals.empty())
+      return error() << "an invoked Rule requires resolved value-only ports";
+    if (!bindingInvokedRules.insert(name).second)
+      return error() << "recursive invoked Rule '" << name << "'";
+    auto finish = llvm::scope_exit([&] { bindingInvokedRules.erase(name); });
+
+    std::string stem = ("__pyc_rule_" + Twine(name)).str(), symbol = stem;
+    for (unsigned suffix = 1; methods.contains(symbol) ||
+         declaredNames.contains(symbol); ++suffix)
+      symbol = (Twine(stem) + "__" + Twine(suffix)).str();
+    declaredNames.insert(symbol);
+    auto callableName = at.getStringAttr(symbol);
+    Operation *method = createOp(
+        at, callee.declaration.location(b.getContext(), source.path),
+        "sac.method", {}, {},
+        {at.getNamedAttr("sym_name", callableName),
+         at.getNamedAttr("sym_visibility", at.getStringAttr("private")),
+         at.getNamedAttr("function_type", TypeAttr::get(callee.type))},
+        callee.syntax.guard ? 2 : 1);
+    llvm::StringMap<StateOwner> noStates;
+    if (failed(emitRuleRegion(method->getRegion(0), callee, callee.declaration,
+                              false, true, {}, noStates)) ||
+        (callee.syntax.guard &&
+         failed(emitRuleRegion(method->getRegion(1), callee, callee.declaration,
+                               true, true, {}, noStates))))
+      return failure();
+    invokedRules[name] = callableName;
+    return callableName;
   };
 
   auto templateRule = [&](AstNode call) -> SourceCallableDecl * {
@@ -2455,6 +2540,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       callableAttrs.push_back(
           at.getNamedAttr("argument_names", at.getArrayAttr(argumentNames)));
     }
+    if (isMethod) {
+      SmallVector<NamedAttribute> kinds;
+      for (auto [ordinal, output] : llvm::enumerate(callable.resultContracts)) {
+        StringRef kind;
+        if (output.sourceKind == ac::detail::ValueKind::Boolean)
+          kind = "boolean";
+        else if (output.sourceKind == ac::detail::ValueKind::Integer)
+          kind = "integer";
+        if (!kind.empty())
+          kinds.push_back(at.getNamedAttr(std::to_string(ordinal), at.getStringAttr(kind)));
+      }
+      if (!kinds.empty())
+        callableAttrs.push_back(at.getNamedAttr("result_kinds", at.getDictionaryAttr(kinds)));
+    }
     Operation *rule = createOp(
         at, declaration.location(b.getContext(), source.path),
         isMethod ? "sac.method" : "sac.rule",
@@ -2671,7 +2770,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         continue;
       }
       SmallVector<Value> results;
-      if (moduleCall(rhs)) {
+      if (ruleResults(rhs)) {
+        auto read = lowerRuleResults(rhs);
+        if (failed(read))
+          return failure();
+        results.assign(read->begin(), read->end());
+      } else if (moduleCall(rhs)) {
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
         auto call = structuredModuleCall(rhs, values, bindingName);

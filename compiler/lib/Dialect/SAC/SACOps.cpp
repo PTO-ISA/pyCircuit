@@ -266,6 +266,20 @@ static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
   return success();
 }
 
+static LogicalResult verifyMethodResultKinds(Operation *op, Attribute raw,
+                                             TypeRange results) {
+  if (!raw)
+    return success();
+  auto kinds = dyn_cast<DictionaryAttr>(raw);
+  if (!kinds)
+    return op->emitOpError("Method result_kinds must be a dictionary");
+  Builder builder(op->getContext());
+  SmallVector<Attribute> ordinals;
+  for (size_t ordinal = 0; ordinal < results.size(); ++ordinal)
+    ordinals.push_back(builder.getStringAttr(std::to_string(ordinal)));
+  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), results);
+}
+
 LogicalResult ModuleOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
@@ -399,9 +413,12 @@ LogicalResult ModuleImportOp::verify() {
         !isa<FunctionType>(type.getValue()) || !argumentNames || !guard)
       return emitOpError("methods entries need name, function type, "
                          "argument_names and guard");
-    if (cast<FunctionType>(type.getValue()).getNumInputs() !=
-        argumentNames.size())
+    auto methodType = cast<FunctionType>(type.getValue());
+    if (methodType.getNumInputs() != argumentNames.size())
       return emitOpError("method argument_names must match the method type");
+    if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
+                                      methodType.getResults())))
+      return failure();
   }
   return success();
 }
@@ -1658,6 +1675,10 @@ LogicalResult MethodOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct sac.module placement");
   FunctionType signature = getFunctionType();
+  if (failed(verifyMethodResultKinds(getOperation(),
+                                    (*this)->getAttr("result_kinds"),
+                                    signature.getResults())))
+    return failure();
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");
   auto blockArguments = getBody().front().getArguments();
