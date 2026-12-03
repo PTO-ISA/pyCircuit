@@ -547,7 +547,9 @@ LogicalResult ClockedMaterializer::lowerFifo(
   auto captured = sampled->fifoOutputs.find(use.fifo);
   if (captured == sampled->fifoOutputs.end())
     return call.emitOpError("missing committed FIFO response captures");
-  Value rawPath = rawStatementPath();
+  const bool unconditionalPop = use.access == gfir::StructuredFifoAccess::Out &&
+                                sampled->rawAncestors.empty();
+  Value rawPath = unconditionalPop ? one : rawStatementPath();
   const auto &capture = captured->second;
   bool push = use.access == gfir::StructuredFifoAccess::In;
   Value predicate = push ? capture.capacity : capture.valid;
@@ -573,8 +575,10 @@ LogicalResult ClockedMaterializer::lowerFifo(
       prospective.append("prior_pops", builder.getArrayAttr(priorPops));
     }
   }
-  Value selected = make(ac::BitsSelectOp::getOperationName(),
-                       {rawPath, predicate, one}, {bit})->getResult(0);
+  Value selected = predicate;
+  if (!unconditionalPop)
+    selected = make(ac::BitsSelectOp::getOperationName(),
+                    {rawPath, predicate, one}, {bit})->getResult(0);
   auto control = addControl("resource_available", call, selected);
   if (failed(control))
     return failure();

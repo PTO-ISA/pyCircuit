@@ -1,8 +1,7 @@
-"""Exercise atomic Queue admission and the legacy anchor reader."""
+"""Exercise atomic Queue admission and portable Structured GFIR."""
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 import sys
@@ -16,7 +15,7 @@ SOURCE = "routed_queue_add.py"
 TOP = "checks.routed_queue_add.QueueAdd"
 
 
-def _compile_queue_add(source, unit, ir):
+def _compile_queue_add(source, unit):
     _ok(
         _cli(
             "compile",
@@ -27,7 +26,7 @@ def _compile_queue_add(source, unit, ir):
             "--package-prefix",
             "checks",
             "--ir",
-            ir,
+            "sac",
             "-o",
             str(unit),
         )
@@ -36,7 +35,7 @@ def _compile_queue_add(source, unit, ir):
 
 def test_structured_queue_add_waits_for_both_operands(tmp_path):
     unit = tmp_path / "unit"
-    _compile_queue_add(FIXTURE, unit, "sac")
+    _compile_queue_add(FIXTURE, unit)
     linked = tmp_path / "structured"
     _ok(
         _cli(
@@ -46,6 +45,8 @@ def test_structured_queue_add_waits_for_both_operands(tmp_path):
             TOP,
             "--ir",
             "structured",
+            "--target",
+            "gfir",
             "-o",
             str(linked),
         )
@@ -109,8 +110,8 @@ def test_saved_queue_add_controls_refine_without_source(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / SOURCE, source)
     unit = tmp_path / "unit"
-    _compile_queue_add(source, unit, "acir")
-    anchor = tmp_path / "anchor"
+    _compile_queue_add(source, unit)
+    linked = tmp_path / "structured"
     _ok(
         _cli(
             "link",
@@ -118,39 +119,51 @@ def test_saved_queue_add_controls_refine_without_source(tmp_path):
             "--top",
             TOP,
             "--ir",
-            "acir",
+            "structured",
             "--target",
-            "anchor",
+            "gfir",
             "-o",
-            str(anchor),
+            str(linked),
         )
     )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    bodies = "\n".join(
-        (anchor / row["body"]).read_text() for row in manifest["definitions"]
+    portable = tmp_path / "relocated" / "structured"
+    shutil.copytree(linked, portable)
+    original = {path.name: path.read_bytes() for path in portable.iterdir()}
+    assert set(original) == {"design.gfir.mlir", "gfir.json"}
+    direct = tmp_path / "direct.ac"
+    _ok(
+        _cli(
+            "link", str(unit), "--top", TOP, "--ir", "structured",
+            "--target", "final", "-o", str(direct),
+        )
     )
-    _assert_unconditional_pop_controls(bodies)
-
-    def anchor_bytes():
-        return {path: path.read_bytes() for path in anchor.rglob("*") if path.is_file()}
-
-    original = anchor_bytes()
     shutil.rmtree(source)
     shutil.rmtree(unit)
-    _ok(_cli("link", "--ir", "acir", "--from-anchor", str(anchor), "--verify-only"))
+    shutil.rmtree(linked)
+    _ok(_cli("link", "--from-gfir", str(portable), "--verify-only"))
     refined = tmp_path / "refined.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "acir",
-            "--from-anchor",
-            str(anchor),
+            "--from-gfir",
+            str(portable),
             "--target",
             "final",
             "-o",
             str(refined),
         )
     )
-    assert refined.read_bytes()
-    assert anchor_bytes() == original
+    assert refined.read_bytes() == direct.read_bytes()
+    suffix = ".exe" if sys.platform == "win32" else ""
+    generic = _ok(
+        _run(
+            [
+                str(_install() / "bin" / f"pycircuit-opt{suffix}"),
+                str(refined),
+                "--mlir-print-op-generic",
+            ]
+        )
+    )
+    _assert_unconditional_pop_controls(generic)
+    _execute(refined, tmp_path, 8, {"queue result": [(5, 42)]})
+    assert {path.name: path.read_bytes() for path in portable.iterdir()} == original
