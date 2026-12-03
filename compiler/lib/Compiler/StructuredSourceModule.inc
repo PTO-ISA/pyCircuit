@@ -674,18 +674,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return failure();
       integerActuals = std::move(*bound);
 
-      SmallVector<Type> specialized(signature.getInputs());
-      llvm::append_range(specialized, signature.getResults());
-      for (Type &type : specialized) {
-        auto resolved = substitute(type, callSignature, integerActuals, {});
-        if (failed(resolved))
-          return failure();
-        type = *resolved;
-      }
-      ArrayRef<Type> types = specialized;
-      unsigned inputCount = signature.getNumInputs();
-      signature = FunctionType::get(b.getContext(), types.take_front(inputCount),
-                                    types.drop_front(inputCount));
+      auto specialized = substitute(signature, callSignature, integerActuals, {});
+      if (failed(specialized))
+        return failure();
+      signature = cast<FunctionType>(*specialized);
       return moduleActuals(callSignature, call);
     }();
     if (failed(actuals))
@@ -1519,6 +1511,22 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                          << "' is absent from the receiver interface";
         if (failed(refusePure(/*memory=*/false)))
           return failure();
+        // A local instance binds parameters for both its graph results and
+        // every Method reached through the captured handle.
+        Value allocation = receiverValue;
+        if (auto capture = dyn_cast<BlockArgument>(allocation);
+            capture && capture.getOwner() == block &&
+            capture.getArgNumber() >= explicitInputs.size())
+          allocation = captures[capture.getArgNumber() - explicitInputs.size()].second;
+        if (auto child = allocation.getDefiningOp<sac::InstanceOp>()) {
+          if (auto integers = child.getIntegerActualsAttr()) {
+            auto specialized = substitute(methodType, target->getAttrDictionary(),
+                                          integers.getValue(), {});
+            if (failed(specialized))
+              return failure();
+            methodType = cast<FunctionType>(*specialized);
+          }
+        }
         size_t argCount = call.array("args").size();
         if (argCount != methodType.getNumInputs())
           return error() << "Method call arguments differ from Method '"

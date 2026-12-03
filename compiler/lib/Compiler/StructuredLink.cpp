@@ -150,8 +150,10 @@ bool isStructuredHandle(Type type) {
 // refers to those same declarations by symbol, including in isolated Rules.
 class StructuredCloner {
 public:
-  StructuredCloner(ModuleOp package, IRMapping &mapping)
-      : package(package), context(package.getContext()), mapping(mapping) {
+  StructuredCloner(ModuleOp package, IRMapping &mapping,
+                   const llvm::StringMap<Operation *> &modules)
+      : package(package), context(package.getContext()), mapping(mapping),
+        modules(modules) {
     captureBudget.setPhase("structured Method data captures");
   }
 
@@ -240,7 +242,7 @@ public:
       if (auto interface = call.getInterfaceAttr())
         attrs.set("interface", interface);
       operands.assign(call.getInputs().begin(), call.getInputs().end());
-      if (!receiver && failed(appendLocalCallCaptures(call, operands)))
+      if (failed(appendCallCaptures(call, operands)))
         return failure();
     }
     if (isa<sac::RuleOp, sac::MethodOp>(source)) {
@@ -284,11 +286,68 @@ public:
   }
 
 private:
-  sac::MethodOp localMethod(sac::CallOp call) {
-    if (call.getReceiver() || !call.getInterfaceAttr())
-      return {};
-    return sac::findMethod(call->getParentOfType<sac::ModuleOp>(),
-                           call.getInterfaceAttr());
+  FailureOr<SmallVector<Value>> callCaptures(sac::CallOp call) {
+    auto interface = call.getInterfaceAttr();
+    if (!interface)
+      return SmallVector<Value>{};
+    if (call.getSelf()) {
+      auto method = sac::findMethod(call->getParentOfType<sac::ModuleOp>(),
+                                    interface);
+      if (method)
+        return dataCaptures(*method);
+      return SmallVector<Value>{};
+    }
+    auto owner = resolveHandle(call.getReceiver());
+    if (failed(owner))
+      return failure();
+    auto instance = dyn_cast<sac::InstanceOp>(*owner);
+    if (!instance)
+      return SmallVector<Value>{};
+    auto module = dyn_cast_or_null<sac::ModuleOp>(modules.lookup(instance.getCallee()));
+    auto method = module ? sac::findMethod(module, interface) : sac::MethodOp{};
+    if (!method)
+      return SmallVector<Value>{};
+    auto captures = dataCaptures(*method);
+    if (failed(captures) || captures->empty())
+      return captures;
+
+    // The graph already has exactly one structural binding for this instance.
+    // Forward its actual inputs or outputs into the Method's ordered caller.
+    sac::CallOp binding;
+    for (auto *user : instance.getHandle().getUsers()) {
+      if (failed(captureBudget.debit(1, call)))
+        return failure();
+      auto evaluation = dyn_cast<sac::CallOp>(user);
+      if (!evaluation || evaluation.getInterfaceAttr() ||
+          evaluation.getReceiver() != instance.getHandle())
+        continue;
+      if (binding)
+        return call.emitOpError("Method receiver has multiple structural bindings");
+      binding = evaluation;
+    }
+    if (!binding)
+      return call.emitOpError("Method receiver is missing its structural binding");
+
+    Block &graph = module.getBody().front();
+    auto outputs = cast<sac::YieldOp>(graph.back()).getOperands();
+    SmallVector<Value> actuals;
+    for (Value value : *captures) {
+      if (auto argument = dyn_cast<BlockArgument>(value);
+          argument && argument.getOwner() == &graph) {
+        unsigned index = llvm::count_if(
+            graph.getArguments().take_front(argument.getArgNumber()),
+            [](BlockArgument prior) { return !isa<ac::ModuleRefType>(prior.getType()); });
+        if (index >= binding.getInputs().size())
+          return call.emitOpError("Method capture is missing its bound input");
+        actuals.push_back(binding.getInputs()[index]);
+      } else {
+        auto output = llvm::find(outputs, value);
+        if (output == outputs.end())
+          return call.emitOpError("cross-instance Method data capture must be a bound graph input or output");
+        actuals.push_back(binding.getOutputs()[output - outputs.begin()]);
+      }
+    }
+    return actuals;
   }
 
   FailureOr<SmallVector<Value>> dataCaptures(Operation &owner) {
@@ -305,12 +364,12 @@ private:
       if (!isStructuredHandle(value.getType()))
         values.insert(value);
     if (owner.walk([&](sac::CallOp call) {
-          auto callee = localMethod(call);
-          if (!callee)
+          auto inherited = callCaptures(call);
+          if (failed(inherited))
+            return WalkResult::interrupt();
+          if (inherited->empty())
             return WalkResult::advance();
-          auto inherited = dataCaptures(*callee);
-          if (failed(inherited) ||
-              failed(captureBudget.debit(1 + inherited->size(), call)))
+          if (failed(captureBudget.debit(1 + inherited->size(), call)))
             return WalkResult::interrupt();
           values.insert(inherited->begin(), inherited->end());
           return WalkResult::advance();
@@ -345,12 +404,9 @@ private:
     return success();
   }
 
-  LogicalResult appendLocalCallCaptures(sac::CallOp call,
-                                        SmallVectorImpl<Value> &operands) {
-    auto callee = localMethod(call);
-    if (!callee)
-      return success();
-    auto captures = dataCaptures(*callee);
+  LogicalResult appendCallCaptures(sac::CallOp call,
+                                   SmallVectorImpl<Value> &operands) {
+    auto captures = callCaptures(call);
     if (failed(captures))
       return failure();
     if (captures->empty())
@@ -532,6 +588,7 @@ private:
   ModuleOp package;
   MLIRContext *context;
   IRMapping &mapping;
+  const llvm::StringMap<Operation *> &modules;
   ac::detail::SourceCheckBudget captureBudget{ac::HardwareSourceCheckLimits{}};
   DenseSet<Operation *> activeCaptures;
   DenseMap<Operation *, SmallVector<Value>> capturedValues;
@@ -1025,7 +1082,7 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping);
+    StructuredCloner cloner(*package_, mapping, modules_);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
@@ -1056,7 +1113,7 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping);
+    StructuredCloner cloner(*package_, mapping, modules_);
     OwningOpRef<sac::ModuleOp> queueStatus;
     if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
       auto captured = captureStructuredQueueStatus(module);

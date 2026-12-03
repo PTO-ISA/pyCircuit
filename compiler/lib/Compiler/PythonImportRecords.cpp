@@ -3216,6 +3216,20 @@ Attribute Importer::substituteParameterAttribute(
 FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
                                    ArrayRef<Attribute> actuals,
                                    ArrayRef<Attribute> typeActuals) {
+  if (auto signature = dyn_cast<FunctionType>(type)) {
+    SmallVector<Type> specialized(signature.getInputs());
+    llvm::append_range(specialized, signature.getResults());
+    for (Type &entry : specialized) {
+      auto bound = substitute(entry, calleeAttrs, actuals, typeActuals);
+      if (failed(bound))
+        return failure();
+      entry = *bound;
+    }
+    ArrayRef<Type> types = specialized;
+    unsigned inputCount = signature.getNumInputs();
+    return Type(FunctionType::get(b.getContext(), types.take_front(inputCount),
+                                  types.drop_front(inputCount)));
+  }
   if (auto parameter = dyn_cast<ac::TypeParamType>(type)) {
     auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
     for (auto [index, formal] : llvm::enumerate(formals))
@@ -3238,6 +3252,16 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
                           bits.getWidth(), calleeAttrs, actuals, typeActuals)));
   if (auto literal = bound.getLiteralWidth())
     return Type(ac::BitsType::get(b.getContext(), literal));
+  ac::HardwareAnalysis analysis(*body);
+  if (analysis.isStaticEvaluable(bound.getWidth(), {})) {
+    auto width = analysis.evaluateStatic(bound.getWidth(), {}, body->getOperation());
+    if (failed(width))
+      return failure();
+    auto integer = dyn_cast<ac::MathIntAttr>(*width);
+    if (!integer)
+      return error() << "specialized Bits width requires a static Integer";
+    return Type(ac::BitsType::get(b.getContext(), integer));
+  }
   return Type(bound);
 }
 
