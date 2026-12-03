@@ -3036,7 +3036,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return results;
   };
 
-  llvm::StringSet<> registeredLexicalRules;
   auto emitLexicalCallable = [&](const AstNode &declaration) -> LogicalResult {
     const bool isMethod = hasDecorator(declaration, "method");
     if (!isMethod && !hasDecorator(declaration, "rule"))
@@ -3265,18 +3264,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         lexicalHelpers.emplace_back(name, valueHelpers.find(key)->second.get());
         continue;
       }
-      // A Rule whose results are inferred must be bound before its first
-      // module-level read, using the lexical environment at its definition.
-      if (hasDecorator(statement, "rule")) {
-        StringRef name = statement.string("name");
-        auto found = rules.find(name);
-        if (found != rules.end() &&
-            (found->second.inferResults || !found->second.inputs.empty())) {
-          if (failed(emitLexicalCallable(statement)))
-            return failure();
-          registeredLexicalRules.insert(name);
-        }
-      }
+      // Rule captures belong to this declaration's lexical environment
+      // even when its result type and empty signature are already known.
+      if (hasDecorator(statement, "rule") && failed(emitLexicalCallable(statement)))
+        return failure();
       continue;
     }
     if (docstring(statement) || statement.kind() == "Pass" ||
@@ -3528,7 +3519,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     AstNode declaration = decl.node.item("body", i);
     if (declaration.kind() != "FunctionDef" ||
         declaration.array("decorator_list").empty() ||
-        registeredLexicalRules.contains(declaration.string("name")))
+        hasDecorator(declaration, "rule"))
       continue;
     if (failed(emitLexicalCallable(declaration)))
       return failure();
