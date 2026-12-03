@@ -1,5 +1,6 @@
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "mlir/IR/Builders.h"
 
 #include "llvm/ADT/DenseSet.h"
@@ -617,7 +618,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
       if ((!isArm && !isLoop && !isa<RuleOp, MethodOp>(owner)) ||
-          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner"})))
+          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner", "source_site"})))
         return effect.emitOpError("effect requires an ordered Rule or Method body");
       ++uses.effects;
       if (effect.getKind() == "assert") {
@@ -1097,6 +1098,26 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
   for (unsigned method : plan.methodOrder)
     methodSizes[method] = assignOffsets(plan.methods[method].getBody().front());
   auto location = [&](Operation *op) {
+    if (auto effect = dyn_cast<EffectOp>(op); effect && effect.getSourceSiteAttr()) {
+      auto package = effect->getParentOfType<mlir::ModuleOp>();
+      auto source = ac::detail::lookupAuthoredSiteLocation(
+          package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+          effect.getSourceSiteAttr(), effect.getKind() == "assert" ? "ac.expect" : "ac.observe");
+      if (auto range = dyn_cast_if_present<FileLineColRange>(source)) {
+        uint64_t line = range.getStartLine(), column = range.getStartColumn();
+        uint64_t endLine = range.getEndLine(), endColumn = range.getEndColumn();
+        if (std::pair(endLine, endColumn) <= std::pair(line, column)) {
+          endLine = line;
+          endColumn = column + 1;
+        }
+        return builder.getDictionaryAttr({
+            builder.getNamedAttr("path", range.getFilename()),
+            builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
+            builder.getNamedAttr("column", builder.getI64IntegerAttr(column)),
+            builder.getNamedAttr("end_line", builder.getI64IntegerAttr(endLine)),
+            builder.getNamedAttr("end_column", builder.getI64IntegerAttr(endColumn))});
+      }
+    }
     auto loc = dyn_cast<FileLineColLoc>(op->getLoc());
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;
     uint64_t col = loc ? std::max<uint64_t>(loc.getColumn(), 1) : 1;

@@ -83,7 +83,7 @@ def _expected_origins(filename):
     return sorted(expected)
 
 
-def _compile_saved_final(tmp_path, sources, imports, *, ir, readback=False):
+def _compile_saved_final(tmp_path, sources, imports, *, readback=False):
     source = tmp_path / "source"
     source.mkdir()
     units = tmp_path / "published" / "units"
@@ -98,8 +98,6 @@ def _compile_saved_final(tmp_path, sources, imports, *, ir, readback=False):
         )
         command = [
             "compile",
-            "--ir",
-            "sac" if ir == "structured" else "acir",
             "-c",
             str(file),
             "--source-root",
@@ -117,9 +115,8 @@ def _compile_saved_final(tmp_path, sources, imports, *, ir, readback=False):
     output = final.parent / "gfir" if readback else final
     public._cli(
         "link",
-        "--ir",
-        ir,
-        *(("--target", "gfir" if readback else "final") if ir == "structured" else ()),
+        "--target",
+        "gfir" if readback else "final",
         *(str(directory) for directory in directories.values()),
         "--top",
         "source_public.design_top.DesignTop",
@@ -135,13 +132,12 @@ def _compile_saved_final(tmp_path, sources, imports, *, ir, readback=False):
     return final
 
 
-def _compile_ast_fixture(tmp_path, *, ir, extended=False, readback=False):
+def _compile_ast_fixture(tmp_path, *, extended=False, readback=False):
     names = SOURCES if extended else ("types.py", "child.py", "design_top.py")
     return _compile_saved_final(
         tmp_path,
         {name: SOURCES[name] for name in names},
         {"design_top.py": ("child.py",), "facade/__init__.py": ("types.py",)},
-        ir=ir,
         readback=readback,
     )
 
@@ -172,7 +168,6 @@ def DesignTop(value: Word) -> {{"left": Word, "right": Word}}:
             "design_top.py": ("types.py", child),
             "facade/__init__.py": ("types.py",),
         },
-        ir="structured",
     )
 
 
@@ -216,11 +211,11 @@ def _map_rows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
-@pytest.mark.parametrize(("ir", "readback"), [("acir", False), ("structured", True)])
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
 def test_native_maps_inventory_exact_final_origins_for_both_targets(
-    tmp_path: Path, ir: str, readback: bool
+    tmp_path: Path, readback: bool
 ) -> None:
-    final = _compile_ast_fixture(tmp_path, ir=ir, readback=readback)
+    final = _compile_ast_fixture(tmp_path, readback=readback)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -257,11 +252,11 @@ def test_native_maps_inventory_exact_final_origins_for_both_targets(
     ]
 
 
-@pytest.mark.parametrize("ir", ["acir", "structured"])
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
 def test_final_maps_cover_empty_facade_unicode_and_private_unused_units(
-    tmp_path: Path, ir: str
+    tmp_path: Path, readback: bool
 ) -> None:
-    final = _compile_ast_fixture(tmp_path, ir=ir, extended=True)
+    final = _compile_ast_fixture(tmp_path, extended=True, readback=readback)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -311,7 +306,7 @@ def DesignTop():
         count = count + 1
 """
     final = _compile_saved_final(
-        tmp_path, {"design_top.py": source}, {}, ir="structured", readback=True
+        tmp_path, {"design_top.py": source}, {}, readback=True
     )
     symbol = "source_public.design_top.DesignTop"
     module = ast.parse(source).body[1]
@@ -334,12 +329,16 @@ def DesignTop():
         ("ac.expect", check, rule_path + [("field", "body"), ("index", 1)]),
         ("ac.observe", observation, rule_path + [("field", "body"), ("index", 2)]),
     ]
+
+    def location(operation: str, node: ast.stmt) -> str:
+        start = f"{node.lineno}:{node.col_offset + 1}"
+        if operation in {"ac.expect", "ac.observe"}:
+            assert node.end_lineno == node.lineno and node.end_col_offset is not None
+            return f'loc("design_top.py":{start} to :{node.end_col_offset + 1})'
+        return f'loc("design_top.py":{start})'
+
     expected = sorted(
-        (
-            operation,
-            _origin(symbol, path),
-            f'loc("design_top.py":{node.lineno}:{node.col_offset + 1})',
-        )
+        (operation, _origin(symbol, path), location(operation, node))
         for operation, node, path in authored
     )
     for target in ("cpp", "verilog"):
@@ -399,15 +398,15 @@ def test_structured_final_maps_cover_empty_facade_and_unicode_owners(
         assert rtl_maps[name]["generated_files"] == []
 
 
-@pytest.mark.parametrize("ir", ["acir", "structured"])
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
 def test_removed_facade_inventory_is_not_historical_authentication(
-    tmp_path: Path, ir: str
+    tmp_path: Path, readback: bool
 ) -> None:
     # A subsequently changed native final cannot authenticate a deleted
     # otherwise unreferenced source envelope.
     from test_enum_source_units import _generic, _replace_attribute, _value_span
 
-    final = _compile_ast_fixture(tmp_path, ir=ir, extended=True)
+    final = _compile_ast_fixture(tmp_path, extended=True, readback=readback)
     text = _generic(final, tmp_path / "generic.mlir")
     start, end = _value_span(text, "ac.source_units")
     inventory = text[start:end]

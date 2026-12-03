@@ -227,7 +227,8 @@ def GFIR_EffectOp : GFIR_Op<"effect", [
   let summary = "Capture an ordered assertion or observation";
   let arguments = (ins Variadic<AnyType>:$values, StrAttr:$kind,
       OptionalAttr<StrAttr>:$message, OptionalAttr<DictionaryAttr>:$spec,
-      OptionalAttr<StrArrayAttr>:$logical_owner);
+      OptionalAttr<StrArrayAttr>:$logical_owner,
+      OptionalAttr<DenseI32ArrayAttr>:$source_site);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

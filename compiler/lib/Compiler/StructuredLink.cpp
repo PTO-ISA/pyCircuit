@@ -30,7 +30,9 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 
+#include <algorithm>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -246,7 +248,7 @@ public:
         return failure();
     }
     if (isa<sac::EffectOp>(source)) {
-      for (StringRef name : {"check_id", "observation_id", "site", "location"})
+      for (StringRef name : {"check_id", "observation_id", "location"})
         attrs.erase(name);
     }
     if (guardYield) {
@@ -1226,7 +1228,8 @@ private:
     if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
       return failure();
     stripStructuredProvenance(*package_);
-    attachSourceSites(owners);
+    if (failed(attachSourceSites(owners)))
+      return failure();
     if (failed(verify(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
@@ -1240,7 +1243,7 @@ private:
     return success();
   }
 
-  void attachSourceSites(ArrayRef<Attribute> owners) {
+  LogicalResult attachSourceSites(ArrayRef<Attribute> owners) {
     DenseMap<Attribute, SmallVector<Attribute>> tables;
     DenseSet<Attribute> retainedGroups;
     DenseMap<Attribute, NamedAttrList> aliases;
@@ -1271,6 +1274,51 @@ private:
     }
     if (!records.empty())
       (*package_)->setAttr(ac::detail::sourceSitesAttr, builder.getArrayAttr(records));
+    // Effect sites travel through cloning, then become references to the
+    // selected and sorted side table. Repeated invocations share one row.
+    using SiteKey = std::pair<Attribute, Attribute>;
+    DenseMap<SiteKey, DenseI32ArrayAttr> references;
+    SmallVector<std::pair<Operation *, SiteKey>> effects;
+    package_->walk([&](gfir::EffectOp effect) {
+      if (auto site = effect->removeAttr("site")) {
+        auto name = builder.getStringAttr(effect.getKind() == "assert" ?
+                                             "ac.expect" : "ac.observe");
+        SiteKey key{name, site};
+        references.try_emplace(key);
+        effects.emplace_back(effect, key);
+      }
+    });
+    if (effects.empty())
+      return success();
+    for (auto [file, raw] : llvm::enumerate(records)) {
+      auto record = cast<ArrayAttr>(raw);
+      auto owner = cast<DictionaryAttr>(record[0]);
+      for (auto [definition, group] : llvm::enumerate(cast<ArrayAttr>(record[1]))) {
+        unsigned row = 0;
+        if (failed(ac::detail::readAuthoredSites(
+                owner, builder.getArrayAttr({group}),
+                [&](ac::detail::AuthoredSite authored) -> LogicalResult {
+                  auto ordinal = row++;
+                  auto ref = references.find({authored.operation,
+                                              authored.occurrence.get("site")});
+                  if (ref == references.end())
+                    return success();
+                  if (ref->second)
+                    return emitError() << "duplicate authored effect source site";
+                  if (std::max({size_t(file), size_t(definition), size_t(ordinal)}) >
+                      size_t(std::numeric_limits<int32_t>::max()))
+                    return emitError() << "authored effect source reference is too large";
+                  ref->second = builder.getDenseI32ArrayAttr({
+                      int32_t(file), int32_t(definition), int32_t(ordinal)});
+                  return success();
+                }, emitError)))
+          return failure();
+      }
+    }
+    for (auto &[effect, site] : effects)
+      if (auto reference = references.lookup(site))
+        effect->setAttr("source_site", reference);
+    return success();
   }
 
   ArrayRef<StructuredLinkUnit> units;

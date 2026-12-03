@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -97,6 +99,19 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     assert assembly.count("gfir.var @entries") == 1
     assert assembly.count("row_fields") == 4
     assert "ac.sampled_admission" not in assembly and "ac.table.map" not in assembly
+    effects = [line for line in assembly.splitlines() if "gfir.effect assert" in line]
+    assert len(effects) == 2
+    assert all("source_site = array<i32:" in line and "location =" not in line
+               for line in effects)
+    forged_site = tmp_path / "wrong-source-site.mlir"
+    bad_effect = re.sub(r"source_site = array<i32:[^>]+>",
+                        "source_site = array<i32: 200, 0, 0>", effects[0])
+    forged_site.write_text(assembly.replace(effects[0], bad_effect, 1), encoding="utf-8")
+    invalid_site = _run([
+        str(_install() / "bin/pycircuit-opt"), str(forged_site), "--gfir-verify",
+    ])
+    assert invalid_site.returncode != 0
+    assert "source_site must resolve to an authored effect location" in invalid_site.stderr
 
     final = tmp_path / "final.ac"
     _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
@@ -142,6 +157,10 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
         row = rows[label]
         assert row[:4] == ["1", str(epoch), "0", "-"]
         assert row[8:] == ["1", f"{value:064b}"]
+    assertion = min(
+        (node for node in ast.walk(ast.parse(fixture.read_text(encoding="utf-8")))
+         if isinstance(node, ast.Assert)), key=lambda node: node.lineno,
+    )
     for label in ("address-failure", "address-terminal"):
         row = rows[label]
         assert row[:3] == ["3", "3", "3"] and row[8:] == ["0", "-"]
@@ -149,7 +168,13 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
         assert bytes.fromhex(row[4]).decode() == "address grant suffix"
         assert bytes.fromhex(row[5]).decode() == "root"
         location = json.loads(bytes.fromhex(row[6]))
-        assert location["path"] == fixture.name
+        assert location == {
+            "path": fixture.name,
+            "line": assertion.lineno,
+            "column": assertion.col_offset + 1,
+            "end_line": assertion.end_lineno,
+            "end_column": assertion.end_col_offset + 1,
+        }
         check = json.loads(bytes.fromhex(row[7]))
         assert check["check"]["site"]["definition"] == top
     assert rows["address-failure"][6:8] == rows["address-terminal"][6:8]

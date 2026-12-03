@@ -1,6 +1,7 @@
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
 #include "IR/LoopStepAssembly.h"
 #include "IR/StateDeclarationContracts.h"
@@ -827,6 +828,14 @@ LogicalResult EffectOp::verify() {
     owner = owner->getParentOp();
   if (!isa_and_nonnull<RuleOp, MethodOp>(owner))
     return emitOpError("effect requires an ordered Rule or Method body");
+  if (auto reference = getSourceSiteAttr()) {
+    auto package = (*this)->getParentOfType<mlir::ModuleOp>();
+    StringRef operation = getKind() == "assert" ? "ac.expect" : "ac.observe";
+    if (!package || !ac::detail::lookupAuthoredSiteLocation(
+            package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+            reference, operation))
+      return emitOpError("source_site must resolve to an authored effect location");
+  }
   if (auto logicalOwner = getLogicalOwnerAttr()) {
     if (getKind() == "assert")
       return emitOpError("only an observation can carry a flattened owner path");

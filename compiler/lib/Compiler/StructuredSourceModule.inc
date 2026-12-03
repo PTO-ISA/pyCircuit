@@ -1653,9 +1653,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
     attrs.push_back(at.getNamedAttr("site", occurrence.get("site")));
     createOp(at, location, "sac.effect", values, {}, attrs);
+    auto span = sourceSpan(at, source.path, statement);
+    auto coordinate = [&](StringRef key) {
+      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
+    };
+    auto range = FileLineColRange::get(
+        at.getContext(), source.path, coordinate("line"), coordinate("column"),
+        coordinate("end_line"), coordinate("end_column"));
     authoredSites.push_back(
         {at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe"),
-         occurrence, location, {}});
+         occurrence, range, {}});
   };
 
       auto ruleLocalBoundary = [&](const AstNode &statement, StringRef name)
