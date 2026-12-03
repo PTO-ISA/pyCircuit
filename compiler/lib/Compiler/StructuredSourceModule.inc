@@ -1610,6 +1610,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       std::optional<LoopMarkers> loopMarkers;
       std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
                                   RuleLocals &)> emitRuleIf;
+      std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
+                                  RuleLocals &)> lowerLoop;
       std::function<LogicalResult(const AstNode &, StringRef, size_t, OpBuilder &,
                                   RuleValues &, RuleLocals &)> emitRuleSuite;
       emitRuleSuite = [&](const AstNode &suite, StringRef field, size_t begin,
@@ -1642,6 +1644,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
           if (armStatement.kind() == "If") {
             if (failed(emitRuleIf(armStatement, armAt, armValues, ifLocals)))
+              return failure();
+            continue;
+          }
+          if (armStatement.kind() == "For") {
+            if (failed(lowerLoop(armStatement, armAt, armValues, ifLocals)))
               return failure();
             continue;
           }
@@ -1787,10 +1794,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       };
       // Keep the iteration's carried locals and natural-exit flag in
       // sac.loop. Only break changes the natural-exit result.
-      std::function<LogicalResult(const AstNode &, OpBuilder &,
-                                  llvm::StringMap<Value> &,
-                                  llvm::StringSet<> &)>
-          lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
+      lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
                           llvm::StringMap<Value> &loopValues,
                           llvm::StringSet<> &loopLocals) -> LogicalResult {
         AstNode iter = loopStatement.child("iter");
@@ -1825,8 +1829,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // Every Name the body rebinds, through its ifs.
         llvm::StringSet<> rebound;
         bool hasBreak = false, hasContinue = false;
-        std::function<LogicalResult(const AstNode &)> scan =
-            [&](const AstNode &stmt) -> LogicalResult {
+        std::function<LogicalResult(const AstNode &, bool)> scan =
+            [&](const AstNode &stmt, bool ownsControl) -> LogicalResult {
           StringRef kind = stmt.kind();
           if (docstring(stmt) || kind == "Pass" || kind == "Expr" ||
               kind == "Assert")
@@ -1846,25 +1850,34 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
           if (kind == "If") {
             for (size_t k = 0; k < stmt.array("body").size(); ++k)
-              if (failed(scan(stmt.item("body", k))))
+              if (failed(scan(stmt.item("body", k), ownsControl)))
                 return failure();
             for (size_t k = 0; k < stmt.array("orelse").size(); ++k)
-              if (failed(scan(stmt.item("orelse", k))))
+              if (failed(scan(stmt.item("orelse", k), ownsControl)))
                 return failure();
             return success();
           }
           if (kind == "Break" || kind == "Continue") {
-            hasBreak |= kind == "Break";
-            hasContinue |= kind == "Continue";
+            hasBreak |= ownsControl && kind == "Break";
+            hasContinue |= ownsControl && kind == "Continue";
             return success();
           }
-          if (kind == "For")
-            return error() << "a nested structured loop is not supported yet";
+          if (kind == "For") {
+            for (size_t k = 0; k < stmt.array("body").size(); ++k)
+              if (failed(scan(stmt.item("body", k), false)))
+                return failure();
+            // The nested loop owns its body, but has finished by the time
+            // its else suite runs.
+            for (size_t k = 0; k < stmt.array("orelse").size(); ++k)
+              if (failed(scan(stmt.item("orelse", k), ownsControl)))
+                return failure();
+            return success();
+          }
           return error() << "unsupported statement inside a structured loop: '"
                          << kind << "'";
         };
-        for (size_t k = 0; k < bodyNode.array("body").size(); ++k)
-          if (failed(scan(bodyNode.item("body", k))))
+        for (size_t k = 0; trips && k < bodyNode.array("body").size(); ++k)
+          if (failed(scan(bodyNode.item("body", k), true)))
             return failure();
         if (rebound.contains(variable))
           return error() << "a structured loop cannot rebind its variable";
@@ -1931,16 +1944,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                               b.getContext(), llvm::APSInt::getUnsigned(value)))})
               ->getResult(0);
         };
-        if (hasBreak || hasContinue) {
-          loopMarkers = LoopMarkers{constantBit(true), constantBit(false)};
-          bodyValues[loopLive] = loopMarkers->yes;
-          bodyValues[loopBreak] = loopMarkers->no;
+        if (trips) {
+          auto outerMarkers = std::exchange(loopMarkers, std::nullopt);
+          auto restoreLoop = llvm::scope_exit(
+              [&] { loopMarkers = std::move(outerMarkers); });
+          if (hasBreak || hasContinue) {
+            loopMarkers = LoopMarkers{constantBit(true), constantBit(false)};
+            bodyValues[loopLive] = loopMarkers->yes;
+            bodyValues[loopBreak] = loopMarkers->no;
+          }
+          if (failed(emitRuleSuite(loopStatement, "body", 0, bodyAt,
+                                   bodyValues, bodyLocals)))
+            return failure();
         }
-        auto bodyResult = emitRuleSuite(loopStatement, "body", 0, bodyAt,
-                                        bodyValues, bodyLocals);
-        loopMarkers.reset();
-        if (failed(bodyResult))
-          return failure();
         SmallVector<Value> next;
         for (auto [position, name] : llvm::enumerate(carried)) {
           Value value = bodyValues.lookup(name);
@@ -1979,7 +1995,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                      llvm::APSInt::getUnsigned(trips)},
                      number);
           }
-          if (failed(emitRuleBranch(loop->getResults().back(), loopStatement,
+          if (!hasBreak) {
+            if (failed(emitRuleSuite(loopStatement, "orelse", 0, loopAt,
+                                     loopValues, loopLocals)))
+              return failure();
+          } else if (failed(emitRuleBranch(loop->getResults().back(), loopStatement,
                                     loopAt, loopValues, loopLocals,
                                     [&](unsigned arm, OpBuilder &at, RuleValues &scope) {
             if (arm)

@@ -339,23 +339,34 @@ def test_nested_for_values_bindings_and_nearest_control_from_one_final(
     for fixture in (provider_name, bench_name):
         shutil.copy2(FIXTURE / fixture, source)
     provider, bench = tmp_path / "provider", tmp_path / "bench"
+    structured = system == "ExerciseNestedRule"
+    ir = "sac" if structured else None
     providers = []
     if system != "ExerciseNestedRule":
-        _ok(_compile(source, provider_name, provider))
+        _ok(_compile(source, provider_name, provider, ir=ir))
         providers.append(provider)
-    _ok(_compile(source, bench_name, bench, providers))
+    _ok(_compile(source, bench_name, bench, providers, ir=ir))
     final = tmp_path / "nested-for.ac"
-    _ok(
-        _cli(
-            "link",
-            *(str(unit) for unit in providers),
-            str(bench),
-            "--top",
-            f"checks.{filename}.{system}",
-            "-o",
-            str(final),
+    top = f"checks.{filename}.{system}"
+    if structured:
+        gfir = tmp_path / "gfir"
+        _ok(
+            _cli(
+                "link", "--ir", "structured", str(bench), "--top", top,
+                "--target", "gfir", "-o", str(gfir),
+            )
         )
-    )
+        assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+        assert assembly.count("gfir.loop") == 3
+        assert "break_if" in assembly
+        _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+    else:
+        _ok(
+            _cli(
+                "link", *(str(unit) for unit in providers), str(bench), "--top", top,
+                "--target", "final", "-o", str(final),
+            )
+        )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     # Rule increments are 6/22/38/68; Method increments are 50/62/62/86.
     # Pure helper/module sums are 20/21. Binding adds 16+10+5+10+15=56:

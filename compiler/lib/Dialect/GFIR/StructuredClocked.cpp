@@ -500,7 +500,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                isa<RuleOp, MethodOp>(owner) ? 1 : 0)))
       return failure();
   for (Operation &op : block) {
-    if (inLoop && isa<LoopOp, CallOp, GuardOp, EffectOp>(op))
+    if (inLoop && isa<CallOp, GuardOp, EffectOp>(op))
       return op.emitOpError("fixed-range body supports conditionals, values and state accesses");
     if (isLoop && isa<YieldOp>(op))
       return op.emitOpError("fixed-range body requires a step terminator");
@@ -832,10 +832,8 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (!rule.assertions.empty() || !rule.observations.empty()) {
       auto unsupported = rule.operation.walk([&](Operation *op) {
         bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (loopWritesState(op) ||
-            (isa<CallOp>(op) && !resource && !plan.methodCalls.contains(op))) {
-          op->emitOpError("effect Rule requires local Methods, direct resources "
-                          "and value-only loops");
+        if (isa<CallOp>(op) && !resource && !plan.methodCalls.contains(op)) {
+          op->emitOpError("effect Rule requires local Methods or direct resources");
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -978,7 +976,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     return failure();
 
   SmallVector<uint64_t> methodSizes(plan.methods.size());
-  std::optional<std::pair<LoopOp, uint64_t>> activeIteration;
+  SmallVector<std::pair<LoopOp, uint64_t>> activeIterations;
   auto visit = [&](auto &&recurse, Block &body, auto &&onCheck, auto &&onCall) -> void {
     for (Operation &op : body) {
       if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end())
@@ -1002,12 +1000,11 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         recurse(recurse, branch.getThenBody().front(), onCheck, onCall);
         recurse(recurse, branch.getElseBody().front(), onCheck, onCall);
       } else if (auto loop = dyn_cast<LoopOp>(op)) {
-        auto saved = activeIteration;
         for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
-          activeIteration = std::pair{loop, i};
+          activeIterations.emplace_back(loop, i);
           recurse(recurse, loop.getBody().front(), onCheck, onCall);
+          activeIterations.pop_back();
         }
-        activeIteration = saved;
       }
     }
   };
@@ -1053,11 +1050,11 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     rule.checks.reserve(count);
     auto add = [&](Operation *op) {
       auto occurrence = plan.orderedOccurrences.lookup(op);
-      if (activeIteration) {
-        auto [loop, ordinal] = *activeIteration;
+      if (!activeIterations.empty()) {
         auto originalExpansion = occurrence.getAs<ArrayAttr>("expansion");
         SmallVector<Attribute> expansion(originalExpansion.begin(), originalExpansion.end());
-        expansion.push_back(builder.getDictionaryAttr({
+        for (auto [loop, ordinal] : activeIterations)
+          expansion.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("kind", builder.getStringAttr("iteration")),
             builder.getNamedAttr("site", plan.orderedOccurrences.lookup(loop).get("site")),
             builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
