@@ -2,11 +2,15 @@
 
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
@@ -164,6 +168,148 @@ LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
       return failure();
     op->getResult(0).replaceAllUsesWith(*replacement);
     op->erase();
+  }
+  return success();
+}
+
+namespace {
+
+void foldStructuredGraphProjections(Block &graph,
+                                    ac::HardwareAnalysis &hardware) {
+  llvm::SmallSetVector<Operation *, 8> work;
+  for (auto projection : graph.getOps<ac::StructGetOp>())
+    work.insert(projection);
+  while (!work.empty()) {
+    auto get = cast<ac::StructGetOp>(work.pop_back_val());
+    auto create = get.getValue().getDefiningOp<ac::StructCreateOp>();
+    if (!create)
+      continue;
+    auto declaration = hardware.lookupStruct(create.getResult().getType());
+    if (!declaration || declaration.getFields().size() != create.getValues().size())
+      continue;
+    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
+      auto field = cast<DictionaryAttr>(raw).getAs<StringAttr>("name");
+      if (field != get.getFieldAttr())
+        continue;
+      Value replacement = create.getValues()[ordinal];
+      if (replacement == get.getResult() ||
+          replacement.getType() != get.getResult().getType())
+        break;
+      for (Operation *user : get.getResult().getUsers())
+        if (user->getBlock() == &graph && isa<ac::StructGetOp>(user))
+          work.insert(user);
+      get.getResult().replaceAllUsesWith(replacement);
+      get.erase();
+      break;
+    }
+  }
+}
+
+void eraseUnusedStructuredGraphValues(Block &graph) {
+  llvm::SmallSetVector<Operation *, 8> work;
+  auto add = [&](Operation *op) {
+    if (op && op->getBlock() == &graph && op->use_empty() &&
+        isa<ac::StructCreateOp, ac::StructGetOp, gfir::ResultOp>(op))
+      work.insert(op);
+  };
+  for (Operation &op : graph)
+    add(&op);
+  while (!work.empty()) {
+    Operation *op = work.pop_back_val();
+    SmallVector<Value> operands(op->getOperands().begin(), op->getOperands().end());
+    op->erase();
+    for (Value operand : operands)
+      add(operand.getDefiningOp());
+  }
+}
+
+LogicalResult pruneRuleCaptures(Block &graph, Builder &builder) {
+  for (auto rule : graph.getOps<gfir::RuleOp>()) {
+    if (!rule.getBody().hasOneBlock()) {
+      return rule.emitOpError("expected a single Rule body when pruning captures");
+    }
+    Block &body = rule.getBody().front();
+    auto captures = rule.getCaptures();
+    if (captures.size() != body.getNumArguments()) {
+      return rule.emitOpError("Rule capture count differs from its body arguments");
+    }
+    llvm::BitVector unused(captures.size());
+    for (auto [ordinal, argument] : llvm::enumerate(body.getArguments()))
+      if (argument.use_empty())
+        unused.set(ordinal);
+    if (unused.none())
+      continue;
+    // Capture operands are graph values. Only an actual body use makes one
+    // part of the Rule's dependency and availability requirements.
+    SmallVector<Value> kept;
+    for (auto [ordinal, capture] : llvm::enumerate(captures))
+      if (!unused.test(ordinal))
+        kept.push_back(capture);
+    auto signature = builder.getFunctionType(ValueRange(kept).getTypes(),
+                                             rule.getFunctionType().getResults());
+    body.eraseArguments(unused);
+    rule->setOperands(kept);
+    rule->setAttr("function_type", TypeAttr::get(signature));
+  }
+  return success();
+}
+
+LogicalResult pruneRuleResults(Block &graph, Builder &builder) {
+  llvm::StringMap<SmallVector<gfir::ResultOp>> uses;
+  for (auto result : graph.getOps<gfir::ResultOp>())
+    uses[result.getRuleAttr().getValue()].push_back(result);
+  for (auto rule : graph.getOps<gfir::RuleOp>()) {
+    auto signature = rule.getFunctionType();
+    auto yield = dyn_cast<gfir::YieldOp>(rule.getBody().front().getTerminator());
+    if (!yield || yield.getValues().size() != signature.getNumResults())
+      return rule.emitOpError("Rule yield differs from its result signature");
+    auto found = uses.find(rule.getSymName());
+    ArrayRef<gfir::ResultOp> readers;
+    if (found != uses.end())
+      readers = found->second;
+    llvm::BitVector kept(signature.getNumResults());
+    for (auto result : readers) {
+      uint64_t ordinal = result.getOrdinalAttr().getValue().getZExtValue();
+      if (ordinal >= kept.size())
+        return result.emitOpError("Rule result ordinal is out of range");
+      kept.set(ordinal);
+    }
+    if (kept.all())
+      continue;
+    SmallVector<Value> values;
+    SmallVector<Type> types;
+    SmallVector<unsigned> ordinals(kept.size());
+    for (unsigned ordinal : kept.set_bits()) {
+      ordinals[ordinal] = values.size();
+      values.push_back(yield.getValues()[ordinal]);
+      types.push_back(signature.getResult(ordinal));
+    }
+    for (auto result : readers) {
+      auto ordinal = result.getOrdinalAttr().getValue().getZExtValue();
+      result->setAttr("ordinal", builder.getI64IntegerAttr(ordinals[ordinal]));
+    }
+    // Retain the Rule and all its checks, guards and effects. Its internal
+    // candidate computation still executes even when no result is published.
+    yield->setOperands(values);
+    rule->setAttr("function_type", TypeAttr::get(
+        builder.getFunctionType(signature.getInputs(), types)));
+  }
+  return success();
+}
+
+} // namespace
+
+LogicalResult pruneUnusedStructuredRuleValues(ModuleOp package) {
+  Builder builder(package.getContext());
+  ac::HardwareAnalysis hardware(package);
+  for (auto module : package.getOps<gfir::ModuleOp>()) {
+    Block &graph = module.getBody().front();
+    if (failed(pruneRuleCaptures(graph, builder)))
+      return failure();
+    foldStructuredGraphProjections(graph, hardware);
+    eraseUnusedStructuredGraphValues(graph);
+    if (failed(pruneRuleResults(graph, builder)))
+      return failure();
   }
   return success();
 }

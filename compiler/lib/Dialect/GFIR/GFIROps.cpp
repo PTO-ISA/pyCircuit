@@ -183,6 +183,14 @@ LogicalResult InstanceOp::verify() {
   return success();
 }
 
+LogicalResult RegisterOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");

@@ -237,6 +237,8 @@ struct StructuredWire {
   std::optional<unsigned> state;
   std::optional<std::pair<unsigned, unsigned>> ruleResult;
   std::optional<unsigned> memory;
+  /// A logical field present in every row of a single packed Table leaf.
+  bool tableField = false;
 };
 
 struct StructuredOutput {

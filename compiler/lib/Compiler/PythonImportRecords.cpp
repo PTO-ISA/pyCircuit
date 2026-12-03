@@ -6529,7 +6529,10 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
       continue;
     // Imported declarations are callable through sac.import_bindings, not new
     // exports owned by this unit.  The provider remains the sole definition.
-    if (structuredSource && item.declaration && item.provider)
+    if (structuredSource && item.declaration &&
+        (item.provider ||
+         (item.builtin && ac::detail::isExplicitRegisterImport(
+                              dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;
     exports.push_back(b.getDictionaryAttr(
         {b.getNamedAttr("name", b.getStringAttr(name)),

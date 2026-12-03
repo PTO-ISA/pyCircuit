@@ -125,7 +125,6 @@ struct BodyUses {
   llvm::SmallDenseSet<unsigned> poppedFifos;
   uint64_t expandedWork = 0;
   uint64_t sampledControls = 0;
-  bool hasFieldWrites = false;
 };
 
 class ClockedAnalyzer {
@@ -343,7 +342,6 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
       return failure();
     type = path->types.back();
     plan.writePaths.try_emplace(op, std::move(*path));
-    body->hasFieldWrites = true;
   }
   if (index) {
     auto table = dyn_cast<ac::TableType>(type);
@@ -531,7 +529,6 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (count != 0) {
         uses.states.append(iteration.states.begin(), iteration.states.end());
         uses.writes.append(iteration.writes.begin(), iteration.writes.end());
-        uses.hasFieldWrites |= iteration.hasFieldWrites;
         uses.sampledControls = ac::detail::SourceCheckBudget::add(
             uses.sampledControls,
             ac::detail::SourceCheckBudget::multiply(count, iteration.sampledControls));
@@ -646,9 +643,19 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       size_t firstObservation = rule ? plan.rules[*rule].observations.size() : 0;
       size_t firstAssertion = rule ? plan.rules[*rule].assertions.size() : 0;
       size_t firstResource = rule ? plan.rules[*rule].requirements.size() : 0;
-      for (Region *arm : {&branch.getThenBody(), &branch.getElseBody()})
-        if (failed(verifyBody(branch, arm->front(), uses, rule)))
-          return failure();
+      auto beforeBranch = popped;
+      if (failed(verifyBody(branch, branch.getThenBody().front(), uses, rule)))
+        return failure();
+      auto afterThen = std::move(popped);
+      popped = std::move(beforeBranch);
+      if (failed(verifyBody(branch, branch.getElseBody().front(), uses, rule)))
+        return failure();
+      // Later uses can count earlier pops only if both arms executed them.
+      auto afterElse = std::move(popped);
+      popped.clear();
+      for (unsigned fifo : afterThen)
+        if (afterElse.contains(fifo))
+          popped.insert(fifo);
       if (uses.methods.size() != firstCall || uses.sampledControls != earlierControls ||
           (rule && (plan.rules[*rule].observations.size() != firstObservation ||
                     plan.rules[*rule].assertions.size() != firstAssertion ||
@@ -674,13 +681,21 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (failed(verifyAttributes(&op, {})))
         return failure();
     } else {
-      if (!isCombinational(&op) && !isa<ac::TableGetOp, ac::TableSplatOp>(op))
-        return op.emitOpError("operation is unavailable in a clocked GFIR body");
-      if (failed(hardware.verifyResolvedOperation(&op, {})))
+      if (failed(verifyValueOperation(hardware, &op, "a clocked GFIR body")))
         return failure();
+      if (isa<ac::TableMapOp, ac::TableMatchOp>(op)) {
+        using Budget = ac::detail::SourceCheckBudget;
+        auto &row = op.getRegion(0).front();
+        uint64_t rowWork = row.getNumArguments();
+        for (Operation &nested : row)
+          rowWork = Budget::add(
+              rowWork, 1 + uint64_t(nested.getNumOperands()) + nested.getNumResults());
+        if (failed(budget.debit(rowWork, &op)))
+          return failure();
+        uses.expandedWork = Budget::add(uses.expandedWork, rowWork);
+      }
       for (Type type : op.getResultTypes())
-        if (failed(verifyValueType(hardware, type, &op,
-                                   /*allowTable=*/isa<ac::TableSplatOp>(op))))
+        if (failed(verifyValueType(hardware, type, &op, /*allowTable=*/true)))
           return failure();
     }
   }
@@ -704,7 +719,6 @@ LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
       ac::detail::SourceCheckBudget::add(into.expandedWork, from.expandedWork);
   into.sampledControls =
       ac::detail::SourceCheckBudget::add(into.sampledControls, from.sampledControls);
-  into.hasFieldWrites |= from.hasFieldWrites;
   return success();
 }
 
@@ -794,7 +808,11 @@ LogicalResult ClockedAnalyzer::resolveBranchWrites() {
 
 LogicalResult ClockedAnalyzer::resolveRuleEffects(
     ArrayRef<StructuredChildState> childStates) {
-  llvm::SmallDenseSet<unsigned> written;
+  auto loopWritesState = [](Operation *op) {
+    auto loop = dyn_cast<LoopOp>(op);
+    return loop && !loop.getBody().front().getOps<WriteOp>().empty();
+  };
+  SmallVector<unsigned> writers(plan.variables.size(), 0);
   bool hasOrderedFifo = false;
   for (auto [index, body] : llvm::enumerate(ruleUses)) {
     auto &rule = plan.rules[index];
@@ -806,8 +824,7 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (failed(budget.debit(body.expandedWork, rule.operation)))
       return failure();
     for (unsigned state : body.writes)
-      if (!written.insert(state).second)
-        return rule.operation.emitOpError("state write overlaps another Rule in this profile");
+      ++writers[state];
     rule.states = std::move(body.states);
     rule.writes = std::move(body.writes);
     rule.sampled = body.sampledControls != 0 ||
@@ -817,9 +834,37 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     if (!rule.assertions.empty() || !rule.observations.empty()) {
       auto unsupported = rule.operation.walk([&](Operation *op) {
         bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (isa<LoopOp>(op) ||
-            (isa<CallOp>(op) && (!resource || !rule.assertions.empty()))) {
-          op->emitOpError("effect Rule supports resource observations without Methods or loops");
+        if (loopWritesState(op) || (isa<CallOp>(op) && !resource)) {
+          op->emitOpError("effect Rule requires direct resources and value-only loops");
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      if (unsupported.wasInterrupted())
+        return failure();
+      rule.sampled = true;
+    }
+  }
+  for (auto &rule : plan.rules) {
+    auto shared = [&](unsigned state) { return writers[state] > 1; };
+    if (llvm::any_of(rule.writes, shared)) {
+      // Every contributing Rule exposes its candidate and write domains.
+      // The HWIR verifier independently checks the actual candidate wiring
+      // and rejects overlapping grants.
+      for (unsigned state : rule.writes)
+        if (shared(state) && plan.boundVariables.contains(state))
+          return rule.operation.emitOpError("shared state writer cannot bind a writable formal");
+      auto unsupported = rule.operation.walk([&](Operation *op) {
+        if (auto write = dyn_cast<WriteOp>(op)) {
+          if (auto state = plan.stateAccesses.find(write);
+              state != plan.stateAccesses.end() && shared(state->second) &&
+              (write.getIndex() || write->getParentOfType<LoopOp>())) {
+            write.emitOpError("shared state requires directly sampled whole or field writes");
+            return WalkResult::interrupt();
+          }
+        } else if (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&
+                   !plan.transactionMemoryCalls.contains(op)) {
+          op->emitOpError("shared state writer requires explicit writes in the Rule");
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -881,35 +926,23 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
   for (auto [index, rule] : llvm::enumerate(plan.rules)) {
     if (!rule.sampled)
       continue;
-    if (ruleUses[index].hasFieldWrites)
-      return rule.operation.emitOpError("sampled guards do not yet support field writes");
     if (llvm::any_of(rule.states, [&](unsigned index) {
           return isa<ac::TableType>(plan.variables[index].getInitial().getType());
         }))
       return rule.operation.emitOpError("sampled guards require scalar or Struct state");
     if (rule.requirements.empty())
       continue;
-    for (Operation &op : rule.operation.getBody().front())
-      if (auto branch = dyn_cast<IfOp>(op)) {
-        if (branch.getNumResults())
-          return branch.emitOpError("selected FIFO arms require zero results");
-        for (Region *arm : {&branch.getThenBody(), &branch.getElseBody()})
-          for (Operation &nested : arm->front()) {
-            if (isa<YieldOp, ReadOp>(nested) || isCombinational(&nested) ||
-                isa<ac::TableGetOp, ac::TableSplatOp>(nested))
-              continue;
-            if (auto effect = dyn_cast<EffectOp>(nested);
-                effect && effect.getKind() != "assert")
-              continue;
-            auto access = plan.fifoCalls.find(&nested);
-            if (access != plan.fifoCalls.end())
-              continue;
-            return nested.emitOpError("selected FIFO arms support values, FIFO accesses and observations only");
-          }
-      } else if (isa<LoopOp>(op) ||
-          (isa<CallOp>(op) && !plan.fifoCalls.contains(&op) &&
-           !plan.transactionMemoryCalls.contains(&op)))
-        return op.emitOpError("ordered FIFO admission requires a direct Rule body");
+    auto invalid = rule.operation.walk([&](Operation *op) {
+      if (loopWritesState(op) ||
+          (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&
+           !plan.transactionMemoryCalls.contains(op))) {
+        op->emitOpError("ordered FIFO admission requires direct resource effects");
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (invalid.wasInterrupted())
+      return failure();
   }
   return success();
 }

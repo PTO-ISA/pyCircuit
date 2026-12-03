@@ -48,6 +48,16 @@ parseCanonicalMathInt(StringRef spelling,
 
 namespace detail {
 
+bool isExplicitRegisterImport(ModuleImportOp imported) {
+  if (!imported)
+    return false;
+  auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
+  return kind && ((kind.getValue() == "dff" &&
+                   imported.getSymName() == "pycircuit.__builtins__.dff") ||
+                  (kind.getValue() == "dffe" &&
+                   imported.getSymName() == "pycircuit.__builtins__.dffe"));
+}
+
 bool hasCompactStructuredSource(Operation *operation) {
   auto unit = dyn_cast<mlir::ModuleOp>(operation);
   if (!unit)

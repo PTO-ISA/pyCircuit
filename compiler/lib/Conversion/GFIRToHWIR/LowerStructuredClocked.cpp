@@ -54,6 +54,21 @@ private:
     DictionaryAttr pathIdentity;
   };
 
+  struct StateWriteDomain {
+    ArrayRef<Attribute> fields;
+    Value mask;
+  };
+
+  struct StateWrite {
+    unsigned state;
+    StateWriteDomain domain;
+  };
+
+  struct StateContribution {
+    Value data, enable;
+    SmallVector<StateWriteDomain> domains;
+  };
+
   struct SampledContext {
     DictionaryAttr registration;
     ArrayRef<gfir::StructuredCheckSite> plannedChecks;
@@ -68,6 +83,9 @@ private:
     llvm::DenseMap<unsigned, Value> guardAvailability;
     llvm::DenseMap<Operation *, EffectSnapshot> effects;
     SmallVector<Value> rawAncestors;
+    SmallVector<Value> rootGuards;
+    SmallVector<StateWrite> stateWrites;
+    Block *sharedWriterBody = nullptr;
     Value prefix, path;
     DictionaryAttr pathIdentity;
   };
@@ -81,7 +99,10 @@ private:
   Value constant(bool one);
   Value binary(StringRef opcode, Value left, Value right);
   Value merge(Value base, Value guard, Value value);
+  FailureOr<Value> composeState(Value previous, Value candidate, Value enable,
+                                ArrayRef<StateWriteDomain> domains);
   FailureOr<Value> closeIncoming(Value previous, Value candidate, Value enable, Value mask);
+  Value joinStateEnables(Value previous, Value next);
   Value known(Value value, bool high);
   Value rawStatementPath();
   FailureOr<unsigned> addControl(StringRef kind, Operation *site, Value raw);
@@ -158,6 +179,8 @@ private:
   llvm::DenseMap<std::pair<Operation *, unsigned>, Value> pureCompanions;
   bool sampledQueues = false;
   SmallVector<Value> sampledEnables;
+  SmallVector<unsigned> stateWriterCounts;
+  SmallVector<SmallVector<StateContribution, 0>> stateContributions;
   SmallVector<Attribute> transactionWriters;
   SmallVector<Operation *> sampledRules;
   struct MemoryIssue {
@@ -358,9 +381,13 @@ Value ClockedMaterializer::merge(Value base, Value guard, Value value) {
       builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
 }
 
-// Struct fields close separately. An incoming Table route carries the whole value.
-FailureOr<Value> ClockedMaterializer::closeIncoming(
-    Value previous, Value candidate, Value enable, Value mask) {
+// Compose each field using only the domains that can modify it. Keep the
+// projections and masks explicit for the independent HWIR wiring proof.
+FailureOr<Value> ClockedMaterializer::composeState(
+    Value previous, Value candidate, Value enable,
+    ArrayRef<StateWriteDomain> domains) {
+  if (domains.empty())
+    return previous;
   Type type = previous.getType();
   if (auto structure = dyn_cast<ac::StructType>(type)) {
     auto declaration = hardware.lookupStruct(structure);
@@ -373,13 +400,46 @@ FailureOr<Value> ClockedMaterializer::closeIncoming(
         return make(ac::StructGetOp::getOperationName(), {value}, {fieldType}, {
             builder.getNamedAttr("field", name)})->getResult(0);
       };
-      auto next = closeIncoming(project(previous), project(candidate), enable, mask);
+      SmallVector<StateWriteDomain> selected;
+      for (const auto &domain : domains) {
+        if (domain.fields.empty())
+          selected.push_back(domain);
+        else if (domain.fields.front() == name)
+          selected.push_back({domain.fields.drop_front(), domain.mask});
+      }
+      Value oldField = project(previous);
+      if (selected.empty()) {
+        fields.push_back(oldField);
+        continue;
+      }
+      auto next = composeState(oldField, project(candidate), enable, selected);
       if (failed(next)) return failure();
       fields.push_back(*next);
     }
     return make(ac::StructCreateOp::getOperationName(), fields, {type})->getResult(0);
   }
+  if (llvm::any_of(domains, [](const auto &domain) { return !domain.fields.empty(); }) ||
+      (isa<ac::TableType>(type) && domains.size() != 1))
+    return source.emitOpError("cannot compose overlapping Table write domains");
+  Value mask = domains.front().mask;
+  for (const auto &domain : domains.drop_front())
+    mask = binary("or", mask, domain.mask);
   return merge(previous, binary("and", enable, mask), candidate);
+}
+
+FailureOr<Value> ClockedMaterializer::closeIncoming(
+    Value previous, Value candidate, Value enable, Value mask) {
+  const StateWriteDomain domain{{}, mask};
+  return composeState(previous, candidate, enable, domain);
+}
+
+Value ClockedMaterializer::joinStateEnables(Value previous, Value next) {
+  // XOR with self is zero for a known value and unknown for a poisoned value.
+  // Preserve that poison even if another contributor is enabled.
+  Value enabled = binary("or", previous, next);
+  Value poison = binary("or", binary("xor", previous, previous),
+                        binary("xor", next, next));
+  return binary("xor", enabled, poison);
 }
 
 Value ClockedMaterializer::known(Value value, bool high) {
@@ -863,6 +923,11 @@ LogicalResult ClockedMaterializer::cloneGraph() {
         }
     } else {
       state.addAttributes(op.getAttrs());
+      if (isa<gfir::RegisterOp>(op)) {
+        state.name = OperationName(ac::InstanceOp::getOperationName(),
+                                   builder.getContext());
+        state.addAttribute("parameters", builder.getArrayAttr({}));
+      }
     }
     for (unsigned index = 0; index < op.getNumRegions(); ++index)
       state.addRegion();
@@ -1468,6 +1533,14 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       unsigned target = writeTarget;
       Value value = mapping.lookup(write.getValue());
       localIntents[target] = one;
+      if (sampled && target < stateWriterCounts.size() && stateWriterCounts[target] > 1) {
+        if (write.getIndex())
+          return write.emitOpError("shared state requires a whole or field write domain");
+        ArrayRef<Attribute> selectedFields;
+        if (path != plan.writePaths.end())
+          selectedFields = path->second.fields.getValue();
+        sampled->stateWrites.push_back({target, {selectedFields, rawStatementPath()}});
+      }
       if (groupedWrite) {
         fieldTarget = target;
         fields.push_back(path->second.fields);
@@ -1523,6 +1596,8 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       }
       if (failed(addControl("ordered_guard", guard, mapping.lookup(guard.getPredicate()))))
         return failure();
+      if (sampled->sharedWriterBody == &body)
+        sampled->rootGuards.push_back(mapping.lookup(guard.getPredicate()));
     } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
       Value predicate = mapping.lookup(branch.getPredicate());
       Value parentPath;
@@ -1541,17 +1616,20 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         sampled->pathIdentity = builder.getDictionaryAttr({
             builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
             builder.getNamedAttr("when_true", builder.getBoolAttr(true))});
-        sampled->rawAncestors.push_back(predicate);
       }
+      bool trackRawPath = selection || (sampled && sampled->sharedWriterBody);
+      if (trackRawPath)
+        sampled->rawAncestors.push_back(predicate);
       SmallVector<Value> thenState(local), thenIntents(localIntents);
       auto thenValues = lowerBody(branch.getThenBody().front(), {}, thenState,
                                   thenIntents, mapping);
       if (failed(thenValues))
         return failure();
-      if (selection) {
+      if (trackRawPath)
         sampled->rawAncestors.back() = make(ac::BitsUnaryOp::getOperationName(),
             {predicate}, {bit}, {
             builder.getNamedAttr("opcode", builder.getStringAttr("not"))})->getResult(0);
+      if (selection) {
         sampled->path = known(predicate, false);
         if (parentPath)
           sampled->path = binary("and", parentPath, sampled->path);
@@ -1564,8 +1642,9 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                                   elseIntents, mapping);
       if (failed(elseValues))
         return failure();
-      if (selection) {
+      if (trackRawPath)
         sampled->rawAncestors.pop_back();
+      if (selection) {
         sampled->path = parentPath;
         sampled->pathIdentity = parentPathIdentity;
       }
@@ -1752,6 +1831,9 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   SampledContext context;
   context.registration = plan.orderedOccurrences.lookup(rule);
   context.plannedChecks = plan.rules[index].checks;
+  if (llvm::any_of(plan.rules[index].writes,
+                   [&](unsigned state) { return stateWriterCounts[state] > 1; }))
+    context.sharedWriterBody = &rule.getBody().front();
   context.pathIdentity = builder.getDictionaryAttr({});
   context.prefix = one;
   for (auto [capture, ordinal] : guardCaptures)
@@ -1971,6 +2053,32 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("path", builder.getI64IntegerAttr(proposal.pathResult)),
         builder.getNamedAttr("arguments", builder.getArrayAttr(arguments))}));
   }
+  unsigned firstDomainMask = yielded.size();
+  SmallVector<Attribute> writeDomains;
+  if (!context.stateWrites.empty()) {
+    llvm::DenseMap<unsigned, unsigned> candidateOrdinals;
+    for (auto [ordinal, state] : llvm::enumerate(plan.rules[index].writes))
+      candidateOrdinals.try_emplace(state, ordinal);
+    for (const auto &write : context.stateWrites) {
+      auto candidate = candidateOrdinals.find(write.state);
+      if (candidate == candidateOrdinals.end())
+        return rule.emitOpError("write domain is missing its state candidate");
+      SmallVector<Attribute> selectors;
+      for (Attribute field : write.domain.fields)
+        selectors.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("field", field)}));
+      writeDomains.push_back(builder.getDictionaryAttr({
+          builder.getNamedAttr("candidate", builder.getI64IntegerAttr(candidate->second)),
+          builder.getNamedAttr("selectors", builder.getArrayAttr(selectors)),
+          builder.getNamedAttr("mask", builder.getI64IntegerAttr(yielded.size()))}));
+      Value mask = write.domain.mask;
+      // A top-level guard is a prerequisite of the final fire even when it
+      // follows this write. Expose these constraints to the disjointness proof.
+      for (Value guard : context.rootGuards)
+        mask = binary("and", mask, guard);
+      yielded.push_back(mask);
+    }
+  }
   make(ac::YieldOp::getOperationName(), yielded, {});
   restoreOuter();
   restoreOnExit.release();
@@ -1998,6 +2106,8 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     admission.append("queue_proposals", builder.getArrayAttr(queueProposals));
   if (!memoryProposals.empty())
     admission.append("memory_proposals", builder.getArrayAttr(memoryProposals));
+  if (!writeDomains.empty())
+    admission.append("write_domains", builder.getArrayAttr(writeDomains));
   operation.addAttribute("ac.sampled_admission", admission.getDictionary(builder.getContext()));
   operation.addRegion(std::move(region));
   auto *lowered = builder.create(operation);
@@ -2029,9 +2139,18 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (auto result : resultUses)
     graph.map(result.getValue(), lowered->getResult(result.getOrdinalAttr().getInt()));
   for (auto [ordinal, state] : llvm::enumerate(plan.rules[index].writes)) {
-    candidates[state] = lowered->getResult(ordinaryResults + 2 * ordinal);
-    sampledEnables[state] = lowered->getResult(ordinaryResults + 2 * ordinal + 1);
+    Value data = lowered->getResult(ordinaryResults + 2 * ordinal);
+    Value enable = lowered->getResult(ordinaryResults + 2 * ordinal + 1);
+    if (stateWriterCounts[state] > 1)
+      stateContributions[state].push_back({data, enable, {}});
+    else {
+      candidates[state] = data;
+      sampledEnables[state] = enable;
+    }
   }
+  for (auto [ordinal, write] : llvm::enumerate(context.stateWrites))
+    stateContributions[write.state].back().domains.push_back(
+        {write.domain.fields, lowered->getResult(firstDomainMask + ordinal)});
   for (auto [receiver, candidate] : childCandidates) {
     childRoutes[receiver].data = lowered->getResult(candidate);
     childRoutes[receiver].enable = lowered->getResult(candidate + 1);
@@ -2073,7 +2192,7 @@ LogicalResult ClockedMaterializer::bindTransactionWiring() {
     return success();
   SmallVector<Attribute> declarations;
   for (auto [index, state] : llvm::enumerate(states))
-    if (sampledEnables[index] || incomingLocal(index))
+    if (sampledEnables[index] || !stateContributions[index].empty() || incomingLocal(index))
       declarations.push_back(state->getAttr("occurrence"));
   SmallVector<Attribute> incoming;
   for (auto [index, entry] : llvm::enumerate(definition.incomingStates)) {
@@ -2119,6 +2238,11 @@ void ClockedMaterializer::bindQueueWiring() {
 }
 
 LogicalResult ClockedMaterializer::lowerRules() {
+  stateWriterCounts.resize(states.size());
+  stateContributions.resize(states.size());
+  for (const auto &rule : plan.rules)
+    for (unsigned state : rule.writes)
+      ++stateWriterCounts[state];
   grants.resize(plan.rules.size());
   sampledRules.resize(plan.rules.size());
   for (unsigned node : definition.order) {
@@ -2294,14 +2418,34 @@ LogicalResult ClockedMaterializer::bindStorage() {
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
     Value enable = none;
-    for (auto [rule, definition] : llvm::enumerate(plan.rules))
-      if (llvm::is_contained(definition.writes, index))
-        enable = grants[rule];
-    if (sampledEnables[index])
-      enable = sampledEnables[index];
-    else if (plan.conditionalWrites.contains(index))
-      enable = binary("and", enable, intents[index]);
     Value data = candidates[index];
+    if (stateWriterCounts[index] > 1) {
+      auto &contributions = stateContributions[index];
+      if (contributions.size() != stateWriterCounts[index] || incomingLocal(index))
+        return var.emitOpError("shared state requires local sampled contributions");
+      data = states[index]->getResult(0);
+      // Use the writer registration order expected by the independent
+      // transaction wiring proof. Disjoint writes may update different fields.
+      for (auto [ordinal, contribution] : llvm::enumerate(contributions)) {
+        if (contribution.domains.empty())
+          return var.emitOpError("shared state contribution lacks its write domains");
+        auto composed = composeState(data, contribution.data, contribution.enable,
+                                     contribution.domains);
+        if (failed(composed))
+          return failure();
+        data = *composed;
+        enable = ordinal ? joinStateEnables(enable, contribution.enable)
+                         : contribution.enable;
+      }
+    } else {
+      for (auto [rule, definition] : llvm::enumerate(plan.rules))
+        if (llvm::is_contained(definition.writes, index))
+          enable = grants[rule];
+      if (sampledEnables[index])
+        enable = sampledEnables[index];
+      else if (plan.conditionalWrites.contains(index))
+        enable = binary("and", enable, intents[index]);
+    }
     if (auto incoming = incomingLocal(index)) {
       enable = incomingEnable[*incoming];
       // Each incoming stage closes its proposal over the actual local old Q.

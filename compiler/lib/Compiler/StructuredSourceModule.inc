@@ -273,6 +273,91 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // itself binds the child's outputs: the Name still names the child for
   // method calls.
   llvm::StringMap<Value> instanceHandles;
+  SmallVector<std::unique_ptr<Instance>> registerStorage;
+  auto registerCallee = [&](const AstNode &call) -> ac::ModuleImportOp {
+    if (call.kind() != "Call")
+      return {};
+    AstNode constructor = call.child("func");
+    if (constructor.kind() == "Name" &&
+        (moduleValues.contains(constructor.string("id")) ||
+         instances.contains(constructor.string("id"))))
+      return {};
+    auto binding = lookupBinding(constructor);
+    auto imported = binding && binding->builtin
+                        ? dyn_cast_or_null<ac::ModuleImportOp>(binding->declaration)
+                        : ac::ModuleImportOp();
+    return ac::detail::isExplicitRegisterImport(imported) &&
+                   headers.isTrustedBuiltin(imported)
+               ? imported
+               : ac::ModuleImportOp();
+  };
+  auto declareRegister = [&](const AstNode &statement, const AstNode &call,
+                             StringRef name,
+                             ac::ModuleImportOp callee) -> LogicalResult {
+    if (declaredNames.contains(name) || moduleValues.contains(name))
+      return error() << "explicit register requires a fresh instance name";
+    DictionaryAttr attrs = callee->getAttrDictionary();
+    auto parameters = bindParameters(attrs, call, decl.symbol);
+    auto typeArguments = bindTypeArguments(attrs, call, decl.symbol);
+    if (failed(parameters) || failed(typeArguments))
+      return failure();
+    if (!parameters->empty() || typeArguments->size() != 1)
+      return error() << "explicit register requires one payload type argument";
+
+    auto instance = std::make_unique<Instance>();
+    instance->name = name.str();
+    instance->node = statement;
+    instance->callee = FlatSymbolRefAttr::get(callee.getSymNameAttr());
+    instance->typeArguments = std::move(*typeArguments);
+    auto annotatePort = [&](StringRef portName, Type formal) -> FailureOr<Port> {
+      auto type = substitute(formal, attrs, {}, instance->typeArguments);
+      if (failed(type))
+        return failure();
+      if (!isa<ac::TypeParamType>(formal))
+        return Port{portName.str(), *type, statement,
+                    ac::detail::ValueKind::Boolean, false};
+      for (size_t i = 0; i < call.array("keywords").size(); ++i) {
+        auto keyword = call.item("keywords", i);
+        if (keyword.string("arg") == "T") {
+          auto annotation = keyword.child("value");
+          return Port{portName.str(), *type, statement,
+                      annotationKind(annotation), fixedAnnotation(annotation)};
+        }
+      }
+      return error() << "explicit register requires the T type argument";
+    };
+    for (auto [pin, formal] :
+         llvm::zip_equal(callee.getInputNames(), callee.getFunctionType().getInputs())) {
+      auto port = annotatePort(cast<StringAttr>(pin).getValue(), formal);
+      if (failed(port))
+        return failure();
+      instance->inputs.push_back(std::move(*port));
+    }
+    auto output = annotatePort("q", callee.getFunctionType().getResult(0));
+    if (failed(output))
+      return failure();
+    instance->outputs.push_back(*output);
+    if (!SymbolTable::lookupSymbolIn(*body, instance->callee)) {
+      Operation *snapshot = callee->clone();
+      snapshot->setAttr("ac.declaration_role", b.getStringAttr("import_snapshot"));
+      body->getBody()->push_back(snapshot);
+    }
+    instance->op = createOp(
+        at, statement.location(b.getContext(), source.path), "sac.register",
+        {}, {output->type},
+        {at.getNamedAttr("instance_name", at.getStringAttr(name)),
+         at.getNamedAttr("callee", instance->callee),
+         at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
+         at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))});
+    Value q = instance->op->getResult(0);
+    remember(q, output->sourceKind);
+    if (output->fixedBits)
+      fixedValues.insert(q);
+    declaredNames.insert(name);
+    instances[name] = instance.get();
+    registerStorage.push_back(std::move(instance));
+    return success();
+  };
   // A queue's raw sides bind once the whole graph exists: a binding may
   // read a child the source declares later, which the graph region admits.
   struct PendingQueueSides {
@@ -676,14 +761,22 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (leaf.kind() != "Name")
           return error() << "SAC module locals require Name targets";
         else if (states.contains(leaf.string("id")) ||
+                 instances.contains(leaf.string("id")) ||
                  boundHardwareIdentity(leaf.string("id")))
           return error() << "SAC module local shadows a declared binding";
         else if (moduleValues.contains(leaf.string("id")) &&
                  !moduleLocals.contains(leaf.string("id")))
           return error()
                  << "SAC module locals require fresh Names or rebound locals";
-      auto values = expressionValues();
       AstNode rhs = statement.child("value");
+      if (auto callee = registerCallee(rhs)) {
+        if (target.kind() != "Name")
+          return error() << "explicit register allocation requires one Name";
+        if (failed(declareRegister(statement, rhs, target.string("id"), callee)))
+          return failure();
+        continue;
+      }
+      auto values = expressionValues();
       // A module-reference Name aliases that reference directly: an
       // instance handle is not a hardware expression.
       if (rhs.kind() == "Name") {
@@ -764,6 +857,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }
     if (statement.kind() == "Expr") {
       AstNode call = statement.child("value");
+      if (call.kind() == "Call" && call.child("func").kind() == "Name" &&
+          instances.contains(call.child("func").string("id"))) {
+        auto bound = moduleInstanceBinding(call, at, decl.symbol,
+                                           expressionValues(), instances);
+        if (failed(bound))
+          return failure();
+        if (*bound)
+          continue;
+      }
       if (call.kind() == "Call" && moduleCall(call)) {
         // A bare child Module call instantiates the callee and evaluates it;
         // its outputs, if any, stay unused here.
@@ -2414,6 +2516,9 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       }
     }
   }
+  for (const auto &reg : registerStorage)
+    if (!reg->bound)
+      return reg->op->emitOpError("explicit register requires one complete pin binding");
   for (PendingQueueSides &pending : pendingQueueSides) {
     auto values = expressionValues();
     SmallVector<Value> operands;

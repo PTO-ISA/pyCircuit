@@ -10,6 +10,9 @@ namespace acir::gfir::detail {
 mlir::LogicalResult verifyAttributes(mlir::Operation *op,
                                      llvm::ArrayRef<llvm::StringRef> allowed);
 bool isCombinational(mlir::Operation *op);
+mlir::LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
+                                         mlir::Operation *op,
+                                         llvm::StringRef scope);
 bool isStructuredLeaf(mlir::Type type);
 mlir::FailureOr<StructuredWritePath>
 describeStateFields(const ac::HardwareAnalysis &hardware,

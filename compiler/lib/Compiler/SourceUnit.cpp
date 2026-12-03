@@ -152,6 +152,9 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
     allowed |= interface ? name == "sac.module.import" || name == "func.func"
                          : name == "sac.module" || name == "ac.constant" ||
                                name == "func.func";
+    if (!interface && ac::detail::isExplicitRegisterImport(
+                          dyn_cast<ac::ModuleImportOp>(operation)))
+      allowed = true;
     if (!allowed)
       return operation.emitError() << "operation is outside the SAC " << expected
                                    << " unit's closed top-level set";

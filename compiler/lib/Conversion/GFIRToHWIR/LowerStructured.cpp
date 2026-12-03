@@ -29,14 +29,20 @@ using namespace mlir;
 namespace acir {
 namespace {
 
-bool supportsAutonomousFifo(gfir::RootOp entry,
-                            const gfir::StructuredDefinition &root) {
+bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
+  const auto &root = program.definitions[program.rootIndex];
+  auto entry = program.root;
   if (entry.getKind() != "module" || !root.clocked ||
       !root.clockedCalls.empty() || root.hasChecks())
     return false;
   const auto &plan = *root.clocked;
   if (!plan.variables.empty() || !plan.methods.empty() || !plan.rules.empty() ||
       !plan.memories.empty() || plan.fifos.size() != 1)
+    return false;
+  if (llvm::any_of(program.definitions, [](const gfir::StructuredDefinition &def) {
+        auto module = def.module;
+        return !module.getBody().front().getOps<gfir::RegisterOp>().empty();
+      }))
     return false;
   // One raw FIFO owns the only state update. Its native edge checks can
   // reject before commit without coordinating another storage endpoint.
@@ -244,6 +250,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     StringRef name = operation.getName().getStringRef();
     if (isa<gfir::CallOp>(operation))
       name = ac::InstanceOp::getOperationName();
+    else if (isa<gfir::RegisterOp>(operation))
+      name = ac::InstanceOp::getOperationName();
     else if (isa<gfir::YieldOp>(operation))
       name = ac::YieldOp::getOperationName();
     OperationState state(operation.getLoc(), name);
@@ -277,6 +285,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addTypes(operation.getResultTypes());
       if (!isa<gfir::YieldOp>(operation))
         state.addAttributes(operation.getAttrs());
+      if (isa<gfir::RegisterOp>(operation))
+        state.addAttribute("parameters", builder.getArrayAttr({}));
     }
     for (unsigned index = 0; index < operation.getNumRegions(); ++index)
       state.addRegion();
@@ -482,8 +492,11 @@ materializeStructuredHardware(mlir::ModuleOp package) {
     candidate->getOperation()->setAttr("ac.source_units", inventory);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
-    if (isa<ac::StructOp, ac::EnumOp>(operation))
-      builder.clone(operation);
+    if (isa<ac::StructOp, ac::EnumOp, ac::ModuleImportOp>(operation)) {
+      Operation *copy = builder.clone(operation);
+      if (isa<ac::ModuleImportOp>(copy))
+        copy->removeAttr("ac.declaration_role");
+    }
   for (const auto &definition : program->definitions)
     if (failed(definition.clocked
                    ? materializeStructuredClocked(definition, *program, *candidate)
@@ -513,7 +526,7 @@ materializeStructuredHardware(mlir::ModuleOp package) {
     system.addAttribute("ac.execution_policy", policy);
   const auto &root = program->definitions[program->rootIndex];
   if ((root.clocked || !root.clockedCalls.empty()) &&
-      !supportsAutonomousFifo(program->root, root))
+      !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
   if (failed(verify(*candidate)) || failed(ac::verifyHardwarePackage(*candidate)))

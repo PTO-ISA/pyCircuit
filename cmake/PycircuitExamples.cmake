@@ -266,6 +266,10 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()
+  set(_authored_driver TRUE)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${EX_DRIVER}" AND NOT IS_ABSOLUTE "${EX_DRIVER}")
+    set(_authored_driver FALSE)
+  endif()
   foreach(_target cpp verilog)
     set(_rtl_mode_args)
     if(_target STREQUAL "verilog" AND PYC_EXAMPLE_RTL_MODE)
@@ -306,7 +310,7 @@ function(pycircuit_add_example name)
           "${CMAKE_CURRENT_BINARY_DIR}/verilog/sources/${_provider_path}/${_provider_stem}.v")
       endif()
     endforeach()
-    if(PYC_EXAMPLE_MODEL_TOP)
+    if(PYC_EXAMPLE_MODEL_TOP OR NOT _authored_driver)
       # A source-only helper/record unit has no .cpp/.v translation unit.
       # Selected model consumers build the actual receipt-owned source list in
       # a separate generated CMake project. Declare only invariant outer glue;
@@ -341,6 +345,26 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_MODEL_TOP)
     return()
   endif()
+  if(NOT _authored_driver)
+    # The linked System may inline source units or omit helper-only units.
+    # Let the generated project declare the actual translation units, just
+    # as the public `pycircuit run` entry point does.
+    set(_runner_build "${CMAKE_CURRENT_BINARY_DIR}/generated-runner")
+    add_custom_target(${EX_RUNNER} ALL
+      COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_BINARY_DIR}/cpp"
+        -B "${_runner_build}" -G Ninja
+        "-DCMAKE_BUILD_TYPE=Release" "-Dpycircuit_DIR=${pycircuit_DIR}"
+        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      COMMAND "${CMAKE_COMMAND}" --build "${_runner_build}" --target pycircuit_sim
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${_runner_build}/bin/pycircuit_sim${CMAKE_EXECUTABLE_SUFFIX}"
+        "${CMAKE_CURRENT_BINARY_DIR}/${EX_RUNNER}${CMAKE_EXECUTABLE_SUFFIX}"
+      DEPENDS ${name}_cpp_artifacts VERBATIM)
+    if(PYC_EXAMPLE_VERIFY)
+      pycircuit_add_system_verification(${name} "${EX_CYCLES}" "${EX_SYSTEM_TIMEOUT_SECONDS}")
+    endif()
+    return()
+  endif()
   set(_sources)
   foreach(_stem IN LISTS _source_stems)
     list(APPEND _sources "${CMAKE_CURRENT_BINARY_DIR}/cpp/sources/${_package_path}/${_stem}.cpp")
@@ -354,22 +378,12 @@ function(pycircuit_add_example name)
       "${CMAKE_CURRENT_BINARY_DIR}/cpp/sources/${_provider_path}/${_provider_stem}.cpp")
   endforeach()
   set_source_files_properties(${_sources} PROPERTIES GENERATED TRUE)
-  set(_authored_driver TRUE)
-  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${EX_DRIVER}" AND NOT IS_ABSOLUTE "${EX_DRIVER}")
-    set(_authored_driver FALSE)
-    set(EX_DRIVER "${CMAKE_CURRENT_BINARY_DIR}/cpp/simulation_main.cpp")
-    set_source_files_properties("${EX_DRIVER}" PROPERTIES GENERATED TRUE)
-  endif()
   add_executable(${EX_RUNNER} "${EX_DRIVER}" ${_sources})
   add_dependencies(${EX_RUNNER} ${name}_cpp_artifacts)
   target_compile_features(${EX_RUNNER} PRIVATE cxx_std_20)
   target_include_directories(${EX_RUNNER} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/cpp")
   target_link_libraries(${EX_RUNNER} PRIVATE pycircuit::pyc6_runtime)
   if(NOT PYC_EXAMPLE_VERIFY)
-    return()
-  endif()
-  if(NOT _authored_driver)
-    pycircuit_add_system_verification(${name} "${EX_CYCLES}" "${EX_SYSTEM_TIMEOUT_SECONDS}")
     return()
   endif()
   find_program(VERILATOR_EXECUTABLE verilator REQUIRED)

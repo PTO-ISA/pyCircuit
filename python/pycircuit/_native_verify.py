@@ -59,6 +59,8 @@ def _native_failure_detail(
     if completed.returncode < 0:
         return f"killed by signal {-completed.returncode}"
     detail = completed.stderr.strip() or completed.stdout.strip()
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
     return " ".join(detail.split()) if fold else detail
 
 

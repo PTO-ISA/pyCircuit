@@ -10,6 +10,10 @@ namespace acir::compiler {
 /// graph. This operates on the private package before verification and publication.
 mlir::LogicalResult lowerStructuredValueUpdates(mlir::ModuleOp package);
 
+/// Trim unused graph projections and Rule inputs/outputs after transaction
+/// closure and helper lowering. Registered Rules retain their ordered bodies.
+mlir::LogicalResult pruneUnusedStructuredRuleValues(mlir::ModuleOp package);
+
 } // namespace acir::compiler
 
 #endif
