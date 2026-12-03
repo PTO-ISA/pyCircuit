@@ -4647,6 +4647,52 @@ private:
             llvm::append_range(pending, user->getResults());
       }
     }
+    auto coverCallEffect = [&](Value value, ArrayAttr invocation,
+                               SampledPathRef path, unsigned slot) -> LogicalResult {
+      if (failed(budget.debit(1, consumer)))
+        return failure();
+      auto found = callCoverage.find(value);
+      if (found == callCoverage.end())
+        return success();
+      for (const auto *requirement : found->second) {
+        const auto &control = view.controls[requirement->control];
+        size_t callerDepth = control.invocation.size();
+        if (failed(budget.debit(callerDepth + 1, consumer)))
+          return failure();
+        if (callerDepth >= invocation.size() ||
+            !llvm::equal(control.invocation, invocation.getValue().take_front(callerDepth)))
+          continue;
+        auto frame = dyn_cast<DictionaryAttr>(invocation[callerDepth]);
+        if (!frame || frame.get("call") != requirement->occurrence)
+          continue;
+        auto effectPath = path;
+        while (!samePath(effectPath, control.executionPath) &&
+               effectPath.selectionControl) {
+          if (failed(budget.debit(1, consumer)))
+            return failure();
+          effectPath = view.controls[*effectPath.selectionControl].executionPath;
+        }
+        if (samePath(effectPath, control.executionPath)) {
+          dataSlots.insert(slot);
+          break;
+        }
+      }
+      return success();
+    };
+    // The checked actual is available throughout its authenticated Method
+    // invocation. An observation of that actual does not need a second guard.
+    if (!callCoverage.empty()) {
+      for (const auto &check : view.bodyChecks)
+        if (failed(coverCallEffect(check.condition, check.invocation,
+                                   check.executionPath, check.conditionResult)))
+          return failure();
+      for (const auto &observation : view.observations)
+        for (auto [index, value] : llvm::enumerate(observation.values))
+          if (failed(coverCallEffect(value, observation.id.getAs<ArrayAttr>("invocation"),
+                                     observation.executionPath,
+                                     observation.firstValueResult + index)))
+            return failure();
+    }
     // Table updates and candidate merges carry the scalar through an
     // aggregate. Follow the actual candidate expression before permitting
     // a capture use at a row update. Every path that can publish that value
