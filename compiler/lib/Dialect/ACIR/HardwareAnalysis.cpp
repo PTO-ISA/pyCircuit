@@ -621,8 +621,6 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<CDCRefinementOp>(op) &&
       failed(verifyBoundHardwareCDCOperation(*this, op, bindings)))
     return failure();
-  if (isa<QueueOp>(op))
-    return op->emitOpError() << "ac.queue is retired; use a canonical FIFO instance";
   if (auto read = dyn_cast<TableReadOp>(op)) {
     if (op->getNumOperands() != 2 || op->getNumResults() != 1 || op->getNumRegions() ||
         failed(read.verifyInvariantsImpl()))

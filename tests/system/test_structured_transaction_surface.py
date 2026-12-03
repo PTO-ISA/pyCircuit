@@ -252,7 +252,17 @@ def test_branch_yields_match_the_structured_result_contract(
     _reject(tmp_path, package, assembly, "values must match the conditional results")
 
 
-@pytest.mark.parametrize("operation", ["ac.branch", "ac.state.read"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "ac.branch",
+        "ac.state.read",
+        "ac.queue",
+        "ac.queue.pop",
+        "ac.queue.peek",
+        "ac.queue.push",
+    ],
+)
 def test_native_parser_no_longer_registers_retired_source_ops(
     tmp_path: Path, operation: str,
 ) -> None:

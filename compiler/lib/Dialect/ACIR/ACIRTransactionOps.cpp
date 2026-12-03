@@ -372,10 +372,8 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceStateOp, SourceStateWriteOp,
-            SourceFormalWriteOp, SourceMethodOp, SourceMethodCallOp, SourceTransactionOp,
-            SourceQueuePopOp, SourceQueuePeekOp,
-            SourceQueuePushOp>(operation) ||
+    if (isa<SourceStateOp, SourceStateWriteOp, SourceFormalWriteOp,
+            SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||
           operation->hasAttr("ac.source_unbound_pop") ||

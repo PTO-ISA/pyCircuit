@@ -2,10 +2,9 @@
 
 The FIFO contract is shared by the common IR and both backends. Python Queue
 construction and calls follow the [source contract](language.md#queues).
-Canonical native FIFO Modules use ordinary instances and Method calls; the
-existing FIFO kernels retain complete-token capacity, availability latency and
-the whole-system commit boundary. Historical design records do not substitute
-for current execution evidence.
+SAC records Queue allocations and typed calls. Structured GFIR binds accesses
+to native FIFO instances. The FIFO kernels retain complete-token capacity,
+availability latency and the whole-system commit boundary.
 
 ## Complete tokens and capacity
 
@@ -31,8 +30,7 @@ Native `push`/`pop`/`peek` calls enter the existing outer Rule transaction. They
 propose physical requests and require capacity or an available head; they do not
 speculatively advance the head or add an independent commit frame. The compiler
 verifies source ownership and final proposal wiring separately. Raw-bound
-directions remain exclusive with transactional requests. The retired `ac.queue`
-and dedicated queue-effect IR operations fail verification.
+directions remain exclusive with transactional requests.
 
 ## Timing and ready policies
 

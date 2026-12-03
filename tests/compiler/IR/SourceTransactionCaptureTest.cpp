@@ -3950,10 +3950,13 @@ def Top(valid: ac.u1, data: ac.u8, take: ac.u1) -> View:
   EXPECT_EQ(cast<StringAttr>(pushes[0].getInstancePath()[0]).getValue(), "dest");
   EXPECT_TRUE(identityTransport(pushes[0].getArguments()[0],
                                 pops[0].getResults()[0], *file));
-  EXPECT_TRUE(operations<ac::QueueOp>(*file).empty());
-  EXPECT_TRUE(operations<ac::SourceQueuePopOp>(*file).empty());
-  EXPECT_TRUE(operations<ac::SourceQueuePeekOp>(*file).empty());
-  EXPECT_TRUE(operations<ac::SourceQueuePushOp>(*file).empty());
+  file->walk([](Operation *operation) {
+    auto name = operation->getName().getStringRef();
+    EXPECT_NE(name, "ac.queue");
+    EXPECT_NE(name, "ac.queue.pop");
+    EXPECT_NE(name, "ac.queue.peek");
+    EXPECT_NE(name, "ac.queue.push");
+  });
   bool capturedRaw = false;
   for (auto method : operations<ac::SourceMethodOp>(*file))
     for (auto call : direct<ac::SourceMethodCallOp>(method.getBody()))

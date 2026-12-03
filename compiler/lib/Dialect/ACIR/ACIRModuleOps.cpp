@@ -194,7 +194,7 @@ LogicalResult InstanceOp::verify() {
     return emitOpError() << "instance requires named direct module placement";
   for (Operation &other : parent.getBody().front())
     if (&other != getOperation() &&
-        isa<InstanceOp, CollectionOp, QueueOp>(other) &&
+        isa<InstanceOp, CollectionOp>(other) &&
         other.getAttrOfType<StringAttr>("instance_name") ==
             getInstanceNameAttr())
       return emitOpError() << "instance_name must be unique within parent";

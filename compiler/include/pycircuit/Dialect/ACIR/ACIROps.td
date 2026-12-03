@@ -445,32 +445,6 @@ def ACIR_SourceStateWriteOp : ACIR_Op<"state.write", [
   let hasVerifier = 1;
 }
 
-// Retired spellings parse for diagnostics but fail verification. Native FIFO
-// methods use ordinary instance receivers and ac.method.call.
-def ACIR_SourceQueuePopOp : ACIR_Op<"queue.pop", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue pop spelling";
-  let arguments = (ins ACIR_BitsType:$path, StrAttr:$queue,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-def ACIR_SourceQueuePeekOp : ACIR_Op<"queue.peek", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue peek spelling";
-  let arguments = (ins ACIR_BitsType:$path, StrAttr:$queue,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-def ACIR_SourceQueuePushOp : ACIR_Op<"queue.push", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue push spelling";
-  let arguments = (ins ACIR_BitsType:$path, ACIR_HardwareType:$value,
-      StrAttr:$queue, DictionaryAttr:$occurrence);
-  let hasVerifier = 1;
-}
-
 def ACIR_SourceMethodOp : ACIR_Op<"method", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an instance operation with entry guard and ordered body";
@@ -686,27 +660,6 @@ def ACIR_CollectionOp : ACIR_Op<"collection", [
     ::mlir::DictionaryAttr getDeclaredOccurrence() { return getOccurrence(); }
   }];
 
-}
-
-def ACIR_QueueOp : ACIR_Op<"queue"> {
-  let summary = "Retired FIFO operation, retained only for migration diagnostics";
-  let description = [{
-    Verification rejects this operation. FIFO ownership uses ac.instance with
-    a canonical native FIFO callee; callable operations use ac.method.call.
-  }];
-  let arguments = (ins
-      ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      ACIR_BitsType:$in_valid, ACIR_HardwareType:$in_data,
-      ACIR_BitsType:$out_ready, StrAttr:$instance_name,
-      ACIR_StaticExprAttr:$depth, StrAttr:$ready_policy,
-      ACIR_StaticExprAttr:$availability_latency,
-      ACIR_StaticExprAttr:$head_read_latency, BoolAttr:$empty_flow,
-      StrAttr:$read_during_write, StrAttr:$reset_policy,
-      StrAttr:$empty_data, DictionaryAttr:$occurrence);
-  let results = (outs ACIR_BitsType:$in_ready,
-      ACIR_BitsType:$out_valid, ACIR_HardwareType:$out_data,
-      ACIR_BitsType:$local_capacity);
-  let hasVerifier = 1;
 }
 
 def ACIR_TableCreateOp : ACIR_Op<"table.create", [Pure]> {

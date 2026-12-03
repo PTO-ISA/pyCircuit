@@ -569,7 +569,7 @@ private:
           state && isa<TableType>(state.getStateQ().getType()))
         return reject(&op,
                       "registered-derived profile requires scalar storage");
-      if (isa<QueueOp, CDCRefinementOp>(op))
+      if (isa<CDCRefinementOp>(op))
         return reject(&op,
                       "registered-derived profile requires register storage");
       if (op.walk([](SourceObserveOp) { return WalkResult::interrupt(); })

@@ -50,7 +50,7 @@ LogicalResult detail::verifyHardwarePackageStage(
     if (llvm::StringSwitch<bool>(name)
             .Cases({"ac.transaction", "ac.method", "ac.method.call", "ac.branch",
                     "ac.state", "ac.state.read", "ac.state.write",
-                    "ac.formal.write", "ac.queue.pop", "ac.queue.peek",
+                    "ac.formal.write", "ac.queue", "ac.queue.pop", "ac.queue.peek",
                     "ac.queue.push", "ac.source.index", "ac.source.predicate"},
                    true)
             .Default(false)) {
