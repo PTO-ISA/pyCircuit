@@ -19,8 +19,6 @@ namespace acir::compiler {
 struct SourceUnitArtifacts {
   mlir::OwningOpRef<mlir::ModuleOp> body;
   mlir::OwningOpRef<mlir::ModuleOp> interface;
-  // Diagnostic text from this run's post-Lower, pre-Simplify boundary.
-  std::optional<std::string> sourceImport;
 };
 
 // One immutable module declaration admitted by the source interface registry.
@@ -52,17 +50,6 @@ struct ModuleInterfaceView {
   }
 };
 
-// Check the integrity of one retained source body/interface pair without
-// admitting its interface as link-wide authority. Full source-link admission
-// still validates declarations against the complete supplied header set.
-mlir::LogicalResult verifyIntrinsicSourceUnitOwnerPair(
-    mlir::ModuleOp body, mlir::ModuleOp interface, bool &ownerMismatch,
-    ac::detail::EmitError emitError);
-
-mlir::LogicalResult
-verifyIntrinsicSourceUnitPair(mlir::ModuleOp body, mlir::ModuleOp interface,
-                              ac::detail::EmitError emitError);
-
 class SourceHeaderRegistry {
 public:
   static mlir::FailureOr<SourceHeaderRegistry>
@@ -93,10 +80,6 @@ public:
   mlir::ArrayAttr interfacesForModule(llvm::StringRef moduleName) const;
   llvm::ArrayRef<mlir::ModuleOp> suppliedHeaders() const { return headers_; }
 
-  mlir::LogicalResult
-  verifyBodySnapshots(mlir::ModuleOp body, mlir::ModuleOp owningHeader,
-                      ac::detail::EmitError emitError) const;
-
 private:
   mlir::OwningOpRef<mlir::ModuleOp> builtinCatalog_;
   llvm::SmallVector<mlir::ModuleOp> headers_;
@@ -111,16 +94,6 @@ private:
   llvm::StringMap<mlir::ArrayAttr> interfaceClosures_;
   llvm::StringMap<mlir::FlatSymbolRefAttr> exports_;
 };
-
-mlir::FailureOr<SourceUnitArtifacts> compilePythonSourceUnit(
-    mlir::ModuleOp transport, mlir::DictionaryAttr sourceOwner,
-    const SourceHeaderRegistry &headers, ac::detail::EmitError emitError,
-    bool retainSourceImport = false);
-
-mlir::LogicalResult
-verifyPublishedDependencies(ac::ModuleOp definition,
-                            ac::ModuleImportOp declaration,
-                            ac::detail::EmitError emitError);
 
 } // namespace acir::compiler
 

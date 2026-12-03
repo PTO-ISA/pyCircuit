@@ -1,10 +1,34 @@
 #include "SampledResetMasks.h"
-#include "../Common/ConversionCommon.h"
+#include "llvm/ADT/APSInt.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/STLExtras.h"
 
 using namespace mlir;
 namespace acir::detail {
+namespace {
+
+ac::StaticExprAttr bitsLiteralAttribute(Type payload, DictionaryAttr occurrence,
+                                        MLIRContext *context, bool one) {
+  Builder builder(context);
+  auto type = cast<ac::BitsType>(payload);
+  auto literal = ac::MathIntAttr::get(
+      context, llvm::APSInt(llvm::APInt(1, one ? 1 : 0), true));
+  NamedAttrList fields(
+      {builder.getNamedAttr("kind", builder.getStringAttr("literal")),
+       builder.getNamedAttr(
+           "value",
+           builder.getDictionaryAttr(
+               {builder.getNamedAttr("kind", builder.getStringAttr("integer")),
+                builder.getNamedAttr("value", literal)})),
+       builder.getNamedAttr("origin", occurrence)});
+  if (auto width = dyn_cast<ac::StaticExprAttr>(type.getWidthSpec()))
+    if (auto location = width.getTree().get("location"))
+      fields.set("location", location);
+  return ac::StaticExprAttr::get(context, fields.getDictionary(context));
+}
+
+} // namespace
+
 SmallVector<unsigned> resetMaskOutputs(ac::RuleOp rule) {
   auto row = rule->getAttrOfType<DictionaryAttr>("ac.sampled_admission");
   SmallVector<unsigned> outputs;

@@ -24,7 +24,7 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
-#include "pycircuit/Transforms/SourceControlFlow.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
@@ -6726,16 +6726,19 @@ public:
       : PassWrapper(other), owner(other.owner), headers(other.headers) {}
   StringRef getArgument() const final { return "ac-lower-python-source"; }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<ac::ACIRDialect, func::FuncDialect, arith::ArithDialect, scf::SCFDialect>();
+    registry.insert<ac::ACIRDialect, sac::SACDialect, func::FuncDialect,
+                    arith::ArithDialect, scf::SCFDialect>();
   }
   void runOnOperation() override {
     auto transport = getOperation();
-    bool structured = transport->hasAttr("sac.request");
+    if (!transport->hasAttr("sac.request")) {
+      transport.emitError("Python source lowering requires a Structured ACIR request");
+      signalPassFailure();
+      return;
+    }
     auto &bindings = getAnalysis<SourceMemoryBindingsAnalysis>();
     auto result = bindings.lower(owner, *headers);
-    if (failed(result) ||
-        (!structured && failed(::acir::normalizeSourceControlFlow(**result))) ||
-        failed(verify(**result))) {
+    if (failed(result) || failed(verify(**result))) {
       signalPassFailure();
       return;
     }

@@ -7,7 +7,6 @@ using namespace mlir;
 
 namespace acir {
 void registerGFIRToHWIRPasses() {
-  registerPass([] { return createLowerTransactionsPass(); });
   registerPass([] { return createLowerStructuredGFIRPass(); });
 }
 } // namespace acir
