@@ -88,7 +88,7 @@ private:
     SmallVector<MemoryProposal> memoryProposals;
     llvm::DenseMap<unsigned, SmallVector<Value>> memoryOutputs;
     llvm::DenseMap<unsigned, Value> guardAvailability;
-    llvm::DenseMap<Operation *, EffectSnapshot> effects;
+    llvm::DenseMap<Operation *, SmallVector<EffectSnapshot, 1>> effects;
     SmallVector<Value> rawAncestors;
     SmallVector<Value> rootGuards;
     SmallVector<StateWrite> stateWrites;
@@ -1822,7 +1822,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                     ->getResult(0);
       local[target] = value;
     } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-      auto &snapshot = sampled->effects[effect];
+      auto &snapshot = sampled->effects[effect].emplace_back();
       snapshot.path = sampled->path;
       snapshot.pathIdentity = sampled->pathIdentity;
       for (Value value : effect.getValues())
@@ -2118,20 +2118,26 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   }
   unsigned fireResult = yielded.size();
   yielded.push_back(context.prefix);
+  llvm::DenseMap<Operation *, unsigned> consumedEffects;
+  auto effectSnapshot = [&](Operation *effect) -> const EffectSnapshot * {
+    auto found = context.effects.find(effect);
+    unsigned ordinal = consumedEffects[effect]++;
+    return found != context.effects.end() && ordinal < found->second.size()
+               ? &found->second[ordinal] : nullptr;
+  };
   SmallVector<Attribute> observations;
   for (const auto &observation : plan.rules[index].observations) {
     auto effect = observation.operation;
-    auto found = context.effects.find(effect);
-    if (found == context.effects.end())
+    const auto *snapshot = effectSnapshot(effect);
+    if (!snapshot)
       return effect.emitOpError("missing ordered observation snapshot");
-    const auto &snapshot = found->second;
     observations.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", observation.id),
-        builder.getNamedAttr("path", snapshot.pathIdentity),
-        builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot.values.size()))}));
-    yielded.push_back(snapshot.path ? binary("and", context.prefix, snapshot.path)
-                                   : context.prefix);
-    yielded.append(snapshot.values);
+        builder.getNamedAttr("path", snapshot->pathIdentity),
+        builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot->values.size()))}));
+    yielded.push_back(snapshot->path ? binary("and", context.prefix, snapshot->path)
+                                    : context.prefix);
+    yielded.append(snapshot->values);
   }
   unsigned checkBase = yielded.size();
   if (!context.resources.empty()) {
@@ -2182,10 +2188,9 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (auto assertion : assertions) {
     unsigned ordinal = context.checks.size();
     const auto &check = context.plannedChecks[ordinal];
-    auto found = context.effects.find(assertion);
-    if (found == context.effects.end())
+    const auto *snapshot = effectSnapshot(assertion);
+    if (!snapshot)
       return assertion.emitOpError("missing ordered assertion condition");
-    const auto &snapshot = found->second;
     context.checks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
         builder.getNamedAttr("kind", builder.getStringAttr("assert")),
@@ -2193,9 +2198,9 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     bodyChecks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
         builder.getNamedAttr("invocation", builder.getArrayAttr({})),
-        builder.getNamedAttr("path", snapshot.pathIdentity)}));
-    yielded.append({snapshot.values.front(), snapshot.path
-        ? binary("and", context.prefix, snapshot.path) : context.prefix});
+        builder.getNamedAttr("path", snapshot->pathIdentity)}));
+    yielded.append({snapshot->values.front(), snapshot->path
+        ? binary("and", context.prefix, snapshot->path) : context.prefix});
   }
   SmallVector<Attribute> queueProposals, queueWriterProposals;
   for (auto &proposal : context.queueProposals) {

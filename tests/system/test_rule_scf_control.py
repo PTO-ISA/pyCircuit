@@ -550,14 +550,18 @@ def test_loop_else_failure_discards_state_clocks_and_observations(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "scf_else_failure.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "scf_else_failure.py", unit))
+    _ok(_compile(source, "scf_else_failure.py", unit, ir="sac"))
     final = tmp_path / "loop-else-failure.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.scf_else_failure.LoopElseFailure",
+            "--target",
+            "final",
             "-o",
             str(final),
         )

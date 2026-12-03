@@ -500,8 +500,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                isa<RuleOp, MethodOp>(owner) ? 1 : 0)))
       return failure();
   for (Operation &op : block) {
-    if (inLoop && isa<CallOp, GuardOp, EffectOp>(op))
-      return op.emitOpError("fixed-range body supports conditionals, values and state accesses");
+    if (inLoop && isa<CallOp, GuardOp>(op))
+      return op.emitOpError("fixed-range body supports values, state and Rule observations");
     if (isLoop && isa<YieldOp>(op))
       return op.emitOpError("fixed-range body requires a step terminator");
     auto work = 1 + uint64_t(op.getNumOperands()) + op.getNumResults();
@@ -591,7 +591,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         return failure();
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
-      if (!rule || (!isArm && owner != plan.rules[*rule].operation) ||
+      if (!rule || (!isArm && !isLoop && owner != plan.rules[*rule].operation) ||
           failed(verifyAttributes(effect, {"kind", "message", "spec"})))
         return effect.emitOpError("effect requires a Rule body or selected arm");
       auto &record = plan.rules[*rule];
@@ -994,10 +994,15 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     return success();
 
   SmallVector<uint64_t> methodSizes(plan.methods.size());
-  SmallVector<std::pair<LoopOp, uint64_t>> activeIterations;
+  struct ActiveIteration {
+    const StructuredClocked *owner;
+    LoopOp loop;
+    uint64_t ordinal;
+  };
+  SmallVector<ActiveIteration> activeIterations;
   auto visit = [&](auto &&recurse, Block &body, const StructuredClocked &owner,
                    bool bound, auto &&onCheck, auto &&onCall,
-                   auto &&onBoundCall) -> void {
+                   auto &&onBoundCall, auto &&onEffect) -> void {
     for (Operation &op : body) {
       auto check = [&] { onCheck(owner, &op); };
       if (auto uses = owner.dataCaptureUses.find(&op); uses != owner.dataCaptureUses.end())
@@ -1027,16 +1032,18 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
         else
           onCall(&op, method->second);
       }
+      if (auto effect = dyn_cast<EffectOp>(op))
+        onEffect(owner, effect);
       if (auto branch = dyn_cast<IfOp>(op)) {
         recurse(recurse, branch.getThenBody().front(), owner, bound,
-                onCheck, onCall, onBoundCall);
+                onCheck, onCall, onBoundCall, onEffect);
         recurse(recurse, branch.getElseBody().front(), owner, bound,
-                onCheck, onCall, onBoundCall);
+                onCheck, onCall, onBoundCall, onEffect);
       } else if (auto loop = dyn_cast<LoopOp>(op)) {
         for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
-          activeIterations.emplace_back(loop, i);
+          activeIterations.push_back({&owner, loop, i});
           recurse(recurse, loop.getBody().front(), owner, bound,
-                  onCheck, onCall, onBoundCall);
+                  onCheck, onCall, onBoundCall, onEffect);
           activeIterations.pop_back();
         }
       }
@@ -1057,7 +1064,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           },
           [&](const StructuredClocked &owner, unsigned method) {
             next = Budget::add(next, owner.directMethodEffects.find(method)->second.boundChecks);
-          });
+          }, [](const StructuredClocked &, EffectOp) {});
     return next;
   };
   for (unsigned method : plan.methodOrder)
@@ -1086,15 +1093,15 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     if (failed(budget.debit(count, rule.operation)))
       return failure();
     rule.checks.reserve(count);
-    auto add = [&](const StructuredClocked &owner, Operation *op) {
+    auto expandedOccurrence = [&](const StructuredClocked &owner, Operation *op) {
       auto occurrence = owner.orderedOccurrences.lookup(op);
       if (!activeIterations.empty()) {
         auto originalExpansion = occurrence.getAs<ArrayAttr>("expansion");
         SmallVector<Attribute> expansion(originalExpansion.begin(), originalExpansion.end());
-        for (auto [loop, ordinal] : activeIterations)
+        for (auto [iterationOwner, loop, ordinal] : activeIterations)
           expansion.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("kind", builder.getStringAttr("iteration")),
-            builder.getNamedAttr("site", owner.orderedOccurrences.lookup(loop).get("site")),
+            builder.getNamedAttr("site", iterationOwner->orderedOccurrences.lookup(loop).get("site")),
             builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
             builder.getNamedAttr("value", builder.getDictionaryAttr({
                 builder.getNamedAttr("kind", builder.getStringAttr("integer")),
@@ -1104,11 +1111,58 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
             builder.getNamedAttr("site", occurrence.get("site")),
             builder.getNamedAttr("expansion", builder.getArrayAttr(expansion))});
       }
+      return occurrence;
+    };
+    auto addCheck = [&](Operation *op, DictionaryAttr occurrence) {
       auto id = builder.getDictionaryAttr({
           builder.getNamedAttr("registration", registration),
           builder.getNamedAttr("check", occurrence),
           builder.getNamedAttr("obligation", builder.getI64IntegerAttr(rule.checks.size()))});
       rule.checks.push_back({id, location(op), op});
+    };
+    auto add = [&](const StructuredClocked &owner, Operation *op) {
+      addCheck(op, expandedOccurrence(owner, op));
+    };
+    rule.assertions.clear();
+    rule.observations.clear();
+    SmallVector<DictionaryAttr> assertionOccurrences;
+    LogicalResult effectStatus = success();
+    auto rememberEffect = [&](const StructuredClocked &owner, EffectOp effect) {
+      if (failed(effectStatus))
+        return;
+      uint64_t slots = std::max<std::size_t>(1, effect.getValues().size());
+      if (failed(budget.debit(1 + slots + activeIterations.size(), effect))) {
+        effectStatus = failure();
+        return;
+      }
+      auto occurrence = expandedOccurrence(owner, effect);
+      if (effect.getKind() == "assert") {
+        rule.assertions.push_back(effect);
+        assertionOccurrences.push_back(occurrence);
+        return;
+      }
+      if (effect.getKind() == "report") {
+        auto name = effect.getSpecAttr().getAs<StringAttr>("name").getValue();
+        if (!reportNames.insert(name).second) {
+          effectStatus = effect.emitOpError("report name must be unique within logical owner: ")
+                         << name;
+          return;
+        }
+      }
+      if (slots > std::numeric_limits<unsigned>::max() - firstSlot) {
+        effectStatus = effect.emitOpError("observation slot inventory exceeds Runtime capacity");
+        return;
+      }
+      auto id = builder.getDictionaryAttr({
+          builder.getNamedAttr("registration", registration),
+          builder.getNamedAttr("site", occurrence),
+          builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(rule.observations.size())),
+          builder.getNamedAttr("invocation", empty),
+          builder.getNamedAttr("owner", builder.getDictionaryAttr({
+              builder.getNamedAttr("instance_path", empty)}))});
+      rule.observations.push_back(
+          {effect, id, location(effect), static_cast<unsigned>(firstSlot)});
+      firstSlot += slots;
     };
     add(plan, rule.operation);
     auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
@@ -1119,38 +1173,21 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
             [&](Operation *, unsigned next) { self(self, owner, next, false); },
             [&](const StructuredClocked &callee, unsigned next) {
               self(self, callee, next, true);
-            });
+            },
+            rememberEffect);
     };
     visit(visit, body, plan, false, add,
           [&](Operation *, unsigned method) { expand(expand, plan, method, false); },
           [&](const StructuredClocked &callee, unsigned method) {
             expand(expand, callee, method, true);
-          });
-    for (auto assertion : rule.assertions) {
+          },
+          rememberEffect);
+    if (failed(effectStatus))
+      return failure();
+    for (auto [assertion, occurrence] :
+         llvm::zip_equal(rule.assertions, assertionOccurrences)) {
       plan.checkOffsets.try_emplace(assertion, rule.checks.size());
-      add(plan, assertion);
-    }
-    for (auto [ordinal, observation] : llvm::enumerate(rule.observations)) {
-      auto effect = observation.operation;
-      if (effect.getKind() == "report") {
-        auto name = effect.getSpecAttr().getAs<StringAttr>("name").getValue();
-        if (!reportNames.insert(name).second)
-          return effect.emitOpError("report name must be unique within logical owner: ")
-                 << name;
-      }
-      uint64_t slots = std::max<std::size_t>(1, effect.getValues().size());
-      if (slots > std::numeric_limits<unsigned>::max() - firstSlot)
-        return effect.emitOpError("observation slot inventory exceeds Runtime capacity");
-      observation.firstSlot = firstSlot;
-      firstSlot += slots;
-      observation.location = location(effect);
-      observation.id = builder.getDictionaryAttr({
-          builder.getNamedAttr("registration", registration),
-          builder.getNamedAttr("site", plan.orderedOccurrences.lookup(effect)),
-          builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
-          builder.getNamedAttr("invocation", empty),
-          builder.getNamedAttr("owner", builder.getDictionaryAttr({
-              builder.getNamedAttr("instance_path", empty)}))});
+      addCheck(assertion, occurrence);
     }
   }
   return success();
