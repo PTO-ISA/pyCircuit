@@ -216,7 +216,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   if (failed(inputLayout.mapInputs(*block, builder, inputAnalysis, mapping)))
     return failure();
   if (!source.getBody().front().getOps<gfir::AsyncRegOp>().empty() ||
-      !source.getBody().front().getOps<gfir::AsyncFifoOp>().empty()) {
+      !source.getBody().front().getOps<gfir::AsyncFifoOp>().empty() ||
+      !source.getBody().front().getOps<gfir::ClockSourceOp>().empty()) {
     auto domains = program.root->getAttrOfType<ArrayAttr>("domains");
     SmallVector<Attribute> names;
     SmallVector<NamedAttribute> clocks;
@@ -233,6 +234,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       clocks.push_back(builder.getNamedAttr(
           name, builder.getI32IntegerAttr(clock.getArgNumber())));
     }
+    for (auto clock : source.getBody().front().getOps<gfir::ClockSourceOp>())
+      names.push_back(clock.getDomainAttr());
     module->setAttr("ac.domain_params", builder.getArrayAttr(names));
     module->setAttr("ac.default_domain", names.front());
     module->setAttr("ac.domain_clock_inputs", builder.getDictionaryAttr(clocks));
@@ -276,6 +279,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       name = ac::InstanceOp::getOperationName();
     else if (isa<gfir::RegisterOp>(operation))
       name = ac::InstanceOp::getOperationName();
+    else if (isa<gfir::ClockSourceOp>(operation))
+      name = ac::ClockSourceOp::getOperationName();
     else if (isa<gfir::YieldOp>(operation))
       name = ac::YieldOp::getOperationName();
     OperationState state(operation.getLoc(), name);
@@ -311,6 +316,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
         state.addAttributes(operation.getAttrs());
       if (isa<gfir::RegisterOp>(operation))
         state.addAttribute("parameters", builder.getArrayAttr({}));
+      else if (isa<gfir::ClockSourceOp>(operation))
+        state.addAttribute("contract", builder.getI64IntegerAttr(1));
     }
     for (unsigned index = 0; index < operation.getNumRegions(); ++index)
       state.addRegion();
@@ -514,6 +521,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   candidate->getOperation()->setAttr("ac.stage", builder.getStringAttr("final"));
   if (Attribute inventory = package->getAttr("ac.source_units"))
     candidate->getOperation()->setAttr("ac.source_units", inventory);
+  if (Attribute sites = package->getAttr("ac.source_sites"))
+    candidate->getOperation()->setAttr("ac.source_sites", sites);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
     if (isa<ac::StructOp, ac::EnumOp, ac::ModuleImportOp>(operation)) {

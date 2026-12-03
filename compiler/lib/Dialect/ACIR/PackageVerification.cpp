@@ -73,13 +73,14 @@ LogicalResult detail::verifyHardwarePackageStage(
   auto closed = package.walk([&](Operation *operation) {
     if (operation->hasAttr("ac.port_domains")) {
       auto module = dyn_cast<ModuleOp>(operation);
-      bool structuredCDC = module && !marker && stage &&
+      bool structuredDomains = module && !marker && stage &&
                            stage.getValue() == "final" &&
                            !module.getBody().empty() &&
-                           !module.getBody().front().getOps<CDCRefinementOp>().empty();
-      if (!module || (!domainProfile && !structuredCDC)) {
+                           (!module.getBody().front().getOps<CDCRefinementOp>().empty() ||
+                            !module.getBody().front().getOps<ClockSourceOp>().empty());
+      if (!module || (!domainProfile && !structuredDomains)) {
         operation->emitOpError("ac.port_domains requires a contract-7 Module "
-                               "or a final Structured CDC Module");
+                               "or a final Structured Module with named clocks");
         return WalkResult::interrupt();
       }
     }

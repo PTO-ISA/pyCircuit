@@ -124,11 +124,13 @@ LogicalResult ClockSourceOp::verify() {
   auto profile = package
                      ? package->getAttrOfType<IntegerAttr>("ac.routed_contract")
                      : IntegerAttr();
-  if (!isa<ModuleOp>((*this)->getParentOp()) || !stage ||
-      (stage.getValue() != "routed" && stage.getValue() != "final") ||
-      !profile || profile.getInt() != 7)
+  bool legacy = stage && profile && profile.getInt() == 7 &&
+                (stage.getValue() == "routed" || stage.getValue() == "final");
+  bool structured = stage && stage.getValue() == "final" &&
+                    !package->hasAttr("ac.routed_contract");
+  if (!isa<ModuleOp>((*this)->getParentOp()) || (!legacy && !structured))
     return emitOpError()
-           << "requires an immediate contract-7 routed/final Module";
+           << "requires an immediate Module in a routed or final clock graph";
   if (getContract() != 1 || getDomain().empty() || getSourceDomain().empty() ||
       getDomain() == getSourceDomain())
     return emitOpError()

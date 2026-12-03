@@ -2286,7 +2286,7 @@ def test_structured_async_fifo_shared_reset_nominal_scoreboard(tmp_path):
         assert _verify_shared_reset_fifo_scoreboard(rows, observed) == transfers
 
 
-def _derived_clock_rows(initial_high):
+def _derived_clock_rows(initial_high, *, late_fault=True):
     """Independent divider/counter recurrence over committed macrosteps."""
     rows = []
     previous_clock = 0
@@ -2324,7 +2324,7 @@ def _derived_clock_rows(initial_high):
             step(1, limit)  # held root level cannot produce another child event
             step(0, limit)
     # A dormant child's X guard does not fault until a real derived edge.
-    step(0, 0, guard=2)
+    step(0, 0, guard=2 if late_fault else 1)
     if phase:
         step(1, count)  # falling derived edge, no child write
         step(0, 0)
@@ -2336,7 +2336,8 @@ def _derived_clock_rows(initial_high):
     assert count != committed_limit
     # Parent is ready to toggle 0->1. The late child failure must discard the
     # parent counter/phase and root-clock history along with the child's state.
-    step(1, count, guard=2, failure=True)
+    if late_fault:
+        step(1, count, guard=2, failure=True)
     step(1, count, guard=1)  # retry exactly the same root edge
     step(1, 0)
     step(0, 0)
@@ -2391,8 +2392,8 @@ def _derived_clock_rtl(rows, *, physical):
     # Physical discards the same late failure, then remains sticky. Managed and
     # native instead discard/retry and commit the exact same root edge.
     selected = rows
-    if physical:
-        failure = next(i for i, row in enumerate(rows) if row[-1])
+    failure = next((i for i, row in enumerate(rows) if row[-1]), None)
+    if physical and failure is not None:
         selected = []
         previous_event, published = rows[0][:2], rows[0][4:7]
         for i, row in enumerate(rows):
@@ -2456,6 +2457,89 @@ module derived_clock_probe;
   end
 endmodule
 """
+
+
+STRUCTURED_DERIVED_CLOCK = r"""
+!bit = !ac.bits<1>
+!count = !ac.bits<8>
+!state = !ac.bits<9>
+!t = !ac.type_param<@pycircuit.__builtins__.dff, "T">
+#low = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<0>}}>
+#offset = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}}>
+#owner = {package = "cdc", path = "divider.py"}
+#producer = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+#source = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
+#consumer = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.module.import"() {sym_name = "pycircuit.__builtins__.dff", source_owner = {package = "pycircuit", path = "__builtins__.py"}, parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !t, !t, !t) -> !t, input_names = ["clk", "rst", "d", "init", "reset_value"], output_names = ["q"], semantic_kind = "hardware", primitive_kind = "dff", ac.register_contract = 3 : i64, dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]} : () -> ()
+  gfir.module @cdc.divider.Top(%limit: !count, %clock: !bit, %reset: !bit, %guard: !bit) -> (!state, !state, !count)
+      attributes {source_owner = #owner, input_names = ["limit", "clock", "reset", "guard"], output_names = ["divider", "child_q", "echo"], domains = ["D", "S"], ac.port_domains = {inputs = {guard = "S"}, outputs = {child_q = "S"}}} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<@INIT@>} : () -> !state
+    %zero_state = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !state
+    %zero_count = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !count
+    %one_count = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !count
+    %one_state = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !state
+    %q = "gfir.register"(%clock, %reset, %next, %initial, %zero_state)
+        {instance_name = "producer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #producer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
+        : (!bit, !bit, !state, !state, !state) -> !state
+    %count = "ac.bits.extract"(%q) {low = #low} : (!state) -> !count
+    %phase = "ac.bits.extract"(%q) {low = #offset} : (!state) -> !bit
+    %hit = "ac.bits.compare"(%count, %limit) {predicate = "eq"} : (!count, !count) -> !bit
+    %inc = "ac.bits.binary"(%count, %one_count) {opcode = "add"} : (!count, !count) -> !count
+    %next_count = "ac.bits.select"(%hit, %zero_count, %inc) : (!bit, !count, !count) -> !count
+    %next_phase = "ac.bits.binary"(%phase, %hit) {opcode = "xor"} : (!bit, !bit) -> !bit
+    %next = "ac.bits.concat"(%next_phase, %next_count) : (!bit, !count) -> !state
+    %slow = "gfir.clock_source"(%phase) {domain = "S", source_domain = "D", occurrence = #source} : (!bit) -> !bit
+    %child = "gfir.register"(%slow, %reset, %child_next, %zero_state, %zero_state)
+        {instance_name = "consumer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #consumer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
+        : (!bit, !bit, !state, !state, !state) -> !state
+    %child_inc = "ac.bits.binary"(%child, %one_state) {opcode = "add"} : (!state, !state) -> !state
+    %child_next = "ac.bits.select"(%guard, %child_inc, %child) : (!bit, !state, !state) -> !state
+    gfir.yield %q, %child, %limit : !state, !state, !count
+  }
+  gfir.root @cdc.divider.Top kind "module" {domains = [{name = "D", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_high):
+    assembly = STRUCTURED_DERIVED_CLOCK.replace("@INIT@", "256" if initial_high else "0")
+    design = tmp_path / "divider.gfir.mlir"
+    design.write_text(assembly, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "divider.ac"
+    _ok(_run([optimizer, str(design), "--gfir-to-hwir", "--ac-verify-hardware",
+              "-o", str(final)]))
+    hardware = final.read_text(encoding="utf-8")
+    assert '"ac.clock.source"' in hardware
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+
+    invalid = tmp_path / "unregistered-clock.gfir.mlir"
+    invalid.write_text(
+        assembly.replace('"gfir.clock_source"(%phase)', '"gfir.clock_source"(%guard)'),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(invalid), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "clock source:" in rejected.stderr
+
+    rows = _derived_clock_rows(initial_high, late_fault=False)
+    cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
+    _build_native_probe(final, tmp_path, DERIVED_CLOCK_CPP.replace("PYC_ROWS", cpp_rows))
+    for mode in ("managed", "physical"):
+        generated = tmp_path / mode
+        _ok(_cli("emit", str(final), "--target", "verilog",
+                 "--rtl-mode", mode, "-o", str(generated)))
+        bench = tmp_path / f"{mode}.sv"
+        bench.write_text(_derived_clock_rtl(rows, physical=mode == "physical"))
+        transcript = _simulate_rtl(
+            generated, bench, tmp_path / f"{mode}.vvp", "derived_clock_probe"
+        )
+        assert "DERIVED_CLOCK_OK" in transcript
+        assert "PYCIRCUIT_PHYSICAL_FAULT" not in transcript
 
 
 @pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])

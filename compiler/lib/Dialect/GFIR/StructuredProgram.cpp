@@ -431,20 +431,35 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   Attribute rawDomains = module->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   bool explicitRoot = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
+  llvm::StringSet<> derivedDomains;
+  for (auto clock : body->getOps<ClockSourceOp>()) {
+    if (!explicitRoot)
+      return clock.emitOpError("registered clock source requires the explicit domain root");
+    if (failed(verifyAttributes(clock, {"domain", "source_domain", "occurrence"})))
+      return failure();
+    if (explicitInputs.count(clock.getDomain()) ||
+        !derivedDomains.insert(clock.getDomain()).second)
+      return clock.emitOpError("repeated clock domain name");
+  }
   if (module->hasAttr("ac.port_domains") &&
       (!explicitRoot || (body->getOps<AsyncRegOp>().empty() &&
-                         body->getOps<AsyncFifoOp>().empty()) ||
+                         body->getOps<AsyncFifoOp>().empty() && derivedDomains.empty()) ||
        !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
-    return module.emitOpError("port domains require an explicit root with CDC");
+    return module.emitOpError("port domains require an explicit root with CDC or derived clocks");
   if (explicitRoot) {
-    if (!domains || domains.size() != explicitInputs.size())
-      return module.emitOpError("formal domains must match explicit root domains");
+    if (!domains || domains.size() != explicitInputs.size() + derivedDomains.size())
+      return module.emitOpError("formal domains must match external and derived clock names");
     llvm::StringSet<> seen;
     for (Attribute raw : domains) {
       auto name = dyn_cast<StringAttr>(raw);
-      if (!name || !explicitInputs.count(name.getValue()) || !seen.insert(name.getValue()).second)
+      if (!name || (!explicitInputs.count(name.getValue()) &&
+                    !derivedDomains.contains(name.getValue())) ||
+          !seen.insert(name.getValue()).second)
         return module.emitOpError("unknown or repeated explicit domain");
     }
+    for (auto clock : body->getOps<ClockSourceOp>())
+      if (!seen.contains(clock.getSourceDomain()))
+        return clock.emitOpError("source_domain must be an existing clock domain");
     for (Operation &op : *body)
       if (isa<VarOp, MethodOp, RuleOp>(op))
         return op.emitOpError("explicit domain wrapper cannot own local transactions");
@@ -512,7 +527,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
            (!reset || reset == body->getArgument(pins->second.second));
   };
   for (Operation &op : *body) {
-    if (isa<InstanceOp>(op) ||
+    if (isa<InstanceOp, ClockSourceOp>(op) ||
         (clocked && isa<VarOp, MethodOp, RuleOp, ReadOp>(op)))
       continue;
     if (clocked && isa<ResultOp>(op)) {
@@ -561,7 +576,9 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     }
     if (auto reg = dyn_cast<RegisterOp>(op)) {
       if (failed(verifyAttributes(reg, {"instance_name", "callee",
-                                        "type_arguments", "occurrence"})))
+                                        "type_arguments", "occurrence",
+                                        "edge", "reset_kind", "reset_polarity",
+                                        "init_kind"})))
         return failure();
       if (!registers.insert(reg.getInstanceName()).second ||
           instances.contains(reg.getInstanceName()))
@@ -1527,6 +1544,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       unsigned rule = rules.lookup(output.getRuleAttr().getValue());
       wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
       wire.dependencies.push_back(definition.wires.size() + rule);
+    } else if (auto clock = dyn_cast_or_null<ClockSourceOp>(op)) {
+      edges.push_back({clock.getInput(), {}});
     } else if (op && !isa<RegisterOp, AsyncRegOp, AsyncFifoOp>(op)) {
       auto computed = dependencies(endpoint);
       if (failed(computed))
@@ -1673,8 +1692,11 @@ FailureOr<StructuredProgram> Analyzer::run() {
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
                                         "gfir.execution_model", "gfir.execution_selection",
-                                        "ac.source_units"})))
+                                        "ac.source_units", "ac.source_sites"})))
     return failure();
+  if (Attribute sites = package->getAttr("ac.source_sites");
+      sites && !isa<ArrayAttr>(sites))
+    return package.emitOpError("ac.source_sites must be an array");
   if (Attribute raw = package->getAttr("gfir.profile")) {
     auto profile = dyn_cast<StringAttr>(raw);
     if (!profile || profile.getValue() != "pycircuit-v1")

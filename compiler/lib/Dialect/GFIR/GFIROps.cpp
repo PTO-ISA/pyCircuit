@@ -242,6 +242,24 @@ LogicalResult AsyncFifoOp::verify() {
                                      [&] { return emitOpError(); });
 }
 
+LogicalResult ClockSourceOp::verify() {
+  auto owner = dyn_cast_or_null<ModuleOp>((*this)->getParentOp());
+  if (!owner || getDomain().empty() || getSourceDomain().empty() ||
+      getDomain() == getSourceDomain())
+    return emitOpError("requires a Module and distinct nonempty domain names");
+  for (Value pin : {getInput(), getResult()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "clock source pin")))
+      return failure();
+  if (!ac::areEquivalentHardwareTypes(getInput().getType(), getResult().getType()))
+    return emitOpError("requires an identity one-bit payload");
+  auto error = [&] { return emitOpError(); };
+  if (failed(ac::detail::verifyOccurrence(getOccurrence(), error)))
+    return failure();
+  return ac::detail::verifyOriginDefinition(
+      getOccurrence(), FlatSymbolRefAttr::get(owner.getSymNameAttr()),
+      "clock source", error);
+}
+
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");

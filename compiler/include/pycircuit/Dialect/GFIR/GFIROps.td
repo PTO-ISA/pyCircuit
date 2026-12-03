@@ -83,6 +83,18 @@ def GFIR_AsyncFifoOp : GFIR_Op<"async_fifo"> {
   let hasVerifier = 1;
 }
 
+def GFIR_ClockSourceOp : GFIR_Op<"clock_source"> {
+  let summary = "Declare a named clock sourced from a registered bit";
+  let description = [{
+    This is an identity wire. The final HWIR planner authenticates the actual
+    storage bit and its parent clock, preserving the derived event's identity.
+  }];
+  let arguments = (ins ACIR_BitsType:$input, StrAttr:$domain,
+      StrAttr:$source_domain, DictionaryAttr:$occurrence);
+  let results = (outs ACIR_BitsType:$result);
+  let hasVerifier = 1;
+}
+
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";

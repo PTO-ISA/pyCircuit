@@ -22,7 +22,11 @@ bool usesNamedHardwareDomains(mlir::ModuleOp package) {
     return true;
   auto stage = package->getAttrOfType<StringAttr>("ac.stage");
   return stage && stage.getValue() == "final" &&
-         package.walk([](CDCRefinementOp) { return WalkResult::interrupt(); })
+         package.walk([](Operation *op) {
+           return isa<CDCRefinementOp, ClockSourceOp>(op)
+                      ? WalkResult::interrupt()
+                      : WalkResult::advance();
+         })
              .wasInterrupted();
 }
 
