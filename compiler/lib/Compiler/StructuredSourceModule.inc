@@ -1015,7 +1015,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
   auto &methods = sourceMethods[decl.node.string("name")];
   SmallVector<std::pair<StringRef, ValueHelperDecl *>> lexicalHelpers;
-  std::function<FailureOr<StringAttr>(SourceCallableDecl &)> bindInvokedRule;
+  struct BoundRule {
+    StringAttr interface;
+    FunctionType signature;
+    SmallVector<Port> results;
+  };
+  using RuleOwners = SmallVector<std::pair<unsigned, const StateOwner *>>;
+  std::function<FailureOr<BoundRule>(const SourceCallableDecl &, const RuleOwners &)>
+      bindInvokedRule;
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
                             bool isMethod,
@@ -1127,57 +1134,71 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (failed(refusePure(/*memory=*/false)))
               return failure();
             SourceCallableDecl &callee = method->second;
+            if (!callee.type)
+              return error() << "an invoked Rule requires resolved input ports";
             StringAttr interface = callAt.getStringAttr(methodName);
-            if (callee.syntax.marker == MarkerKind::Rule) {
-              auto internal = bindInvokedRule(callee);
-              if (failed(internal))
-                return failure();
-              interface = *internal;
-            }
             size_t argCount = call.array("args").size();
             if (argCount != callee.inputs.size() ||
                 !call.array("keywords").empty())
               return error() << "Method '" << methodName
                              << "' takes its positional arguments only";
-            SmallVector<Type> inputTypes;
-            for (const Port &input : callee.inputs)
-              inputTypes.push_back(input.type);
             SmallVector<Value> actuals;
+            RuleOwners owners;
+            llvm::SmallDenseSet<Operation *> distinctOwners;
             for (size_t index = 0; index < argCount; ++index) {
               AstNode actualNode = call.item("args", index);
+              const Port &formal = callee.inputs[index];
+              auto owner = actualNode.kind() == "Name"
+                               ? ruleStates.find(actualNode.string("id"))
+                               : ruleStates.end();
               if (callee.syntax.marker == MarkerKind::Rule &&
-                  callee.assignedFormals.contains(callee.inputs[index].name) &&
-                  actualNode.kind() == "Name" &&
-                  ruleStates.contains(actualNode.string("id")))
-                return mlir::emitError(actualNode.location(b.getContext(), source.path))
-                       << "an invoked Rule cannot bind writable state as a value port";
+                  callee.assignedFormals.contains(formal.name) &&
+                  owner != ruleStates.end()) {
+                if (!distinctOwners.insert(owner->second.op).second)
+                  return mlir::emitError(actualNode.location(b.getContext(), source.path))
+                         << "overlapping writable owner aliases";
+                if (!sameBindingContract(ownerBoundary(owner->second),
+                                         BindingBoundary{formal, true}))
+                  return mlir::emitError(actualNode.location(b.getContext(), source.path))
+                         << "Rule owner formal annotation must match its actual owner";
+                owners.emplace_back(index, &owner->second);
+                continue;
+              }
               auto value = expression(actualNode, callAt, decl.symbol,
-                                      callValues, instances, inputTypes[index]);
+                                      callValues, instances, formal.type);
               if (failed(value))
                 return failure();
-              auto converted = exactType(*value, inputTypes[index], actualNode,
+              auto converted = exactType(*value, formal.type, actualNode,
                                           callAt);
               if (failed(converted))
                 return failure();
               actuals.push_back(*converted);
             }
-            FunctionType callType =
-                FunctionType::get(b.getContext(), inputTypes, callee.results);
+            FunctionType callType = callee.type;
+            SmallVector<Port> resultContracts = callee.resultContracts;
+            if (callee.syntax.marker == MarkerKind::Rule) {
+              auto internal = bindInvokedRule(callee, owners);
+              if (failed(internal))
+                return failure();
+              interface = internal->interface;
+              callType = internal->signature;
+              resultContracts = std::move(internal->results);
+            }
             Operation *invocation = createOp(
                 callAt, call.location(b.getContext(), source.path),
-                "sac.call", actuals, callee.results,
+                "sac.call", actuals, callType.getResults(),
                 {callAt.getNamedAttr("self", callAt.getUnitAttr()),
                  callAt.getNamedAttr("interface", interface),
                  callAt.getNamedAttr("function_type", TypeAttr::get(callType)),
                  callAt.getNamedAttr(
                      "operandSegmentSizes",
                      b.getDenseI32ArrayAttr(
-                         {0, static_cast<int32_t>(argCount)}))},
+                         {0, static_cast<int32_t>(actuals.size())}))},
                 0);
             // Results keep their declared contracts so later boundaries
             // accept them, like a module's outputs.
             for (auto [result, contract] : llvm::zip(
-                     invocation->getResults(), callee.resultContracts)) {
+                     invocation->getResults(), resultContracts)) {
               if (result.getType() != contract.type)
                 continue;
               remember(result, contract.sourceKind);
@@ -2737,14 +2758,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return success();
   };
 
-  // An explicitly called global Rule evaluates within the caller's
-  // transaction. Its typed body is shared across that Module's call sites.
-  llvm::StringMap<StringAttr> invokedRules;
+  // Share one invoked body between all call sites that bind the same
+  // formal ordinals to the same statically declared state owners.
+  llvm::StringMap<BoundRule> invokedRules;
   llvm::StringSet<> bindingInvokedRules;
-  bindInvokedRule = [&](SourceCallableDecl &callee) -> FailureOr<StringAttr> {
+  bindInvokedRule = [&](const SourceCallableDecl &callee,
+                        const RuleOwners &owners) -> FailureOr<BoundRule> {
     StringRef name = callee.declaration.string("name");
-    if (auto cached = invokedRules.lookup(name))
-      return cached;
+    std::string key = name.str();
+    for (auto [ordinal, owner] : owners)
+      key += (Twine("|") + Twine(ordinal) + "@" +
+              SymbolTable::getSymbolName(owner->op).getValue()).str();
+    if (auto cached = invokedRules.find(key); cached != invokedRules.end())
+      return cached->second;
     if (callee.lexical || !callee.type)
       return error() << "an invoked Rule requires resolved value-only ports";
     if (!bindingInvokedRules.insert(name).second)
@@ -2757,24 +2783,46 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       symbol = (Twine(stem) + "__" + Twine(suffix)).str();
     declaredNames.insert(symbol);
     auto callableName = at.getStringAttr(symbol);
+    SourceCallableDecl bound = callee;
+    llvm::StringMap<StateOwner> boundStates;
+    SmallVector<std::pair<std::string, Value>> captures;
+    SmallVector<Value> handles;
+    SmallVector<Type> inputs;
+    bound.inputs.clear();
+    for (auto [index, port] : llvm::enumerate(callee.inputs)) {
+      auto match = llvm::find_if(owners, [&](const auto &entry) {
+        return entry.first == index;
+      });
+      if (match == owners.end()) {
+        bound.inputs.push_back(port);
+        inputs.push_back(port.type);
+        continue;
+      }
+      auto &owner = *match->second;
+      boundStates[port.name] = owner;
+      Value handle = owner.op->getResult(0);
+      captures.emplace_back(port.name, handle);
+      handles.push_back(handle);
+    }
+    bound.type = FunctionType::get(b.getContext(), inputs, bound.results);
     Operation *method = createOp(
         at, callee.declaration.location(b.getContext(), source.path),
-        "sac.method", {}, {},
+        "sac.method", handles, {},
         {at.getNamedAttr("sym_name", callableName),
          at.getNamedAttr("sym_visibility", at.getStringAttr("private")),
-         at.getNamedAttr("function_type", TypeAttr::get(callee.type))},
+         at.getNamedAttr("function_type", TypeAttr::get(bound.type))},
         callee.syntax.guard ? 2 : 1);
-    llvm::StringMap<StateOwner> noStates;
-    if (failed(emitRuleRegion(method->getRegion(0), callee, callee.declaration,
-                              false, true, {}, noStates)) ||
+    if (failed(emitRuleRegion(method->getRegion(0), bound, callee.declaration,
+                              false, true, captures, boundStates)) ||
         (callee.syntax.guard &&
-         failed(emitRuleRegion(method->getRegion(1), callee, callee.declaration,
-                               true, true, {}, noStates))))
+         failed(emitRuleRegion(method->getRegion(1), bound, callee.declaration,
+                               true, true, captures, boundStates))))
       return failure();
-    callee.type = FunctionType::get(b.getContext(), callee.type.getInputs(), callee.results);
-    method->setAttr("function_type", TypeAttr::get(callee.type));
-    invokedRules[name] = callableName;
-    return callableName;
+    auto signature = FunctionType::get(b.getContext(), inputs, bound.results);
+    method->setAttr("function_type", TypeAttr::get(signature));
+    return invokedRules.try_emplace(
+        key, BoundRule{callableName, signature, std::move(bound.resultContracts)})
+        .first->second;
   };
 
   auto templateRule = [&](AstNode call) -> SourceCallableDecl * {

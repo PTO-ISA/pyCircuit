@@ -174,6 +174,8 @@ struct StructuredDataCaptureUse {
   llvm::SmallVector<unsigned> captures;
   unsigned operand;
   enum class Kind { StateWrite, Return, Observation, Assertion, Branch } kind;
+  /// Local Method call sites from the consuming Rule to this operation.
+  llvm::SmallVector<mlir::Operation *, 2> calls;
 };
 
 struct StructuredRule {

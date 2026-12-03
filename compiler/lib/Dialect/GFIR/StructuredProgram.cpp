@@ -1379,28 +1379,8 @@ LogicalResult Analyzer::analyzeAvailability(
         continue;
       if (leaves.size() != 1 || !isa<ac::BitsType>(capture.getType()))
         return rule.emitOpError("available capture currently requires scalar Bits");
-      auto argument = ordered.getArgument(index);
-      if (argument.use_empty())
-        return rule.emitOpError("gated capture requires a direct guard use");
-      for (Operation *user : argument.getUsers()) {
-        if (failed(budget.debit(1, user)))
-          return failure();
-        if (isa<GuardOp>(user) && user->getParentOp() == rule &&
-            definition.wires[leaves.front()].width == 1) {
-          clocked->guardedCaptureUses.try_emplace(user, index);
-        } else if (auto write = dyn_cast<WriteOp>(user);
-                   write && write.getValue() == argument && !write.getIndex() &&
-                   write->getParentOp() == rule && !clocked->writePaths.contains(write)) {
-          // Demand is registered at the consuming statement below.
-        } else if (auto yield = dyn_cast<YieldOp>(user); yield && yield->getParentOp() == rule) {
-          // A pure computation before this return does not demand the value.
-        } else if (isa<EffectOp>(user)) {
-          // Effect operands are demanded only at this reached statement.
-        } else if (isa<IfOp>(user) || ac::detail::isStrictBitsOperation(user)) {
-        } else {
-          return user->emitOpError("capture availability requires a supported ordered use");
-        }
-      }
+      if (ordered.getArgument(index).use_empty())
+        continue;
       const auto &sources = wireSources[leaves.front()];
       if (failed(budget.debit(sources.size(), rule)))
         return failure();
@@ -1409,73 +1389,146 @@ LogicalResult Analyzer::analyzeAvailability(
     if (consumer.guardCaptures.empty())
       continue;
 
-    SmallVector<Operation *> statements;
-    auto visited = ordered.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (isa<CallOp, LoopOp>(op)) {
-        op->emitOpError("capture availability is unsupported through a call or loop");
-        return WalkResult::interrupt();
-      }
-      if (auto branch = dyn_cast<IfOp>(op);
-          branch && (branch.getNumResults() || !clocked->branchWrites.lookup(branch).empty())) {
-        branch.emitOpError("capture availability requires observation-only arms");
-        return WalkResult::interrupt();
-      }
-      if (failed(budget.debit(1, op)))
-        return WalkResult::interrupt();
-      statements.push_back(op);
-      return WalkResult::advance();
-    });
-    if (visited.wasInterrupted())
-      return failure();
-    llvm::DenseMap<Value, SmallVector<unsigned>> required;
-    llvm::DenseMap<unsigned, SmallVector<unsigned>> candidateRequired;
+    using Dependencies = SmallVector<unsigned>;
+    using ValueDependencies = llvm::DenseMap<Value, Dependencies>;
+    using CandidateDependencies = llvm::DenseMap<unsigned, Dependencies>;
+    ValueDependencies required;
+    CandidateDependencies candidateRequired;
     for (const auto &capture : consumer.guardCaptures)
       required[ordered.getArgument(capture.capture)].push_back(capture.capture);
-    for (Operation *statement : statements) {
-      Operation &op = *statement;
-      if (auto read = dyn_cast<ReadOp>(op)) {
-        required[read.getValue()] = candidateRequired.lookup(clocked->stateAccesses.lookup(read));
-        continue;
-      }
-      SmallVector<unsigned> inputs;
-      for (Value operand : op.getOperands()) {
-        const auto &sources = required[operand];
-        if (failed(budget.debit(inputs.size() + sources.size(), &op))) return failure();
-        inputs.append(sources);
-      }
-      llvm::sort(inputs);
-      inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
-      if (ac::detail::isStrictBitsOperation(&op)) {
-        for (Value value : op.getResults()) required[value] = inputs;
-      } else if (auto branch = dyn_cast<IfOp>(op)) {
-        if (!inputs.empty()) {
-          if (!clocked->checkedBranches.contains(branch))
-            return branch.emitOpError("an available selector requires an ordered observation");
-          clocked->dataCaptureUses[branch].push_back(
-              {inputs, 0, StructuredDataCaptureUse::Kind::Branch});
+    using UseKind = StructuredDataCaptureUse::Kind;
+    SmallVector<Operation *, 2> calls;
+    SmallVector<IfOp> arms;
+    auto unique = [](Dependencies &sources) {
+      llvm::sort(sources);
+      sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+    };
+    auto demand = [&](Operation *use, unsigned operand, UseKind kind,
+                      const Dependencies &sources) {
+      if (sources.empty())
+        return;
+      clocked->dataCaptureUses[use].push_back({sources, operand, kind, calls});
+      for (IfOp arm : arms)
+        clocked->checkedBranches.insert(arm);
+      consumer.sampled = true;
+    };
+    auto transfer = [&](auto &&self, Block &block, ValueDependencies &values,
+                        CandidateDependencies &candidates)
+        -> FailureOr<SmallVector<Dependencies>> {
+      for (Operation &op : block) {
+        if (failed(budget.debit(1, &op)))
+          return failure();
+        auto deps = [&](Value operand) { return values.lookup(operand); };
+        if (auto yield = dyn_cast<YieldOp>(op)) {
+          SmallVector<Dependencies> outputs;
+          for (auto [ordinal, value] : llvm::enumerate(yield.getValues())) {
+            outputs.push_back(deps(value));
+            if (!isa<IfOp>(block.getParentOp()))
+              demand(yield, ordinal, UseKind::Return, outputs.back());
+          }
+          return outputs;
         }
-      } else if (auto write = dyn_cast<WriteOp>(op)) {
-        if (!inputs.empty() && (write.getIndex() || clocked->writePaths.contains(write)))
-          return write.emitOpError("available writes currently require a whole scalar state");
-        candidateRequired[clocked->stateAccesses.lookup(write)] = inputs;
-        if (!inputs.empty())
-          clocked->dataCaptureUses[write].push_back({inputs, 1, StructuredDataCaptureUse::Kind::StateWrite});
-      } else if (auto yield = dyn_cast<YieldOp>(op)) {
-        for (auto [ordinal, value] : llvm::enumerate(yield.getValues()))
-          if (!required[value].empty())
-            clocked->dataCaptureUses[yield].push_back({required[value], unsigned(ordinal), StructuredDataCaptureUse::Kind::Return});
-      } else if (auto effect = dyn_cast<EffectOp>(op)) {
-        auto kind = effect.getKind() == "assert"
-                        ? StructuredDataCaptureUse::Kind::Assertion
-                        : StructuredDataCaptureUse::Kind::Observation;
-        for (auto [ordinal, value] : llvm::enumerate(effect.getValues()))
-          if (!required[value].empty())
-            clocked->dataCaptureUses[effect].push_back(
-                {required[value], unsigned(ordinal), kind});
-      } else if (!inputs.empty() && !clocked->guardedCaptureUses.contains(&op)) {
-        return op.emitOpError("available local values require a strict computation, whole state write or return");
+        if (auto read = dyn_cast<ReadOp>(op)) {
+          values[read.getValue()] = candidates.lookup(clocked->stateAccesses.lookup(read));
+          continue;
+        }
+        if (auto branch = dyn_cast<IfOp>(op)) {
+          Dependencies selector = deps(branch.getPredicate());
+          if (!selector.empty())
+            clocked->checkedBranches.insert(branch);
+          demand(branch, 0, UseKind::Branch, selector);
+          arms.push_back(branch);
+          CandidateDependencies yes = candidates, no = candidates;
+          auto onTrue = self(self, branch.getThenBody().front(), values, yes);
+          auto onFalse = self(self, branch.getElseBody().front(), values, no);
+          arms.pop_back();
+          if (failed(onTrue) || failed(onFalse))
+            return failure();
+          for (auto [result, truth, alternative] :
+               llvm::zip_equal(branch.getResults(), *onTrue, *onFalse)) {
+            if (truth != alternative)
+              return branch.emitOpError("conditional values require the same availability on both paths");
+            values[result] = truth;
+          }
+          for (const auto &entry : no)
+            yes[entry.first].append(entry.second);
+          for (auto &entry : yes)
+            unique(entry.second);
+          candidates = std::move(yes);
+          continue;
+        }
+        if (auto call = dyn_cast<CallOp>(op)) {
+          auto local = clocked->methodCalls.find(call);
+          if (local == clocked->methodCalls.end())
+            return call.emitOpError("available captures through a bound call are not supported");
+          auto method = clocked->methods[local->second];
+          auto &body = method.getBody().front();
+          ValueDependencies arguments;
+          for (auto [formal, actual] : llvm::zip_equal(body.getArguments(), call.getInputs()))
+            arguments[formal] = deps(actual);
+          calls.push_back(call);
+          auto results = self(self, body, arguments, candidates);
+          calls.pop_back();
+          if (failed(results))
+            return failure();
+          for (auto [value, sources] : llvm::zip_equal(call.getOutputs(), *results))
+            values[value] = std::move(sources);
+          continue;
+        }
+        if (isa<LoopOp>(op))
+          return op.emitOpError("capture availability is unsupported through a loop");
+        if (auto write = dyn_cast<WriteOp>(op)) {
+          if (write.getIndex() && !deps(write.getIndex()).empty())
+            return write.emitOpError("an available index requires an explicit write address proof");
+          auto sources = deps(write.getValue());
+          if (!sources.empty() && clocked->writePaths.contains(write))
+            return write.emitOpError("available writes to fields require an explicit write path proof");
+          demand(write, 1, UseKind::StateWrite, sources);
+          auto &prior = candidates[clocked->stateAccesses.lookup(write)];
+          if (write.getIndex()) {
+            prior.append(sources);
+            unique(prior);
+          } else {
+            prior = std::move(sources);
+          }
+          continue;
+        }
+        if (auto effect = dyn_cast<EffectOp>(op)) {
+          UseKind kind = effect.getKind() == "assert" ? UseKind::Assertion
+                                                      : UseKind::Observation;
+          for (auto [ordinal, value] : llvm::enumerate(effect.getValues()))
+            demand(effect, ordinal, kind, deps(value));
+          continue;
+        }
+        if (auto guard = dyn_cast<GuardOp>(op)) {
+          if (deps(guard.getPredicate()).empty())
+            continue;
+          auto argument = dyn_cast<BlockArgument>(guard.getPredicate());
+          if (!argument || argument.getOwner() != &ordered || &block != &ordered)
+            return guard.emitOpError("an available guard requires a direct Rule input");
+          clocked->guardedCaptureUses.try_emplace(guard, argument.getArgNumber());
+          consumer.sampled = true;
+          continue;
+        }
+        Dependencies inputs;
+        for (Value operand : op.getOperands()) {
+          auto sources = deps(operand);
+          if (failed(budget.debit(inputs.size() + sources.size(), &op)))
+            return failure();
+          inputs.append(sources);
+        }
+        if (inputs.empty())
+          continue;
+        if (!ac::detail::isStrictBitsOperation(&op))
+          return op.emitOpError("capture availability requires a strict computation or ordered use");
+        unique(inputs);
+        for (Value value : op.getResults())
+          values[value] = inputs;
       }
-    }
+      return block.getParentOp()->emitOpError("availability analysis requires an ordered terminator");
+    };
+    if (failed(transfer(transfer, ordered, required, candidateRequired)))
+      return failure();
   }
 
   SmallVector<StructuredAvailability> ports(module.getFunctionType().getNumResults());

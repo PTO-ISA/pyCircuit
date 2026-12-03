@@ -4446,6 +4446,11 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
                                              : std::max(1u, integer.getActiveBits()));
   }
   if (node.kind() == "Name") {
+    if (structuredSource && activeSourceEffects && activeSourceEffects->states) {
+      auto state = activeSourceEffects->states->find(node.string("id"));
+      if (state != activeSourceEffects->states->end())
+        return state->second.type;
+    }
     auto found = values.find(node.string("id"));
     if (found == values.end() && activeBehavioralDecl &&
         activeBehavioralDecl->symbol == ownerSymbol &&

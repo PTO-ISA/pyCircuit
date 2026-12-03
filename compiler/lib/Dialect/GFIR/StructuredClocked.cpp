@@ -1011,6 +1011,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     uint64_t ordinal;
   };
   SmallVector<ActiveIteration> activeIterations;
+  SmallVector<Operation *, 2> activeCalls;
   auto visit = [&](auto &&recurse, Block &body, const StructuredClocked &owner,
                    bool bound, auto &&onCheck, auto &&onCall,
                    auto &&onBoundCall, auto &&onEffect) -> void {
@@ -1018,7 +1019,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
       auto check = [&] { onCheck(owner, &op); };
       if (auto uses = owner.dataCaptureUses.find(&op); uses != owner.dataCaptureUses.end())
         for (const auto &use : uses->second)
-          check();
+          if (use.calls == activeCalls)
+            check();
       if (owner.guardedCaptureUses.contains(&op))
         check();
       if (isa<GuardOp>(op) || owner.checkedBranches.contains(&op))
@@ -1178,7 +1180,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     };
     add(plan, rule.operation);
     auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
-                      bool bound, ArrayRef<InstanceOp> path) -> void {
+                      bool bound, ArrayRef<InstanceOp> path, Operation *call) -> void {
       ArrayAttr prior = logicalReceiver;
       if (!path.empty()) {
         SmallVector<Attribute> instances;
@@ -1186,24 +1188,30 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           instances.push_back(instance.getSymNameAttr());
         logicalReceiver = builder.getArrayAttr(instances);
       }
-      auto restore = llvm::scope_exit([&] { logicalReceiver = prior; });
+      if (!bound)
+        activeCalls.push_back(call);
+      auto restore = llvm::scope_exit([&] {
+        logicalReceiver = prior;
+        if (!bound)
+          activeCalls.pop_back();
+      });
       auto definition = owner.methods[method];
       add(owner, definition);
       visit(visit, definition.getBody().front(), owner, bound, add,
-            [&](Operation *, unsigned next) {
-              self(self, owner, next, false, ArrayRef<InstanceOp>{});
+            [&](Operation *nested, unsigned next) {
+              self(self, owner, next, false, {}, nested);
             },
             [&](const StructuredClocked &callee, unsigned next, ArrayRef<InstanceOp> path) {
-              self(self, callee, next, true, path);
+              self(self, callee, next, true, path, nullptr);
             },
             rememberEffect);
     };
     visit(visit, body, plan, false, add,
-          [&](Operation *, unsigned method) {
-            expand(expand, plan, method, false, ArrayRef<InstanceOp>{});
+          [&](Operation *call, unsigned method) {
+            expand(expand, plan, method, false, {}, call);
           },
           [&](const StructuredClocked &callee, unsigned method, ArrayRef<InstanceOp> path) {
-            expand(expand, callee, method, true, path);
+            expand(expand, callee, method, true, path, nullptr);
           },
           rememberEffect);
     if (failed(effectStatus))

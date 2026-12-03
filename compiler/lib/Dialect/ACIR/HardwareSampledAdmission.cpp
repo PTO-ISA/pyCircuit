@@ -4338,6 +4338,8 @@ private:
     const auto &view = **admission;
     auto &body = consumer.getBody().front();
     Value payload = body.getArgument(capture);
+    if (payload.use_empty())
+      return true;
     auto isOne = [&](Value value) -> FailureOr<bool> {
       auto endpoint = normal(value, entry.scope);
       if (failed(endpoint)) return failure();
@@ -4468,8 +4470,8 @@ private:
       auto reached = matchesPath(operation.getPath(), control.executionPath);
       if (failed(reached) || failed(available)) return failure();
       if (!*reached || !*available ||
-          ((kind == "state_write" || kind == "return") && control.executionPath.selectionControl) ||
-          !control.invocation.empty())
+          (kind != "state_write" && !control.invocation.empty()) ||
+          (kind == "return" && control.executionPath.selectionControl))
         return false;
       bool matched = false;
       if (kind == "state_write" && requirement.operand == 1 && writer) {
@@ -4478,10 +4480,15 @@ private:
         for (const auto &candidate : writer->candidates) {
           if (failed(budget.debit(1, consumer))) return failure();
           Value data = terminator->getOperand(candidate.dataIndex);
-          if (!areEquivalentHardwareTypes(data.getType(), requiredPayload.getType()))
+          Type type = data.getType();
+          auto table = dyn_cast<TableType>(type);
+          if (!areEquivalentHardwareTypes(type, requiredPayload.getType()) &&
+              !(table && table.getShape().size() == 1 &&
+                areEquivalentHardwareTypes(table.getElementType(),
+                                           requiredPayload.getType())))
             continue;
           matched = true;
-          if (data == requiredPayload)
+          if (data == requiredPayload && !control.executionPath.selectionControl)
             dataSlots.insert(candidate.dataIndex);
         }
       } else if (kind == "return") {
@@ -4536,6 +4543,96 @@ private:
       if (!matched) return false;
       dataRequirements.insert(requirement.operation);
     }
+    // Table updates and candidate merges carry the scalar through an
+    // aggregate. Follow the actual candidate expression before permitting
+    // a capture use at a row update. Every path that can publish that value
+    // must imply a reached demand of the exact replacement operand.
+    llvm::DenseSet<OpOperand *> candidateUses;
+    SmallVector<std::pair<Value, bool>> selected;
+    auto covers = [&](Value value) -> FailureOr<bool> {
+      for (const auto &requirement : view.requirements) {
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        auto operation = requirement.operation;
+        if (!dataRequirements.contains(operation) ||
+            requirement.kind.getValue() != "state_write" ||
+            requirement.operand != 1 || operation.getPayload() != value)
+          continue;
+        auto path = view.controls[requirement.control].executionPath;
+        while (path.selectionControl) {
+          if (failed(budget.debit(selected.size() + 1, consumer)))
+            return failure();
+          const auto &selection = view.controls[*path.selectionControl];
+          if (!llvm::is_contained(selected, std::pair{selection.raw, path.whenTrue}))
+            break;
+          path = selection.executionPath;
+        }
+        if (!path.selectionControl)
+          return true;
+      }
+      return false;
+    };
+    auto candidateData = [&](auto &&self, OpOperand &edge) -> FailureOr<bool> {
+      if (failed(budget.debit(1, consumer)))
+        return failure();
+      Value value = edge.get();
+      if (dataValues.contains(value)) {
+        auto accepted = covers(value);
+        if (failed(accepted) || !*accepted)
+          return accepted;
+        candidateUses.insert(&edge);
+        return true;
+      }
+      auto *operation = value.getDefiningOp();
+      if (!operation || operation->getParentOp() != consumer)
+        return true;
+      if (auto update = dyn_cast<TableMapOp>(operation)) {
+        if (update.getTables().size() != 1 || update.getCaptures().size() != 2)
+          return true;
+        auto previous = self(self, update->getOpOperand(0));
+        if (failed(previous) || !*previous)
+          return previous;
+        return self(self, update->getOpOperand(2));
+      }
+      auto merge = dyn_cast<ValueMergeOp>(operation);
+      if (!merge || merge.getGuards().size() != 1 || merge.getPaths().size() != 1 ||
+          !cast<ArrayAttr>(merge.getPaths()[0]).empty())
+        return true;
+      Value predicate = merge.getGuards().front();
+      if (failed(budget.debit(view.controls.size(), consumer)))
+        return failure();
+      bool branch = llvm::any_of(view.controls, [&](const auto &control) {
+        return control.kind == SampledControlKind::BranchSelect && control.raw == predicate;
+      });
+      auto predicateEndpoint = normal(predicate, entry.scope);
+      if (failed(predicateEndpoint))
+        return failure();
+      auto known = literal(*predicateEndpoint, analysis, budget);
+      if (failed(known))
+        return failure();
+      for (bool whenTrue : {false, true}) {
+        if (*known && bool(**known) != whenTrue)
+          continue;
+        if (branch)
+          selected.emplace_back(predicate, whenTrue);
+        auto result = self(self, merge->getOpOperand(whenTrue ? 2 : 0));
+        if (branch)
+          selected.pop_back();
+        if (failed(result) || !*result)
+          return result;
+      }
+      return true;
+    };
+    if (writer && !dataRequirements.empty())
+      for (const auto &candidate : writer->candidates) {
+        auto &edge = terminator->getOpOperand(candidate.dataIndex);
+        if (!isa<TableType>(edge.get().getType()) &&
+            !edge.get().getDefiningOp<ValueMergeOp>())
+          continue;
+        auto accepted = candidateData(candidateData, edge);
+        if (failed(accepted) || !*accepted)
+          return accepted;
+      }
     llvm::DenseSet<Operation *> requirements;
     llvm::DenseSet<unsigned> rawSlots;
     auto required = consumer->getAttrOfType<ArrayAttr>("ac.required_checks");
@@ -4618,6 +4715,7 @@ private:
       unsigned operand = use.getOperandNumber();
       if (failed(budget.debit(1, owner))) return failure();
       if (computations.contains(owner)) continue;
+      if (candidateUses.contains(&use)) continue;
       if (operand == 0 && (requirements.contains(owner) ||
                            dataRequirements.contains(owner)))
         continue;

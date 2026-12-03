@@ -70,12 +70,18 @@ def Exercise():
 """
     )
     unit, final = tmp_path / "unit", tmp_path / "formal-table.ac"
-    _ok(_compile(source, "formal_table.py", unit))
+    _ok(_compile(source, "formal_table.py", unit, ir="sac"))
+    gfir = tmp_path / "gfir"
     _ok(
         _cli(
-            "link", str(unit), "--top", "checks.formal_table.Exercise", "-o", str(final)
+            "link", "--ir", "structured", str(unit), "--top",
+            "checks.formal_table.Exercise", "--target", "gfir", "-o", str(gfir)
         )
     )
+    assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert assembly.count("gfir.method @__pyc_rule_put") == 1
+    assert assembly.count('gfir.call self["__pyc_rule_put"]') == 4
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     # Independent old-Q oracle: phase 2's unavailable Producer blocks the whole
     # update. Phase 3 commits X payloads without turning them into a validity

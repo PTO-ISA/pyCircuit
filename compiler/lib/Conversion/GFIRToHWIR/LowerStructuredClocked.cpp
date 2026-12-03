@@ -81,6 +81,7 @@ private:
     DictionaryAttr registration;
     ArrayRef<gfir::StructuredCheckSite> plannedChecks;
     SmallVector<Attribute> invocation, controls, checks;
+    SmallVector<Operation *, 2> localCalls;
     SmallVector<Value> predicates, reaches, acceptances;
     SmallVector<Attribute> requirements, resources;
     SmallVector<QueueProposal> queueProposals;
@@ -1853,6 +1854,8 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
     if (sampled) {
       if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end()) {
         for (const auto &use : uses->second) {
+          if (use.calls != sampled->localCalls)
+            continue;
           unsigned control = sampled->controls.size();
           if (control >= sampled->plannedChecks.size())
             return op.emitOpError("missing required data-use obligation");
@@ -2009,6 +2012,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         IRMapping nested;
         auto method = plan.methods[plan.methodCalls.lookup(call)];
         if (sampled) {
+          sampled->localCalls.push_back(call);
           sampled->invocation.push_back(builder.getDictionaryAttr({
               builder.getNamedAttr("call", plan.orderedOccurrences.lookup(call)),
               builder.getNamedAttr("receiver", builder.getDictionaryAttr({
@@ -2018,8 +2022,10 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         }
         auto values = lowerBody(method.getBody().front(),
                                  arguments, local, localIntents, nested);
-        if (sampled)
+        if (sampled) {
+          sampled->localCalls.pop_back();
           sampled->invocation.pop_back();
+        }
         if (failed(values))
           return failure();
         results = std::move(*values);
