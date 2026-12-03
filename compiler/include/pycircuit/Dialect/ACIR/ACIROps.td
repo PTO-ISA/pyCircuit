@@ -34,28 +34,6 @@ def ACIR_MathConstantOp : ACIR_Op<"math.constant"> {
   let hasVerifier = 1;
 }
 
-// These bridges are transient source transport, never executable hardware.
-// The source-control-flow normalizer must eliminate them before publication.
-def ACIR_SourceIndexOp : ACIR_Op<"source.index", [Pure]> {
-  let summary = "Represent one finite source SCF induction value as Integer bits";
-  let arguments = (ins Index:$input, DictionaryAttr:$occurrence,
-      DictionaryAttr:$source_location, BoolAttr:$is_signed);
-  let results = (outs ACIR_BitsType:$result);
-  let hasVerifier = 1;
-}
-
-def ACIR_SourcePredicateOp : ACIR_Op<"source.predicate", [Pure]> {
-  let summary = "Transport original four-state control into transient source SCF";
-  let description = [{
-    This is not a two-state conversion. Its only consumers are source scf.if
-    and scf.condition controls. Normalization recovers the original Bits input
-    and preserves it in ac.branch; no backend may execute the i1 result.
-  }];
-  let arguments = (ins ACIR_BitsType:$input);
-  let results = (outs I1:$result);
-  let hasVerifier = 1;
-}
-
 def ACIR_ValueBindingOp : ACIR_Op<"value.binding"> {
   let summary = "Bind one proof-scoped ValueID to actual SSA and controls";
   let arguments = (ins AnyType:$value, I1:$valid, I1:$path,

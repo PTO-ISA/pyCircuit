@@ -1053,7 +1053,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return failure();
       llvm::append_range(pending, producer->getOperands());
       unsigned ordinal = cast<OpResult>(current).getResultNumber();
-      if (isa<scf::IfOp, sac::IfOp, sac::MatchOp>(producer)) {
+      if (isa<sac::IfOp, sac::MatchOp>(producer)) {
         for (Region &arm : producer->getRegions())
           if (!arm.empty() &&
               ordinal < arm.front().getTerminator()->getNumOperands())

@@ -50,7 +50,6 @@ add_acir_library(ACIRDialect SOURCES
   SourceNamespaceValidation.cpp
   ACIRTransactionOps.cpp
   ACIRModuleOps.cpp
-  ACIRSourceControlFlowOps.cpp
   ACIRSystemOps.cpp
   ACIRPacketOps.cpp
   ACIRBitsOps.cpp

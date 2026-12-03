@@ -228,7 +228,7 @@ def test_final_receipts_reject_retired_source_ir(
             command, capture_output=True, text=True, check=False, env=_environment()
         )
         assert result.returncode != 0
-        assert "retired Source ACIR operation cannot enter final hardware" in result.stderr
+        assert "unregistered operation 'ac.source.predicate'" in result.stderr
 
 
 @pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
@@ -261,6 +261,8 @@ def test_branch_yields_match_the_structured_result_contract(
         "ac.queue.pop",
         "ac.queue.peek",
         "ac.queue.push",
+        "ac.source.index",
+        "ac.source.predicate",
     ],
 )
 def test_native_parser_no_longer_registers_retired_source_ops(

@@ -32,7 +32,6 @@ add_acir_library(ACIRSourceCompiler SOURCES
     MLIRFuncDialect
     MLIRParser
     MLIRPass
-    MLIRSCFDialect
 )
 target_include_directories(ACIRSourceCompiler PUBLIC
   "$<BUILD_INTERFACE:${PYCIRCUIT_SOURCE_DIR}/lib>"

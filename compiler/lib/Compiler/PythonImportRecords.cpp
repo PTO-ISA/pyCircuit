@@ -29,7 +29,6 @@
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -3280,26 +3279,8 @@ LogicalResult Importer::normalizeFixedIntegerPeer(
     auto choice = sourceChoice(peer, node);
     if (failed(choice))
       return failure();
-    if (!choice->constant ||
-        !isa<ac::MathIntAttr>(choice->constant->value)) {
-      // Typed source loops have one SSA induction bridge before normalization
-      // expands their closed range. It is exact on each iteration, but is not
-      // one constant that can be attached to the whole loop body.
-      Value origin = originalCaptures.lookup(peer);
-      if (!origin)
-        origin = peer;
-      auto index = origin.getDefiningOp<ac::SourceIndexOp>();
-      auto argument = index ? dyn_cast<BlockArgument>(index.getInput())
-                            : BlockArgument();
-      auto loop = argument
-                      ? dyn_cast<scf::ForOp>(argument.getOwner()->getParentOp())
-                      : scf::ForOp();
-      if (!loop || loop.getInductionVar() != argument ||
-          !loop.getLowerBound().getDefiningOp<arith::ConstantIndexOp>() ||
-          !loop.getUpperBound().getDefiningOp<arith::ConstantIndexOp>() ||
-          !loop.getStep().getDefiningOp<arith::ConstantIndexOp>())
-        return success();
-    }
+    if (!choice->constant || !isa<ac::MathIntAttr>(choice->constant->value))
+      return success();
   }
   // Prove the destination range before giving this use fixed authority. The
   // original Integer value and any saved aliases keep their source facts.
@@ -5901,7 +5882,6 @@ std::unique_ptr<SourceDeclarationContext> createSourceDeclarationContext(
   // where no PassManager has loaded producer dialect dependencies yet.
   transport->getContext()->getOrLoadDialect<func::FuncDialect>();
   transport->getContext()->getOrLoadDialect<arith::ArithDialect>();
-  transport->getContext()->getOrLoadDialect<scf::SCFDialect>();
   return std::make_unique<SourceDeclarationContext>(std::make_unique<Importer>(
       source, inputs.owner, *inputs.headers, writes,
       [transport] { return transport->emitError(); },
@@ -5921,7 +5901,7 @@ public:
   StringRef getArgument() const final { return "ac-lower-python-source"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<ac::ACIRDialect, sac::SACDialect, func::FuncDialect,
-                    arith::ArithDialect, scf::SCFDialect>();
+                    arith::ArithDialect>();
   }
   void runOnOperation() override {
     auto transport = getOperation();
