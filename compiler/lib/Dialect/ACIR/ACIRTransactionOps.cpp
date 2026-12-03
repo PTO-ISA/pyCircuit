@@ -79,7 +79,7 @@ LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
   }
   for (Operation &nested : block.without_terminator()) {
     if (!guard &&
-        isa<SourceStateWriteOp, SourceFormalWriteOp, SourceMethodCallOp,
+        isa<SourceFormalWriteOp, SourceMethodCallOp,
             SourceExpectOp, SourceObserveOp>(nested))
       continue;
     if (!detail::isCombinationalHardwareOperation(&nested))
@@ -137,10 +137,6 @@ LogicalResult SourceStateOp::verify() {
                               "identities within their module";
   }
   return success();
-}
-
-LogicalResult SourceStateWriteOp::verify() {
-  return transactionPlacement(*this);
 }
 
 LogicalResult SourceFormalWriteOp::verify() {
@@ -372,7 +368,7 @@ Operation *detail::findUnloweredTransaction(Operation *root) {
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceStateOp, SourceStateWriteOp, SourceFormalWriteOp,
+    if (isa<SourceStateOp, SourceFormalWriteOp,
             SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||

@@ -142,6 +142,9 @@ def _reject(tmp_path: Path, original: Path, assembly: str, diagnostic: str) -> N
     "case, diagnostic",
     [
         ("missing-state", "state must resolve to a local variable"),
+        ("missing-write", "state must resolve to a local variable"),
+        ("foreign-write", "state must resolve to a local variable"),
+        ("write-symbol-type", 'property conversion: "current"'),
         ("scalar-selector", "indexed state write requires Table"),
         ("wide-predicate", "condition requires one bit"),
         ("dynamic-initializer", "initializer requires a closed constant"),
@@ -165,6 +168,13 @@ def test_saved_transaction_surface_rejects_invalid_bindings(
     assert other
     changes = {
         "missing-state": (r"gfir\.read @current :", "gfir.read @missing :"),
+        "missing-write": (r"gfir\.write @current,", "gfir.write @missing,"),
+        # @data exists in the linked Other Module and has the same Bits width.
+        "foreign-write": (r"gfir\.write @current,", "gfir.write @data,"),
+        "write-symbol-type": (
+            re.escape(write[0]),
+            f'"gfir.write"({data_in_rule}) <{{state = "current"}}> : (!ac.bits<8>) -> ()',
+        ),
         "scalar-selector": (
             re.escape(write[0]),
             f"gfir.write @current[{data_in_rule} : !ac.bits<8>], "
@@ -231,6 +241,30 @@ def test_final_receipts_reject_retired_source_ir(
         assert "unregistered operation 'ac.source.predicate'" in result.stderr
 
 
+def test_final_rule_does_not_admit_a_structured_state_write(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    final = transaction_packages["Top"].parent / "Top.ac"
+    assembly = final.read_text(encoding="utf-8")
+    rule = re.search(r'"ac\.rule"\([^\n]*\n\s*\^bb\d+\((?P<args>[^\n]*)\):\n', assembly)
+    assert rule, assembly
+    payload = re.search(r"(%\w+): !ac\.bits<8>", rule["args"])
+    assert payload, rule["args"]
+    tampered = tmp_path / "state-write-in-final.ac"
+    tampered.write_text(
+        assembly[:rule.end()]
+        + f"    gfir.write @current, {payload[1]} : !ac.bits<8>\n"
+        + assembly[rule.end():],
+        encoding="utf-8",
+    )
+    rejected = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", tampered, "--ac-verify-hardware"],
+        capture_output=True, text=True, check=False, env=_environment(),
+    )
+    assert rejected.returncode != 0
+    assert "requires an ordered Rule or Method body" in rejected.stderr
+
+
 @pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
 def test_branch_yields_match_the_structured_result_contract(
     tmp_path: Path, transaction_packages: dict[str, Path], result: str
@@ -257,6 +291,7 @@ def test_branch_yields_match_the_structured_result_contract(
     [
         "ac.branch",
         "ac.state.read",
+        "ac.state.write",
         "ac.queue",
         "ac.queue.pop",
         "ac.queue.peek",
@@ -533,15 +568,68 @@ def Top(incoming: Word, other: Foreign) -> tuple[Word, Foreign]:
 
 
 @pytest.mark.parametrize(
+    "mutation, diagnostic",
+    [
+        ("unknown-field", "field"),
+        ("missing-index", "row fields require one index"),
+        ("wide-index", "complete unsigned range is not proven within bound extent"),
+    ],
+)
+def test_saved_indexed_state_write_checks_its_projection(
+    tmp_path: Path, mutation: str, diagnostic: str,
+) -> None:
+    package = _published_design(
+        tmp_path,
+        """import pycircuit as ac
+
+@ac.struct
+class Word:
+    data: ac.u8
+
+@ac.module
+def Top(index: ac.u1, value: ac.u8) -> ac.u8:
+    rows = ac.table[2, Word](init=Word(data=0))
+
+    @ac.rule
+    def update() -> None:
+        rows[index].data = value
+
+    return rows[index].data
+""",
+    )
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    write = re.search(
+        r'gfir\.write @rows\[%\w+ : !ac\.bits<1>\], (%\w+) '
+        r'\{row_fields = \["data"\]\} : !ac\.bits<8>', assembly,
+    )
+    assert write, assembly
+    replacements = {
+        "unknown-field": write[0].replace('"data"', '"absent"'),
+        "missing-index": re.sub(r"\[%\w+ : !ac\.bits<1>\]", "", write[0]),
+        "wide-index": re.sub(r"\[%\w+ : !ac\.bits<1>\]", f"[{write[1]} : !ac.bits<8>]", write[0]),
+    }
+    _reject(
+        tmp_path, package,
+        assembly[:write.start()] + replacements[mutation] + assembly[write.end():],
+        diagnostic,
+    )
+
+
+@pytest.mark.parametrize(
     "statement, diagnostic",
     [
         ("%invalid = gfir.read @count : !ac.bits<8>", "requires a module graph or ordered body"),
+        (
+            '%payload = "ac.bits.constant"() <{value = #ac.math_int<1>}> : () -> !ac.bits<8>\n'
+            "      gfir.write @count, %payload : !ac.bits<8>",
+            "requires an ordered Rule or Method body",
+        ),
         (
             'gfir.effect log() {spec = {event = "trace", items = [], level = "info"}} : ()',
             "effect requires an ordered Rule or Method body",
         ),
     ],
-    ids=["state-read", "ordered-log"],
+    ids=["state-read", "state-write", "ordered-log"],
 )
 def test_saved_table_map_rejects_hidden_transaction_effects(
     tmp_path: Path, statement: str, diagnostic: str,

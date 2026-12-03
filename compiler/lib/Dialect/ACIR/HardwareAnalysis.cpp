@@ -641,7 +641,7 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
-  if (isa<SourceStateWriteOp, SourceFormalWriteOp,
+  if (isa<SourceFormalWriteOp,
           SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
       failed(verifyTransactionSurfaceOperation(op, bindings, true)))
     return failure();
@@ -649,18 +649,6 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
       observe && failed(detail::verifySourceObservationWidths(*this, observe,
                                                               bindings)))
     return failure();
-  if (auto write = dyn_cast<SourceStateWriteOp>(op); write && !write.getIndices().empty()) {
-    auto owner = write->getParentOfType<ModuleOp>();
-    SourceStateOp state;
-    for (auto candidate : owner.getBody().front().getOps<SourceStateOp>())
-      if (candidate.getInstanceNameAttr() == write.getStateAttr()) state = candidate;
-    auto table = state ? dyn_cast<TableType>(state.getQ().getType()) : TableType();
-    if (table) {
-      if (write.getIndices().size() != 1 ||
-          failed(verifySourceIndex(write.getIndices().front(), table, bindings, write)))
-        return failure();
-    }
-  }
   SmallVector<uint64_t> inputs, outputs;
   for (Type type : op->getOperandTypes()) {
     auto width = getPackedWidth(type, bindings, op);

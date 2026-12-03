@@ -144,33 +144,6 @@ FailureOr<Type> selectedPayloadType(const HardwareAnalysis &analysis,
            << "state selector index count must match SSA indices exactly";
   return current;
 }
-FailureOr<Type> selectedStateType(const HardwareAnalysis &analysis,
-                                  const HardwareBindings &bindings,
-                                  bool requireResolved, Operation *operation,
-                                  ArrayAttr selectors, ValueRange indices) {
-  auto owner = operation->getParentOfType<ModuleOp>();
-  auto name = operation->getAttrOfType<StringAttr>("state");
-  SourceStateOp state;
-  if (owner && owner.getBody().hasOneBlock() && name)
-    for (auto candidate : owner.getBody().front().getOps<SourceStateOp>())
-      if (candidate->getAttrOfType<StringAttr>("instance_name") == name) {
-        if (state)
-          return operation->emitOpError() << "state reference is ambiguous";
-        state = candidate;
-      }
-  if (!state)
-    return operation->emitOpError()
-           << "state reference must resolve to a state in the nearest module";
-  if (state->getNumOperands() != 3 || state->getNumResults() != 1 ||
-      state->getNumRegions() != 0)
-    return state.emitOpError()
-           << "state requires clock, reset, initial value and one old-Q result";
-  if (failed(state.verifyInvariantsImpl()))
-    return failure();
-  return selectedPayloadType(analysis, bindings, requireResolved, operation,
-                             state.getQ().getType(), selectors, indices);
-}
-
 // The guard branch of the moved region() helper: the guard yield must be a
 // single control predicate under the operation's owner scope. The region
 // shape and yield-type grammar stay with the native region verifier; this
@@ -622,25 +595,6 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
   HardwareBindings scope = bindings;
   if (!scope.owner)
     scope.owner = operation->getParentOfType<ModuleOp>();
-  if (auto write = dyn_cast<SourceStateWriteOp>(operation)) {
-    if (failed(predicate(*this, write.getPath(), scope, write,
-                         "state write path", requireResolved)))
-      return failure();
-    auto selected = selectedStateType(*this, scope, requireResolved, write,
-                                      write.getSelectors(),
-                                      write.getIndices());
-    if (failed(selected))
-      return failure();
-    auto value = resolveType(write.getValue().getType(), scope, write);
-    if (failed(value))
-      return failure();
-    if (!areEquivalentHardwareTypes(*selected, *value))
-      return write.emitOpError()
-             << "state write value must match selected payload type";
-    // The selected Table index obligations remain the dispatcher's existing
-    // SourceStateWriteOp row.
-    return success();
-  }
   if (auto formal = dyn_cast<SourceFormalWriteOp>(operation)) {
     auto method = formal->getParentOfType<SourceMethodOp>();
     if (!method)

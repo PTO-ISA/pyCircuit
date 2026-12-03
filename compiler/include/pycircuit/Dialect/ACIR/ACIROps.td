@@ -414,15 +414,6 @@ def ACIR_CDCRefinementOp : ACIR_Op<"cdc.refinement", [
   let hasVerifier = 1;
 }
 
-def ACIR_SourceStateWriteOp : ACIR_Op<"state.write", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Propose a selected transaction-local owner update";
-  let arguments = (ins ACIR_BitsType:$path, ACIR_HardwareType:$value,
-      Variadic<ACIR_BitsType>:$indices, StrAttr:$state,
-      ArrayAttr:$selectors, DictionaryAttr:$occurrence);
-  let hasVerifier = 1;
-}
-
 def ACIR_SourceMethodOp : ACIR_Op<"method", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an instance operation with entry guard and ordered body";
