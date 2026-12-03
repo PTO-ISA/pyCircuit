@@ -11,6 +11,70 @@ from test_source_system_execution import _bundle, _ok, _records, _run
 pytestmark = pytest.mark.system
 
 
+def _resource_fixture_final(tmp_path: Path, name: str) -> list[str]:
+    fixtures = (
+        Path(__file__).resolve().parents[1]
+        / "compiler/lit/Source/Inputs/source_check_execution"
+    )
+    unit = tmp_path / "unit"
+    final = tmp_path / "final.hwir"
+    _cli(
+        "compile", "-c", str(fixtures / f"{name}.py"), "--source-root",
+        str(fixtures), "--package-prefix", "proof", "-o", str(unit),
+    )
+    _cli("link", str(unit), "--top", f"proof.{name}.Top", "-o", str(final))
+    opt = _native() / "bin/pycircuit-opt"
+    return _ok(_run([
+        str(opt), str(final), "--ac-verify-hardware", "--mlir-print-op-generic",
+    ])).splitlines()
+
+
+def _fifo_inputs(lines: list[str]) -> dict[str, list[str]]:
+    result = {}
+    for line in lines:
+        if 'callee = @pycircuit.__builtins__.fifo_downstream_pop' not in line:
+            continue
+        match = re.search(r'"ac.instance"\(([^)]*)\).*instance_name = "([^"]+)"', line)
+        assert match, line
+        inputs, name = match.groups()
+        assert name not in result
+        result[name] = inputs.split(", ")
+        assert len(result[name]) == 5
+    return result
+
+
+def test_unused_wrapper_queue_does_not_receive_the_other_instances_push(tmp_path: Path):
+    lines = _resource_fixture_final(tmp_path, "resource_demand_wrapper")
+    queues = _fifo_inputs(lines)
+    assert len(queues) == 2
+    active = next(
+        inputs for name, inputs in queues.items() if name.endswith("caller.child.tokens")
+    )
+    idle = next(
+        inputs for name, inputs in queues.items() if name.endswith("wrapper.child.tokens")
+    )
+    inactive = next(
+        match.group(1)
+        for line in lines
+        if (match := re.match(r'\s*(%\d+) = "ac.bits.constant4"\(\) <{pattern = "0"}', line))
+    )
+    # Neither instance pops. Only CallerA issues a push, with payload seven.
+    assert idle[2] == idle[4] == active[4] == inactive
+    assert active[2] != inactive
+    seven = f'{active[3]} = "ac.bits.constant"() <{{value = #ac.math_int<7>}}>'
+    assert any(line.lstrip().startswith(seven) for line in lines)
+
+
+def test_public_bits1_can_supply_both_queue_payload_and_raw_take(tmp_path: Path):
+    lines = _resource_fixture_final(tmp_path, "resource_demand_raw_bound_bits1")
+    queues = _fifo_inputs(lines)
+    assert len(queues) == 1
+    (inputs,) = queues.values()
+    # The original source deliberately uses x both as payload and as raw
+    # out_ready. The two roles may refer to exactly the same SSA value.
+    assert inputs[3] == inputs[4]
+
+
 SOURCE = """\
 import pycircuit as ac
 
