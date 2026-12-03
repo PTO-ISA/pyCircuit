@@ -159,6 +159,7 @@ private:
                            LowerIteration lowerIteration);
   LogicalResult lowerOrdinal(gfir::OrdinalBitsOp converted, IRMapping &mapping,
                              std::optional<uint64_t> ordinal);
+  LogicalResult snapshotEffect(gfir::EffectOp effect, IRMapping &mapping);
   FailureOr<Value> indexedWrite(Value previous, Value index, Value replacement);
   LogicalResult bindStorage();
   LogicalResult bindObservations();
@@ -1410,6 +1411,9 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
               builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
         current = value;
         localIntents[place->slot] = one;
+      } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+        if (failed(snapshotEffect(effect, nested)))
+          return failure();
       } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
         if (failed(addControl("ordered_guard", guard, nested.lookup(guard.getPredicate()))))
           return failure();
@@ -1771,6 +1775,19 @@ LogicalResult ClockedMaterializer::lowerLoop(
   return success();
 }
 
+LogicalResult ClockedMaterializer::snapshotEffect(gfir::EffectOp effect,
+                                                     IRMapping &mapping) {
+  if (!sampled)
+    return effect.emitOpError("effect requires a sampled transaction");
+  auto &snapshot = sampled->effects[effect].emplace_back();
+  snapshot.path = sampled->path;
+  snapshot.pathIdentity = sampled->pathIdentity;
+  snapshot.invocation = builder.getArrayAttr(sampled->invocation);
+  for (Value value : effect.getValues())
+    snapshot.values.push_back(mapping.lookup(value));
+  return success();
+}
+
 FailureOr<SmallVector<Value>>
 ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                                SmallVector<Value> &local,
@@ -1925,12 +1942,8 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                     ->getResult(0);
       local[target] = value;
     } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-      auto &snapshot = sampled->effects[effect].emplace_back();
-      snapshot.path = sampled->path;
-      snapshot.pathIdentity = sampled->pathIdentity;
-      snapshot.invocation = builder.getArrayAttr(sampled->invocation);
-      for (Value value : effect.getValues())
-        snapshot.values.push_back(mapping.lookup(value));
+      if (failed(snapshotEffect(effect, mapping)))
+        return failure();
     } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
       if (auto captured = plan.guardedCaptureUses.find(guard);
           captured != plan.guardedCaptureUses.end()) {
@@ -2238,8 +2251,15 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     const auto *snapshot = effectSnapshot(effect);
     if (!snapshot)
       return effect.emitOpError("missing ordered observation snapshot");
+    // Physical allocation supplies the receiver occurrence. Reuse the
+    // captured invocation for the sampled boundary and its observation terminal.
+    NamedAttrList identity(observation.id);
+    identity.set("invocation", snapshot->invocation);
+    if (!snapshot->invocation.empty())
+      identity.set("owner", cast<DictionaryAttr>(snapshot->invocation.getValue().back())
+                                .getAs<DictionaryAttr>("receiver"));
     observations.push_back(builder.getDictionaryAttr({
-        builder.getNamedAttr("id", observation.id),
+        builder.getNamedAttr("id", identity.getDictionary(builder.getContext())),
         builder.getNamedAttr("path", snapshot->pathIdentity),
         builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot->values.size()))}));
     yielded.push_back(snapshot->path ? binary("and", context.prefix, snapshot->path)
@@ -2720,8 +2740,10 @@ LogicalResult ClockedMaterializer::bindObservations() {
       return source.emitOpError("observation requires its materialized sampled Rule");
     auto admission = lowered->getAttrOfType<DictionaryAttr>("ac.sampled_admission");
     unsigned slot = admission.getAs<IntegerAttr>("fire_result").getInt() + 1;
-    for (const auto &observation : rule.observations) {
+    auto emitted = admission.getAs<ArrayAttr>("observations");
+    for (auto [observation, record] : llvm::zip_equal(rule.observations, emitted)) {
       auto effect = observation.operation;
+      auto id = cast<DictionaryAttr>(record).getAs<DictionaryAttr>("id");
       SmallVector<Value> values;
       values.push_back(lowered->getResult(slot++));
       for (unsigned value = 0; value < effect.getValues().size(); ++value)
@@ -2730,7 +2752,7 @@ LogicalResult ClockedMaterializer::bindObservations() {
           builder.getNamedAttr("kind", effect.getKindAttr()),
           builder.getNamedAttr("spec", effect.getSpecAttr()),
           builder.getNamedAttr("ac.location", observation.location),
-          builder.getNamedAttr("ac.observation_id", observation.id)});
+          builder.getNamedAttr("ac.observation_id", id)});
       terminal->setLoc(effect.getLoc());
     }
   }

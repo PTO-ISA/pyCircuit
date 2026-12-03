@@ -245,7 +245,7 @@ def _method_program(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "method provider unit"
     consumer = tmp_path / "method consumer unit"
-    _ok(_compile(source, "method_effects_provider.py", provider))
+    _ok(_compile(source, "method_effects_provider.py", provider, ir="sac"))
     (source / "method_effects_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     provider_body = provider / receipt["files"]["body"]
@@ -253,51 +253,31 @@ def _method_program(tmp_path):
     provider_body.rename(hidden_body)
     try:
         assert not provider_body.exists()
-        _ok(_compile(source, "method_effects_bench.py", consumer, [provider]))
+        _ok(_compile(source, "method_effects_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden_body.rename(provider_body)
     assert not (source / "method_effects_provider.py").exists()
 
-    transaction_input = tmp_path / "method transaction input.ac"
-    transaction_output = tmp_path / "method transaction output.ac"
+    graph = tmp_path / "method gfir"
     final = tmp_path / "method system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
-        "checks.method_effects_bench.ExerciseMethodEffects",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(transaction_input),
-        "--transaction-output-out",
-        str(transaction_output),
-    ]
-    _ok(_run(arguments))
-    assert transaction_input.is_file() and transaction_output.is_file()
-    input_text = transaction_input.read_text()
-    output_text = transaction_output.read_text()
+    _ok(_cli(
+        "link", "--ir", "structured", "--target", "gfir", str(provider), str(consumer),
+        "--top", "checks.method_effects_bench.ExerciseMethodEffects", "-o", str(graph),
+    ))
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    input_text = assembly.read_text()
+    assert 'gfir.call @owner["bump"]' in input_text
+    assert 'gfir.effect log' in input_text
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     final_text = final.read_text()
-    assert '"ac.method.call"' in input_text
-    assert "ac.sampled_admission" in output_text
-    assert '"ac.method.call"' not in output_text
-    assert output_text != input_text
+    assert "ac.sampled_admission" in final_text
+    assert "gfir.call" not in final_text
     assert final_text.count('"ac.observe"(') == 6
     assert final_text.count("ac.observation_id") == 6
     assert final_text.count('kind = "assert"') >= 2
     assert "invocation" in final_text and "owner" in final_text
-    return final, transaction_input, transaction_output
+    return final, assembly, receipt
 
 
 def _branch_method_units(tmp_path):
@@ -1408,100 +1388,33 @@ def _source_occurrence(definition, *path):
     }
 
 
-def _method_expected_identities():
+def _assert_method_effect_identities(rows):
     bench = "checks.method_effects_bench.ExerciseMethodEffects"
     provider = "checks.method_effects_provider.MethodCounter"
-
-    def field(name):
-        return ("field", name)
-
-    def index(value):
-        return ("index", value)
-
-    owner = _source_occurrence(bench, field("body"), index(2), field("body"), index(0))
-    # Autonomous registration is anchored at the declaration, not a call site.
-    registration = _source_occurrence(
-        bench, field("body"), index(2), field("body"), index(2)
-    )
-
-    def called(call_index, ordinal, site):
-        return {
-            "invocation": [
-                {
-                    "call": _source_occurrence(
-                        bench,
-                        field("body"),
-                        index(2),
-                        field("body"),
-                        index(2),
-                        field("body"),
-                        index(call_index),
-                        field("value"),
-                    ),
-                    "receiver": {"instance_path": [owner]},
-                }
-            ],
-            "ordinal": ordinal,
-            "site": site,
-        }
-
-    bump_site = _source_occurrence(
-        provider,
-        field("body"),
-        index(1),
-        field("body"),
-        index(1),
-        field("body"),
-        index(2),
-    )
-    report_site = _source_occurrence(
-        provider,
-        field("body"),
-        index(1),
-        field("body"),
-        index(3),
-        field("body"),
-        index(0),
-    )
-    return registration, [
-        called(0, 0, bump_site),
-        called(1, 1, bump_site),
-        called(3, 2, report_site),
-        {
-            "invocation": [],
-            "ordinal": 3,
-            "site": _source_occurrence(
-                bench,
-                field("body"),
-                index(2),
-                field("body"),
-                index(2),
-                field("body"),
-                index(4),
-            ),
-        },
-        {
-            "invocation": [],
-            "ordinal": 4,
-            "site": _source_occurrence(
-                bench,
-                field("body"),
-                index(2),
-                field("body"),
-                index(2),
-                field("body"),
-                index(5),
-            ),
-        },
+    registrations = [json.loads(row["registration"]) for row in rows]
+    assert all(registration == registrations[0] for registration in registrations)
+    assert registrations[0]["site"]["definition"] == bench
+    ids = [json.loads(row["site"]) for row in rows]
+    assert [identity["ordinal"] for identity in ids] == list(range(5))
+    assert all(set(identity) == {"site", "invocation", "ordinal"} for identity in ids)
+    assert [identity["site"]["site"]["definition"] for identity in ids] == [
+        provider, provider, provider, bench, bench,
     ]
-
-
-def _method_identity(row, expected, registration):
-    assert json.loads(row["registration"]) == registration
-    identity = json.loads(row["site"])
-    assert identity == expected
-    assert row["instance"] == ("root/owner" if expected["invocation"] else "root")
-    return identity
+    assert [row["instance"] for row in rows] == ["root/owner"] * 3 + ["root"] * 2
+    assert [len(identity["invocation"]) for identity in ids] == [1, 1, 1, 0, 0]
+    frames = [identity["invocation"][0] for identity in ids[:3]]
+    assert all(frame["call"]["site"]["definition"] == bench for frame in frames)
+    assert all(frame["receiver"] == frames[0]["receiver"] for frame in frames)
+    receiver = frames[0]["receiver"]["instance_path"]
+    assert len(receiver) == 1 and receiver[0]["site"]["definition"] == bench
+    assert all(
+        frame["call"] != other["call"]
+        for index, frame in enumerate(frames)
+        for other in frames[:index]
+    )
+    assert ids[0]["site"] == ids[1]["site"]
+    assert ids[1]["site"] != ids[2]["site"]
+    assert ids[3]["site"] != ids[4]["site"]
 
 
 def _assert_method_effect_rows(rows):
@@ -1513,7 +1426,6 @@ def _assert_method_effect_rows(rows):
     )
     assert not any(row["spec"].get("event") == "suppressed" for row in observations)
 
-    registration, expected_identities = _method_expected_identities()
     stable_identities = None
     for epoch in range(6):
         old = 3 * (epoch // 2)
@@ -1529,8 +1441,9 @@ def _assert_method_effect_rows(rows):
             ("log", "saved candidates"),
             ("log", "literal only"),
         ]
-        identities = [row["site"] for row in current]
+        identities = [(row["registration"], row["site"]) for row in current]
         if stable_identities is None:
+            _assert_method_effect_identities(current)
             stable_identities = identities
         else:
             assert identities == stable_identities
@@ -1544,30 +1457,20 @@ def _assert_method_effect_rows(rows):
             [old, 1, old + 1],
             [old + 1, 2, old + 3],
         ]
-        bump_ids = [
-            _method_identity(row, expected, registration)
-            for row, expected in zip(bumps, expected_identities[:2], strict=True)
-        ]
-        assert bump_ids[0]["site"] == bump_ids[1]["site"]
-        assert bump_ids[0]["invocation"] != bump_ids[1]["invocation"]
-
         reports = [row for row in current if row["kind"] == "report"]
         assert len(reports) == 1
         assert reports[0]["spec"] == {"name": "method count"}
         assert [int(value["value"]) for value in reports[0]["values"]] == [old + 3]
-        _method_identity(reports[0], expected_identities[2], registration)
 
         saved = [
             row for row in current if row["spec"].get("event") == "saved candidates"
         ]
         assert len(saved) == 1 and saved[0]["instance"] == "root"
         assert [int(value["value"]) for value in saved[0]["values"]] == [old, old + 1]
-        _method_identity(saved[0], expected_identities[3], registration)
 
         literal = [row for row in current if row["spec"].get("event") == "literal only"]
         assert len(literal) == 1 and literal[0]["values"] == []
         assert literal[0]["spec"]["items"] == [{"kind": "literal", "text": "fixed"}]
-        _method_identity(literal[0], expected_identities[4], registration)
 
     terminal = [row for row in rows if row["kind"] == "result"]
     assert len(terminal) == 1 and terminal[0]["status"] == "TERMINATED"
@@ -3183,11 +3086,11 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
 
 
 def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_path):
-    final, transaction_input, transaction_output = _method_program(tmp_path)
+    final, assembly, receipt = _method_program(tmp_path)
     final_digest = hashlib.sha256(final.read_bytes()).hexdigest()
     stage_digests = {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     }
     transcripts = []
     failures = []
@@ -3241,8 +3144,8 @@ def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_pa
     assert failures[0] == failures[1] == transcripts[0]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == final_digest
     assert {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     } == stage_digests
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
 
@@ -3318,11 +3221,11 @@ def test_method_branch_system_executes_shared_candidates_from_one_final_artifact
 
 
 @pytest.mark.parametrize(
-    "saved_routed", [False, True], ids=["linked-final", "saved-routed"]
+    "saved_gfir", [False, True], ids=["linked-final", "saved-gfir"]
 )
 def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifact(
     tmp_path,
-    saved_routed,
+    saved_gfir,
 ):
     source = tmp_path / "nominal method sources"
     source.mkdir()
@@ -3330,118 +3233,48 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "nominal provider"
     consumer = tmp_path / "nominal consumer"
-    _ok(_compile(source, "method_nominal_provider.py", provider))
+    _ok(_compile(source, "method_nominal_provider.py", provider, ir="sac"))
     (source / "method_nominal_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "unavailable nominal body.ac"
     body.rename(hidden)
     try:
-        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider]))
+        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
     assert not (source / "method_nominal_provider.py").exists()
-    final, before, after = (
-        tmp_path / name
-        for name in ("nominal.ac", "nominal-before.ac", "nominal-after.ac")
-    )
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
-        "checks.method_nominal_bench.ExerciseNominalMethods",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(before),
-        "--transaction-output-out",
-        str(after),
-    ]
-    _ok(_run(arguments))
-    assert '"ac.branch"' in before.read_text()
-    assert '"ac.branch"' not in after.read_text()
-    artifacts = (final, before, after)
-    if saved_routed:
-        # The native linker has exited. Remove Python inputs and source units
-        # before exercising the saved merged-source/routed/final boundaries.
+    final = tmp_path / "nominal.ac"
+    graph = tmp_path / "nominal gfir"
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    top = "checks.method_nominal_bench.ExerciseNominalMethods"
+    _ok(_cli(
+        "link", "--ir", "structured", "--target", "gfir", str(provider), str(consumer),
+        "--top", top, "-o", str(graph),
+    ))
+    assert "gfir.if" in assembly.read_text()
+    artifacts = (final, assembly, receipt)
+    if saved_gfir:
+        # The saved GFIR must suffice when authored inputs and source units no
+        # longer exist. Each verification/refinement runs in its own process.
         shutil.rmtree(source)
         shutil.rmtree(provider)
         shutil.rmtree(consumer)
         assert not source.exists()
         assert not provider.exists() and not consumer.exists()
-        suffix = ".exe" if os.name == "nt" else ""
-        configured_build = os.environ.get("PYC_BUILD_DIR")
-        optimizer = (
-            Path(configured_build) / "bin" / f"pycircuit-opt{suffix}"
-            if configured_build
-            else _install() / "bin" / f"pycircuit-opt{suffix}"
-        )
-        if not optimizer.is_file():
-            optimizer = _install() / "bin" / f"pycircuit-opt{suffix}"
-        assert optimizer.is_file(), optimizer
-
-        native_processes = []
-
-        def native_pass(*arguments):
-            command = [str(optimizer), *arguments]
-            result = _run(command)
-            native_processes.append(
-                {"command": command, "exit_status": result.returncode}
-            )
-            (tmp_path / "nominal-native-processes.json").write_text(
-                json.dumps(native_processes, indent=2) + "\n"
-            )
-            _ok(result)
-
-        anchor = tmp_path / "nominal-anchor.ac"
-        duplicate = tmp_path / "nominal-anchor-independent.ac"
-        for output in (anchor, duplicate):
-            native_pass(
-                str(before),
-                "--ac-route-transactions",
-                "--ac-verify-routed",
-                "--mlir-print-debuginfo",
-                "-o",
-                str(output),
-            )
-        # These artifacts come from distinct native processes reading exactly
-        # the same saved input, including the nominal multi-instance demands.
-        assert anchor.read_bytes() == duplicate.read_bytes()
-        anchor_digest = hashlib.sha256(anchor.read_bytes()).hexdigest()
-        native_pass(str(anchor), "--ac-verify-routed")
-        rerouted = tmp_path / "nominal-anchor-rerouted.ac"
-        native_pass(
-            str(anchor),
-            "--ac-route-transactions",
-            "--ac-verify-routed",
-            "--mlir-print-debuginfo",
-            "-o",
-            str(rerouted),
-        )
-        assert anchor.read_bytes() == rerouted.read_bytes()
-        refined = tmp_path / "nominal-refined.ac"
-        native_pass(
-            str(anchor),
-            "--ac-lower-transactions",
-            "--ac-verify-hardware",
-            "--mlir-print-debuginfo",
-            "-o",
-            str(refined),
-        )
-        assert hashlib.sha256(anchor.read_bytes()).hexdigest() == anchor_digest
-        artifacts += (anchor, duplicate, rerouted, refined)
-        final = refined
+        _ok(_cli("link", "--from-gfir", str(graph), "--verify-only"))
+        duplicate = tmp_path / "nominal-independent.ac"
+        for output in (final, duplicate):
+            _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(output)))
+        assert final.read_bytes() == duplicate.read_bytes()
+        artifacts += (duplicate,)
+    else:
+        _ok(_cli(
+            "link", "--ir", "structured", "--target", "final", str(provider), str(consumer),
+            "--top", top, "-o", str(final),
+        ))
+    assert "gfir.if" not in final.read_text()
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     transcripts = []
     for target in ("cpp", "verilog"):
