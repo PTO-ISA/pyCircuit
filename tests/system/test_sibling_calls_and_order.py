@@ -17,7 +17,7 @@ from test_saved_anchor import _tree
 from test_source_system_execution import (
     _bundle,
     _cli,
-    _compile,
+    _compile as _compile_source,
     _install,
     _ok,
     _records,
@@ -27,6 +27,14 @@ from test_source_system_execution import (
 pytestmark = pytest.mark.system
 FIXTURE = Path(__file__).parent / "fixtures/sibling_calls"
 TOP = "checks.bench.ExerciseSiblings"
+
+
+def _compile(source, filename, output, providers=()):
+    return _compile_source(source, filename, output, providers, ir="sac")
+
+
+def _link(*arguments, target="final"):
+    return _cli("link", "--ir", "structured", "--target", target, *arguments)
 
 
 def _units(
@@ -111,6 +119,7 @@ def Mixed(counter: Counter, allow: ac.u1) -> ac.u8:
     @ac.rule
     def observe_progress() -> None:
         ac.log("info", "mixed progress", progress)
+        ac.report("progress", progress)
 
     return result
 """
@@ -291,46 +300,27 @@ def _final(tmp_path, *, saved=False, scenario="ordinary"):
     source, units = _units(tmp_path, scenario=scenario)
     final = tmp_path / "final.ac"
     unit_bytes = [_tree(unit) for unit in units]
-    arguments = ["link", *(str(unit) for unit in units), "--top", TOP]
     if saved:
-        anchor = tmp_path / "published-anchor"
-        duplicate = tmp_path / "duplicate-anchor"
-        _ok(_cli(*arguments, "--target", "anchor", "-o", str(anchor)))
-        _ok(
-            _cli(
-                "link",
-                *(str(unit) for unit in reversed(units)),
-                "--top",
-                TOP,
-                "--target",
-                "anchor",
-                "-o",
-                str(duplicate),
-            )
-        )
-        assert _tree(anchor) == _tree(duplicate)
+        published = tmp_path / "published-gfir"
+        duplicate = tmp_path / "duplicate-gfir"
+        _ok(_link(*(str(unit) for unit in units),
+                  "--top", TOP, "-o", str(published), target="gfir"))
+        _ok(_link(*(str(unit) for unit in reversed(units)),
+                  "--top", TOP, "-o", str(duplicate), target="gfir"))
+        assert _tree(published) == _tree(duplicate)
         assert [_tree(unit) for unit in units] == unit_bytes
         for directory in (source, *units):
             shutil.rmtree(directory)
-        relocated = tmp_path / "relocated" / "anchor"
-        shutil.copytree(anchor, relocated)
-        shutil.rmtree(anchor)
+        relocated = tmp_path / "relocated" / "gfir"
+        shutil.copytree(published, relocated)
+        shutil.rmtree(published)
         before = _tree(relocated)
-        _ok(_cli("link", "--from-anchor", str(relocated), "--verify-only"))
-        _ok(
-            _cli(
-                "link",
-                "--from-anchor",
-                str(relocated),
-                "--target",
-                "final",
-                "-o",
-                str(final),
-            )
-        )
+        _ok(_cli("link", "--from-gfir", str(relocated), "--verify-only"))
+        _ok(_cli("link", "--from-gfir", str(relocated), "--target", "final",
+                 "-o", str(final)))
         assert _tree(relocated) == before
     else:
-        _ok(_cli(*arguments, "-o", str(final)))
+        _ok(_link(*(str(unit) for unit in units), "--top", TOP, "-o", str(final)))
         assert [_tree(unit) for unit in units] == unit_bytes
         for directory in (source, *units):
             shutil.rmtree(directory)
@@ -412,7 +402,7 @@ def _expected(scenario):
     ],
     ids=[
         "direct",
-        "portable-anchor",
+        "portable-gfir",
         "transitive-method-read",
         "conditional-writer-current-read",
         "distinct-same-type-actuals",
@@ -490,7 +480,7 @@ def test_mixed_formal_alias_receivers_keep_candidates_guards_returns_and_instanc
     tmp_path,
 ):
     # _final hides provider bodies during consumer compile, removes source and
-    # units, relocates the saved anchor, then reloads the same complete closure.
+    # units, relocates the saved GFIR, then reloads the same complete closure.
     final = _final(tmp_path, saved=True, scenario="mixed-nominal")
     original = final.read_bytes()
     # Each cycle has low/high evaluations, then one rising-edge commit. The late
@@ -543,6 +533,28 @@ def test_mixed_formal_alias_receivers_keep_candidates_guards_returns_and_instanc
                     assert [
                         int(row["evaluation_epoch"]) for row in _events(branch, event)
                     ] == epochs
+            reports = [
+                row for row in rows
+                if row["kind"] == "report" and row["spec"] == {"name": "progress"}
+            ]
+            assert len(reports) == 16
+            assert {row["instance"] for row in reports} == {
+                "root/left/value", "root/right/value"
+            }
+            for side, events in expected.items():
+                owned = [row for row in reports if row["instance"] == f"root/{side}/value"]
+                assert [int(row["evaluation_epoch"]) for row in owned] == list(range(8))
+                assert [
+                    int(row["values"][0]["value"]) for row in owned
+                ] == [value for (value,) in events["mixed progress"] for _ in range(2)]
+            terminal = [row for row in rows if row["kind"] == "result"]
+            assert len(terminal) == 1 and terminal[0]["status"] == "TERMINATED"
+            gauges = [
+                stat for stat in terminal[0]["statistics"] if stat["name"] == "progress"
+            ]
+            assert {
+                stat["object_path"]: int(stat["value"]) for stat in gauges
+            } == {"root/left/value": 2, "root/right/value": 1}
             transcript = [row for row in rows if row["kind"] != "result"]
             assert len([row for row in rows if row["kind"] == "log"]) == 48
             transcripts.append(transcript)
@@ -565,11 +577,10 @@ def test_mixed_formal_alias_receivers_keep_candidates_guards_returns_and_instanc
     assert final.read_bytes() == original
 
 
-def test_total_lifted_return_survives_saved_reload_without_dynamic_availability(
+def test_total_rule_result_survives_saved_gfir_reload(
     tmp_path,
 ):
-    # No guarded public result or writer exists in this design. Total returns
-    # still require authenticated transport of their internal transaction fire.
+    # Verify the complete round trip for a proved-total Rule result.
     final = _final(tmp_path, saved=True, scenario="total-return")
     before = final.read_bytes()
     transcripts = []
@@ -628,14 +639,13 @@ def test_retired_callable_order_and_conflicting_writers_preserve_program(
     unit = tmp_path / "unit"
     _ok(_compile(source, path.name, unit))
     final = tmp_path / "preserved.ac"
-    _ok(_cli("link", str(unit), "--top", "checks.bad.Good", "-o", str(final)))
+    _ok(_link(str(unit), "--top", "checks.bad.Good", "-o", str(final)))
     before = final.read_bytes()
     path.write_text(counter + top)
     candidate = tmp_path / "candidate"
     compiled = _compile(source, path.name, candidate)
     if compiled.returncode == 0:
-        rejected = _cli(
-            "link",
+        rejected = _link(
             str(candidate),
             "--top",
             "checks.bad.Bad",
@@ -649,7 +659,7 @@ def test_retired_callable_order_and_conflicting_writers_preserve_program(
     assert final.read_bytes() == before
     reasons = {
         "reversed": ("after", "retired"),
-        "same-method": ("conflict", "writer"),
+        "same-method": ("child state write overlaps another rule",),
         "cycle": ("after", "retired"),
     }
     assert any(
@@ -663,8 +673,7 @@ def test_four_state_sibling_candidates_survive_held_and_falling_samples(tmp_path
     )
     final = tmp_path / "bits.ac"
     _ok(
-        _cli(
-            "link",
+        _link(
             *(str(unit) for unit in units),
             "--top",
             "checks.bits_bench.ExerciseBits",
@@ -707,6 +716,17 @@ def test_four_state_sibling_candidates_survive_held_and_falling_samples(tmp_path
     assert transcripts[0] == transcripts[1] == transcripts[2]
 
 
+def _bind_probe_storage(probe: str) -> str:
+    # Structured linking flattens the reference-bound allocations. Recover
+    # the same four declaration names using the emitted identifier encoding.
+    for instance, state in (("counter", "count"), ("held", "count"),
+                            ("ledger", "balance"), ("ledger", "marker")):
+        allocation = f"__sac_instance.{instance}.{state}"
+        physical_name = "pyc_instance_pyc_" + allocation.encode("utf-8").hex()
+        probe = probe.replace("$" + instance + "." + state + "$", physical_name)
+    return probe
+
+
 def test_sibling_system_reset_discard_and_failed_check_leave_no_partial_commit(
     tmp_path,
 ):
@@ -716,8 +736,7 @@ def test_sibling_system_reset_discard_and_failed_check_leave_no_partial_commit(
     # Access instrumentation is test-owned and never supplies any DUT result.
     for header in generated.rglob("*.hpp"):
         header.write_text(header.read_text().replace("private:", "public:"))
-    (generated / "sibling_probe.cpp").write_text(
-        r"""
+    cpp_probe = r"""
 #include "pycircuit_system.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -734,9 +753,6 @@ int main() {
     auto drive = [&](bool clock, bool reset=false) { dut.drive({bit(clock),bit(reset)}); };
     drive(false); dut.system().Build();
     auto root = dut.root_->pyc_implementation;
-    auto counter = root->pyc_instance_counter;
-    auto held = root->pyc_instance_held;
-    auto ledger = root->pyc_instance_ledger;
     auto snapshot = [&]() {
       std::vector<std::uint64_t> values;
       auto add = [&](const auto &storage) {
@@ -744,8 +760,8 @@ int main() {
         values.insert(values.end(), {q.q.packed().value().value(),
           q.q.packed().knownMask().value(), q.q.packed().zMask().value(), q.clock});
       };
-      add(counter->pyc_instance_count_state); add(held->pyc_instance_count_state);
-      add(ledger->pyc_instance_balance_state); add(ledger->pyc_instance_marker_state);
+      add(root->$counter.count$_state); add(root->$held.count$_state);
+      add(root->$ledger.balance$_state); add(root->$ledger.marker$_state);
       add(root->pyc_instance_phase_state);
       return values;
     };
@@ -809,7 +825,7 @@ int main() {
   std::cout << "SIBLING_ZERO_COMMIT_OK\n";
 }
 """
-    )
+    (generated / "sibling_probe.cpp").write_text(_bind_probe_storage(cpp_probe))
     with (generated / "CMakeLists.txt").open("a") as cmake:
         cmake.write(
             "\nadd_executable(sibling_probe sibling_probe.cpp)\n"
@@ -857,8 +873,7 @@ def test_sibling_icarus_reset_discard_and_failure_preserve_all_state_and_clocks(
     generated = tmp_path / "verilog"
     _ok(_cli("emit", str(final), "--target", "verilog", "-o", str(generated)))
     probe = tmp_path / "sibling_probe.sv"
-    probe.write_text(
-        r"""
+    verilog_probe = r"""
 module sibling_probe;
   logic clk=0, rst=0, permit=0;
   logic [2:0] phase=0;
@@ -866,16 +881,16 @@ module sibling_probe;
   pyc_root dut(.pyc_7079635f636c6b(clk), .pyc_7079635f727374(rst),
     .pyc_phase(phase), .pyc_root_commit_ok(permit), .pyc_local_error(error));
   task automatic current(input integer count, balance, marker, step, input logic clock);
-    if (dut.dut.pyc_instance_counter.pyc_instance_count.q_current !== count ||
-        dut.dut.pyc_instance_held.pyc_instance_count.q_current !== 5 ||
-        dut.dut.pyc_instance_ledger.pyc_instance_balance.q_current !== balance ||
-        dut.dut.pyc_instance_ledger.pyc_instance_marker.q_current !== marker ||
+    if (dut.dut.$counter.count$.q_current !== count ||
+        dut.dut.$held.count$.q_current !== 5 ||
+        dut.dut.$ledger.balance$.q_current !== balance ||
+        dut.dut.$ledger.marker$.q_current !== marker ||
         dut.dut.pyc_instance_phase.q_current !== step)
       $fatal(1,"committed sibling state mismatch");
-    if (dut.dut.pyc_instance_counter.pyc_instance_count.managed.clock_current !== clock ||
-        dut.dut.pyc_instance_held.pyc_instance_count.managed.clock_current !== clock ||
-        dut.dut.pyc_instance_ledger.pyc_instance_balance.managed.clock_current !== clock ||
-        dut.dut.pyc_instance_ledger.pyc_instance_marker.managed.clock_current !== clock ||
+    if (dut.dut.$counter.count$.managed.clock_current !== clock ||
+        dut.dut.$held.count$.managed.clock_current !== clock ||
+        dut.dut.$ledger.balance$.managed.clock_current !== clock ||
+        dut.dut.$ledger.marker$.managed.clock_current !== clock ||
         dut.dut.pyc_instance_phase.managed.clock_current !== clock)
       $fatal(1,"sibling clock history mismatch");
   endtask
@@ -893,9 +908,9 @@ module sibling_probe;
     #1; reset_model();
     clk=1; phase=1; #1;
     if (error) $fatal(1,"discard setup failed");
-    if (dut.dut.pyc_instance_counter.pyc_instance_count.managed.q_pending !== 6 ||
-        dut.dut.pyc_instance_ledger.pyc_instance_balance.managed.q_pending !== 50 ||
-        dut.dut.pyc_instance_ledger.pyc_instance_marker.managed.q_pending !== 91)
+    if (dut.dut.$counter.count$.managed.q_pending !== 6 ||
+        dut.dut.$ledger.balance$.managed.q_pending !== 50 ||
+        dut.dut.$ledger.marker$.managed.q_pending !== 91)
       $fatal(1,"missing real sibling pending proposals");
     phase=3; #1; phase=0; #1; current(5,40,90,0,0);
     step(1); current(6,50,91,1,1);
@@ -917,8 +932,8 @@ module sibling_probe;
     dut.dut.pyc_instance_phase.q_current=4; #1;
     clk=1; phase=1; #1;
     if (!error) $fatal(1,"missing initial rising assertion");
-    if (dut.dut.pyc_instance_counter.pyc_instance_count.managed.q_pending !== 6 ||
-        dut.dut.pyc_instance_ledger.pyc_instance_balance.managed.q_pending !== 50)
+    if (dut.dut.$counter.count$.managed.q_pending !== 6 ||
+        dut.dut.$ledger.balance$.managed.q_pending !== 50)
       $fatal(1,"failure case did not have sibling write candidates");
     phase=2; #1; current(5,40,90,4,0);
     phase=3; #1; phase=0; #1; current(5,40,90,4,0);
@@ -927,7 +942,7 @@ module sibling_probe;
   end
 endmodule
 """
-    )
+    probe.write_text(_bind_probe_storage(verilog_probe))
     binary = tmp_path / "sibling-rtl"
     _ok(
         _run(
@@ -1001,6 +1016,8 @@ def Bad(flag: ac.u1):
     path.write_text(declarations + bad)
     rejected = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(path),
         "--source-root",
@@ -1027,42 +1044,17 @@ def Bad(flag: ac.u1):
     ), rejected.stderr
 
 
-def _empty_array(text, key):
-    start = text.index(key + " = [") + len(key + " = ")
-    depth = 0
-    for end in range(start, len(text)):
-        if text[end] == "[":
-            depth += 1
-        elif text[end] == "]":
-            depth -= 1
-            if depth == 0:
-                return text[:start] + "[]" + text[end + 1 :]
-    raise AssertionError("unterminated array in test source-unit fixture")
-
-
 @pytest.mark.parametrize(
     "metadata",
-    ["callable-after", "reference-formals", "schema-missing", "schema-invalid"],
+    ["callable-after", "reference-formals", "source-stage-missing", "source-stage-invalid"],
 )
-def test_native_pair_verifier_rejects_forged_reference_and_order_interface(
-    tmp_path, metadata
-):
+def test_native_pair_verifier_rejects_forged_sac_reference_interface(tmp_path, metadata):
     source = tmp_path / "source"
     shutil.copytree(FIXTURE, source)
     provider = tmp_path / "counter-unit"
     _ok(_compile(source, "counter.py", provider))
-    if metadata in (
-        "reference-formals",
-        "schema-missing",
-        "schema-invalid",
-        "callable-after",
-    ):
-        unit = tmp_path / "clients-unit"
-        _ok(_compile(source, "clients.py", unit, [provider]))
-        key = "ac.reference_parameters"
-    else:
-        unit = provider
-        key = "after"
+    unit = tmp_path / "clients-unit"
+    _ok(_compile(source, "clients.py", unit, [provider]))
     receipt = json.loads((unit / "unit.json").read_text())
     body = unit / receipt["files"]["body"]
     header = unit / receipt["files"]["interface"]
@@ -1084,18 +1076,26 @@ def test_native_pair_verifier_rejects_forged_reference_and_order_interface(
     )
     report_before = report.read_bytes()
     original = header.read_text()
-    tampered = tmp_path / "tampered.interface.ac"
-    if metadata == "schema-missing":
-        changed, count = re.subn(r", schema = 2 : i64", "", original, count=1)
-        assert count == 1
-    elif metadata == "schema-invalid":
-        changed = original.replace("schema = 2 : i64", "schema = 1 : i64", 1)
-    elif metadata == "callable-after":
-        changed = original.replace(
-            "schema = 2 : i64", "after = [], schema = 2 : i64", 1
-        )
+    tampered = tmp_path / "tampered.interface.sac"
+    writer = re.search(r"(?m)^  sac\.module\.import @checks\.clients\.Writer\(.*$", original)
+    assert writer
+    if metadata == "source-stage-missing":
+        changed, count = re.subn(r'sac\.stage = "source", ', "", original)
+    elif metadata == "source-stage-invalid":
+        changed, count = re.subn(r'sac\.stage = "source"', 'sac.stage = "routed"', original)
     else:
-        changed = _empty_array(original, key)
+        header_line = writer[0]
+        if metadata == "callable-after":
+            modified = header_line.replace("attributes {", "attributes {after = [], ", 1)
+        else:
+            modified = header_line.replace(
+                "!ac.module_ref<@checks.counter.Counter>",
+                "!ac.module_ref<@checks.counter.Ledger>",
+                1,
+            )
+        assert modified != header_line
+        changed, count = original.replace(header_line, modified, 1), 1
+    assert count == 1
     tampered.write_text(changed)
     assert tampered.read_text() != original
     rejected = _run(
@@ -1112,17 +1112,8 @@ def test_native_pair_verifier_rejects_forged_reference_and_order_interface(
     )
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
     assert report.read_bytes() == report_before
-    assert any(
-        word in rejected.stderr.lower()
-        for word in (
-            "summary",
-            "reference",
-            "order",
-            "snapshot",
-            "interface",
-            "declaration",
-        )
-    ), rejected.stderr
+    expected = "sac.stage=source" if metadata.startswith("source-stage") else "body-derived interface"
+    assert expected in rejected.stderr, rejected.stderr
 
 
 def _attribute_range(text, key, opening, closing, start=0):
@@ -1138,44 +1129,63 @@ def _attribute_range(text, key, opening, closing, start=0):
     raise AssertionError("unterminated metadata in test artifact")
 
 
-def _mutate_routed_identity(text, mutation):
+def _operation_occurrence(text, operation, spelling):
+    found = re.search(
+        rf"(?m)^\s*%[^\n]*{operation}\([^\n]+{re.escape(spelling)}[^\n]*$", text
+    )
+    assert found, spelling
+    begin, end = _attribute_range(found[0], "occurrence", "{", "}")
+    return found[0][begin:end]
+
+
+def _mutate_final_identity(text, mutation):
+    if mutation == "observation-owner":
+        terminal = re.search(
+            r'^\s*"ac.observe"[^\n]+flattened_owner = \[("[^"]+")[^\n]*$',
+            text, re.MULTILINE,
+        )
+        assert terminal
+        begin, end = terminal.span(1)
+        # Keep the authentic admission inventory and its actual operand slots.
+        return text[:begin] + '"unrelated_instance"' + text[end:]
     if mutation == "order":
-        return text.replace(
-            "ac.transaction_returns = ", "ac.after = [], ac.transaction_returns = ", 1
+        marker = "ac.required_checks = ["
+        assert marker in text
+        return text.replace(marker, "ac.after = [], " + marker, 1)
+    if mutation == "return-enable":
+        required = re.search(
+            r'"ac.value.require"\((%[\w#]+), (%[\w#]+), (%[\w#]+)\)', text
         )
-    if mutation in ("target-instance", "registration"):
-        key, opening, closing = (
-            ("ac.registration_path", "[", "]")
-            if mutation == "target-instance"
-            else ("ac.lexical_registration", "{", "}")
-        )
-        begin, end = _attribute_range(text, key, opening, closing)
-        changed, count = re.subn(
-            r"value = [0-9]+ : i64", "value = 99999 : i64", text[begin:end], count=1
+        assert required and required[2] != required[3]
+        begin, end = required.span(2)
+        # Substitute the known-true use path for the writer's availability.
+        return text[:begin] + required[3] + text[end:]
+
+    begin, end = _attribute_range(text, "ac.transaction_wiring", "{", "}")
+    wiring = text[begin:end]
+    if mutation == "target-instance":
+        original = _operation_occurrence(text, r"ac\.instance",
+                                         'instance_name = "__sac_instance.counter.count"')
+        unrelated = _operation_occurrence(text, r"ac\.instance",
+                                          'instance_name = "__sac_instance.held.count"')
+        key = "declaration = "
+    else:
+        original = _operation_occurrence(text, r'"ac\.rule"',
+                                         'name = "__sac_instance.written.write"')
+        unrelated, count = re.subn(
+            r'(kind = "index", value = )\d+', r"\g<1>99999", original, count=1
         )
         assert count == 1
-        return text[:begin] + changed + text[end:]
-    start = 0
-    while True:
-        begin, end = _attribute_range(text, "ac.transaction_returns", "{", "}", start)
-        metadata = text[begin:end]
-        if "results = [" in metadata:
-            results = metadata.index("results = [")
-            changed, count = re.subn(
-                r"enable = [0-9]+ : i64",
-                "enable = 0 : i64",
-                metadata[results:],
-                count=1,
-            )
-            assert count == 1 and changed != metadata[results:]
-            return text[:begin] + metadata[:results] + changed + text[end:]
-        start = end
+        key = "registration = "
+    assert original != unrelated and wiring.count(key + original) == 1
+    return text[:begin] + wiring.replace(key + original, key + unrelated, 1) + text[end:]
 
 
 @pytest.mark.parametrize(
-    "mutation", ["target-instance", "registration", "order", "return-enable"]
+    "mutation",
+    ["target-instance", "registration", "order", "return-enable", "observation-owner"],
 )
-def test_native_final_rederives_lifted_identity_order_and_return_fire(
+def test_native_final_rederives_actual_candidate_registration_and_return_fire(
     tmp_path, mutation
 ):
     final = _final(tmp_path, saved=True, scenario="returned")
@@ -1188,6 +1198,7 @@ def test_native_final_rederives_lifted_identity_order_and_return_fire(
                 "--design",
                 str(final),
                 "--verify-only",
+                "--require-final",
                 "--entry-owner-out",
                 str(report),
             ]
@@ -1199,7 +1210,7 @@ def test_native_final_rederives_lifted_identity_order_and_return_fire(
     _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(published)))
     published_before = _tree(published)
     tampered = tmp_path / "tampered.ac"
-    tampered.write_text(_mutate_routed_identity(original.decode(), mutation))
+    tampered.write_text(_mutate_final_identity(original.decode(), mutation))
     assert tampered.read_bytes() != original
     rejected = _run(
         [
@@ -1207,24 +1218,21 @@ def test_native_final_rederives_lifted_identity_order_and_return_fire(
             "--design",
             str(tampered),
             "--verify-only",
+            "--require-final",
             "--entry-owner-out",
             str(report),
         ]
     )
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
     assert report.read_bytes() == original_report
-    assert any(
-        word in rejected.stderr.lower()
-        for word in (
-            "registration",
-            "after",
-            "predecessor",
-            "forward",
-            "candidate",
-            "return",
-            "allocation",
-        )
-    ), rejected.stderr
+    diagnostic = {
+        "target-instance": "StateID terminal owner is missing its matching inventory",
+        "registration": "transaction writer must resolve to a sampled Rule",
+        "order": "after ordering and EHR entry forwarding are retired",
+        "return-enable": "sampled external fire escapes availability routing",
+        "observation-owner": "sampled observation has no matching terminal",
+    }[mutation]
+    assert diagnostic in rejected.stderr, rejected.stderr
     rejected = _cli(
         "emit", str(tampered), "--target", "cpp", "-o", str(published), "--replace"
     )
@@ -1248,7 +1256,7 @@ def test_retired_cross_module_order_dependencies_reject_without_replacing_final(
     good = tmp_path / "good-unit"
     _ok(_compile(source, path.name, good))
     final = tmp_path / "final.ac"
-    _ok(_cli("link", str(good), "--top", "checks.cycle.Good", "-o", str(final)))
+    _ok(_link(str(good), "--top", "checks.cycle.Good", "-o", str(final)))
     before = final.read_bytes()
     if case == "combinational-result-cycle":
         text = """import pycircuit as ac
@@ -1319,8 +1327,7 @@ def Bad():
     compiled = _compile(source, path.name, unit)
     rejected = compiled
     if compiled.returncode == 0:
-        rejected = _cli(
-            "link",
+        rejected = _link(
             str(unit),
             "--top",
             "checks.cycle.Bad",
@@ -1360,8 +1367,7 @@ def Closed():
     before = [_tree(unit) for unit in units]
     final = tmp_path / "closed.ac"
     _ok(
-        _cli(
-            "link",
+        _link(
             *(str(unit) for unit in units),
             "--top",
             "checks.bench.Closed",
@@ -1370,8 +1376,7 @@ def Closed():
         )
     )
     valid = final.read_bytes()
-    rejected = _cli(
-        "link",
+    rejected = _link(
         *(str(unit) for unit in units),
         "--top",
         "checks.clients.Writer",
