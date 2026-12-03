@@ -1409,10 +1409,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       return failure();
     definition.clocked = std::move(*plan);
     for (const auto &rule : definition.clocked->rules) {
-      if (!rule.assertions.empty() &&
-          (module.getSymName() != result.root.getCalleeAttr().getValue() ||
-           !detail::hasGeneratedDomain(result.root)))
-        return rule.operation->emitOpError("assertions require the selected generated-default-domain root");
+      if (!rule.assertions.empty() && !detail::hasGeneratedDomain(result.root))
+        return rule.operation->emitOpError("assertions require a generated-default-domain root");
       if (!rule.observations.empty() && result.root.getKind() != "system")
         return rule.operation->emitOpError("observations require a closed System");
     }

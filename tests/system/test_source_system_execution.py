@@ -2158,35 +2158,48 @@ def FailingOwner():
 
 
 @pytest.mark.parametrize(
-    "selected,checks", [("UncheckedRoot", 1), ("TwoCheckedChildren", 8)]
+    "selected,checks,authored,guards",
+    [("UncheckedRoot", 1, 0, 1), ("TwoCheckedChildren", 8, 2, 3)],
 )
 def test_emitted_verification_metadata_counts_selected_reachable_instances(
-    tmp_path, selected, checks
+    tmp_path, selected, checks, authored, guards
 ):
     source = tmp_path / "verification source"
     source.mkdir()
     shutil.copy2(FIXTURE / "verification_bench.py", source)
     shutil.copy2(FIXTURE / "verification_dut.py", source)
     provider = tmp_path / "verification provider"
-    _ok(_compile(source, "verification_dut.py", provider))
+    _ok(_compile(source, "verification_dut.py", provider, ir="sac"))
     unit = tmp_path / "verification unit"
-    _ok(_compile(source, "verification_bench.py", unit, [provider]))
-    # The link closure carries checks in an unrelated root and a reusable child.
-    # A text count would wrongly credit both when selecting the unchecked root,
-    # and would miss the repeated child instance when selecting the checked one.
-    assert (unit / "verification_bench.ac").read_text().count('"ac.expect"(') == 1
-    assert (provider / "verification_dut.ac").read_text().count('"ac.expect"(') == 2
+    _ok(_compile(source, "verification_bench.py", unit, [provider], ir="sac"))
+    # The two SAC units retain all authored checks, including the unrelated
+    # root and the reusable child that appears twice under the checked root.
+    assert (unit / "verification_bench.sac").read_text().count("sac.effect assert ") == 1
+    assert (provider / "verification_dut.sac").read_text().count("sac.effect assert ") == 2
     entry = f"checks.verification_bench.{selected}"
     final = tmp_path / "verification.ac"
-    _ok(_cli("link", str(provider), str(unit), "--top", entry, "-o", str(final)))
-    # Three authored assertions plus five compiler-owned bare-Rule guard
-    # obligations exist in the closure. Only the selected instance tree counts
-    # below: one unchecked Rule, or two parent Rules plus two checked children.
+    _ok(
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            "--target",
+            "final",
+            str(provider),
+            str(unit),
+            "--top",
+            entry,
+            "-o",
+            str(final),
+        )
+    )
+    # The final file contains each selected definition once. The emitted count
+    # must account for both instances of CheckedChild and skip unrelated roots.
     check_lines = [
         line for line in final.read_text().splitlines() if '"ac.expect"(' in line
     ]
-    assert sum('kind = "assert"' in line for line in check_lines) == 3
-    assert sum('kind = "guard_known"' in line for line in check_lines) == 5
+    assert sum('kind = "assert"' in line for line in check_lines) == authored
+    assert sum('kind = "guard_known"' in line for line in check_lines) == guards
     for target in ("cpp", "verilog"):
         generated = tmp_path / target
         _ok(_cli("emit", str(final), "--target", target, "-o", str(generated)))
