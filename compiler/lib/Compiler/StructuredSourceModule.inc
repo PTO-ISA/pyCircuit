@@ -247,6 +247,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         {at.getNamedAttr("sym_name", at.getStringAttr(name)),
          at.getNamedAttr("source_kind",
                          at.getStringAttr(table ? "table" : "nominal"))});
+    recordSourceSite("ac.instance", decl.symbol, statement, at.getStringAttr(name));
     states[name] = {name.str(), *type, *exactInitial, state, statement};
     stateHandles[name] = state->getResult(0);
   }
@@ -366,6 +367,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("callee", instance->callee),
          at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
          at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))});
+    recordSourceSite("ac.instance", decl.symbol, statement, at.getStringAttr(name));
     Value q = instance->op->getResult(0);
     remember(q, output->sourceKind);
     if (output->fixedBits)
@@ -1483,7 +1485,22 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!isMethod)
       authoredSites.push_back({b.getStringAttr("ac.rule"),
                                rule->getAttrOfType<DictionaryAttr>("occurrence"),
-                               rule->getLoc(), {}});
+                               rule->getLoc(),
+                               rule->getAttrOfType<StringAttr>("sym_name")});
+
+    auto emitSourceEffect = [&](OpBuilder &at, const AstNode &statement,
+                                StringRef kind, ValueRange values,
+                                ArrayRef<NamedAttribute> payload) {
+      auto occurrence = sourceOccurrence(at, decl.symbol, statement);
+      auto location = statement.location(b.getContext(), source.path);
+      SmallVector<NamedAttribute> attrs(payload);
+      attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
+      attrs.push_back(at.getNamedAttr("site", occurrence.get("site")));
+      createOp(at, location, "sac.effect", values, {}, attrs);
+      authoredSites.push_back(
+          {at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe"),
+           occurrence, location, {}});
+    };
 
     auto emitRegion = [&](Region &region, bool guard) -> LogicalResult {
       Block *block = new Block();
@@ -2030,15 +2047,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         auto message = sourceAssertMessage(armStatement);
         if (failed(message))
           return failure();
-        SmallVector<NamedAttribute> assertAttrs{
-            armAt.getNamedAttr("kind", armAt.getStringAttr("assert")),
-            armAt.getNamedAttr(
-                "site", sourceOccurrence(armAt, decl.symbol, armStatement)
-                            .getAs<DictionaryAttr>("site"))};
+        SmallVector<NamedAttribute> assertAttrs;
         if (*message)
           assertAttrs.push_back(armAt.getNamedAttr("message", *message));
-        createOp(armAt, armStatement.location(b.getContext(), source.path),
-                 "sac.effect", {predicate->value}, {}, assertAttrs);
+        emitSourceEffect(armAt, armStatement, "assert", {predicate->value},
+                         assertAttrs);
         continue;
       }
       if (armStatement.kind() == "Expr") {
@@ -2072,15 +2085,8 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
               return failure();
             observed.push_back(*observedValue);
           }
-          createOp(
-              armAt, armStatement.location(b.getContext(), source.path),
-              "sac.effect", observed, {},
-              {armAt.getNamedAttr("kind", armAt.getStringAttr(kind)),
-               armAt.getNamedAttr("spec", spec),
-               armAt.getNamedAttr(
-                   "site",
-                   sourceOccurrence(armAt, decl.symbol, armStatement)
-                       .getAs<DictionaryAttr>("site"))});
+          emitSourceEffect(armAt, armStatement, kind, observed,
+                           {armAt.getNamedAttr("spec", spec)});
           continue;
         }
         if (armCall.kind() != "Call")
@@ -2489,15 +2495,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
           auto message = sourceAssertMessage(statement);
           if (failed(predicate) || failed(message))
             return failure();
-          SmallVector<NamedAttribute> attrs{
-              inside.getNamedAttr("kind", inside.getStringAttr("assert")),
-              inside.getNamedAttr(
-                  "site", sourceOccurrence(inside, decl.symbol, statement)
-                      .getAs<DictionaryAttr>("site"))};
+          SmallVector<NamedAttribute> attrs;
           if (*message)
             attrs.push_back(inside.getNamedAttr("message", *message));
-          createOp(inside, statement.location(b.getContext(), source.path),
-                   "sac.effect", {predicate->value}, {}, attrs);
+          emitSourceEffect(inside, statement, "assert", {predicate->value},
+                           attrs);
           continue;
         }
         if (statement.kind() == "Expr") {
@@ -2531,14 +2533,8 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
                 return failure();
               observed.push_back(*observedValue);
             }
-            createOp(
-                inside, statement.location(b.getContext(), source.path),
-                "sac.effect", observed, {},
-                {inside.getNamedAttr("kind", inside.getStringAttr(kind)),
-                 inside.getNamedAttr("spec", spec),
-                 inside.getNamedAttr(
-                     "site", sourceOccurrence(inside, decl.symbol, statement)
-                      .getAs<DictionaryAttr>("site"))});
+            emitSourceEffect(inside, statement, kind, observed,
+                             {inside.getNamedAttr("spec", spec)});
             continue;
           }
           if (call.kind() == "Call") {

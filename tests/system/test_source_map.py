@@ -294,6 +294,61 @@ def test_final_maps_cover_empty_facade_unicode_and_private_unused_units(
     assert cpp_maps["types.py"]["origins"] == rtl_maps["types.py"]["origins"]
 
 
+def test_structured_saved_maps_inventory_state_and_rule_effect_sites(tmp_path: Path):
+    source = """import pycircuit as ac
+
+@ac.system
+def DesignTop():
+    count: ac.u4 = 0
+
+    @ac.rule
+    def tick() -> None:
+        if count != 0:
+            assert count < 10, "branch check"
+            ac.log("info", "branch value", count)
+        assert count < 10, "rule check"
+        ac.log("info", "rule value", count)
+        count = count + 1
+"""
+    final = _compile_saved_final(
+        tmp_path, {"design_top.py": source}, {}, ir="structured", readback=True
+    )
+    symbol = "source_public.design_top.DesignTop"
+    module = ast.parse(source).body[1]
+    state, rule = module.body
+    branch, check, observation, _ = rule.body
+    guarded_check, guarded_observation = branch.body
+    module_path = [("field", "body"), ("index", 1)]
+    rule_path = module_path + [("field", "body"), ("index", 1)]
+    branch_path = rule_path + [("field", "body"), ("index", 0)]
+    authored = [
+        ("ac.module", module, module_path),
+        ("ac.instance", state, module_path + [("field", "body"), ("index", 0)]),
+        ("ac.rule", rule, rule_path),
+        ("ac.expect", guarded_check, branch_path + [("field", "body"), ("index", 0)]),
+        (
+            "ac.observe",
+            guarded_observation,
+            branch_path + [("field", "body"), ("index", 1)],
+        ),
+        ("ac.expect", check, rule_path + [("field", "body"), ("index", 1)]),
+        ("ac.observe", observation, rule_path + [("field", "body"), ("index", 2)]),
+    ]
+    expected = sorted(
+        (
+            operation,
+            _origin(symbol, path),
+            f'loc("design_top.py":{node.lineno}:{node.col_offset + 1})',
+        )
+        for operation, node, path in authored
+    )
+    for target in ("cpp", "verilog"):
+        origins = _map_rows(_collect(final, target))["design_top.py"]["origins"]
+        assert [
+            (row["operation"], row["origin"], row["location"]) for row in origins
+        ] == expected
+
+
 @pytest.mark.parametrize("child", ["child.py", "子.py"])
 def test_structured_final_maps_attribute_live_sources_and_placements(
     tmp_path: Path, child: str

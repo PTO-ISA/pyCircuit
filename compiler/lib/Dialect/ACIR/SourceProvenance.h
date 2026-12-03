@@ -16,7 +16,7 @@ struct AuthoredSite {
   mlir::StringAttr operation;
   mlir::DictionaryAttr occurrence;
   mlir::LocationAttr location;
-  mlir::StringAttr instance;
+  mlir::StringAttr anchor;
 };
 
 // A file owns one table. Each definition stores its common AST path prefix;
@@ -65,8 +65,8 @@ inline mlir::ArrayAttr encodeAuthoredSites(mlir::DictionaryAttr owner,
       llvm::SmallVector<mlir::Attribute> row = {
           entry->operation, compactPath(getPath(*entry).drop_front(prefix.size())),
           where};
-      if (entry->instance)
-        row.push_back(entry->instance);
+      if (entry->anchor)
+        row.push_back(entry->anchor);
       if (auto expansion = entry->occurrence.getAs<mlir::ArrayAttr>("expansion");
           expansion && !expansion.empty())
         row.push_back(expansion);
@@ -126,10 +126,12 @@ inline mlir::LogicalResult readAuthoredSites(
       appendPath(mlir::cast<mlir::ArrayAttr>(row[1]), components);
       auto placement = operation.getValue() == "ac.instance";
       unsigned next = 3;
-      mlir::StringAttr instance;
-      if (placement && next < row.size())
-        instance = mlir::dyn_cast<mlir::StringAttr>(row[next++]);
-      if (placement && !instance)
+      mlir::StringAttr anchor;
+      if ((placement || operation.getValue() == "ac.rule") &&
+          next < row.size())
+        if ((anchor = mlir::dyn_cast<mlir::StringAttr>(row[next])))
+          ++next;
+      if (placement && !anchor)
         return emitError() << "source provenance placement has no identity";
       auto expansion = b.getArrayAttr({});
       if (next < row.size())
@@ -142,7 +144,7 @@ inline mlir::LogicalResult readAuthoredSites(
               b.getNamedAttr("definition", group[0]),
               b.getNamedAttr("ast_path", b.getArrayAttr(components))}))});
       if (mlir::failed(verifyOccurrence(occurrence, emitError)) ||
-          mlir::failed(visit({operation, occurrence, where, instance})))
+          mlir::failed(visit({operation, occurrence, where, anchor})))
         return mlir::failure();
     }
   }

@@ -116,7 +116,7 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
                ac::detail::EmitError emitError) {
   SmallVector<OriginRow> rows;
   auto *context = unit.owner.getContext();
-  llvm::DenseSet<std::pair<Attribute, StringAttr>> placements;
+  llvm::DenseSet<std::pair<Attribute, StringAttr>> placements, rules;
   auto append = [&](StringRef operation, DictionaryAttr occurrence,
                     Location location) {
     auto origin = printAndVerifyOccurrence(occurrence, context, emitError);
@@ -133,15 +133,17 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
             auto operation = site.operation.getValue();
             if (!llvm::is_contained(
                     ArrayRef<StringRef>{"ac.module", "ac.struct", "ac.enum",
-                                        "ac.rule", "ac.instance"},
+                                        "ac.rule", "ac.instance", "ac.expect",
+                                        "ac.observe"},
                     operation))
               return emitError() << "unrecognized source provenance operation";
-            if (site.instance) {
+            if (site.anchor) {
               auto definition = site.occurrence
                                     .getAs<DictionaryAttr>("site")
                                     .getAs<FlatSymbolRefAttr>("definition");
-              if (!placements.insert({definition, site.instance}).second)
-                return emitError() << "duplicate authored placement identity";
+              auto &anchors = operation == "ac.instance" ? placements : rules;
+              if (!anchors.insert({definition, site.anchor}).second)
+                return emitError() << "duplicate authored source identity";
             }
             return append(operation, site.occurrence, site.location);
           },
@@ -154,15 +156,19 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
       if (failed(result))
         return;
       Attribute rawOccurrence = operation->getAttr("ac.origin");
-      // Structured lowering gives every physical instance a verifier identity.
-      // Use the authored site in the inventory where a source placement exists.
-      if (!rawOccurrence && isa<ac::InstanceOp>(operation) && sites.first) {
+      // Structured lowering gives instances and Rules verifier identities.
+      // Publish their authored site when the source table records the anchor.
+      if (!rawOccurrence && sites.first &&
+          isa<ac::InstanceOp, ac::RuleOp>(operation)) {
         auto symbol = SymbolTable::getSymbolName(definition);
         auto authored = sites.second.getAs<FlatSymbolRefAttr>(symbol);
         if (!authored)
           authored = FlatSymbolRefAttr::get(symbol);
-        if (placements.contains(
-                {authored, operation->getAttrOfType<StringAttr>("instance_name")}))
+        if (auto instance = dyn_cast<ac::InstanceOp>(operation);
+            instance && placements.contains({authored, instance.getInstanceNameAttr()}))
+          return;
+        if (auto rule = dyn_cast<ac::RuleOp>(operation);
+            rule && rules.contains({authored, rule.getNameAttr()}))
           return;
       }
       if (!rawOccurrence)

@@ -496,11 +496,11 @@ private:
     return occurrence(at, symbol, node, activeSourceExpansion);
   }
   void recordSourceSite(StringRef operation, FlatSymbolRefAttr definition,
-                        const AstNode &node, StringAttr instance = {}) {
+                        const AstNode &node, StringAttr anchor = {}) {
     authoredSites.push_back({b.getStringAttr(operation),
                              sourceOccurrence(b, definition, node),
                              node.location(b.getContext(), source.path),
-                             instance});
+                             anchor});
   }
   LogicalResult preflightForCapabilities(const AstNode &statement,
                                          LoopAdmissionSummary &summary);
