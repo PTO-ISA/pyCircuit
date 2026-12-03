@@ -317,3 +317,126 @@ def test_saved_method_rejects_a_recursive_call_in_a_dead_arm(
     )
     assembly = assembly[:method.end()] + dead_arm + assembly[method.end():]
     _reject(tmp_path, package, assembly, "recursive GFIR methods are unsupported")
+
+
+@pytest.mark.parametrize(
+    "case, diagnostic",
+    [
+        ("foreign-state", "state must resolve to a local variable"),
+        ("call-arity", "Method operands and results must match its signature"),
+        ("call-input-type", "Method operands and results must match its signature"),
+        ("method-result-type", "values must match the function results"),
+        ("wide-guard", "guard requires one bit"),
+    ],
+)
+def test_saved_owner_and_method_contracts(
+    tmp_path: Path, transaction_packages: dict[str, Path], case: str, diagnostic: str
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    call = (
+        r'gfir\.call @child\["step"\]\((%\w+)\) : \(!ac\.bits<8>\)'
+        r' -> !ac\.bits<8>'
+    )
+    if case == "foreign-state":
+        assert "gfir.var @count " in assembly
+        old, new = r"gfir\.write @current,", "gfir.write @count,"
+    elif case == "call-arity":
+        old, new = call, 'gfir.call @child["step"]() : () -> !ac.bits<8>'
+    elif case == "call-input-type":
+        old = r'(^\s*)(%\w+) = ' + call
+        new = (
+            r'\1%bad_input = "ac.bits.constant"() <{value = #ac.math_int<1>}>'
+            r' : () -> !ac.bits<1>\n'
+            r'\1\2 = gfir.call @child["step"](%bad_input) : (!ac.bits<1>) -> !ac.bits<8>'
+        )
+    elif case == "wide-guard":
+        old = r'(gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n)'
+        new = r'\1      gfir.guard \2 : !ac.bits<8>\n'
+    else:
+        old = (
+            r'(gfir\.method @step[^\n]*\{\n(?:      [^\n]*\n)*?)'
+            r'      gfir\.yield %\w+ : !ac\.bits<8>'
+        )
+        new = (
+            r'\1      %bad_result = "ac.bits.constant"() <{value = #ac.math_int<1>}>'
+            r' : () -> !ac.bits<1>\n      gfir.yield %bad_result : !ac.bits<1>'
+        )
+    assembly, count = re.subn(old, new, assembly, flags=re.M)
+    assert count == 1
+    _reject(tmp_path, package, assembly, diagnostic)
+
+
+@pytest.mark.parametrize(
+    "case, diagnostic",
+    [
+        ("store", "state stores are forbidden in guards"),
+        ("call", "calls are forbidden in guards"),
+        ("assert", "effects are forbidden in guards"),
+        ("nested-state", "requires direct sac.module placement"),
+        ("non-bits-result", "a guard region must yield exactly one Bits predicate"),
+    ],
+)
+def test_published_sac_keeps_effects_out_of_method_guards(
+    tmp_path: Path, case: str, diagnostic: str
+) -> None:
+    source = tmp_path / "guard.py"
+    source.write_text(
+        """import pycircuit as ac
+
+@ac.module
+def Owner():
+    state: ac.u8 = 0
+
+    @ac.method
+    def helper(delta: ac.u8) -> None:
+        state = delta
+
+    @ac.method(guard=lambda delta: delta != 0)
+    def step(delta: ac.u8) -> None:
+        state = delta
+        helper(delta)
+""",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    _cli("compile", "-c", str(source), "--source-root", str(tmp_path), "-o", str(unit))
+    body = unit / "guard.sac"
+    optimizer = _native() / "bin" / "pycircuit-opt"
+
+    def parse(path: Path):
+        return subprocess.run(
+            [optimizer, path], capture_output=True, text=True, check=False,
+            env=_environment(),
+        )
+
+    accepted = parse(body)
+    assert accepted.returncode == 0, accepted.stderr
+    assembly = body.read_text(encoding="utf-8")
+    method = re.search(
+        r'  sac\.method @step\((%\w+): !ac\.bits<8>\)\[(%\w+) = [^\n]* guard \{\n'
+        r'(?P<body>.*?)'
+        r'(?P<yield>\s*sac\.yield (?P<predicate>%\w+) : !ac\.bits<1>)\n',
+        assembly,
+        re.S,
+    )
+    assert method
+    argument, state, predicate = method[1], method[2], method["predicate"]
+    if case == "non-bits-result":
+        start, end = method.span("yield")
+        invalid = f"      sac.yield {state} : !ac.state<!ac.bits<8>>"
+        assembly = assembly[:start] + invalid + assembly[end:]
+    else:
+        statements = {
+            "store": f"sac.store {state}, {argument} : (!ac.state<!ac.bits<8>>, !ac.bits<8>) -> ()",
+            "call": f'sac.call self["helper"]({argument}) : (!ac.bits<8>) -> ()',
+            "assert": f"sac.effect assert {predicate} : !ac.bits<1>",
+            "nested-state": f"%nested = sac.state @nested init {argument} : !ac.bits<8>",
+        }
+        start = method.start("yield")
+        assembly = assembly[:start] + f"      {statements[case]}\n" + assembly[start:]
+    changed = tmp_path / "changed.sac"
+    changed.write_text(assembly, encoding="utf-8")
+    rejected = parse(changed)
+    assert rejected.returncode != 0
+    assert diagnostic in rejected.stderr
