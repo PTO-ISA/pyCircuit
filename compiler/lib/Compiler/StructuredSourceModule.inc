@@ -129,6 +129,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (isa<ac::BitsType>(value.getType()) && isa<ac::BitsType>(type) &&
         ac::areEquivalentHardwareTypes(value.getType(), type))
       return boundaryBitsIdentity(value, type, node, builder, decl.symbol);
+    if (isa<ac::TableType>(value.getType()) && isa<ac::TableType>(type))
+      return exactHelperValue(value, type, node, builder, decl.symbol);
     return error() << "structured module value changes the hardware type: "
                       "expected "
                    << type << ", got " << value.getType();
@@ -934,6 +936,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       -> FailureOr<SmallVector<Value>> {
     SmallVector<Value> outputs;
     const bool namedMapping = decl.returnShape == ReturnShape::Mapping;
+    auto bindOutput = [&](Value value, const Port &port,
+                          const AstNode &site) -> FailureOr<Value> {
+      if (port.fixedBits && value.getType() != port.type &&
+          fixedValues.contains(value))
+        return unsignedBoundary(value, port.type, site, at, decl.symbol,
+                                /*allowFixedWidening=*/true);
+      return exactType(value, port.type, site, at);
+    };
     if (decl.returnShape == ReturnShape::None) {
       if (node && !(node.kind() == "Constant" &&
                     isa<UnitAttr>(node.get("value"))))
@@ -947,7 +957,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (results->size() != decl.outputs.size())
         return error() << "Rule result arity differs from Module output signature";
       for (auto [result, output] : llvm::zip(*results, decl.outputs)) {
-        auto converted = exactType(result, output.type, node, at);
+        auto converted = bindOutput(result, output, node);
         if (failed(converted))
           return failure();
         outputs.push_back(*converted);
@@ -1009,7 +1019,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(value))
           return failure();
       }
-      auto converted = exactType(*value, output.type, element, at);
+      auto converted = bindOutput(*value, output, element);
       if (failed(converted))
         return failure();
       outputs.push_back(*converted);
