@@ -219,8 +219,9 @@ LogicalResult AsyncFifoOp::verify() {
   if (getWriteDomain().empty() || getReadDomain().empty() ||
       getWriteDomain() == getReadDomain() || getWriteClock() == getReadClock())
     return emitOpError("requires distinct write and read clock domains");
-  if (getWriteReset() == getReadReset())
-    return emitOpError("requires independent write and read reset signals");
+  if (getWriteReset() == getReadReset() &&
+      getWriteResetPolarity() != getReadResetPolarity())
+    return emitOpError("shared reset requires the same polarity on both endpoints");
   for (StringRef edge : {getWriteEdge(), getReadEdge()})
     if (edge != "posedge" && edge != "negedge")
       return emitOpError("requires explicit write and read edges");
@@ -235,7 +236,7 @@ LogicalResult AsyncFifoOp::verify() {
                     getReadAvailable()})
     if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
       return failure();
-  if (getHead().getType() != getInput().getType())
+  if (!ac::areEquivalentHardwareTypes(getHead().getType(), getInput().getType()))
     return emitOpError("head and input must have the same payload type");
   return ac::detail::verifyOccurrence(getOccurrence(),
                                      [&] { return emitOpError(); });

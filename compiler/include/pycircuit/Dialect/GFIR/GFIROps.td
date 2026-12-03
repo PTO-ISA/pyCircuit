@@ -64,11 +64,12 @@ def GFIR_AsyncRegOp : GFIR_Op<"async_reg"> {
 }
 
 def GFIR_AsyncFifoOp : GFIR_Op<"async_fifo"> {
-  let summary = "Transfer ordered values between independently reset domains";
+  let summary = "Transfer ordered values between explicit clock domains";
   let description = [{
-    Either reset flushes the FIFO. Each side releases in its own clock domain
-    and waits for the peer before resuming transfers. Requests are sampled in
-    their respective domains, subject to the FIFO's local availability.
+    Passing the same reset value with the same polarity selects a shared
+    reset. With distinct values, either reset flushes the FIFO. Each side
+    releases in its own clock domain and waits for its peer. Requests are
+    sampled in their respective domains, subject to local availability.
   }];
   let arguments = (ins StrAttr:$instance_name, DictionaryAttr:$occurrence,
       I64Attr:$depth, StrAttr:$write_domain, StrAttr:$read_domain,
@@ -76,8 +77,8 @@ def GFIR_AsyncFifoOp : GFIR_Op<"async_fifo"> {
       StrAttr:$write_reset_polarity, StrAttr:$read_reset_polarity,
       ACIR_BitsType:$write_clock, ACIR_BitsType:$read_clock,
       ACIR_BitsType:$write_reset, ACIR_BitsType:$read_reset,
-      ACIR_BitsType:$input, ACIR_BitsType:$push, ACIR_BitsType:$pop);
-  let results = (outs ACIR_BitsType:$head, ACIR_BitsType:$write_available,
+      ACIR_HardwareType:$input, ACIR_BitsType:$push, ACIR_BitsType:$pop);
+  let results = (outs ACIR_HardwareType:$head, ACIR_BitsType:$write_available,
       ACIR_BitsType:$read_available);
   let hasVerifier = 1;
 }

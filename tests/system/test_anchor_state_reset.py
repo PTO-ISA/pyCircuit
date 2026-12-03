@@ -2022,9 +2022,9 @@ module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
 """
 
 
-def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
+def _structured_async_fifo_hardware(tmp_path, assembly):
     design = tmp_path / "fifo.gfir.mlir"
-    design.write_text(STRUCTURED_ASYNC_FIFO, encoding="utf-8")
+    design.write_text(assembly, encoding="utf-8")
     suffix = ".exe" if sys.platform == "win32" else ""
     optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
     final = tmp_path / "fifo.ac"
@@ -2045,6 +2045,11 @@ def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
     assert hardware.count('"ac.rule"') == 2
     assert "ac.routed_contract" not in hardware
     _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    return optimizer, final
+
+
+def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
+    optimizer, final = _structured_async_fifo_hardware(tmp_path, STRUCTURED_ASYNC_FIFO)
 
     wrong = tmp_path / "invalid-depth.gfir.mlir"
     wrong.write_text(
@@ -2055,6 +2060,230 @@ def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
     assert rejected.returncode == 1, rejected.stdout + rejected.stderr
     assert "depth must be a power of two at least two" in rejected.stderr
     _verify_independent_reset_fifo_consumers(final, tmp_path)
+
+
+STRUCTURED_SHARED_RESET_FIFO = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.shared.Packet">
+#owner = {package = "cdc", path = "shared.py"}
+#site = {site = {definition = @cdc.shared.Buffer, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {sym_name = "cdc.shared.Packet", fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}], ac.source_owner = #owner} : () -> ()
+  gfir.module @cdc.shared.Buffer(%data: !word, %push: !bit, %pop: !bit, %wclk: !bit, %rclk: !bit, %reset: !bit) -> (!word, !word, !bit, !bit)
+      attributes {source_owner = #owner, input_names = ["data", "push", "pop", "wclk", "rclk", "reset"], output_names = ["head", "checksum", "write_ready", "read_ready"], domains = ["W", "R"], ac.port_domains = {inputs = {pop = "R"}, outputs = {head = "R", checksum = "R", read_ready = "R"}}} {
+    %checksum = "ac.bits.unary"(%data) {opcode = "not"} : (!word) -> !word
+    %packet = "ac.struct.create"(%data, %checksum) : (!word, !word) -> !packet
+    %front, %write_ready, %read_ready = "gfir.async_fifo"(%wclk, %rclk, %reset, %reset, %packet, %push, %pop)
+        {instance_name = "requests", occurrence = #site, depth = 4 : i64, write_domain = "W", read_domain = "R", write_edge = "posedge", read_edge = "posedge", write_reset_polarity = "high", read_reset_polarity = "high"} : (!bit, !bit, !bit, !bit, !packet, !bit, !bit) -> (!packet, !bit, !bit)
+    %head = "ac.struct.get"(%front) {field = "sequence"} : (!packet) -> !word
+    %tag = "ac.struct.get"(%front) {field = "checksum"} : (!packet) -> !word
+    gfir.yield %head, %tag, %write_ready, %read_ready : !word, !word, !bit, !bit
+  }
+  gfir.root @cdc.shared.Buffer kind "module" {domains = [{name = "W", edge = "rising", clock = {input = 3 : i64}, reset = {input = 5 : i64}}, {name = "R", edge = "rising", clock = {input = 4 : i64}, reset = {input = 5 : i64}}]}
+}
+"""
+
+
+SHARED_RESET_FIFO_CPP = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+#include <stdexcept>
+using Bit = gfsim::wire<gfsim::Bits<1>>;
+using Word = gfsim::wire<gfsim::Bits<9>>;
+static Bit bit(unsigned value) { return Bit::known(gfsim::Bits<1>{value}); }
+int main() {
+  const unsigned rows[][6] = {@ROWS@};
+  for (unsigned workers : {1u, 2u}) {
+    gfsim::WorkExecutor executor(workers);
+    pyc_root dut("root", &executor);
+    dut.wclk = bit(0);
+    dut.rclk = bit(0);
+    dut.reset = bit(1);
+    dut.push = bit(0);
+    dut.pop = bit(0);
+    dut.data = Word::known(gfsim::Bits<9>{0});
+    dut.Reset();
+    dut.Xfer();
+    unsigned epoch = 0;
+    for (const auto &row : rows) {
+      dut.wclk = bit(row[0]);
+      dut.rclk = bit(row[1]);
+      dut.reset = bit(row[2]);
+      dut.data = Word::known(gfsim::Bits<9>{row[3]});
+      dut.push = bit(row[4]);
+      dut.pop = bit(row[5]);
+      dut.Work();
+      gfsim::SimFailureInfo failure{};
+      if (!dut.pyc_validate_checks(failure) ||
+          !dut.write_ready.packed().isFullyKnown() ||
+          !dut.read_ready.packed().isFullyKnown() ||
+          !dut.head.packed().isFullyKnown() ||
+          !dut.checksum.packed().isFullyKnown())
+        throw std::runtime_error("FIFO controls or packed payload were unknown");
+      std::cout << workers << ' ' << epoch++ << ' ' << dut.write_ready.value().value()
+                << ' ' << dut.read_ready.value().value() << ' ' << dut.head.value().value()
+                << ' ' << dut.checksum.value().value() << '\n';
+      dut.Xfer();
+    }
+  }
+}
+"""
+
+
+def _shared_reset_fifo_rows():
+    rows = [(0, 0, 1, 0, 0, 0)]
+
+    def pulses(count, wclk=1, rclk=1, push=0, pop=0):
+        for _ in range(count):
+            data = len(rows) // 2
+            rows.extend(((0, 0, 0, data, push, pop), (wclk, rclk, 0, data, push, pop)))
+
+    pulses(12)
+    pulses(16, rclk=0, push=1)
+    pulses(16, wclk=0, pop=1)
+    pulses(48, push=1, pop=1)
+    pulses(16, rclk=0, push=1)
+    rows.append((0, 0, 1, 0, 0, 0))
+    pulses(12, rclk=0, push=1)
+    pulses(12)
+    pulses(16, rclk=0, push=1)
+    pulses(16, wclk=0, pop=1)
+    return rows
+
+
+def _verify_shared_reset_fifo_scoreboard(rows, outputs):
+    assert len(outputs) == len(rows)
+    queue = []
+    previous_write = previous_read = 0
+    pushes = pops = max_depth = 0
+    accepted = []
+    for epoch, (pins, result) in enumerate(zip(rows, outputs)):
+        write, read, reset, data, push, pop = pins
+        write_ready, read_ready, head, checksum = result
+        assert write_ready in (0, 1) and read_ready in (0, 1)
+        if reset:
+            if epoch:
+                assert queue, "shared reset must flush outstanding packets"
+            queue.clear()
+        else:
+            if read and not previous_read and read_ready and pop:
+                assert queue, f"phantom read at row {epoch}"
+                expected = queue.pop(0)
+                assert (head, checksum) == (expected, expected ^ 511), epoch
+                accepted.append((epoch, "pop", head))
+                pops += 1
+            if write and not previous_write and write_ready and push:
+                queue.append(data)
+                accepted.append((epoch, "push", data))
+                pushes += 1
+                assert len(queue) <= 4, f"FIFO exceeded its capacity at row {epoch}"
+                max_depth = max(max_depth, len(queue))
+        previous_write, previous_read = write, read
+    assert max_depth == 4 and pushes > 20 and pops > 16
+    assert not queue, "final read-only phase failed to drain the FIFO"
+    return accepted
+
+
+def _shared_reset_fifo_rtl(rows, *, physical):
+    connections = (
+        ""
+        if physical
+        else ", .pyc_phase(phase), .pyc_root_commit_ok(permit),\n"
+        "    .pyc_check_complete(complete), .pyc_sampling_error(sampling), .pyc_local_error(error)"
+    )
+    init = "" if physical else "phase=4; #1; permit=1; phase=2; #1; phase=0; permit=0;"
+    prepare = (
+        ""
+        if physical
+        else "wclk=wc; rclk=rc; #1; phase=1; #1;"
+        'if(error!==0 || sampling!==0 || complete!==1) $fatal(1,"FIFO sampling failed");'
+    )
+    commit = (
+        "wclk=wc; rclk=rc; #2;"
+        if physical
+        else "permit=1; phase=2; #1; phase=0; permit=0; #1;"
+    )
+    calls = "\n".join("    step(" + ",".join(map(str, row)) + ");" for row in rows)
+    return f"""
+module shared_reset_fifo_probe;
+  logic wclk=0, rclk=0, reset=1, push=0, pop=0, permit=0;
+  logic [2:0] phase=0;
+  logic [8:0] data=0;
+  wire [8:0] head, checksum;
+  wire write_ready, read_ready, complete, error, sampling;
+  integer epoch=0;
+  pyc_root dut(.data(data), .push(push), .pop(pop), .wclk(wclk), .rclk(rclk),
+    .reset(reset), .head(head), .checksum(checksum), .write_ready(write_ready),
+    .read_ready(read_ready){connections});
+  task step(input bit wc, rc, rst, input logic [8:0] d, input bit pi, po);
+    reset=rst; data=d; push=pi; pop=po; #1;
+    {prepare}
+    $display("%0d %0d %0d %0d %0d", epoch, write_ready, read_ready, head, checksum);
+    epoch=epoch+1;
+    {commit}
+  endtask
+  initial begin
+    {init}
+{calls}
+    $finish;
+  end
+endmodule
+"""
+
+
+def test_structured_async_fifo_shared_reset_nominal_scoreboard(tmp_path):
+    optimizer, final = _structured_async_fifo_hardware(
+        tmp_path, STRUCTURED_SHARED_RESET_FIFO
+    )
+    assert 'logical_kind = "async_fifo"' in final.read_text()
+    invalid = tmp_path / "inconsistent-polarities.gfir.mlir"
+    invalid.write_text(
+        STRUCTURED_SHARED_RESET_FIFO.replace(
+            'read_reset_polarity = "high"', 'read_reset_polarity = "low"'
+        ),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(invalid), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "shared reset requires the same polarity" in rejected.stderr
+
+    rows = _shared_reset_fifo_rows()
+    cpp_rows = ",".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+    stdout = _build_native_probe(
+        final, tmp_path, SHARED_RESET_FIFO_CPP.replace("@ROWS@", cpp_rows)
+    )
+    native = {1: [], 2: []}
+    for line in stdout.splitlines():
+        workers, epoch, *data = map(int, line.split())
+        assert epoch == len(native[workers])
+        native[workers].append(data)
+    assert native[1] == native[2]
+    transfers = _verify_shared_reset_fifo_scoreboard(rows, native[1])
+    for mode in ("managed", "physical"):
+        generated = tmp_path / mode
+        _ok(
+            _cli(
+                "emit", str(final), "--target", "verilog",
+                "--rtl-mode", mode, "-o", str(generated),
+            )
+        )
+        bench = tmp_path / f"{mode}.sv"
+        bench.write_text(
+            _shared_reset_fifo_rtl(rows, physical=mode == "physical"),
+            encoding="utf-8",
+        )
+        rtl_out = _simulate_rtl(
+            generated, bench, tmp_path / f"{mode}.vvp", "shared_reset_fifo_probe"
+        )
+        observed = []
+        for line in rtl_out.splitlines():
+            fields = line.split()
+            if fields and fields[0].isdigit():
+                epoch, *data = map(int, fields)
+                assert epoch == len(observed)
+                observed.append(data)
+        assert _verify_shared_reset_fifo_scoreboard(rows, observed) == transfers
 
 
 def _derived_clock_rows(initial_high):

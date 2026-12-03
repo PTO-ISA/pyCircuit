@@ -432,9 +432,12 @@ DictionaryAttr endpointOccurrence(gfir::AsyncFifoOp fifo, OpBuilder &builder,
 // The two requests are sampled on their respective clocks. Their local
 // availability and both reset pins are authenticated by the final verifier.
 ac::RuleOp createFIFOEndpointRule(gfir::AsyncFifoOp fifo, OpBuilder &builder,
-                                  bool write, DictionaryAttr location) {
+                                 bool write, DictionaryAttr location) {
   Value clock = write ? fifo.getWriteClock() : fifo.getReadClock();
   Value request = write ? fifo.getPush() : fifo.getPop();
+  SmallVector<Value> sampling{clock, fifo.getWriteReset()};
+  if (fifo.getWriteReset() != fifo.getReadReset())
+    sampling.push_back(fifo.getReadReset());
   StringAttr edge = write ? fifo.getWriteEdgeAttr() : fifo.getReadEdgeAttr();
   StringRef endpoint = write ? "__cdc_write" : "__cdc_read";
   auto occurrence = endpointOccurrence(fifo, builder, endpoint);
@@ -455,24 +458,24 @@ ac::RuleOp createFIFOEndpointRule(gfir::AsyncFifoOp fifo, OpBuilder &builder,
         named("kind", builder.getStringAttr("async")),
         named("polarity", polarity)});
   };
-  auto resets = builder.getArrayAttr({
-      reset(1, fifo.getWriteResetPolarityAttr()),
-      reset(2, fifo.getReadResetPolarityAttr())});
+  SmallVector<Attribute> resets{reset(1, fifo.getWriteResetPolarityAttr())};
+  if (sampling.size() == 3)
+    resets.push_back(reset(2, fifo.getReadResetPolarityAttr()));
   auto control = builder.getDictionaryAttr({
       named("kind", builder.getStringAttr("callable_guard")), named("id", id),
       named("invocation", empty), named("predecessor", index(-1)),
       named("path", builder.getDictionaryAttr({}))});
   auto admission = builder.getDictionaryAttr({
       named("clock_capture", index(0)), named("edge", edge),
-      named("resets", resets), named("fire_result", index(0)),
+      named("resets", builder.getArrayAttr(resets)), named("fire_result", index(0)),
       named("controls", builder.getArrayAttr({control})),
       named("body_checks", empty), named("observations", empty)});
   Location loc = fifo.getLoc();
   Type bit = request.getType();
   OperationState registration(loc, ac::RuleOp::getOperationName());
   // The final capture is patched to the equation's availability result.
-  registration.addOperands(
-      {clock, fifo.getWriteReset(), fifo.getReadReset(), request, request});
+  registration.addOperands(sampling);
+  registration.addOperands({request, request});
   registration.addTypes({bit, bit, bit});
   registration.addAttributes({
       named("name", builder.getStringAttr((fifo.getInstanceName() + endpoint).str())),
@@ -492,7 +495,7 @@ ac::RuleOp createFIFOEndpointRule(gfir::AsyncFifoOp fifo, OpBuilder &builder,
     one.addAttribute("value", ac::MathIntAttr::get(
                                   builder.getContext(), llvm::APSInt::getUnsigned(1)));
     Value reached = builder.create(one)->getResult(0);
-    Value raw = body->getArgument(3);
+    Value raw = body->getArgument(sampling.size());
     OperationState compare(loc, ac::BitsCompareOp::getOperationName());
     compare.addTypes(bit);
     compare.addOperands({raw, reached});
@@ -500,7 +503,8 @@ ac::RuleOp createFIFOEndpointRule(gfir::AsyncFifoOp fifo, OpBuilder &builder,
     Value requestKnownHigh = builder.create(compare)->getResult(0);
     OperationState admissionTest(loc, ac::BitsBinaryOp::getOperationName());
     admissionTest.addTypes(bit);
-    admissionTest.addOperands({requestKnownHigh, body->getArgument(4)});
+    admissionTest.addOperands(
+        {requestKnownHigh, body->getArgument(sampling.size() + 1)});
     admissionTest.addAttribute("opcode", builder.getStringAttr("and"));
     Value fire = builder.create(admissionTest)->getResult(0);
     OperationState yielded(loc, ac::YieldOp::getOperationName());
@@ -508,8 +512,8 @@ ac::RuleOp createFIFOEndpointRule(gfir::AsyncFifoOp fifo, OpBuilder &builder,
     builder.create(yielded);
   }
   OperationState expectation(loc, ac::SourceExpectOp::getOperationName());
-  expectation.addOperands({rule.getResult(1), rule.getResult(2), clock,
-                           fifo.getWriteReset(), fifo.getReadReset()});
+  expectation.addOperands({rule.getResult(1), rule.getResult(2)});
+  expectation.addOperands(sampling);
   expectation.addAttributes({named("kind", guard), named("location", location),
                              named("ac.check_id", id)});
   builder.create(expectation);
@@ -538,12 +542,13 @@ LogicalResult acir::detail::materializeStructuredCDC(mlir::ModuleOp candidate) {
   for (Operation *resource : resources) {
     builder.setInsertionPoint(resource);
     auto fifo = dyn_cast<gfir::AsyncFifoOp>(resource);
+    bool independent = fifo && fifo.getWriteReset() != fifo.getReadReset();
     OperationState state(resource->getLoc(),
                          ac::CDCRefinementOp::getOperationName());
     state.addAttributes(resource->getAttrs());
     state.addAttribute("logical_kind", builder.getStringAttr(fifo ? "async_fifo" : "async_reg"));
-    state.addAttribute("implementation", builder.getI64IntegerAttr(fifo ? 3 : 2));
-    state.addAttribute("resource_contract", builder.getI64IntegerAttr(fifo ? 2 : 1));
+    state.addAttribute("implementation", builder.getI64IntegerAttr(independent ? 3 : 2));
+    state.addAttribute("resource_contract", builder.getI64IntegerAttr(independent ? 2 : 1));
     state.addAttribute(
         "ac.cdc_source",
         builder.getDictionaryAttr({
@@ -572,11 +577,18 @@ LogicalResult acir::detail::materializeStructuredCDC(mlir::ModuleOp candidate) {
               builder.getNamedAttr("value", literal),
               builder.getNamedAttr("origin", fifo.getOccurrence()),
               builder.getNamedAttr("location", location)})));
-      state.addAttribute("reset_policy", builder.getStringAttr("flush_on_either"));
+      if (independent) {
+        state.addAttribute("reset_policy", builder.getStringAttr("flush_on_either"));
+      } else {
+        state.attributes.erase("write_reset_polarity");
+        state.attributes.erase("read_reset_polarity");
+        state.addAttribute("reset_polarity", fifo.getWriteResetPolarityAttr());
+        inputs.erase(inputs.begin() + 3);
+      }
       writeRule = createFIFOEndpointRule(fifo, builder, true, location);
       readRule = createFIFOEndpointRule(fifo, builder, false, location);
-      inputs[5] = writeRule.getResult(0);
-      inputs[6] = readRule.getResult(0);
+      inputs[inputs.size() - 2] = writeRule.getResult(0);
+      inputs.back() = readRule.getResult(0);
       placeholders = {fifo.getInput(), fifo.getPush(), fifo.getPop()};
       auto empty = builder.getArrayAttr({});
       NamedAttrList wiring(owner->getAttrOfType<DictionaryAttr>("ac.transaction_wiring"));
@@ -621,8 +633,8 @@ LogicalResult acir::detail::materializeStructuredCDC(mlir::ModuleOp candidate) {
       resource->getResult(index).replaceAllUsesWith(output);
     }
     if (fifo) {
-      writeRule->setOperand(4, outputs[1]);
-      readRule->setOperand(4, outputs[2]);
+      writeRule->setOperand(writeRule.getNumOperands() - 1, outputs[1]);
+      readRule->setOperand(readRule.getNumOperands() - 1, outputs[2]);
     }
     resource->erase();
   }
