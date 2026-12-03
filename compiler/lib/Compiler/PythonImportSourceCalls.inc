@@ -139,17 +139,8 @@ FailureOr<CallableDecl> Importer::callable(const AstNode &function) {
         domain = cast<DictionaryAttr>(attr.getValue());
     }
   } else {
-    auto view = headers.lookupModule(binding->symbol);
-    if (!view || !view.hasSourceCallContract())
-      return error() << "direct module call requires complete validated "
-                        "source-call metadata";
-    result.signature = view.declaration->getAttrDictionary();
-    parameters = view.sourceParameters;
-    constraints = view.sourceResultConstraints;
-    domain = view.domainInputs;
-    result.returnShape = view.sourceReturnForm.getValue() == "tuple"
-        ? ReturnShape::Tuple : view.sourceReturnForm.getValue() == "none"
-        ? ReturnShape::None : ReturnShape::Struct;
+    return error() << "direct module call requires complete validated "
+                      "source-call metadata";
   }
   for (Attribute raw : parameters) {
     auto parameter = cast<DictionaryAttr>(raw);
@@ -250,22 +241,7 @@ bool Importer::methodOwner(const AstNode &function) const {
         return true;
     }
   }
-  auto binding = lookupBinding(function);
-  if (!binding || binding->category != BindingCategory::Module)
-    return false;
-  auto view = headers.lookupModule(binding->symbol);
-  auto methods = view && view.transactionSummary
-                     ? view.transactionSummary.getAs<ArrayAttr>("methods")
-                     : ArrayAttr();
-  // A transaction parent with ordinary inputs/results is a value module,
-  // even when its transitive closure requires transaction publication.
-  if (!methods || methods.empty() || !view.typeParameters.empty() || !view.domainInputs ||
-      view.functionType.getNumResults() != 0 ||
-      view.functionType.getNumInputs() != view.domainInputs.size() ||
-      (view.sourceParameters && !view.sourceParameters.empty()) ||
-      (view.sourceResultConstraints && !view.sourceResultConstraints.empty()))
-    return false;
-  return !view.sourceReturnForm || view.sourceReturnForm.getValue() == "none";
+  return false;
 }
 
 // Reconstruct authored positional order without materializing reference values

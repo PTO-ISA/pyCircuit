@@ -43,8 +43,7 @@ bool structuredModuleImport(Operation *operation) {
 }
 
 bool retainedDeclaration(Operation *operation) {
-  return isa<TypeAliasOp, ConstantOp, StructOp, EnumOp, ModuleImportOp,
-             func::FuncOp>(operation) ||
+  return isa<TypeAliasOp, ConstantOp, StructOp, EnumOp, func::FuncOp>(operation) ||
          structuredModuleImport(operation);
 }
 
@@ -118,9 +117,7 @@ LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
       return emitError() << "unsupported retained import snapshot category";
     if (declarationOwner == owner)
       return emitError() << "source import snapshot has its owning SourceOwner";
-    auto imported = dyn_cast<ModuleImportOp>(operation);
-    bool builtinSnapshot = imported && imported.getPrimitiveKindAttr();
-    if (!builtinSnapshot && !llvm::is_contained(interfaces, declarationOwner))
+    if (!llvm::is_contained(interfaces, declarationOwner))
       return emitError()
              << "source snapshot owner is absent from ac.interfaces";
   } else {
@@ -142,6 +139,12 @@ FailureOr<SourceUnitStructure> verifyInterface(mlir::ModuleOp unit,
     return failure();
   SourceUnitStructure result = std::move(*interface);
   auto forged = unit.walk([&](Operation *operation) {
+    if (isa<ModuleImportOp>(operation)) {
+      operation->emitOpError(
+          "legacy ac.module.import is forbidden in a SAC interface; "
+          "recompile the owning source");
+      return WalkResult::interrupt();
+    }
     if (auto name = SymbolTable::getSymbolName(operation);
         name && name.getValue() == "pycircuit.__link_entry__") {
       operation->emitOpError("reserved compiler entry boundary symbol is forbidden in source units");
@@ -189,8 +192,6 @@ FailureOr<SourceUnitStructure> verifyInterface(mlir::ModuleOp unit,
       result = analysis.verifyStructOperation(operation, bindings);
     else if (bitsWidthFamily)
       result = analysis.verifyBitsSymbolicWidths(operation);
-    else if (isa<ModuleImportOp>(operation))
-      result = analysis.verifyModuleDeclaration(operation, bindings);
     if (failed(result))
       return WalkResult::interrupt();
     return WalkResult::advance();

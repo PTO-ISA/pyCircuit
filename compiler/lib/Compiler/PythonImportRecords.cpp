@@ -25,7 +25,6 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Dialect/SAC/SACDialect.h"
-#include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

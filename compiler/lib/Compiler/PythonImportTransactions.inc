@@ -442,13 +442,6 @@ LogicalResult Importer::scanSourceCallables() {
             moduleNames.contains(function.string("id")) &&
             !lexicallyShadowed(function, function.string("id")))
           edges[moduleName].push_back(function.string("id").str());
-        auto binding = lookupBinding(function);
-        if (binding && binding->category == BindingCategory::Module) {
-          auto view = headers.lookupModule(binding->symbol);
-          if (view && view.semanticKind &&
-              view.semanticKind.getValue() == "transactions")
-            transactionModuleNames.insert(moduleName);
-        }
       }
       for (NamedAttribute field : node.fields()) {
         if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
@@ -660,7 +653,6 @@ LogicalResult Importer::scanSourceCallables() {
           if (node.kind() == "Call") {
             auto function = node.child("func");
             SourceCallableDecl *target = nullptr;
-            std::optional<ac::SourceMethodView> imported;
             StringRef calleeName;
             FlatSymbolRefAttr receiver;
             if (function.kind() == "Name") {
@@ -677,14 +669,6 @@ LogicalResult Importer::scanSourceCallables() {
                     if (found != sourceRules[decl.first()].end()) target = &found->second;
                     break;
                   }
-                if (!target) {
-                  auto view = headers.lookupModule(receiver);
-                  if (view) {
-                    auto method = ac::lookupSourceMethod(view.declaration, calleeName, body->getOperation());
-                    if (failed(method)) return failure();
-                    imported = *method;
-                  }
-                }
               }
             }
             SmallVector<StringRef> names;
@@ -694,12 +678,6 @@ LogicalResult Importer::scanSourceCallables() {
                 names.push_back(port.name);
                 if (target->assignedFormals.contains(port.name)) writable.push_back(index);
               }
-            } else if (imported) {
-              for (Attribute raw : imported->getParameters())
-                names.push_back(cast<DictionaryAttr>(raw).getAs<StringAttr>("name").getValue());
-              auto proposals = imported->getFormalProposals();
-              if (proposals)
-                for (Attribute raw : proposals) writable.push_back(cast<IntegerAttr>(raw).getInt());
             }
             if (!writable.empty()) {
               auto actuals = normalizeCallArguments(node, names, error);

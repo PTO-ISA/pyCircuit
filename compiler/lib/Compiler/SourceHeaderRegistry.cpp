@@ -2,7 +2,6 @@
 #include "SourceNamespace.h"
 #include "SourceUnit.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
-#include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 
@@ -262,7 +261,6 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
       return failure();
     auto symbol = FlatSymbolRefAttr::get(context, (*declaration).getSymName());
     registry.authorities_.try_emplace(symbol, *declaration);
-    registry.modules_.try_emplace(symbol, *declaration);
     registry.builtins_.try_emplace(kind, *declaration);
     return success();
   };
@@ -504,13 +502,7 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
         registry.records_.try_emplace(flat, record);
       else if (auto helper = dyn_cast<func::FuncOp>(operation))
         registry.helpers_.try_emplace(flat, helper);
-      else if (auto module = dyn_cast<ac::ModuleImportOp>(operation)) {
-        if (module.getPrimitiveKindAttr())
-          return emitError()
-                 << "source interfaces cannot declare trusted primitive "
-                    "metadata; use the canonical builtin catalog";
-        registry.modules_.try_emplace(flat, module);
-      } else if (isa<sac::ModuleImportOp>(operation))
+      else if (isa<sac::ModuleImportOp>(operation))
         registry.structuredModules_.try_emplace(flat, &operation);
       else
         return emitError() << "interface contains an unsupported declaration";
@@ -519,15 +511,6 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
 
   for (Operation *snapshot : snapshots) {
     auto owner = ac::detail::declarationSourceOwner(snapshot);
-    if (auto module = dyn_cast<ac::ModuleImportOp>(snapshot)) {
-      if (module.getPrimitiveKindAttr()) {
-        if (!registry.isTrustedBuiltin(module))
-          return emitError()
-                 << "primitive snapshot differs from the canonical builtin "
-                    "catalog";
-        continue;
-      }
-    }
     auto authorityHeader = ownerHeaders.find(owner);
     if (authorityHeader == ownerHeaders.end())
       return emitError()
@@ -666,19 +649,6 @@ SourceHeaderRegistry::create(MLIRContext *context, ArrayRef<ModuleOp> headers,
   }
   if (failed(verifyModuleReexports(moduleReexports, registry, emitError)))
     return failure();
-  SmallVector<Operation *> moduleDeclarations;
-  for (const auto &entry : registry.modules_)
-    moduleDeclarations.push_back(entry.second);
-  llvm::sort(moduleDeclarations, [](Operation *left, Operation *right) {
-    return symbolName(left) < symbolName(right);
-  });
-  auto lookupModule = [&](FlatSymbolRefAttr symbol) -> Operation * {
-    return registry.lookupDeclaration(symbol);
-  };
-  ac::SourceMethodSummariesAnalysis methodClosure(moduleDeclarations,
-                                                 lookupModule);
-  if (!methodClosure.isValid())
-    return emitError() << "source Method interface closure is invalid";
   return registry;
 }
 
@@ -730,32 +700,6 @@ SourceHeaderRegistry::lookupDeclaration(FlatSymbolRefAttr canonical) const {
   return found == authorities_.end() ? nullptr : found->second;
 }
 
-ModuleInterfaceView
-SourceHeaderRegistry::lookupModule(FlatSymbolRefAttr canonical) const {
-  auto found = modules_.find(canonical);
-  if (found == modules_.end())
-    return {};
-  ac::ModuleImportOp declaration = found->second;
-  auto functionType =
-      dyn_cast<FunctionType>(declaration.getFunctionTypeAttr().getValue());
-  return {declaration,
-          canonical,
-          declaration.getSourceOwner(),
-          declaration.getParameters(),
-          functionType,
-          declaration.getTypeParameters(),
-          declaration.getInputNames(),
-          declaration.getOutputNames(),
-          declaration.getSemanticKindAttr(),
-          declaration.getDependencySummaryAttr(),
-          declaration.getTransactionSummaryAttr(),
-          declaration.getPrimitiveKindAttr(),
-          declaration->getAttrOfType<StringAttr>("ac.return_form"),
-          declaration->getAttrOfType<ArrayAttr>("ac.parameters"),
-          declaration->getAttrOfType<ArrayAttr>("ac.result_constraints"),
-          declaration->getAttrOfType<DictionaryAttr>("ac.domain_inputs")};
-}
-
 ModuleInterfaceView SourceHeaderRegistry::lookupBuiltin(StringRef kind) const {
   auto found = builtins_.find(kind);
   if (found == builtins_.end())
@@ -775,12 +719,7 @@ ModuleInterfaceView SourceHeaderRegistry::lookupBuiltin(StringRef kind) const {
           declaration.getOutputNames(),
           declaration.getSemanticKindAttr(),
           declaration.getDependencySummaryAttr(),
-          declaration.getTransactionSummaryAttr(),
-          declaration.getPrimitiveKindAttr(),
-          declaration->getAttrOfType<StringAttr>("ac.return_form"),
-          declaration->getAttrOfType<ArrayAttr>("ac.parameters"),
-          declaration->getAttrOfType<ArrayAttr>("ac.result_constraints"),
-          declaration->getAttrOfType<DictionaryAttr>("ac.domain_inputs")};
+          declaration.getPrimitiveKindAttr()};
 }
 
 bool SourceHeaderRegistry::isTrustedBuiltin(
@@ -793,27 +732,6 @@ bool SourceHeaderRegistry::isTrustedBuiltin(
   auto found = builtins_.find(name);
   return found != builtins_.end() &&
          detail::sameDeclaration(found->second, declaration);
-}
-
-LogicalResult SourceHeaderRegistry::verifyModuleImport(
-    ac::ModuleImportOp declaration, ac::detail::EmitError emitError) const {
-  if (!declaration)
-    return emitError() << "module import is missing";
-  auto symbol = FlatSymbolRefAttr::get(declaration.getContext(),
-                                       declaration.getSymName());
-  if (declaration.getPrimitiveKindAttr()) {
-    if (!isTrustedBuiltin(declaration))
-      return emitError() << "primitive import is not the canonical catalog "
-                            "declaration: "
-                         << symbol;
-    return success();
-  }
-  ModuleInterfaceView authority = lookupModule(symbol);
-  if (!authority ||
-      !detail::sameDeclaration(authority.declaration, declaration))
-    return emitError() << "module import differs from its published authority: "
-                       << symbol;
-  return success();
 }
 
 DictionaryAttr SourceHeaderRegistry::ownerForModule(StringRef module) const {

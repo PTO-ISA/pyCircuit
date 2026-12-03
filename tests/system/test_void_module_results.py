@@ -489,3 +489,37 @@ def Parent(value: ac.u8) -> None:
     rejected = _compile_replace(source, "provider.py", output)
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
     assert _tree(output) == before
+
+
+def test_structured_header_rejects_a_legacy_module_import(tmp_path):
+    source = _source(tmp_path)
+    (source / "consumer.py").write_text(
+        "import pycircuit as ac\n"
+        "from checks.provider import Empty\n"
+        "@ac.module\n"
+        "def Consumer() -> None:\n"
+        "    Empty()\n",
+        encoding="utf-8",
+    )
+    provider = tmp_path / "provider"
+    consumer = tmp_path / "consumer"
+    _ok(_compile(source, "provider.py", provider))
+    _ok(_compile(source, "consumer.py", consumer, [provider]))
+    preserved = _tree(consumer)
+    interface = provider / "provider.interface.sac"
+    text, count = re.subn(
+        r"^  sac\.module\.import @checks\.provider\.Empty[^\n]*",
+        '  "ac.module.import"() {sym_name = "checks.provider.Empty", '
+        'source_owner = {package = "checks", path = "provider.py"}, '
+        'ac.declaration_role = "definition", semantic_kind = "hardware", '
+        'function_type = () -> (), parameters = [], type_parameters = [], '
+        'input_names = [], output_names = [], dependency_summary = []} : () -> ()',
+        interface.read_text(encoding="utf-8"),
+        flags=re.M,
+    )
+    assert count == 1
+    interface.write_text(text, encoding="utf-8")
+    rejected = _compile_replace(source, "consumer.py", consumer, [provider])
+    assert rejected.returncode != 0
+    assert "legacy ac.module.import is forbidden in a SAC interface" in rejected.stderr
+    assert _tree(consumer) == preserved

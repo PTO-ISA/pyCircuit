@@ -21,10 +21,7 @@ struct SourceUnitArtifacts {
   mlir::OwningOpRef<mlir::ModuleOp> interface;
 };
 
-// One immutable module declaration admitted by the source interface registry.
-// Ordinary declarations are owned by their published source header. Standard
-// leaves are owned by the registry's closed builtin catalog; callers must use
-// `isTrustedBuiltin` rather than trusting primitive-looking attributes.
+// A declaration from the registry's closed builtin catalog.
 struct ModuleInterfaceView {
   ac::ModuleImportOp declaration;
   mlir::FlatSymbolRefAttr symbol;
@@ -36,18 +33,10 @@ struct ModuleInterfaceView {
   mlir::ArrayAttr outputNames;
   mlir::StringAttr semanticKind;
   mlir::ArrayAttr outputDependencies;
-  mlir::DictionaryAttr transactionSummary;
   mlir::StringAttr builtinKind;
-  mlir::StringAttr sourceReturnForm;
-  mlir::ArrayAttr sourceParameters;
-  mlir::ArrayAttr sourceResultConstraints;
-  mlir::DictionaryAttr domainInputs;
 
   explicit operator bool() const { return static_cast<bool>(declaration); }
   bool isBuiltin() const { return static_cast<bool>(builtinKind); }
-  bool hasSourceCallContract() const {
-    return static_cast<bool>(sourceReturnForm);
-  }
 };
 
 class SourceHeaderRegistry {
@@ -66,14 +55,11 @@ public:
   ac::StructOp lookupRecord(mlir::FlatSymbolRefAttr symbol) const;
   mlir::func::FuncOp lookupHelper(mlir::FlatSymbolRefAttr symbol) const;
   mlir::Operation *lookupDeclaration(mlir::FlatSymbolRefAttr canonical) const;
-  ModuleInterfaceView lookupModule(mlir::FlatSymbolRefAttr canonical) const;
   // A module published by a SAC interface as `sac.module.import`.
   mlir::Operation *
   lookupStructuredModule(mlir::FlatSymbolRefAttr symbol) const;
   ModuleInterfaceView lookupBuiltin(llvm::StringRef kind) const;
   bool isTrustedBuiltin(ac::ModuleImportOp declaration) const;
-  mlir::LogicalResult verifyModuleImport(ac::ModuleImportOp declaration,
-                                         ac::detail::EmitError emitError) const;
   mlir::DictionaryAttr ownerForModule(llvm::StringRef moduleName) const;
   mlir::FlatSymbolRefAttr lookupExport(llvm::StringRef moduleName,
                                        llvm::StringRef sourceName) const;
@@ -87,7 +73,6 @@ private:
   llvm::DenseMap<mlir::Attribute, ac::TypeAliasOp> aliases_;
   llvm::DenseMap<mlir::Attribute, ac::StructOp> records_;
   llvm::DenseMap<mlir::Attribute, mlir::func::FuncOp> helpers_;
-  llvm::DenseMap<mlir::Attribute, ac::ModuleImportOp> modules_;
   llvm::DenseMap<mlir::Attribute, mlir::Operation *> structuredModules_;
   llvm::StringMap<ac::ModuleImportOp> builtins_;
   llvm::StringMap<mlir::DictionaryAttr> moduleOwners_;
