@@ -1543,31 +1543,45 @@ endmodule
 """
 
 
-def test_fifo_external_payload_preserves_x_and_z(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_FIFO_PAYLOAD_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "PublishFIFOExternalPayloadForIndependentFourState",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+STRUCTURED_FIFO_EXTERNAL_PAYLOAD = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.fifo_payload.Packet">
+#owner = {package = "cdc", path = "fifo_payload.py"}
+#site = {site = {definition = @cdc.fifo_payload.Buffer, ast_path = []}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {
+    sym_name = "cdc.fifo_payload.Packet",
+    fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}],
+    ac.source_owner = #owner
+  } : () -> ()
+  gfir.module @cdc.fifo_payload.Buffer(%data: !word, %wclk: !bit, %rclk: !bit, %rst: !bit) -> (!word, !bit)
+      attributes {source_owner = #owner, input_names = ["data", "write_clock", "pyc_clk", "pyc_rst"], output_names = ["head", "available"], domains = ["W", "R"], ac.port_domains = {outputs = {head = "R", available = "R"}}} {
+    %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+    %checksum = "ac.bits.unary"(%data) {opcode = "not"} : (!word) -> !word
+    %packet = "ac.struct.create"(%data, %checksum) : (!word, !word) -> !packet
+    %front, %ready, %valid = "gfir.async_fifo"(%wclk, %rclk, %rst, %rst, %packet, %yes, %yes) {
+      instance_name = "requests", occurrence = #site, depth = 4 : i64,
+      write_domain = "W", read_domain = "R", write_edge = "posedge", read_edge = "posedge",
+      write_reset_polarity = "high", read_reset_polarity = "high"
+    } : (!bit, !bit, !bit, !bit, !packet, !bit, !bit) -> (!packet, !bit, !bit)
+    %head = "ac.struct.get"(%front) {field = "sequence"} : (!packet) -> !word
+    gfir.yield %head, %valid : !word, !bit
+  }
+  gfir.root @cdc.fifo_payload.Buffer kind "module" {
+    domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}}, {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}]
+  }
+}
+"""
+
+
+def test_fifo_external_payload_preserves_x_and_z(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, STRUCTURED_FIFO_EXTERNAL_PAYLOAD, "cdc.fifo_payload.Buffer", "fifo_payload.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
     final = tmp_path / "payload.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, _fifo_payload_cpp)
     generated = tmp_path / "rtl"
@@ -1578,31 +1592,44 @@ def test_fifo_external_payload_preserves_x_and_z(tmp_path, monkeypatch):
         generated, bench, tmp_path / "payload.vvp", "fifo_payload_probe"
     )
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(anchor) == original
 
 
-def test_unchecked_reset_free_storage_exports_endpoints(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_UNCHECKED_STORAGE_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishUncheckedResetFreeStorageForConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
+STRUCTURED_RESET_FREE = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!t = !ac.type_param<@pycircuit.__builtins__.dffe, "T">
+#owner = {package = "reset_value", path = "fixture.py"}
+#site = {site = {definition = @reset_value.fixture.Held, ast_path = []}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.module.import"() {
+    sym_name = "pycircuit.__builtins__.dffe", source_owner = {package = "pycircuit", path = "__builtins__.py"},
+    parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !bit, !t, !t, !t) -> !t,
+    input_names = ["clk", "rst", "en", "d", "init", "reset_value"], output_names = ["q"],
+    semantic_kind = "hardware", primitive_kind = "dffe", ac.register_contract = 3 : i64,
+    dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]
+  } : () -> ()
+  gfir.module @reset_value.fixture.Held(%enable: !bit, %clk: !bit, %rst: !bit) -> !word
+      attributes {source_owner = #owner, input_names = ["enable", "pyc_clk", "pyc_rst"], output_names = ["q"], domains = ["D"]} {
+    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %q = "gfir.register"(%clk, %off, %off, %q, %initial, %q) {
+      callee = @pycircuit.__builtins__.dffe, instance_name = "held", occurrence = #site,
+      type_arguments = [!word], edge = "posedge", init_kind = "explicit", reset_kind = "none"
+    } : (!bit, !bit, !bit, !word, !word, !word) -> !word
+    gfir.yield %q : !word
+  }
+  gfir.root @reset_value.fixture.Held kind "module" {domains = [{name = "D", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+def test_unchecked_reset_free_storage_exports_endpoints(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, STRUCTURED_RESET_FREE, "reset_value.fixture.Held", "fixture.py")
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     for target, mode in (
         ("cpp", "managed"),
         ("verilog", "managed"),
