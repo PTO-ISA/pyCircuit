@@ -1068,6 +1068,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   using RuleOwners = SmallVector<std::pair<unsigned, const StateOwner *>>;
   std::function<FailureOr<BoundRule>(const SourceCallableDecl &, const RuleOwners &)>
       bindInvokedRule;
+  DenseMap<std::pair<DictionaryAttr, StringAttr>, unsigned> recordedControls;
+  auto recordControlSite = [&](Operation *control, const AstNode &site,
+                               sac::RuleOp rule) {
+    auto occurrence = sourceOccurrence(at, decl.symbol, site);
+    auto anchor = rule.getSymNameAttr();
+    auto [entry, inserted] =
+        recordedControls.try_emplace({occurrence, anchor}, recordedControls.size());
+    if (inserted)
+      recordSourceSite("ac.control", decl.symbol, site, anchor);
+    control->setAttr("ac.authored_control", at.getArrayAttr({
+        decl.symbol, at.getI32IntegerAttr(entry->second)}));
+  };
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
                             bool isMethod,
@@ -1573,8 +1585,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         auto predicate = predicateView(*value, predicateNode, decl.symbol);
         if (failed(predicate))
           return failure();
-        createOp(inside, predicateNode.location(b.getContext(), source.path),
-                 "sac.yield", {predicate->value}, {}, {});
+        auto *yield = createOp(inside, predicateNode.location(b.getContext(), source.path),
+                               "sac.yield", {predicate->value}, {}, {});
+        if (auto rule = dyn_cast<sac::RuleOp>(region.getParentOp()))
+          recordControlSite(yield, callable.syntax.guard, rule);
         return success();
       }
 
@@ -2208,12 +2222,21 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       emitRuleIf = [&](const AstNode &statement, OpBuilder &at,
                        RuleValues &scope, RuleLocals &locals) -> LogicalResult {
         AstNode test = statement.child("test");
+        Block *block = at.getInsertionBlock();
+        Operation *previous = block->empty() ? nullptr : &block->back();
         auto value = pureTest(test, at, decl.symbol, scope, instances);
         if (failed(value))
           return failure();
         auto guard = predicateView(*value, test, decl.symbol);
         if (failed(guard))
           return failure();
+        auto *control = guard->value.getDefiningOp();
+        auto rule = dyn_cast<sac::RuleOp>(region.getParentOp());
+        if (rule && isa_and_nonnull<ac::BitsCompareOp, ac::BitsUnaryOp,
+                                  ac::BitsBinaryOp, ac::BitsSelectOp>(control) &&
+            control->getBlock() == block &&
+            (!previous || (previous != control && previous->isBeforeInBlock(control))))
+          recordControlSite(control, test, rule);
         return emitRuleBranch(guard->value, statement, at, scope, locals,
                               [&](unsigned index, OpBuilder &arm, RuleValues &values) {
           return emitRuleSuite(statement, index ? "orelse" : "body", 0,

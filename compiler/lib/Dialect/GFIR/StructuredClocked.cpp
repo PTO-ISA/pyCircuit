@@ -661,7 +661,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           plan.rules[*rule].observations.push_back({effect, {}, {}});
       }
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
-      if (failed(verifyAttributes(guard, {})))
+      if (failed(verifyAttributes(guard, {"ac.control_site"})))
         return failure();
       if (!isBitOne(hardware, guard.getPredicate().getType(), guard))
         return guard.emitOpError("guard requires one bit");
@@ -1097,12 +1097,23 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
       if (auto span = ac::detail::authoredSiteSpan(source))
         return span;
     }
+    auto module = op->getParentOfType<ModuleOp>();
+    auto ownerPath = module.getSourceOwner().getAs<StringAttr>("path");
+    if (auto reference = op->getAttrOfType<DenseI32ArrayAttr>("ac.control_site")) {
+      auto package = module->getParentOfType<mlir::ModuleOp>();
+      auto source = ac::detail::lookupAuthoredSiteLocation(
+          package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+          reference, "ac.control");
+      if (auto span = ac::detail::authoredSiteSpan(source);
+          span && span.getAs<StringAttr>("path") == ownerPath)
+        return span;
+    }
     auto loc = dyn_cast<FileLineColLoc>(op->getLoc());
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;
     uint64_t col = loc ? std::max<uint64_t>(loc.getColumn(), 1) : 1;
     return builder.getDictionaryAttr({
         builder.getNamedAttr("path",
-            op->getParentOfType<ModuleOp>().getSourceOwner().getAs<StringAttr>("path")),
+            ownerPath),
         builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
         builder.getNamedAttr("column", builder.getI64IntegerAttr(col)),
         builder.getNamedAttr("end_line", builder.getI64IntegerAttr(line)),

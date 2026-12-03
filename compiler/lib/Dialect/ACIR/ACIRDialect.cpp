@@ -2,6 +2,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "EntryBoundary.h"
+#include "SourceProvenance.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/RegisterContracts.h"
 
@@ -23,6 +24,17 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
   StringRef name = attribute.getName().getValue();
   if (name == "ac.register_contract")
     return success(succeeded(getRegisterContract(operation)));
+  if (name == "ac.control_site") {
+    auto package = operation->getParentOfType<mlir::ModuleOp>();
+    auto site = package ? detail::lookupAuthoredSite(
+                              package->getAttrOfType<ArrayAttr>(detail::sourceSitesAttr),
+                              dyn_cast<DenseI32ArrayAttr>(attribute.getValue()), "ac.control")
+                        : detail::AuthoredSiteReference();
+    if ((!isa<BitsCompareOp, BitsUnaryOp, BitsBinaryOp, BitsSelectOp>(operation) &&
+         operation->getName().getStringRef() != "gfir.guard") ||
+        !site.location || !site.anchor)
+      return operation->emitOpError("ac.control_site requires an authored Rule control");
+  }
   if (name == "ac.transactional") {
     auto package = dyn_cast<mlir::ModuleOp>(operation);
     if (!package) return operation->emitOpError("ac.transactional belongs only to a package");

@@ -253,7 +253,10 @@ public:
     }
     if (guardYield) {
       results.clear();
+      auto control = attrs.get("ac.authored_control");
       attrs.clear();
+      if (control)
+        attrs.set("ac.authored_control", control);
     }
     state.addOperands(operands);
     state.addTypes(results);
@@ -1280,40 +1283,50 @@ private:
     }
     if (!records.empty())
       (*package_)->setAttr(ac::detail::sourceSitesAttr, builder.getArrayAttr(records));
-    // Effect sites travel through cloning, then become references to the
+    // Authored sites travel through cloning, then become references to the
     // selected and sorted side table. Repeated invocations share one row.
     using SiteKey = std::pair<Attribute, Attribute>;
     DenseMap<SiteKey, DenseI32ArrayAttr> references;
-    SmallVector<std::pair<Operation *, SiteKey>> effects;
-    package_->walk([&](gfir::EffectOp effect) {
-      if (auto site = effect->removeAttr("site")) {
+    SmallVector<std::pair<Operation *, SiteKey>> sites;
+    package_->walk([&](Operation *op) {
+      if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+        auto site = effect->removeAttr("site");
+        if (!site)
+          return;
         auto name = builder.getStringAttr(effect.getKind() == "assert" ?
                                              "ac.expect" : "ac.observe");
         SiteKey key{name, site};
         references.try_emplace(key);
-        effects.emplace_back(effect, key);
+        sites.emplace_back(effect, key);
+      } else if (auto control = op->removeAttr("ac.authored_control")) {
+        SiteKey key{builder.getStringAttr("ac.control"), control};
+        references.try_emplace(key);
+        sites.emplace_back(op, key);
       }
     });
-    if (effects.empty())
+    if (sites.empty())
       return success();
     for (auto [file, raw] : llvm::enumerate(records)) {
       auto record = cast<ArrayAttr>(raw);
       auto owner = cast<DictionaryAttr>(record[0]);
       for (auto [definition, group] : llvm::enumerate(cast<ArrayAttr>(record[1]))) {
-        unsigned row = 0;
+        unsigned row = 0, control = 0;
         if (failed(ac::detail::readAuthoredSites(
                 owner, builder.getArrayAttr({group}),
                 [&](ac::detail::AuthoredSite authored) -> LogicalResult {
                   auto ordinal = row++;
-                  auto ref = references.find({authored.operation,
-                                              authored.occurrence.get("site")});
+                  Attribute site = authored.occurrence.get("site");
+                  if (authored.operation.getValue() == "ac.control")
+                    site = builder.getArrayAttr({cast<ArrayAttr>(group)[0],
+                                                 builder.getI32IntegerAttr(control++)});
+                  auto ref = references.find({authored.operation, site});
                   if (ref == references.end())
                     return success();
                   if (ref->second)
-                    return emitError() << "duplicate authored effect source site";
+                    return emitError() << "duplicate authored source site";
                   if (std::max({size_t(file), size_t(definition), size_t(ordinal)}) >
                       size_t(std::numeric_limits<int32_t>::max()))
-                    return emitError() << "authored effect source reference is too large";
+                    return emitError() << "authored source reference is too large";
                   ref->second = builder.getDenseI32ArrayAttr({
                       int32_t(file), int32_t(definition), int32_t(ordinal)});
                   return success();
@@ -1321,9 +1334,9 @@ private:
           return failure();
       }
     }
-    for (auto &[effect, site] : effects)
+    for (auto &[op, site] : sites)
       if (auto reference = references.lookup(site))
-        effect->setAttr("source_site", reference);
+        op->setAttr(isa<gfir::EffectOp>(op) ? "source_site" : "ac.control_site", reference);
     return success();
   }
 

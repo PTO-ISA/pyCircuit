@@ -310,7 +310,9 @@ LogicalResult TransactionClosure::cloneGuard(Occurrence &scope, Operation &calla
   auto predicate = value(scope, guardMapping, yield.getValues().front());
   if (failed(predicate))
     return failure();
-  at.create<sac::GuardOp>(yield.getLoc(), *predicate);
+  auto control = at.create<sac::GuardOp>(yield.getLoc(), *predicate);
+  if (auto site = yield->getAttr("ac.authored_control"))
+    control->setAttr("ac.authored_control", site);
   return success();
 }
 

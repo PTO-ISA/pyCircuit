@@ -40,7 +40,13 @@ inline mlir::LocationAttr decodeAuthoredLocation(mlir::StringAttr path,
   return mlir::FileLineColRange::get(path, values[0], values[1], values[2], values[3]);
 }
 
-inline mlir::LocationAttr lookupAuthoredSiteLocation(
+struct AuthoredSiteReference {
+  mlir::LocationAttr location;
+  mlir::FlatSymbolRefAttr definition;
+  mlir::StringAttr anchor;
+};
+
+inline AuthoredSiteReference lookupAuthoredSite(
     mlir::ArrayAttr records, mlir::DenseI32ArrayAttr reference,
     mlir::StringRef expectedOperation) {
   if (!records || !reference || reference.size() != 3)
@@ -64,7 +70,17 @@ inline mlir::LocationAttr lookupAuthoredSiteLocation(
   auto operation = mlir::dyn_cast<mlir::StringAttr>(row[0]);
   if (!operation || operation.getValue() != expectedOperation)
     return {};
-  return decodeAuthoredLocation(path, row[2]);
+  auto definition = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(group[0]);
+  if (!definition)
+    return {};
+  return {decodeAuthoredLocation(path, row[2]), definition,
+          row.size() > 3 ? mlir::dyn_cast<mlir::StringAttr>(row[3]) : mlir::StringAttr()};
+}
+
+inline mlir::LocationAttr lookupAuthoredSiteLocation(
+    mlir::ArrayAttr records, mlir::DenseI32ArrayAttr reference,
+    mlir::StringRef expectedOperation) {
+  return lookupAuthoredSite(records, reference, expectedOperation).location;
 }
 
 inline mlir::DictionaryAttr authoredSiteSpan(mlir::LocationAttr source) {
@@ -191,14 +207,17 @@ inline mlir::LogicalResult readAuthoredSites(
       llvm::SmallVector<mlir::Attribute> components(prefix);
       appendPath(mlir::cast<mlir::ArrayAttr>(row[1]), components);
       auto placement = operation.getValue() == "ac.instance";
+      auto control = operation.getValue() == "ac.control";
       unsigned next = 3;
       mlir::StringAttr anchor;
-      if ((placement || operation.getValue() == "ac.rule") &&
+      if ((placement || control || operation.getValue() == "ac.rule") &&
           next < row.size())
         if ((anchor = mlir::dyn_cast<mlir::StringAttr>(row[next])))
           ++next;
       if (placement && !anchor)
         return emitError() << "source provenance placement has no identity";
+      if (control && !anchor)
+        return emitError() << "source control provenance has no Rule anchor";
       auto expansion = b.getArrayAttr({});
       if (next < row.size())
         expansion = mlir::dyn_cast<mlir::ArrayAttr>(row[next++]);
