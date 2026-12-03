@@ -1667,7 +1667,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return failure();
             continue;
           }
-          if (armStatement.kind() == "For") {
+          if (armStatement.kind() == "For" || armStatement.kind() == "While") {
             if (failed(lowerLoop(armStatement, armAt, armValues, ifLocals)))
               return failure();
             continue;
@@ -1843,42 +1843,47 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         };
         return next(next, 0, at, scope);
       };
-      // Keep the iteration's carried locals and natural-exit flag in
-      // sac.loop. Only break changes the natural-exit result.
+      // Keep one copy of the carried locals, guard and body. For a While,
+      // the proof supplies a finite number of guard evaluations.
       lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
                           llvm::StringMap<Value> &loopValues,
                           llvm::StringSet<> &loopLocals) -> LogicalResult {
-        AstNode iter = loopStatement.child("iter");
-        // range is the builtin, not a pycircuit marker: match it by Name.
-        if (iter.kind() != "Call" || iter.child("func").kind() != "Name" ||
-            iter.child("func").string("id") != "range" ||
-            lexicallyShadowed(iter.child("func"), "range") ||
-            iter.array("args").size() != 1 || !iter.array("keywords").empty())
-          return error() << "a structured loop requires range(N) with one "
-                            "closed trip count";
-        AstNode target = loopStatement.child("target");
-        if (target.kind() != "Name")
-          return error() << "a structured loop target must be a Name";
-        StringRef variable = target.string("id");
-        if (ruleStates.contains(variable))
-          return error() << "a structured loop cannot bind persistent state as its index";
-        if (!loopLocals.contains(variable) && loopValues.contains(variable))
-          return error() << "Rule loop index cannot rebind a captured input";
-        auto tripExpr = staticExpr(iter.item("args", 0), decl.symbol, &loopValues);
-        if (failed(tripExpr))
-          return failure();
-        ac::HardwareAnalysis analysis(*body);
-        auto tripValue = analysis.evaluateStatic(
-            *tripExpr, {}, loopAt.getBlock()->getParentOp());
-        int64_t trips = 0;
-        if (failed(tripValue) ||
-            !dyn_cast<ac::MathIntAttr>(*tripValue) ||
-            dyn_cast<ac::MathIntAttr>(*tripValue)
-                    .getCanonicalValue()
-                    .getAsInteger(10, trips) ||
-            trips < 0)
-          return error() << "a structured loop trip count must be a closed "
-                            "nonnegative integer";
+        const bool isWhile = loopStatement.kind() == "While";
+        AstNode target;
+        StringRef variable;
+        int64_t trips = 1;
+        if (!isWhile) {
+          AstNode iter = loopStatement.child("iter");
+          // range is the builtin, not a pycircuit marker: match it by Name.
+          if (iter.kind() != "Call" || iter.child("func").kind() != "Name" ||
+              iter.child("func").string("id") != "range" ||
+              lexicallyShadowed(iter.child("func"), "range") ||
+              iter.array("args").size() != 1 || !iter.array("keywords").empty())
+            return error() << "a structured loop requires range(N) with one "
+                              "closed trip count";
+          target = loopStatement.child("target");
+          if (target.kind() != "Name")
+            return error() << "a structured loop target must be a Name";
+          variable = target.string("id");
+          if (ruleStates.contains(variable))
+            return error() << "a structured loop cannot bind persistent state as its index";
+          if (!loopLocals.contains(variable) && loopValues.contains(variable))
+            return error() << "Rule loop index cannot rebind a captured input";
+          auto tripExpr = staticExpr(iter.item("args", 0), decl.symbol, &loopValues);
+          if (failed(tripExpr))
+            return failure();
+          ac::HardwareAnalysis analysis(*body);
+          auto tripValue = analysis.evaluateStatic(
+              *tripExpr, {}, loopAt.getBlock()->getParentOp());
+          if (failed(tripValue) ||
+              !dyn_cast<ac::MathIntAttr>(*tripValue) ||
+              dyn_cast<ac::MathIntAttr>(*tripValue)
+                      .getCanonicalValue()
+                      .getAsInteger(10, trips) ||
+              trips < 0)
+            return error() << "a structured loop trip count must be a closed "
+                              "nonnegative integer";
+        }
         // The statements of the loop body hang off the For node itself.
         AstNode bodyNode = loopStatement;
         // Every Name the body rebinds, through its ifs.
@@ -1926,7 +1931,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             hasContinue |= ownsControl && kind == "Continue";
             return success();
           }
-          if (kind == "For") {
+          if (kind == "For" || kind == "While") {
             if (AstNode binder = stmt.child("target"); binder.kind() == "Name")
               rebound.insert(binder.string("id"));
             for (size_t k = 0; k < stmt.array("body").size(); ++k)
@@ -1945,13 +1950,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (size_t k = 0; trips && k < bodyNode.array("body").size(); ++k)
           if (failed(scan(bodyNode.item("body", k), true)))
             return failure();
+        if (isWhile && (hasBreak || hasContinue))
+          return error() << "structured while requires a unit-progress body "
+                            "without early exits";
         // Each entry sets the index from the ordinal. Its last assigned value
         // remains visible after the loop, including assignments before a break.
-        unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(
-                                                 std::max<int64_t>(1, trips)));
-        Type ordinalType = bits(ordinalWidth, target, decl.symbol);
+        Type ordinalType;
         Location loopLoc = loopStatement.location(b.getContext(), source.path);
-        if (trips) {
+        if (!isWhile && trips) {
+          unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(trips));
+          ordinalType = bits(ordinalWidth, target, decl.symbol);
           rebound.insert(variable);
           if (!loopValues.contains(variable)) {
             auto initial = constant(ordinalType, 0, target, loopAt, decl.symbol);
@@ -2011,7 +2019,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                               b.getContext(), llvm::APSInt::getUnsigned(value)))})
               ->getResult(0);
         };
-        if (trips) {
+        if (trips && !isWhile) {
           Value index = createOp(bodyAt, loopLoc, "sac.ordinal", {ordinal},
                                  {ordinalType}, {})->getResult(0);
           const IntegerInterval indexRange{llvm::APSInt::getUnsigned(0),
@@ -2031,6 +2039,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             }
           }
           bodyValues[variable] = index;
+        }
+        Value stop;
+        if (trips) {
           auto outerMarkers = std::exchange(loopMarkers, std::nullopt);
           auto restoreLoop = llvm::scope_exit(
               [&] { loopMarkers = std::move(outerMarkers); });
@@ -2039,9 +2050,92 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             bodyValues[loopLive] = loopMarkers->yes;
             bodyValues[loopBreak] = loopMarkers->no;
           }
-          if (failed(emitRuleSuite(loopStatement, "body", 0, bodyAt,
-                                   bodyValues, bodyLocals)))
-            return failure();
+          if (!isWhile) {
+            if (failed(emitRuleSuite(loopStatement, "body", 0, bodyAt,
+                                     bodyValues, bodyLocals)))
+              return failure();
+            if (hasBreak)
+              stop = bodyValues.lookup(loopBreak);
+          } else {
+            auto test = loopStatement.child("test");
+            auto condition = pureTest(test, bodyAt, decl.symbol, bodyValues, instances);
+            if (failed(condition))
+              return failure();
+            auto predicate = predicateView(*condition, test, decl.symbol);
+            if (failed(predicate))
+              return failure();
+            auto compare = condition->getDefiningOp<ac::BitsCompareOp>();
+            auto unproved = [&]() {
+              return mlir::emitError(test.location(b.getContext(), source.path))
+                     << "structured while requires a strict unsigned counter "
+                        "comparison and unconditional unit progress";
+            };
+            if (!compare || (compare.getPredicate() != "ult" &&
+                             compare.getPredicate() != "ugt"))
+              return unproved();
+            auto isCarried = [&](Value value) {
+              auto argument = dyn_cast<BlockArgument>(value);
+              return argument && argument.getOwner() == body &&
+                     argument.getArgNumber() > 0;
+            };
+            Value counter = compare.getLhs(), bound = compare.getRhs();
+            bool ascending = compare.getPredicate() == "ult";
+            if (!isCarried(counter)) {
+              std::swap(counter, bound);
+              ascending = !ascending;
+            }
+            if (!isCarried(counter))
+              return unproved();
+            auto argument = cast<BlockArgument>(counter);
+            unsigned slot = argument.getArgNumber() - 1;
+            ac::HardwareAnalysis analysis(*this->body);
+            auto width = analysis.getPackedWidth(counter.getType(), {}, loop);
+            if (failed(width))
+              return failure();
+            if (*width == 0 || *width >= 63)
+              return error() << "structured while expansion limit exceeded";
+            auto literal = [&](Value value) -> std::optional<uint64_t> {
+              auto op = value.getDefiningOp<ac::BitsConstantOp>();
+              auto attr = op ? dyn_cast<ac::MathIntAttr>(op.getValue()) : ac::MathIntAttr();
+              uint64_t number = 0;
+              if (!attr || attr.getCanonicalValue().getAsInteger(10, number))
+                return std::nullopt;
+              return number;
+            };
+            uint64_t max = (uint64_t{1} << *width) - 1;
+            uint64_t start = literal(initial[slot]).value_or(ascending ? 0 : max);
+            uint64_t end = literal(bound).value_or(ascending ? max : 0);
+            uint64_t distance = ascending ? (end > start ? end - start : 0)
+                                          : (start > end ? start - end : 0);
+            if (distance >= ac::HardwareSourceCheckLimits{}.maxWorkUnits)
+              return error() << "structured while expansion limit exceeded";
+            // One final guard evaluation distinguishes termination from a
+            // reached unknown, including at the maximum counter distance.
+            loop->setAttr("trip_count", loopAt.getI64IntegerAttr(distance + 1));
+            constexpr StringRef whileStop = "$while.stop";
+            Value running = constantBit(false);
+            Value stopped = constantBit(true);
+            bodyValues[whileStop] = running;
+            if (failed(emitRuleBranch(predicate->value, test, bodyAt, bodyValues,
+                                      bodyLocals, [&](unsigned arm, OpBuilder &at,
+                                                      RuleValues &scope) -> LogicalResult {
+                  if (arm) {
+                    scope[whileStop] = stopped;
+                    return success();
+                  }
+                  if (failed(emitRuleSuite(loopStatement, "body", 0, at, scope, bodyLocals)))
+                    return failure();
+                  Value updated = scope.lookup(carried[slot]);
+                  auto step = updated.getDefiningOp<ac::BitsBinaryOp>();
+                  if (!step || step.getOpcode() != (ascending ? "add" : "sub") ||
+                      !((step.getLhs() == counter && literal(step.getRhs()) == 1) ||
+                        (ascending && step.getRhs() == counter && literal(step.getLhs()) == 1)))
+                    return unproved();
+                  return success();
+                })))
+              return failure();
+            stop = bodyValues.lookup(whileStop);
+          }
         }
         SmallVector<Value> next;
         for (auto [position, name] : llvm::enumerate(carried)) {
@@ -2052,12 +2146,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           next.push_back(value);
         }
         int32_t carriedCount = next.size();
-        if (hasBreak)
-          next.push_back(bodyValues.lookup(loopBreak));
+        if (stop)
+          next.push_back(stop);
         createOp(bodyAt, loopLoc, "sac.step", next, {},
                  {bodyAt.getNamedAttr(
                      "operandSegmentSizes",
-                     b.getDenseI32ArrayAttr({carriedCount, hasBreak ? 1 : 0}))});
+                     b.getDenseI32ArrayAttr({carriedCount, stop ? 1 : 0}))});
         for (auto [position, name] : llvm::enumerate(carried)) {
           Value result = loop->getResult(position);
           auto facts = valueInfo(initial[position]);
@@ -2287,7 +2381,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           continue;
         }
 
-        if (statement.kind() == "For") {
+        if (statement.kind() == "For" || statement.kind() == "While") {
           if (failed(lowerLoop(statement, inside, values, locals)))
             return failure();
           continue;

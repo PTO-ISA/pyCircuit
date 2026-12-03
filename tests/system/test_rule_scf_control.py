@@ -886,21 +886,29 @@ def test_body_while_and_sequential_else_release_nesting_budget(tmp_path):
     (source / filename).write_text(text.replace(clause, clause * repetitions))
     # Admission owns the active-depth cap. Later independent link-proof budgets
     # need not accept this many clauses; execute the small control separately.
-    _ok(_compile(source, filename, tmp_path / "many-clauses-unit"))
+    _ok(_compile(source, filename, tmp_path / "many-clauses-unit", ir="sac"))
     (source / filename).write_text(text)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit))
+    _ok(_compile(source, filename, unit, ir="sac"))
+    gfir = tmp_path / "gfir"
     final = tmp_path / "while-controls.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.scf_while_controls.ExerciseWhileControls",
+            "--target",
+            "gfir",
             "-o",
-            str(final),
+            str(gfir),
         )
     )
+    assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert assembly.count("gfir.loop range 4") == 2
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     expected = [(5, 15), (7, 18), (9, 21), (11, 24)]
     transcripts = []
