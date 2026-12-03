@@ -155,7 +155,7 @@ def test_direct_forward_value_reports_real_combinational_cycle(tmp_path: Path) -
     [
         (
             REBOUND_LOCAL.replace("return a, b.field", "b = output_pair(a, first)\n    return a, b.field"),
-            "ambiguous forward module result 'b'",
+            "ambiguous forward graph result 'b'",
         ),
         (
             REBOUND_LOCAL.replace("    x = first\n", "", 1),
@@ -173,3 +173,60 @@ def test_direct_forward_roots_require_unambiguous_graph_results(
     tmp_path: Path, source: str, diagnostic: str
 ) -> None:
     _compile(tmp_path, source, error=diagnostic)
+
+
+RAW_QUEUE = """\
+import pycircuit as ac
+
+
+@ac.module
+def take_pin(take: ac.u1) -> ac.u1:
+    return take
+
+
+@ac.module
+def buffered(valid: ac.u1, first: ac.u8, second: ac.u8,
+             take: ac.u1) -> tuple[ac.u1, ac.u8]:
+    local = first
+    ready, available, head = ac.queue[ac.u8](valid, local, downstream, depth=1)
+    local = second
+    downstream = take_pin(take)
+    return available, head
+
+
+@ac.system
+def Top():
+    first: ac.u8 = 17
+    second: ac.u8 = 99
+    available, head = buffered(True, first, second, False)
+
+    @ac.rule
+    def observe() -> None:
+        if available:
+            ac.log("info", "lexical_queue_head", head)
+"""
+
+
+@pytest.mark.parametrize("backend", ["cpp", "verilog"])
+def test_raw_queue_pins_use_call_site_binding(tmp_path: Path, backend: str) -> None:
+    from test_source_system_execution import _bundle, _records
+
+    source = tmp_path / "lexical.py"
+    source.write_text(RAW_QUEUE, encoding="utf-8")
+    unit = tmp_path / "unit"
+    _cli(
+        "compile", "--ir", "sac", "-c", str(source), "--source-root", str(tmp_path),
+        "--package-prefix", "forward", "-o", str(unit),
+    )
+    final = _link(unit)
+    binary = _bundle(final, tmp_path, backend)
+    options = ["--cycles", "3"] if backend == "cpp" else ["+cycles=3"]
+    records = _records(_run(binary, *options))
+    assert records[-1]["kind"] == "result"
+    assert records[-1]["status"] == "TERMINATED"
+    heads = [
+        int(row["values"][0]["value"])
+        for row in records
+        if row["kind"] == "log" and row["spec"]["event"] == "lexical_queue_head"
+    ]
+    assert heads == [17, 17, 17, 17]

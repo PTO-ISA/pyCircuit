@@ -400,15 +400,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     registerStorage.push_back(std::move(instance));
     return success();
   };
-  // A queue's raw sides bind once the whole graph exists: a binding may
-  // read a child the source declares later, which the graph region admits.
-  struct PendingQueueSides {
-    Operation *queue;
-    SmallVector<std::optional<AstNode>, 3> sides;
-    Type payload;
-  };
-  SmallVector<PendingQueueSides, 0> pendingQueueSides;
-  llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
   struct ModuleCallInputs {
     SmallVector<Value> references;
     SmallVector<Value> inputs;
@@ -485,34 +476,99 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(forEachAssignmentLeaf(target, record)))
       return failure();
   }
+  // Pin expressions capture their ordinary SSA bindings at the source
+  // occurrence. Only unique module outputs and raw Queue status may be
+  // filled in when the rest of the graph has been built.
+  struct GraphBindings {
+    llvm::StringMap<Value> values;
+    llvm::StringMap<Instance *> registers;
+    SmallVector<std::string> forwardNames;
+  };
   struct PendingModuleInputs {
     Operation *instance;
     Operation *evaluation;
     FunctionType signature;
     SmallVector<AstNode> actuals;
-    llvm::StringMap<Value> captures;
-    llvm::StringMap<Instance *> registers;
-    SmallVector<std::string> forwardNames;
+    GraphBindings bindings;
   };
   SmallVector<PendingModuleInputs, 0> pendingModuleInputs;
+  struct PendingQueueSides {
+    Operation *queue;
+    SmallVector<std::optional<AstNode>, 3> sides;
+    Type payload;
+    GraphBindings bindings;
+  };
+  SmallVector<PendingQueueSides, 0> pendingQueueSides;
+  llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
+
   auto collectActualNames = [&](auto &&self, DictionaryAttr node,
-                                llvm::StringSet<> &names) -> void {
+                                llvm::StringSet<> &names,
+                                llvm::StringSet<> *forward) -> void {
     if (!node)
       return;
     auto kind = node.getAs<StringAttr>("kind");
     auto fields = node.getAs<DictionaryAttr>("fields");
     if (!kind || !fields)
       return;
-    if (kind.getValue() == "Name")
-      names.insert(fields.getAs<StringAttr>("id").getValue());
+    // A Table lambda can capture existing bindings, but its own scope is
+    // not the Module graph and cannot introduce a forward reference.
+    if (kind.getValue() == "Lambda")
+      forward = nullptr;
+    if (kind.getValue() == "Name") {
+      auto context = fields.getAs<DictionaryAttr>("ctx");
+      auto id = fields.getAs<StringAttr>("id");
+      if (id && context &&
+          context.getAs<StringAttr>("kind") == b.getStringAttr("Load")) {
+        names.insert(id.getValue());
+        if (forward)
+          forward->insert(id.getValue());
+      }
+      return;
+    }
     for (auto field : fields) {
       if (auto child = dyn_cast<DictionaryAttr>(field.getValue()))
-        self(self, child, names);
+        self(self, child, names, forward);
       else if (auto children = dyn_cast<ArrayAttr>(field.getValue()))
         for (Attribute child : children)
           if (auto childNode = dyn_cast<DictionaryAttr>(child))
-            self(self, childNode, names);
+            self(self, childNode, names, forward);
     }
+  };
+  auto freezeGraphBindings = [&](const AstNode &call, ArrayRef<AstNode> actuals,
+                                  const llvm::StringMap<Value> &values)
+      -> FailureOr<GraphBindings> {
+    GraphBindings result;
+    llvm::StringSet<> namesUsed, directNames;
+    for (const AstNode &actual : actuals)
+      collectActualNames(collectActualNames, actual.value, namesUsed, &directNames);
+    for (StringRef name : namesUsed.keys()) {
+      if (Value value = values.lookup(name)) {
+        result.values.try_emplace(name, value);
+      } else if (Instance *reg = instances.lookup(name)) {
+        result.registers.try_emplace(name, reg);
+      } else if (directNames.contains(name) && graphResultNames.contains(name)) {
+        if (!graphWrites)
+          graphWrites.emplace(sourceNameWrites(decl.node));
+        if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
+          return mlir::emitError(call.location(b.getContext(), source.path))
+                 << "ambiguous forward graph result '" << name << "'";
+        result.forwardNames.push_back(name.str());
+      }
+    }
+    llvm::sort(result.forwardNames);
+    return result;
+  };
+  auto bindForwardResults = [&](Operation *site, GraphBindings &bindings)
+      -> LogicalResult {
+    for (StringRef name : bindings.forwardNames) {
+      Value value = moduleValues.lookup(name);
+      if (!value ||
+          isa<ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
+        return site->emitOpError()
+               << "forward value '" << name << "' must be a typed graph result";
+      bindings.values.try_emplace(name, value);
+    }
+    return success();
   };
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values,
@@ -622,24 +678,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }();
     if (failed(actuals))
       return failure();
-    llvm::StringSet<> namesUsed;
-    for (const AstNode &actual : *actuals)
-      collectActualNames(collectActualNames, actual.value, namesUsed);
-    SmallVector<std::string> forwardNames;
-    for (const auto &name : namesUsed.keys()) {
-      if (values.contains(name) || instances.contains(name) ||
-          !graphResultNames.contains(name))
-        continue;
-      if (!graphWrites)
-        graphWrites.emplace(sourceNameWrites(decl.node));
-      if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
-        return mlir::emitError(call.location(b.getContext(), source.path))
-               << "ambiguous forward module result '" << name << "'";
-      forwardNames.push_back(name.str());
-    }
-    llvm::sort(forwardNames);
+    auto bindings = freezeGraphBindings(call, *actuals, values);
+    if (failed(bindings))
+      return failure();
     ModuleCallInputs pins;
-    if (forwardNames.empty()) {
+    if (bindings->forwardNames.empty()) {
       auto lowered = lowerModuleCallInputs(*actuals, signature, values, instances);
       if (failed(lowered))
         return failure();
@@ -679,19 +722,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(
                              {1, static_cast<int32_t>(pins.inputs.size())}))});
-    if (!forwardNames.empty()) {
-      PendingModuleInputs plan{instance, evaluation, signature, std::move(*actuals),
-                               {}, {}, std::move(forwardNames)};
-      // Freeze the already-bound SSA values and register owners at this
-      // call. Only the authorized graph results are filled in later.
-      for (StringRef name : namesUsed.keys()) {
-        if (Value value = values.lookup(name))
-          plan.captures.try_emplace(name, value);
-        if (Instance *reg = instances.lookup(name))
-          plan.registers.try_emplace(name, reg);
-      }
-      pendingModuleInputs.push_back(std::move(plan));
-    }
+    if (!bindings->forwardNames.empty())
+      pendingModuleInputs.push_back(
+          {instance, evaluation, signature, std::move(*actuals), std::move(*bindings)});
     // The source kind of a scalar result is separate from its packed type.
     // For imported modules, the header carries the same facts as the body.
     if (provider) {
@@ -727,7 +760,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // A queue allocation declares one sac.queue resource with its raw sides
   // bound to module inputs: ac.queue[T](depth=, latency=, ready_policy=,
   // in_valid=, in_data=, out_ready=).
-  auto structuredQueue = [&](const AstNode &call, StringRef name, bool named)
+  auto structuredQueue = [&](const AstNode &call, StringRef name, bool named,
+                             const llvm::StringMap<Value> &values)
       -> FailureOr<Value> {
     AstNode function = call.child("func");
     AstNode annotation = function.child("slice");
@@ -825,7 +859,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("policy", at.getStringAttr(policy)),
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(segments))});
-    pendingQueueSides.push_back({queue, sides, *payload});
+    SmallVector<AstNode, 3> actuals;
+    for (const auto &side : sides)
+      if (side)
+        actuals.push_back(*side);
+    auto bindings = freezeGraphBindings(call, actuals, values);
+    if (failed(bindings))
+      return failure();
+    pendingQueueSides.push_back({queue, std::move(sides), *payload,
+                                std::move(*bindings)});
     Value handle = queue->getResult(0);
     queuePayloadAnnotations.try_emplace(handle, annotation);
     return handle;
@@ -3174,7 +3216,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (unsigned suffix = 1; declaredNames.contains(name); ++suffix)
           name = (Twine(stem) + "__" + Twine(suffix)).str();
         declaredNames.insert(name);
-        auto queue = structuredQueue(rhs, name, named);
+        auto queue = structuredQueue(rhs, name, named, values);
         if (failed(queue))
           return failure();
         if (named) {
@@ -3313,16 +3355,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!reg->bound)
       return reg->op->emitOpError("explicit register requires one complete pin binding");
   for (PendingModuleInputs &pending : pendingModuleInputs) {
-    for (StringRef name : pending.forwardNames) {
-      Value value = moduleValues.lookup(name);
-      if (!value ||
-          isa<ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
-        return pending.evaluation->emitOpError()
-               << "forward value '" << name << "' must be a typed graph result";
-      pending.captures.try_emplace(name, value);
-    }
+    if (failed(bindForwardResults(pending.evaluation, pending.bindings)))
+      return failure();
     auto pins = lowerModuleCallInputs(pending.actuals, pending.signature,
-                                      pending.captures, pending.registers);
+                                      pending.bindings.values,
+                                      pending.bindings.registers);
     if (failed(pins))
       return failure();
     pending.instance->setOperands(pins->references);
@@ -3334,7 +3371,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         b.getDenseI32ArrayAttr({1, static_cast<int32_t>(pins->inputs.size())}));
   }
   for (PendingQueueSides &pending : pendingQueueSides) {
-    auto values = expressionValues();
+    if (failed(bindForwardResults(pending.queue, pending.bindings)))
+      return failure();
     SmallVector<Value> operands;
     for (auto [index, side] : llvm::enumerate(pending.sides)) {
       if (!side)
@@ -3342,7 +3380,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       // The verifier requires the exact element type on in_data; a Bits
       // value that differs only in provenance is retyped with an identity.
       Type expected = index == 1 ? pending.payload : Type();
-      auto value = expression(*side, at, decl.symbol, values, instances, expected);
+      auto value = expression(*side, at, decl.symbol, pending.bindings.values,
+                              pending.bindings.registers, expected);
       if (failed(value))
         return failure();
       if (expected && (*value).getType() != expected) {
