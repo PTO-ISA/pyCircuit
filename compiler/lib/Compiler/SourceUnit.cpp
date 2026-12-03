@@ -251,6 +251,7 @@ void stripStructuredProvenance(ModuleOp module) {
   Attribute sites = module->removeAttr(ac::detail::sourceSitesAttr);
   AttrTypeReplacer replacer;
   llvm::DenseSet<DictionaryAttr> sampleSchedules;
+  SmallVector<ac::BitsExtractOp> zeroOffsetSlices;
   replacer.addReplacement([](ac::BitsType bits) -> std::optional<Type> {
     // Old structured units may still have sourced widths in their signatures.
     if (!isa<ac::MathIntAttr>(bits.getWidthSpec()))
@@ -293,6 +294,11 @@ void stripStructuredProvenance(ModuleOp module) {
       if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
         if (auto integer = ac::directBitsConstantInteger(expression))
           constant->setAttr("value", integer);
+    if (auto extract = dyn_cast<ac::BitsExtractOp>(operation);
+        extract && operation->getDiscardableAttrs().empty())
+      if (auto offset = ac::directBitsConstantInteger(extract.getLow());
+          offset && offset.getCanonicalValue() == "0")
+        zeroOffsetSlices.push_back(extract);
     StringRef name = operation->getName().getStringRef();
     if (name == "sac.effect" || name == "gfir.effect")
       operation->removeAttr("location");
@@ -300,6 +306,15 @@ void stripStructuredProvenance(ModuleOp module) {
   replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
                                        /*replaceLocs=*/false,
                                        /*replaceTypes=*/true);
+  // Source binding can use an extract to give a value its destination type.
+  // Once the types have the same compact form, extracting its full width is
+  // an identity for value, known and high-impedance bits alike.
+  for (auto extract : zeroOffsetSlices) {
+    if (extract.getInput().getType() != extract.getResult().getType())
+      continue;
+    extract.getResult().replaceAllUsesWith(extract.getInput());
+    extract.erase();
+  }
   if (sites)
     module->setAttr(ac::detail::sourceSitesAttr, sites);
 }
