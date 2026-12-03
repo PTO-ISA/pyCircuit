@@ -5,6 +5,7 @@
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/GFIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HardwareCDC.h"
+#include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
@@ -396,3 +397,66 @@ verifyHardwareCDCMaterialization(mlir::ModuleOp logical,
   return Correspondence(logical, expanded, limits).run();
 }
 } // namespace acir::ac
+
+LogicalResult acir::detail::materializeStructuredCDC(mlir::ModuleOp candidate) {
+  namespace cdc = ac::detail::cdc;
+  SmallVector<gfir::AsyncRegOp> resources;
+  candidate.walk([&](gfir::AsyncRegOp resource) { resources.push_back(resource); });
+  if (resources.empty())
+    return success();
+  if (SymbolTable::lookupSymbolIn(candidate, cdc::registerSymbol))
+    return candidate.emitError("CDC register symbol collides with a declaration");
+
+  OpBuilder builder(candidate.getContext());
+  builder.setInsertionPointToStart(candidate.getBody());
+  builder.insert(ac::registerImport(resources.front()));
+  ac::detail::SourceCheckBudget budget(ac::HardwareSourceCheckLimits{});
+  budget.setPhase("Structured CDC physicalization");
+  for (auto resource : resources) {
+    builder.setInsertionPoint(resource);
+    OperationState state(resource.getLoc(),
+                         ac::CDCRefinementOp::getOperationName());
+    state.addAttributes(resource->getAttrs());
+    state.addAttribute("logical_kind", builder.getStringAttr("async_reg"));
+    state.addAttribute("implementation", builder.getI64IntegerAttr(2));
+    state.addAttribute("resource_contract", builder.getI64IntegerAttr(1));
+    state.addAttribute(
+        "ac.cdc_source",
+        builder.getDictionaryAttr({
+            builder.getNamedAttr("instance", ac::provenance(
+                                                 resource->getAttrDictionary(), builder)),
+            builder.getNamedAttr("declaration", builder.getStringAttr(
+                                                     gfir::AsyncRegOp::getOperationName()))}));
+    state.addOperands(resource->getOperands());
+    // The equation builder consumes the four pins. Bind the witness result
+    // after allocating every equation node, including the temporal cuts.
+    state.addOperands(resource.getInput());
+    Operation *witness = builder.create(state);
+    auto equations = cdc::getCircuit(witness, budget);
+    if (failed(equations))
+      return failure();
+
+    builder.setInsertionPoint(witness);
+    SmallVector<Operation *, 0> nodes;
+    for (const auto &equation : equations->nodes) {
+      OperationState node(resource.getLoc(), equation.operation);
+      node.addTypes(equation.types);
+      node.addAttributes(equation.attributes);
+      nodes.push_back(builder.create(node));
+    }
+    IRMapping pins;
+    for (Value pin : resource->getOperands())
+      pins.map(pin, pin);
+    for (auto [equation, node] : llvm::zip_equal(equations->nodes, nodes)) {
+      SmallVector<Value> inputs;
+      for (auto ref : equation.inputs)
+        inputs.push_back(cdc::resolve(ref, nodes, pins));
+      node->setOperands(inputs);
+    }
+    Value synchronized = cdc::resolve(equations->outputs.front(), nodes, pins);
+    witness->setOperand(4, synchronized);
+    resource.getOutput().replaceAllUsesWith(synchronized);
+    resource.erase();
+  }
+  return success();
+}

@@ -119,6 +119,7 @@ public:
 private:
   mlir::LogicalResult prepareImpl(bool allowSourceChecks);
   bool physical_ = false;
+  bool namedDomains_ = false;
   std::optional<ac::HardwarePhysicalProjection> physicalProjection_;
   std::optional<ac::HardwareSourceCheckPlan> sourceChecks_;
   std::optional<ac::HardwareClockSourcePlan> clockSources_;

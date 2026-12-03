@@ -56,6 +56,7 @@ mlir::LogicalResult verifyNodes(
     llvm::ArrayRef<Node> equations,
     const llvm::SmallVector<mlir::Operation *, 0> &nodes,
     const mlir::IRMapping &mapping, mlir::Operation *source,
-    SourceCheckBudget &budget, mlir::Block *block = nullptr);
+    SourceCheckBudget &budget, mlir::Block *block = nullptr,
+    bool compareLocations = true);
 } // namespace acir::ac::detail::cdc
 #endif

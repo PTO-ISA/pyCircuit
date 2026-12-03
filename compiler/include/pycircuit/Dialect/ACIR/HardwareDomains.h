@@ -31,6 +31,8 @@ isKnownInRangeTableSelection(mlir::Value table, mlir::Value index,
                              const HardwareAnalysis &analysis,
                              const HardwareBindings &bindings,
                              mlir::Operation *site);
+/// Named domain analysis serves both retained routed packages and final CDC.
+bool usesNamedHardwareDomains(mlir::ModuleOp package);
 mlir::FailureOr<HardwareDomainPlan>
 getHardwareDomainPlan(mlir::ModuleOp package,
                       HardwareSourceCheckLimits limits = {});

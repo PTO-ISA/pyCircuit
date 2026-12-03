@@ -666,8 +666,7 @@ bool HardwareEmitContext::managesChecks() {
                                           sourceChecks_->managedSampling))));
 }
 bool HardwareEmitContext::batchesPhysicalEvents() const {
-  auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  return physical_ && contract && contract.getInt() == 7;
+  return physical_ && namedDomains_;
 }
 bool HardwareEmitContext::resetIfOne() const {
   return sourceChecks().resetSemantics == ac::HardwareResetSemantics::IfOne;
@@ -713,6 +712,7 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
   auto checks = analysis.getSourceCheckPlan();
   if (failed(checks))
     return failure();
+  namedDomains_ = ac::usesNamedHardwareDomains(package);
   if (package.walk([](ac::ClockSourceOp) { return WalkResult::interrupt(); })
           .wasInterrupted()) {
     auto sources = ac::getHardwareClockSourcePlan(package);
@@ -1815,9 +1815,7 @@ FailureOr<std::string> HardwareEmitContext::rootPortMap(bool rtl) {
     for (StringRef role : {StringRef("clock"), StringRef("reset")})
       if (auto ordinal = domain.getAs<IntegerAttr>(role))
         domains[role] = ordinal.getValue().getZExtValue();
-  auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  bool multipleDomains = contract && contract.getInt() == 7;
-  if (multipleDomains) {
+  if (namedDomains_) {
     llvm::DenseSet<unsigned> resetInputs, clockInputs;
     auto endpointMetadata = domainEndpointMetadata(*this, resetInputs);
     if (failed(endpointMetadata))
@@ -1899,7 +1897,7 @@ FailureOr<std::string> HardwareEmitContext::rootPortMap(bool rtl) {
     control("output", "local_error", "pyc_local_error", 1);
   }
   llvm::json::Value map(
-      llvm::json::Object{{"schema_version", multipleDomains ? 2 : 1},
+      llvm::json::Object{{"schema_version", namedDomains_ ? 2 : 1},
                          {"target", rtl ? "verilog" : "cpp"},
                          {"inputs", std::move(inputs)},
                          {"outputs", std::move(outputs)},

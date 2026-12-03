@@ -48,6 +48,21 @@ def GFIR_RegisterOp : GFIR_Op<"register"> {
   let hasVerifier = 1;
 }
 
+def GFIR_AsyncRegOp : GFIR_Op<"async_reg"> {
+  let summary = "Sample a level from another explicit clock domain";
+  let description = [{
+    The source clock identifies the input level's domain. Only the target
+    clock samples the level. Reset asserts asynchronously and releases in the
+    target domain. The final hardware refinement supplies the synchronizer.
+  }];
+  let arguments = (ins StrAttr:$instance_name, DictionaryAttr:$occurrence,
+      StrAttr:$source_domain, StrAttr:$target_domain, StrAttr:$target_edge,
+      StrAttr:$reset_polarity, ACIR_BitsType:$source_clock,
+      ACIR_BitsType:$target_clock, ACIR_BitsType:$reset, ACIR_BitsType:$input);
+  let results = (outs ACIR_BitsType:$output);
+  let hasVerifier = 1;
+}
+
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";

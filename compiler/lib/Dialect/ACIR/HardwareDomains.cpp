@@ -16,6 +16,16 @@
 #include <vector>
 using namespace mlir;
 namespace acir::ac {
+bool usesNamedHardwareDomains(mlir::ModuleOp package) {
+  auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
+  if (contract && contract.getInt() == 7)
+    return true;
+  auto stage = package->getAttrOfType<StringAttr>("ac.stage");
+  return stage && stage.getValue() == "final" &&
+         package.walk([](CDCRefinementOp) { return WalkResult::interrupt(); })
+             .wasInterrupted();
+}
+
 FailureOr<bool> isKnownInRangeTableSelection(
     Value table, Value index, const HardwareAnalysis &analysis,
     const HardwareBindings &bindings, Operation *site) {
@@ -866,9 +876,7 @@ public:
     budget.setPhase("logical domain resolution");
   }
   FailureOr<HardwareDomainPlan> run() {
-    auto contract =
-        analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (!contract || contract.getInt() != 7)
+    if (!usesNamedHardwareDomains(analysis.getPackage()))
       return std::move(plan);
     auto bindings = detail::resolveHardwareRootBindings(analysis);
     if (failed(bindings))

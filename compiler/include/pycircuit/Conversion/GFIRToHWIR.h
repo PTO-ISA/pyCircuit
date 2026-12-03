@@ -31,6 +31,9 @@ namespace acir::detail {
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
 materializeStructuredHardware(mlir::ModuleOp package);
 
+/// Replace compact Structured CDC operations in a private final candidate.
+mlir::LogicalResult materializeStructuredCDC(mlir::ModuleOp candidate);
+
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>> materializeTransactionResetMasks(
     mlir::ModuleOp routed, ac::detail::SourceCheckBudget &budget);
 mlir::LogicalResult verifyTransactionResetMaskMaterialization(

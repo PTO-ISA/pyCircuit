@@ -71,10 +71,17 @@ LogicalResult detail::verifyHardwarePackageStage(
            << "unsupported or missing ac.routed_contract; regenerate the routed artifact";
   bool domainProfile = marker && marker.getInt() == 7;
   auto closed = package.walk([&](Operation *operation) {
-    if (operation->hasAttr("ac.port_domains") &&
-        (!domainProfile || !isa<ModuleOp>(operation))) {
-      operation->emitOpError("ac.port_domains requires a contract-7 Module");
-      return WalkResult::interrupt();
+    if (operation->hasAttr("ac.port_domains")) {
+      auto module = dyn_cast<ModuleOp>(operation);
+      bool structuredCDC = module && !marker && stage &&
+                           stage.getValue() == "final" &&
+                           !module.getBody().empty() &&
+                           !module.getBody().front().getOps<CDCRefinementOp>().empty();
+      if (!module || (!domainProfile && !structuredCDC)) {
+        operation->emitOpError("ac.port_domains requires a contract-7 Module "
+                               "or a final Structured CDC Module");
+        return WalkResult::interrupt();
+      }
     }
     if (!domainProfile && isa<ModuleOp, ModuleImportOp>(operation)) {
       auto kind = operation->getAttrOfType<StringAttr>("ac.root_kind");

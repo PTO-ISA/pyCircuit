@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "pycircuit/Dialect/ACIR/HardwareCDC.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "pycircuit/Analysis/LogicalStateValidation.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseSet.h"
@@ -143,11 +144,10 @@ public:
     // Executable sampling needs the complete commit tree even without assertions.
     for (auto system : package.getOps<SystemOp>())
       plan.managedSampling |= system->hasAttr("ac.managed_sampling");
-    // Contract 7 final plans also describe all storage endpoints for port
-    // metadata and physical event batches.
-    auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    bool finalEvents = policy.stageValue == "final" && contract &&
-                       contract.getInt() == 7;
+    // Named domains need storage endpoints even without source checks so
+    // physical event batches and public port metadata share one inventory.
+    bool finalEvents = policy.stageValue == "final" &&
+                       usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
     if (!plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))

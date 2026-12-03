@@ -215,6 +215,29 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   ac::HardwareAnalysis inputAnalysis(package);
   if (failed(inputLayout.mapInputs(*block, builder, inputAnalysis, mapping)))
     return failure();
+  if (!source.getBody().front().getOps<gfir::AsyncRegOp>().empty()) {
+    auto domains = program.root->getAttrOfType<ArrayAttr>("domains");
+    SmallVector<Attribute> names;
+    SmallVector<NamedAttribute> clocks;
+    for (Attribute raw : domains) {
+      auto domain = cast<DictionaryAttr>(raw);
+      auto name = domain.getAs<StringAttr>("name");
+      auto ordinal = domain.getAs<DictionaryAttr>("clock")
+                         .getAs<IntegerAttr>("input").getInt();
+      auto input = source.getBody().front().getArgument(ordinal);
+      auto clock = dyn_cast_if_present<BlockArgument>(mapping.lookupOrNull(input));
+      if (!clock)
+        return source.emitOpError("CDC clocks must lower to scalar inputs");
+      names.push_back(name);
+      clocks.push_back(builder.getNamedAttr(
+          name, builder.getI32IntegerAttr(clock.getArgNumber())));
+    }
+    module->setAttr("ac.domain_params", builder.getArrayAttr(names));
+    module->setAttr("ac.default_domain", names.front());
+    module->setAttr("ac.domain_clock_inputs", builder.getDictionaryAttr(clocks));
+    if (Attribute ports = source->getAttr("ac.port_domains"))
+      module->setAttr("ac.port_domains", ports);
+  }
   llvm::DenseMap<unsigned, Value> inputCompanions;
   llvm::DenseMap<unsigned, Value> fieldInputCompanions;
   for (auto [ordinal, input] : llvm::enumerate(facts.inputAvailability)) {
@@ -529,7 +552,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
-  if (failed(verify(*candidate)) || failed(ac::verifyHardwarePackage(*candidate)))
+  if (failed(materializeStructuredCDC(*candidate)) || failed(verify(*candidate)) ||
+      failed(ac::verifyHardwarePackage(*candidate)))
     return failure();
   return std::move(candidate);
 }

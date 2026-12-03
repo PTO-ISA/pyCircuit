@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from collections import deque
 from pathlib import Path
 
@@ -414,7 +415,7 @@ def _build_native_probe(final, root, source):
         )
     )
     _ok(_run(["cmake", "--build", str(build), "--target", "probe"]))
-    _ok(_run([str(next(build.rglob("probe")))]))
+    return _ok(_run([str(next(build.rglob("probe")))]))
 
 
 MIXED_CPP = r"""
@@ -714,14 +715,7 @@ def _system_target_records(final, tmp_path):
     return traces
 
 
-def _async_reg_trace(records):
-    observed = {}
-    for record in records:
-        if record.get("kind") != "log" or record["spec"]["event"] != "async level":
-            continue
-        epoch = int(record["evaluation_epoch"])
-        assert epoch not in observed
-        observed[epoch] = tuple(int(value["value"]) for value in record["values"])
+def _async_reg_schedule():
     # Source clock stays low for every row. Stable-level eventual visibility is
     # independent of that clock and does not assert an internal stage count.
     rows = [(0, 0, 0, 1), (0, 0, 0, 0)]
@@ -735,6 +729,11 @@ def _async_reg_trace(records):
             level = int(phase == 1)
             rows.extend([(level, 0, 0, 0), (level, 0, 1, 0)])
         checkpoints.append((len(rows) - 1, int(phase == 1)))
+    return rows, checkpoints
+
+
+def _assert_async_reg_trace(observed):
+    rows, checkpoints = _async_reg_schedule()
     for epoch, (value, clock, reset) in observed.items():
         assert (clock, reset) == rows[epoch][2:]
         assert value in (0, 1)
@@ -746,6 +745,17 @@ def _async_reg_trace(records):
     assert all(
         value[0] == 0 for epoch, value in observed.items() if epoch >= pulse_start
     )
+
+
+def _async_reg_trace(records):
+    observed = {}
+    for record in records:
+        if record.get("kind") != "log" or record["spec"]["event"] != "async level":
+            continue
+        epoch = int(record["evaluation_epoch"])
+        assert epoch not in observed
+        observed[epoch] = tuple(int(value["value"]) for value in record["values"])
+    _assert_async_reg_trace(observed)
     return observed
 
 
@@ -774,6 +784,151 @@ def test_async_reg_system_saved_anchor_independent_trace(tmp_path, monkeypatch):
     ]
     assert traces[0] == traces[1] == traces[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
+STRUCTURED_ASYNC_REG = r"""
+!b = !ac.bits<1>
+#owner = {package = "cdc", path = "level.py"}
+#site = {site = {definition = @cdc.level.Sync, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @cdc.level.Sync(%data: !b, %wclk: !b, %rclk: !b, %rst: !b) -> (!b)
+      attributes {source_owner = #owner, input_names = ["source_bit", "write_clock", "read_clock", "reset"], output_names = ["q"], domains = ["W", "R"], ac.port_domains = {outputs = {q = "R"}}} {
+    %q = "gfir.async_reg"(%wclk, %rclk, %rst, %data) {instance_name = "level", occurrence = #site, source_domain = "W", target_domain = "R", target_edge = "posedge", reset_polarity = "high"} : (!b, !b, !b, !b) -> !b
+    gfir.yield %q : !b
+  }
+  gfir.root @cdc.level.Sync kind "module" {domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}}, {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}]}
+}
+"""
+
+
+STRUCTURED_ASYNC_REG_CPP = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+#include <stdexcept>
+using Bit = gfsim::wire<gfsim::Bits<1>>;
+static Bit bit(unsigned v) { return Bit::known(gfsim::Bits<1>{v}); }
+int main() {
+  const unsigned rows[][4] = {@ROWS@};
+  for (unsigned workers : {1u, 2u}) {
+    pyc_dut dut(workers);
+    dut.drive({bit(0), bit(0), bit(0), bit(1)});
+    dut.system().Build();
+    dut.system().Reset();
+    unsigned epoch = 0;
+    for (const auto &row : rows) {
+      dut.drive({bit(row[0]), bit(row[1]), bit(row[2]), bit(row[3])});
+      if (dut.system().Step() != gfsim::SimStepResult::Running)
+        throw std::runtime_error("async register step failed");
+      auto q = dut.sample().q.packed();
+      if (q.knownMask().value() != 1 || q.zMask().value() != 0)
+        throw std::runtime_error("async register output is unknown");
+      std::cout << workers << ' ' << epoch++ << ' ' << q.value().value() << '\n';
+    }
+  }
+}
+"""
+
+
+def test_structured_async_reg_preserves_stable_levels_and_loses_unclocked_pulse(
+    tmp_path,
+):
+    design = tmp_path / "level.gfir.mlir"
+    design.write_text(STRUCTURED_ASYNC_REG, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "level.ac"
+    _ok(
+        _run(
+            [
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
+        )
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert "ac.cdc.refinement" in hardware
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+
+    wrong = tmp_path / "wrong.gfir.mlir"
+    wrong.write_text(
+        STRUCTURED_ASYNC_REG.replace(
+            "(%wclk, %rclk, %rst, %data)", "(%data, %rclk, %rst, %data)", 1
+        ),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(wrong), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "pins must match their declared domain inputs" in rejected.stderr
+    wrong_final = tmp_path / "wrong-domain.ac"
+    port_domain = 'outputs = {q = "R"}'
+    assert port_domain in hardware
+    wrong_final.write_text(
+        hardware.replace(port_domain, 'outputs = {q = "W"}', 1), encoding="utf-8"
+    )
+    rejected = _run([optimizer, str(wrong_final), "--ac-verify-hardware"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "ordinary data/control connection crosses actual" in rejected.stderr
+
+    rows, _ = _async_reg_schedule()
+    cpp = STRUCTURED_ASYNC_REG_CPP.replace(
+        "@ROWS@", ",".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+    )
+    cpp_stdout = _build_native_probe(final, tmp_path, cpp)
+    native = {1: {}, 2: {}}
+    for line in cpp_stdout.splitlines():
+        workers, epoch, value = map(int, line.split())
+        assert epoch not in native[workers]
+        native[workers][epoch] = (value, *rows[epoch][2:])
+    assert native[1] == native[2]
+
+    rtl = tmp_path / "rtl"
+    _ok(
+        _cli(
+            "emit",
+            str(final),
+            "--target",
+            "verilog",
+            "--rtl-mode",
+            "physical",
+            "-o",
+            str(rtl),
+        )
+    )
+    bench = tmp_path / "probe.sv"
+    stimuli = "\n".join(
+        f"    {{data, wclk, rclk, reset}} <= 4'b{''.join(map(str, row))}; #2; "
+        f'$display("{epoch} %b", q);'
+        for epoch, row in enumerate(rows)
+    )
+    bench.write_text(
+        "module async_reg_probe;\n"
+        "  logic data=0, wclk=0, rclk=0, reset=0;\n"
+        "  wire q;\n"
+        "  pyc_root dut(.source_bit(data), .write_clock(wclk),\n"
+        "               .read_clock(rclk), .reset(reset), .q(q));\n"
+        "  initial begin\n" + stimuli + "\n    $finish;\n  end\nendmodule\n",
+        encoding="utf-8",
+    )
+    observed_rtl = {}
+    stdout = _simulate_rtl(rtl, bench, tmp_path / "level.vvp", "async_reg_probe")
+    for line in stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0].isdigit():
+            epoch = int(fields[0])
+            assert epoch not in observed_rtl
+            observed_rtl[epoch] = (int(fields[1], 2), *rows[epoch][2:])
+
+    for observed in (native[1], observed_rtl):
+        assert set(observed) == set(range(len(rows)))
+        _assert_async_reg_trace(observed)
+        for epoch, row in enumerate(rows):
+            if row[3]:
+                assert observed[epoch + 1][0] == 0
 
 
 PHYSICAL_BARRIER_RTL = r"""

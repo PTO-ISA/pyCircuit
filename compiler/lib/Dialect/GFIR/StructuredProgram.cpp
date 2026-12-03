@@ -272,11 +272,16 @@ private:
 LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
-                                       "input_names", "output_names", "domains"})))
+                                       "input_names", "output_names", "domains",
+                                       "ac.port_domains"})))
     return failure();
   Attribute rawDomains = module->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   bool explicitRoot = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
+  if (module->hasAttr("ac.port_domains") &&
+      (!explicitRoot || body->getOps<AsyncRegOp>().empty() ||
+       !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
+    return module.emitOpError("port domains require an explicit root with CDC");
   if (explicitRoot) {
     if (!domains || domains.size() != explicitInputs.size())
       return module.emitOpError("formal domains must match explicit root domains");
@@ -358,6 +363,25 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (isa<YieldOp>(op)) {
       if (failed(verifyAttributes(&op, {})))
         return failure();
+      continue;
+    }
+    if (auto async = dyn_cast<AsyncRegOp>(op)) {
+      if (failed(verifyAttributes(async, {"instance_name", "occurrence",
+                                          "source_domain", "target_domain",
+                                          "target_edge", "reset_polarity"})))
+        return failure();
+      if (!explicitRoot)
+        return async.emitOpError("requires explicit clock domains on the root");
+      if (!registers.insert(async.getInstanceName()).second ||
+          instances.contains(async.getInstanceName()))
+        return async.emitOpError("CDC instance name is repeated");
+      auto source = explicitInputs.find(async.getSourceDomain());
+      auto target = explicitInputs.find(async.getTargetDomain());
+      if (source == explicitInputs.end() || target == explicitInputs.end() ||
+          async.getSourceClock() != body->getArgument(source->second.first) ||
+          async.getTargetClock() != body->getArgument(target->second.first) ||
+          async.getReset() != body->getArgument(target->second.second))
+        return async.emitOpError("pins must match their declared domain inputs");
       continue;
     }
     if (auto reg = dyn_cast<RegisterOp>(op)) {
@@ -1303,7 +1327,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       unsigned rule = rules.lookup(output.getRuleAttr().getValue());
       wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
       wire.dependencies.push_back(definition.wires.size() + rule);
-    } else if (op && !isa<RegisterOp>(op)) {
+    } else if (op && !isa<RegisterOp, AsyncRegOp>(op)) {
       auto computed = dependencies(endpoint);
       if (failed(computed))
         return failure();

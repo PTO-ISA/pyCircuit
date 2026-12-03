@@ -191,6 +191,26 @@ LogicalResult RegisterOp::verify() {
                                      [&] { return emitOpError(); });
 }
 
+LogicalResult AsyncRegOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  if (getSourceDomain().empty() || getTargetDomain().empty() ||
+      getSourceDomain() == getTargetDomain() ||
+      getSourceClock() == getTargetClock())
+    return emitOpError("requires distinct source and target clock domains");
+  if (getTargetEdge() != "posedge" && getTargetEdge() != "negedge")
+    return emitOpError("requires an explicit target clock edge");
+  if (getResetPolarity() != "high" && getResetPolarity() != "low")
+    return emitOpError("requires an explicit reset polarity");
+  for (Value pin : {getSourceClock(), getTargetClock(), getReset(), getInput(),
+                    getOutput()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
+      return failure();
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
