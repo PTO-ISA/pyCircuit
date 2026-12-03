@@ -821,8 +821,8 @@ LogicalResult EffectOp::verify() {
   Operation *owner = (*this)->getParentOp();
   while (isa_and_nonnull<IfOp, LoopOp>(owner))
     owner = owner->getParentOp();
-  if (!isa_and_nonnull<RuleOp>(owner))
-    return emitOpError("effect requires an ordered Rule body");
+  if (!isa_and_nonnull<RuleOp, MethodOp>(owner))
+    return emitOpError("effect requires an ordered Rule or Method body");
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())

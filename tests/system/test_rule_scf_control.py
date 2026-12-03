@@ -632,14 +632,18 @@ def test_inferred_loop_else_returns_reload_and_execute(tmp_path):
     filename = "scf_else_returns.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit))
+    _ok(_compile(source, filename, unit, ir="sac"))
     final = tmp_path / "else-returns.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.scf_else_returns.ExerciseElseReturns",
+            "--target",
+            "final",
             "-o",
             str(final),
         )

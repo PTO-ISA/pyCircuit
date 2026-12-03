@@ -1719,6 +1719,125 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return success();
       };
 
+      auto emitOrderedReturn = [&](const AstNode &statement, OpBuilder &inside,
+                                   RuleValues &values) -> LogicalResult {
+        returned = true;
+        AstNode valueNode = statement.child("value");
+        if (callable.inferResults) {
+          const bool tuple = valueNode.kind() == "Tuple";
+          if (!valueNode || valueNode.kind() == "Dict")
+            return error() << "inferred Rule results require a scalar, "
+                              "nominal value or ordered Tuple";
+          size_t count = tuple ? valueNode.array("elts").size() : 1;
+          if (count == 0)
+            return error() << "an inferred Tuple return must be nonempty";
+          for (size_t index = 0; index < count; ++index) {
+            AstNode element = tuple ? valueNode.item("elts", index) : valueNode;
+            auto value = expression(element, inside, decl.symbol, values,
+                                    instances);
+            if (failed(value))
+              return failure();
+            auto binding = inferredBoundary("result", *value, element, true);
+            if (failed(sourceConstraint(binding.contract())))
+              return failure();
+            callable.resultContracts.push_back(binding.contract());
+            callable.results.push_back(value->getType());
+            yielded.push_back(*value);
+          }
+          callable.returnShape = tuple ? ReturnShape::Tuple : ReturnShape::Struct;
+          callable.inferResults = false;
+          return success();
+        }
+        if (callable.results.empty()) {
+          if (valueNode &&
+              !(valueNode.kind() == "Constant" &&
+                isa<UnitAttr>(valueNode.get("value"))))
+            return error() << "None Rule cannot return a value";
+          return success();
+        }
+        if (callable.results.size() != callable.resultContracts.size())
+          return error() << "Rule result contracts differ in count";
+        // An explicitly Tuple-shaped return is unpacked even with a single
+        // field (whose hardware type might itself be an aggregate).
+        if (callable.returnShape == ReturnShape::Tuple) {
+          if (valueNode.kind() == "Call") {
+            auto invocation = methodCall(valueNode, inside, values);
+            if (failed(invocation))
+              return failure();
+            if (invocation->has_value()) {
+              auto &results = **invocation;
+              if (results.size() != callable.results.size())
+                return error() << "returned call results differ from the "
+                                  "declared Tuple";
+              for (auto [result, type] : llvm::zip(results, callable.results)) {
+                auto exact = exactType(result, type, valueNode, inside);
+                if (failed(exact))
+                  return failure();
+                yielded.push_back(*exact);
+              }
+              return success();
+            }
+          }
+          if (valueNode.kind() != "Tuple" ||
+              valueNode.array("elts").size() != callable.results.size())
+            return error() << "a multi-result Rule returns an ordered Tuple "
+                              "matching its declared results";
+          for (size_t index = 0; index < callable.results.size(); ++index) {
+            AstNode elementNode = valueNode.item("elts", index);
+            // An element that is a Method call binds like a single result.
+            auto value = [&]() -> FailureOr<Value> {
+              if (elementNode.kind() == "Call") {
+                auto invocation = methodCall(elementNode, inside, values);
+                if (failed(invocation))
+                  return failure();
+                if (invocation->has_value()) {
+                  if (invocation->value().size() != 1)
+                    return error() << "a tuple element requires one result";
+                  return invocation->value().front();
+                }
+              }
+              return lowerBoundExpression(
+                  elementNode,
+                  BindingBoundary{callable.resultContracts[index], true},
+                  inside, decl.symbol, values, instances);
+            }();
+            if (failed(value))
+              return failure();
+            auto exact = exactType(*value, callable.results[index],
+                                   elementNode, inside);
+            if (failed(exact))
+              return failure();
+            yielded.push_back(*exact);
+          }
+          return success();
+        }
+        auto value = [&]() -> FailureOr<Value> {
+          if (valueNode.kind() == "Call") {
+            auto invocation = methodCall(valueNode, inside, values);
+            if (failed(invocation))
+              return failure();
+            if (invocation->has_value()) {
+              if (invocation->value().size() != 1)
+                return error()
+                       << "a returned Method call requires one result";
+              return invocation->value().front();
+            }
+          }
+          return lowerBoundExpression(
+              valueNode,
+              BindingBoundary{callable.resultContracts.front(), true},
+              inside, decl.symbol, values, instances);
+        }();
+        if (failed(value))
+          return failure();
+        auto exact = exactType(*value, callable.results.front(), valueNode,
+                               inside);
+        if (failed(exact))
+          return failure();
+        yielded.push_back(*exact);
+        return success();
+      };
+
       // These internal entries carry lexical control through the same
       // branch merge as ordinary locals. The keys are not Python Names.
       constexpr StringRef loopLive = "$loop.live";
@@ -1734,19 +1853,27 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
                                   RuleLocals &)> emitRuleMatch;
       std::function<LogicalResult(const AstNode &, OpBuilder &, RuleValues &,
-                                  RuleLocals &)> lowerLoop;
+                                  RuleLocals &, bool)> lowerLoop;
       std::function<LogicalResult(const AstNode &, StringRef, size_t, OpBuilder &,
-                                  RuleValues &, RuleLocals &)> emitRuleSuite;
+                                  RuleValues &, RuleLocals &, bool)> emitRuleSuite;
       emitRuleSuite = [&](const AstNode &suite, StringRef field, size_t begin,
                           OpBuilder &armAt, RuleValues &armValues,
-                          RuleLocals &ifLocals) -> LogicalResult {
+                          RuleLocals &ifLocals, bool naturalExit) -> LogicalResult {
         for (size_t j = begin; j < suite.array(field).size(); ++j) {
           AstNode armStatement = suite.item(field, j);
           if (armStatement.kind() == "Pass" || docstring(armStatement))
             continue;
-          if (armStatement.kind() == "Return")
+          if (returned)
             return mlir::emitError(armStatement.location(b.getContext(), source.path))
-                   << "return in a Method/Rule branch is unsupported";
+                   << "statement after Method/Rule return";
+          if (armStatement.kind() == "Return") {
+            if (!naturalExit)
+              return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                     << "return in a Method/Rule branch is unsupported";
+            if (failed(emitOrderedReturn(armStatement, armAt, armValues)))
+              return failure();
+            continue;
+          }
           if (loopMarkers) {
             Value live = armValues.lookup(loopLive);
             if (live != loopMarkers->yes) {
@@ -1758,7 +1885,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                 if (arm)
                   return success();
                 scope[loopLive] = loopMarkers->yes;
-                return emitRuleSuite(suite, field, j, at, scope, ifLocals);
+                return emitRuleSuite(suite, field, j, at, scope, ifLocals, false);
               });
             }
             if (armStatement.kind() == "Break" || armStatement.kind() == "Continue") {
@@ -1779,7 +1906,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             continue;
           }
           if (armStatement.kind() == "For" || armStatement.kind() == "While") {
-            if (failed(lowerLoop(armStatement, armAt, armValues, ifLocals)))
+            if (failed(lowerLoop(armStatement, armAt, armValues, ifLocals,
+                                 naturalExit)))
               return failure();
             continue;
           }
@@ -1923,7 +2051,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return emitRuleBranch(guard->value, statement, at, scope, locals,
                               [&](unsigned index, OpBuilder &arm, RuleValues &values) {
           return emitRuleSuite(statement, index ? "orelse" : "body", 0,
-                               arm, values, locals);
+                               arm, values, locals, false);
         });
       };
       emitRuleMatch = [&](const AstNode &statement, OpBuilder &at,
@@ -1937,7 +2065,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             return success();
           const auto &arm = prepared->arms[index];
           if (arm.catchAll)
-            return emitRuleSuite(arm.originalSite, "body", 0, at, scope, locals);
+            return emitRuleSuite(arm.originalSite, "body", 0, at, scope, locals, false);
           if (failed(chargeLoopDescriptorWork(arm.originalSite, "structured match arm")))
             return failure();
           auto predicate = predicateView(prepared->predicates[index],
@@ -1949,7 +2077,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                             RuleValues &armScope) {
             if (alternative)
               return self(self, index + 1, armAt, armScope);
-            return emitRuleSuite(arm.originalSite, "body", 0, armAt, armScope, locals);
+            return emitRuleSuite(arm.originalSite, "body", 0, armAt, armScope, locals, false);
           });
         };
         return next(next, 0, at, scope);
@@ -1958,7 +2086,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       // the proof supplies a finite number of guard evaluations.
       lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
                           llvm::StringMap<Value> &loopValues,
-                          llvm::StringSet<> &loopLocals) -> LogicalResult {
+                          llvm::StringSet<> &loopLocals,
+                          bool naturalExit) -> LogicalResult {
         const bool isWhile = loopStatement.kind() == "While";
         AstNode target;
         StringRef variable;
@@ -2178,7 +2307,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
           if (!isWhile) {
             if (failed(emitRuleSuite(loopStatement, "body", 0, bodyAt,
-                                     bodyValues, bodyLocals)))
+                                     bodyValues, bodyLocals, false)))
               return failure();
             if (hasBreak)
               stop = bodyValues.lookup(loopBreak);
@@ -2302,7 +2431,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     scope[whileStop] = stopped;
                     return success();
                   }
-                  if (failed(emitRuleSuite(loopStatement, "body", 0, at, scope, bodyLocals)))
+                  if (failed(emitRuleSuite(loopStatement, "body", 0, at, scope,
+                                           bodyLocals, false)))
                     return failure();
                   Value updated = scope.lookup(carried[slot]);
                   Value broken = hasBreak ? scope.lookup(loopBreak) : running;
@@ -2350,7 +2480,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (!loopStatement.array("orelse").empty()) {
           if (!hasBreak) {
             if (failed(emitRuleSuite(loopStatement, "orelse", 0, loopAt,
-                                     loopValues, loopLocals)))
+                                     loopValues, loopLocals, naturalExit)))
               return failure();
           } else {
             Value control = isWhile ? loop->getResult(carried.size() - 1)
@@ -2360,7 +2490,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                                       RuleValues &scope) {
                   if (arm == (isWhile ? 0 : 1))
                     return success();
-                  return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals);
+                  return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals,
+                                       false);
                 })))
               return failure();
           }
@@ -2450,125 +2581,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           continue;
         }
         if (statement.kind() == "Return") {
-          returned = true;
-          AstNode valueNode = statement.child("value");
-          if (callable.inferResults) {
-            const bool tuple = valueNode.kind() == "Tuple";
-            if (!valueNode || valueNode.kind() == "Dict")
-              return error() << "inferred Rule results require a scalar, "
-                                "nominal value or ordered Tuple";
-            size_t count = tuple ? valueNode.array("elts").size() : 1;
-            if (count == 0)
-              return error() << "an inferred Tuple return must be nonempty";
-            for (size_t index = 0; index < count; ++index) {
-              AstNode element = tuple ? valueNode.item("elts", index) : valueNode;
-              auto value = expression(element, inside, decl.symbol, values,
-                                      instances);
-              if (failed(value))
-                return failure();
-              auto binding = inferredBoundary("result", *value, element, true);
-              if (failed(sourceConstraint(binding.contract())))
-                return failure();
-              callable.resultContracts.push_back(binding.contract());
-              callable.results.push_back(value->getType());
-              yielded.push_back(*value);
-            }
-            callable.returnShape = tuple ? ReturnShape::Tuple : ReturnShape::Struct;
-            callable.inferResults = false;
-            continue;
-          }
-          if (callable.results.empty()) {
-            if (valueNode &&
-                !(valueNode.kind() == "Constant" &&
-                  isa<UnitAttr>(valueNode.get("value"))))
-              return error() << "None Rule cannot return a value";
-            continue;
-          }
-          if (callable.results.size() != callable.resultContracts.size())
-            return error() << "Rule result contracts differ in count";
-          // An explicitly Tuple-shaped return is unpacked even with a single
-          // field (whose hardware type might itself be an aggregate).
-          if (callable.returnShape == ReturnShape::Tuple) {
-            if (valueNode.kind() == "Call") {
-              auto invocation = methodCall(valueNode, inside, values);
-              if (failed(invocation))
-                return failure();
-              if (invocation->has_value()) {
-                auto &results = **invocation;
-                if (results.size() != callable.results.size())
-                  return error() << "returned call results differ from the "
-                                    "declared Tuple";
-                for (auto [result, type] : llvm::zip(results, callable.results)) {
-                  auto exact = exactType(result, type, valueNode, inside);
-                  if (failed(exact))
-                    return failure();
-                  yielded.push_back(*exact);
-                }
-                continue;
-              }
-            }
-            if (valueNode.kind() != "Tuple" ||
-                valueNode.array("elts").size() != callable.results.size())
-              return error() << "a multi-result Rule returns an ordered Tuple "
-                                "matching its declared results";
-            for (size_t index = 0; index < callable.results.size(); ++index) {
-              AstNode elementNode = valueNode.item("elts", index);
-              // An element that is a Method call binds like a single result.
-              auto value = [&]() -> FailureOr<Value> {
-                if (elementNode.kind() == "Call") {
-                  auto invocation = methodCall(elementNode, inside, values);
-                  if (failed(invocation))
-                    return failure();
-                  if (invocation->has_value()) {
-                    if (invocation->value().size() != 1)
-                      return error() << "a tuple element requires one result";
-                    return invocation->value().front();
-                  }
-                }
-                return lowerBoundExpression(
-                    elementNode,
-                    BindingBoundary{callable.resultContracts[index], true},
-                    inside, decl.symbol, values, instances);
-              }();
-              if (failed(value))
-                return failure();
-              auto exact = exactType(*value, callable.results[index],
-                                     elementNode, inside);
-              if (failed(exact))
-                return failure();
-              yielded.push_back(*exact);
-            }
-            continue;
-          }
-          auto value = [&]() -> FailureOr<Value> {
-            if (valueNode.kind() == "Call") {
-              auto invocation = methodCall(valueNode, inside, values);
-              if (failed(invocation))
-                return failure();
-              if (invocation->has_value()) {
-                if (invocation->value().size() != 1)
-                  return error()
-                         << "a returned Method call requires one result";
-                return invocation->value().front();
-              }
-            }
-            return lowerBoundExpression(
-                valueNode,
-                BindingBoundary{callable.resultContracts.front(), true},
-                inside, decl.symbol, values, instances);
-          }();
-          if (failed(value))
+          if (failed(emitOrderedReturn(statement, inside, values)))
             return failure();
-          auto exact = exactType(*value, callable.results.front(), valueNode,
-                                 inside);
-          if (failed(exact))
-            return failure();
-          yielded.push_back(*exact);
           continue;
         }
 
         if (statement.kind() == "For" || statement.kind() == "While") {
-          if (failed(lowerLoop(statement, inside, values, locals)))
+          if (failed(lowerLoop(statement, inside, values, locals, true)))
             return failure();
           continue;
         }
@@ -2663,7 +2682,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     StringRef name = callee.declaration.string("name");
     if (auto cached = invokedRules.lookup(name))
       return cached;
-    if (callee.lexical || !callee.type || callee.inferResults)
+    if (callee.lexical || !callee.type)
       return error() << "an invoked Rule requires resolved value-only ports";
     if (!bindingInvokedRules.insert(name).second)
       return error() << "recursive invoked Rule '" << name << "'";
@@ -2689,6 +2708,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          failed(emitRuleRegion(method->getRegion(1), callee, callee.declaration,
                                true, true, {}, noStates))))
       return failure();
+    callee.type = FunctionType::get(b.getContext(), callee.type.getInputs(), callee.results);
+    method->setAttr("function_type", TypeAttr::get(callee.type));
     invokedRules[name] = callableName;
     return callableName;
   };

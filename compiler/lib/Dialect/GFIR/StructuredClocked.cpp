@@ -3,6 +3,7 @@
 #include "mlir/IR/Builders.h"
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -592,14 +593,15 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         return failure();
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
-      if (!rule || (!isArm && !isLoop && owner != plan.rules[*rule].operation) ||
+      if ((!isArm && !isLoop && !isa<RuleOp, MethodOp>(owner)) ||
           failed(verifyAttributes(effect, {"kind", "message", "spec"})))
-        return effect.emitOpError("effect requires a Rule body or selected arm");
-      auto &record = plan.rules[*rule];
+        return effect.emitOpError("effect requires an ordered Rule or Method body");
+      ++uses.sampledControls;
       if (effect.getKind() == "assert") {
         if (!isBitOne(hardware, effect.getValues().front().getType(), effect))
           return effect.emitOpError("assertion requires Bits1");
-        record.assertions.push_back(effect);
+        if (rule)
+          plan.rules[*rule].assertions.push_back(effect);
       } else {
         auto error = [&] { return effect.emitOpError(); };
         if (auto items = effect.getSpecAttr().getAs<ArrayAttr>("items");
@@ -621,7 +623,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           if (failed(budget.debit(6 * (*width / 64 + (*width % 64 != 0)), effect)))
             return failure();
         }
-        record.observations.push_back({effect, {}, {}});
+        if (rule)
+          plan.rules[*rule].observations.push_back({effect, {}, {}});
       }
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
       if (failed(verifyAttributes(guard, {})))
@@ -1125,6 +1128,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     rule.assertions.clear();
     rule.observations.clear();
     SmallVector<DictionaryAttr> assertionOccurrences;
+    SmallVector<Attribute> activeInvocations;
     LogicalResult effectStatus = success();
     auto rememberEffect = [&](const StructuredClocked &owner, EffectOp effect) {
       if (failed(effectStatus))
@@ -1156,7 +1160,7 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           builder.getNamedAttr("registration", registration),
           builder.getNamedAttr("site", occurrence),
           builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(rule.observations.size())),
-          builder.getNamedAttr("invocation", empty),
+          builder.getNamedAttr("invocation", builder.getArrayAttr(activeInvocations)),
           builder.getNamedAttr("owner", builder.getDictionaryAttr({
               builder.getNamedAttr("instance_path", empty)}))});
       rule.observations.push_back(
@@ -1165,20 +1169,35 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     };
     add(plan, rule.operation);
     auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
-                      bool bound) -> void {
+                      bool bound, Operation *call) -> void {
+      // Bound calls currently have their own, effect-free admission profile.
+      // Local calls retain the actual invocation identity for their effects.
+      if (!bound)
+        activeInvocations.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("call", owner.orderedOccurrences.lookup(call)),
+            builder.getNamedAttr("receiver", builder.getDictionaryAttr({
+                builder.getNamedAttr("instance_path", empty)}))}));
+      auto leave = llvm::scope_exit([&] {
+        if (!bound)
+          activeInvocations.pop_back();
+      });
       auto definition = owner.methods[method];
       add(owner, definition);
       visit(visit, definition.getBody().front(), owner, bound, add,
-            [&](Operation *, unsigned next) { self(self, owner, next, false); },
+            [&](Operation *nested, unsigned next) {
+              self(self, owner, next, false, nested);
+            },
             [&](const StructuredClocked &callee, unsigned next) {
-              self(self, callee, next, true);
+              self(self, callee, next, true, nullptr);
             },
             rememberEffect);
     };
     visit(visit, body, plan, false, add,
-          [&](Operation *, unsigned method) { expand(expand, plan, method, false); },
+          [&](Operation *call, unsigned method) {
+            expand(expand, plan, method, false, call);
+          },
           [&](const StructuredClocked &callee, unsigned method) {
-            expand(expand, callee, method, true);
+            expand(expand, callee, method, true, nullptr);
           },
           rememberEffect);
     if (failed(effectStatus))

@@ -1539,12 +1539,6 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     if (failed(plan))
       return failure();
     definition.clocked = std::move(*plan);
-    for (const auto &rule : definition.clocked->rules) {
-      if (!rule.assertions.empty() && !detail::hasGeneratedDomain(result.root))
-        return rule.operation->emitOpError("assertions require a generated-default-domain root");
-      if (!rule.observations.empty() && result.root.getKind() != "system")
-        return rule.operation->emitOpError("observations require a closed System");
-    }
     for (auto [index, rule] : llvm::enumerate(definition.clocked->rules))
       rules.try_emplace(rule.operation.getSymName(), index);
     for (auto &rule : definition.clocked->rules) {
@@ -1788,9 +1782,14 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   if (definition.clocked) {
     if (failed(detail::buildClockedChecks(module, *definition.clocked, result.definitions, budget)))
       return failure();
-    for (const auto &rule : definition.clocked->rules)
+    for (const auto &rule : definition.clocked->rules) {
+      if (!rule.assertions.empty() && !detail::hasGeneratedDomain(result.root))
+        return rule.operation->emitOpError("assertions require a generated-default-domain root");
+      if (!rule.observations.empty() && result.root.getKind() != "system")
+        return rule.operation->emitOpError("observations require a closed System");
       definition.sourceCheckCount = ac::detail::SourceCheckBudget::add(
           definition.sourceCheckCount, rule.checks.size());
+    }
   }
   if (failed(budget.debit(definition.sourceCheckCount, module)))
     return failure();

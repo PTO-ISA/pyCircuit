@@ -59,6 +59,7 @@ private:
     SmallVector<Value> values;
     Value path;
     DictionaryAttr pathIdentity;
+    ArrayAttr invocation;
   };
 
   struct StateWriteDomain {
@@ -1868,6 +1869,7 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       auto &snapshot = sampled->effects[effect].emplace_back();
       snapshot.path = sampled->path;
       snapshot.pathIdentity = sampled->pathIdentity;
+      snapshot.invocation = builder.getArrayAttr(sampled->invocation);
       for (Value value : effect.getValues())
         snapshot.values.push_back(mapping.lookup(value));
     } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
@@ -2240,7 +2242,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("location", check.location)}));
     bodyChecks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
-        builder.getNamedAttr("invocation", builder.getArrayAttr({})),
+        builder.getNamedAttr("invocation", snapshot->invocation),
         builder.getNamedAttr("path", snapshot->pathIdentity)}));
     yielded.append({snapshot->values.front(), snapshot->path
         ? binary("and", context.prefix, snapshot->path) : context.prefix});
