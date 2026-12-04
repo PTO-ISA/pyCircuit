@@ -276,13 +276,7 @@ if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
   {
     auto checked = checkedRuleRegistration(node, behavioralRules[node.child("func").string("id")]);
     if (failed(checked)) return failure();
-    if (activeValueHelper || !activeBehavioralDecl || !activeStates ||
-        !isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()))
-      return error() << "Rule calls are only complete Module/System registrations";
-    auto results = behavioralCall(*activeBehavioralDecl, node, at, values, *activeStates);
-    if (failed(results)) return failure();
-    if (results->size() != 1) return error() << "Rule value registration requires one ordinary result";
-    return results->front();
+    return error() << "Rule calls are only complete Module/System registrations";
   }
 }
 if (node.kind() == "Call") {
@@ -298,14 +292,7 @@ if (node.kind() == "Call") {
 }
 if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
     behavioralRules.contains(node.child("func").string("id"))) {
-  if (activeValueHelper || !activeBehavioralDecl || !activeStates ||
-      !isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()))
-    return error() << "Rule calls are only complete Module/System registrations";
-  auto results = behavioralCall(*activeBehavioralDecl, node, at, values, *activeStates);
-  if (failed(results)) return failure();
-  if (results->size() != 1)
-    return error() << "Rule value registration requires one ordinary result";
-  return results->front();
+  return error() << "Rule calls are only complete Module/System registrations";
 }
 if (node.kind() == "Subscript") {
   auto base = expression(node.child("value"), at, ownerSymbol, values,

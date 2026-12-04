@@ -2400,7 +2400,7 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
     // A `log`/`report` statement in a behavioral rule body. The observation
     // value is a rule-local SSA value, so it leaves the rule on the existing
     // result suffix -- the same route a source assertion already takes -- and
-    // publishSourceChecks creates the module-placed `ac.observe` once the rule
+    // Capture the value and path together so they share the same rule
     // operation exists. An observation carries an unconditional path, so a
     // branch-nested site stays unsupported and is named here.
     if (activeRule && !activeRule->structural && stmt.kind() == "Expr") {

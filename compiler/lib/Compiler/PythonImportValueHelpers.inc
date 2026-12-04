@@ -378,7 +378,6 @@ struct Importer::HelperScope {
   RuleEvaluation *rule;
   ModuleStatementContext *moduleStatements;
   ModuleDecl *declaration;
-  SmallVector<StateOwner> *states;
   SourceEffectContext *effects;
   LoopLoweringContext *loop;
   SmallVector<DictionaryAttr> expansion;
@@ -393,7 +392,6 @@ struct Importer::HelperScope {
         rule(std::exchange(importer.activeRule, nullptr)),
         moduleStatements(std::exchange(importer.activeModuleStatements, nullptr)),
         declaration(std::exchange(importer.activeBehavioralDecl, nullptr)),
-        states(std::exchange(importer.activeStates, nullptr)),
         effects(std::exchange(importer.activeSourceEffects, nullptr)),
         loop(std::exchange(importer.activeLoop, nullptr)),
         expansion(std::move(importer.activeSourceExpansion)) {
@@ -407,7 +405,6 @@ struct Importer::HelperScope {
     importer.activeRule = rule;
     importer.activeModuleStatements = moduleStatements;
     importer.activeBehavioralDecl = declaration;
-    importer.activeStates = states;
     importer.activeSourceEffects = effects;
     importer.activeLoop = loop;
     importer.activeSourceExpansion = std::move(expansion);

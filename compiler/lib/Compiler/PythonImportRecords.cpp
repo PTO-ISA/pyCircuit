@@ -197,103 +197,6 @@ struct BindingBoundary {
   // can mutate a declaration inherited through shared storage.
   Port &unsharedContract() { return std::get<Port>(descriptor); }
 };
-struct BoundRuleFormal {
-  std::string name;
-  Value value;
-  BindingBoundary boundary;
-};
-struct SourceWalkSummary {
-  uint64_t nodes = 0, depth = 0;
-};
-struct ValueHelperDecl {
-  AstNode node;
-  FlatSymbolRefAttr symbol, lexicalOwner;
-  func::FuncOp function;
-  SmallVector<Port> inputs, results;
-  SmallVector<std::pair<std::string, Value>> captures;
-  unsigned state = 0;
-  llvm::StringSet<> localNames;
-};
-bool pureCheckedAdd(uint64_t &value, uint64_t amount) {
-  if (amount > std::numeric_limits<uint64_t>::max() - value)
-    return false;
-  value += amount;
-  return true;
-}
-bool pureCheckedProduct(uint64_t a, uint64_t c, uint64_t &result) {
-  if (c && a > std::numeric_limits<uint64_t>::max() / c)
-    return false;
-  result = a * c;
-  return true;
-}
-// Slots are planned before lowering and never resized during assignments.
-struct AddressWitness {
-  size_t ownerIndex, pathIndex;
-  std::string formal;
-  AstNode assignment, occurrence;
-  Type maskType;
-  Value index, mask;
-};
-struct OwnerProposal {
-  size_t ownerIndex;
-  Value next, enable;
-  const SourceOwnerWrite *write;
-  const SourceRuleCallPlan *callPlan;
-  SmallVector<AddressWitness, 0> domains;
-};
-struct BranchEnvironment {
-  llvm::StringMap<Value> values;
-  llvm::StringMap<Value> writes;
-  llvm::StringMap<BindingBoundary> boundaries;
-  Value ambient, continuation;
-};
-// These are existing admission policies, not interchangeable source profiles.
-// Ordinary locals retain an inferred boundary and contextualize subsequent
-// RHS expressions; straight-line transaction assignments only declare boundaries
-// for annotations (branch entry separately seeds inferred capture boundaries).
-enum class LocalBindingPolicy { Ordinary, Transaction };
-struct PreparedLocalBinding {
-  StringRef name;
-  std::optional<BindingBoundary> boundary;
-};
-struct LocalAssignmentBinding {
-  PreparedLocalBinding destination;
-  std::optional<Type> expected;
-};
-// A typed source access, not a second expression IR. Resolution never evaluates
-// an index. Its SSA and parent snapshot are filled only at the caller's original
-// evaluation point, and then reused for reconstruction and write selectors.
-struct TypedAccessStep {
-  DictionaryAttr node;
-  size_t depth;
-  Type parentType, type;
-  DictionaryAttr field;
-  Value index, parent;
-};
-struct TypedAccessPath {
-  // All sites share the target path followed by zero or more `value` steps.
-  // Keep one reserved source cursor; accessSite references are transient.
-  AstNode cursor;
-  DictionaryAttr root;
-  size_t baseDepth;
-  Type rootType;
-  SmallVector<TypedAccessStep, 2> steps;
-  StringRef name() const { return AstNode{root, {}}.string("id"); }
-};
-// Borrowed only while lowering an ordinary Module statement. Declarations and
-// callable registration remain owned by the surrounding Module dispatcher.
-struct ModuleStatementContext {
-  llvm::StringMap<Instance *> &instances;
-  const llvm::StringMap<Value> &values;
-  const llvm::StringSet<> &protectedNames;
-  llvm::StringSet<> &assignedNames;
-};
-struct BranchStatementContext {
-  FlatSymbolRefAttr symbol;
-  llvm::StringMap<Instance *> &instances;
-  ModuleStatementContext *module = nullptr;
-};
-
 // One entry of the rule result suffix that a source instrumentation site
 // contributes. A source assertion contributes exactly one entry; a source
 // observation contributes one entry per hardware value operand, or a single
@@ -663,18 +566,6 @@ private:
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
                                    bool allowScalar = false);
-  FailureOr<SmallVector<Value>>
-  lowerReturn(const ModuleDecl &decl, const AstNode &node, OpBuilder &at,
-              llvm::StringMap<Value> &values,
-              llvm::StringMap<Instance *> &instances);
-  LogicalResult validateRuleParameters(const AstNode &rule);
-  LogicalResult validateRuleFormalName(const AstNode &formal,
-                                       ArrayRef<std::string> boundNames);
-  FailureOr<BoundRuleFormal> bindRuleFormal(const AstNode &formal,
-                                            const AstNode &actual, Value value,
-                                            BindingBoundary binding,
-                                            bool ownerActual, OpBuilder &at,
-                                            FlatSymbolRefAttr symbol);
   LogicalResult chargeSourceWalk(const AstNode &node, SourceWalkSummary &summary,
                                 bool expressionNode = true);
   LogicalResult scanValueHelpers();
@@ -707,10 +598,6 @@ private:
                                  const TableQueryHooks &hooks, OpBuilder &at,
                                  FlatSymbolRefAttr symbol,
                                  const llvm::StringMap<Value> &values);
-  FailureOr<SmallVector<Value>>
-  behavioralCall(ModuleDecl &decl, const AstNode &call, OpBuilder &at,
-                 llvm::StringMap<Value> &values, ArrayRef<StateOwner> states,
-                 bool statementCall = false, bool tupleCall = false);
   LogicalResult emitStructuredModule(ModuleDecl &decl);
   ac::StaticExprAttr literal(uint64_t value, const AstNode &node,
                              FlatSymbolRefAttr owner);
@@ -854,22 +741,6 @@ private:
                                 const llvm::StringSet<> &protectedNames);
   LogicalResult validateModuleStatement(const AstNode &statement,
                                         const ModuleStatementContext &context);
-  // Source assertion sites only. A structural rule publishes its observations
-  // through the module-level instrumentation pass, so the rule result suffix it
-  // reserves must not include them.
-  size_t countSourceAssertions(const AstNode &parent, StringRef field);
-  // Capture groups the rule result suffix must carry: source assertion sites
-  // plus one group per hardware value operand of a rule-body `log`/`report`
-  // (or a single value-less group for a purely literal `log`). Both the
-  // behavioral rule lowering that reserves the suffix and the walker that fills
-  // it must agree, so both derive the count here.
-  size_t countSourceChecks(const AstNode &parent, StringRef field);
-  // The hardware value operands of one `log`/`report` call in source order.
-  // Literal string items stay in the static spec; every other item is a value.
-  // Returns false when the call is not a well-formed observation, leaving the
-  // diagnostic to the caller that accepts the site.
-  bool observationValueItems(const AstNode &call, StringRef intrinsic,
-                             SmallVectorImpl<AstNode> &items);
   // Validate one `log`/`report` call and build its closed static spec together
   // with its ordered hardware value operands. Shared by the pure-module
   // instrumentation pass and the behavioral rule-body capture so both accept
@@ -889,9 +760,7 @@ private:
                                    FlatSymbolRefAttr owner,
                                    BranchEnvironment &environment);
   // Capture one rule-body `log`/`report` site onto the rule result suffix. The
-  // observation is published as `ac.observe` at module scope by
-  // publishSourceChecks once the ordinary behavioral/final rule operation
-  // exists, exactly like a source assertion on that path.
+  // observation is captured with its value and selected path.
   LogicalResult captureRuleObservation(const AstNode &rule,
                                        const AstNode &statement, OpBuilder &at,
                                        FlatSymbolRefAttr owner,
@@ -901,8 +770,6 @@ private:
       llvm::StringMap<Value> &values,
       llvm::StringMap<Instance *> &instances,
       llvm::StringMap<SmallVector<Value>> *captures = nullptr);
-  LogicalResult publishSourceChecks(Operation *rule, RuleEvaluation &evaluation,
-                                    OpBuilder &at, FlatSymbolRefAttr owner);
   LogicalResult structuralBinding(const AstNode &call, OpBuilder &at,
                                   FlatSymbolRefAttr owner,
                                   BranchEnvironment &environment);
@@ -1095,7 +962,6 @@ private:
   llvm::DenseSet<DictionaryAttr> structuralCallSites;
   llvm::StringMap<unsigned> queueNameWrites;
   ModuleDecl *activeBehavioralDecl = nullptr;
-  SmallVector<StateOwner> *activeStates = nullptr;
   RuleEvaluation *activeRule = nullptr;
   ModuleStatementContext *activeModuleStatements = nullptr;
   SourceEffectContext *activeSourceEffects = nullptr;
@@ -1116,7 +982,6 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportMemoryCalls.inc"
 #include "PythonImportMemoryPreparation.inc"
 #include "PythonImportQueues.inc"
-#include "PythonImportRuleCall.inc"
 #include "PythonImportValueHelpers.inc"
 #include "PythonImportSourceCalls.inc"
 #include "PythonImportTransactions.inc"
@@ -4297,66 +4162,6 @@ FailureOr<Value> Importer::trueValue(const AstNode &node, OpBuilder &at,
       ->getResult(0);
 }
 
-size_t Importer::countSourceAssertions(const AstNode &parent, StringRef field) {
-  size_t count = 0;
-  for (size_t i = 0; i < parent.array(field).size(); ++i) {
-    AstNode statement = parent.item(field, i);
-    if (statement.kind() == "Assert")
-      ++count;
-    else if (statement.kind() == "If")
-      count += countSourceAssertions(statement, "body") +
-               countSourceAssertions(statement, "orelse");
-    else if (statement.kind() == "Match")
-      for (size_t arm = 0; arm < statement.array("cases").size(); ++arm)
-        count += countSourceAssertions(statement.item("cases", arm), "body");
-  }
-  return count;
-}
-
-bool Importer::observationValueItems(const AstNode &call,
-                                     StringRef observationKind,
-                                     SmallVectorImpl<AstNode> &items) {
-  if (call.kind() != "Call" || !call.array("keywords").empty())
-    return false;
-  size_t first = observationKind == "log" ? 2 : 1;
-  if (observationKind == "report" && call.array("args").size() != 2)
-    return false;
-  for (size_t i = first; i < call.array("args").size(); ++i) {
-    AstNode item = call.item("args", i);
-    auto text = item.kind() == "Constant"
-                    ? dyn_cast_or_null<StringAttr>(item.get("value"))
-                    : StringAttr();
-    if (!text)
-      items.push_back(item);
-  }
-  return true;
-}
-
-size_t Importer::countSourceChecks(const AstNode &parent, StringRef field) {
-  // Source assertions are admitted at any depth; a source observation is only
-  // admitted as an unconditional rule statement, so only the rule body's own
-  // top level contributes observation groups.
-  size_t count = countSourceAssertions(parent, field);
-  for (size_t i = 0; i < parent.array(field).size(); ++i) {
-    AstNode statement = parent.item(field, i);
-    if (statement.kind() != "Expr")
-      continue;
-    AstNode call = statement.child("value");
-    StringRef observationKind;
-    if (call.kind() == "Call" && intrinsic(call.child("func"), "log"))
-      observationKind = "log";
-    else if (call.kind() == "Call" && intrinsic(call.child("func"), "report"))
-      observationKind = "report";
-    if (observationKind.empty())
-      continue;
-    SmallVector<AstNode, 4> items;
-    if (!observationValueItems(call, observationKind, items))
-      continue;
-    count += std::max<size_t>(1, items.size());
-  }
-  return count;
-}
-
 FailureOr<Value> Importer::checkAnd(Value lhs, Value rhs, const AstNode &node,
                                     OpBuilder &at, FlatSymbolRefAttr symbol) {
   Value result = createOp(at, node.location(b.getContext(), source.path),
@@ -4489,87 +4294,6 @@ LogicalResult Importer::captureRuleObservation(const AstNode &rule,
     capture.condition = capture.observationCarriesValue ? values[index] : *path;
     checks.insert(checks.begin() + activeRule->observationEntries++, capture);
   }
-  return success();
-}
-
-LogicalResult Importer::publishSourceChecks(Operation *rule,
-                                            RuleEvaluation &evaluation,
-                                            OpBuilder &at,
-                                            FlatSymbolRefAttr symbol) {
-  if (evaluation.checks.empty())
-    return success();
-  SmallVector<Attribute> required;
-  unsigned first = rule->getNumResults() - 2 * evaluation.checks.size();
-  // The rule result suffix is declared with one-bit slots because a source
-  // assertion yields Boolean condition/path values, which the declared slot
-  // type already accepts. A source observation yields a hardware value of any
-  // type, so only its value slot is republished with the resolved type. The
-  // structural lowering retypes every result from its yielded value, which
-  // makes this a no-op there; the behavioral lowering has no such pass.
-  auto retypeValue = [&](unsigned index, const SourceCheckCapture &capture) {
-    rule->getResult(first + 2 * index).setType(capture.condition.getType());
-  };
-  unsigned observationOrdinal = 0;
-  for (size_t index = 0; index < evaluation.checks.size();) {
-    const SourceCheckCapture &check = evaluation.checks[index];
-    if (!check.observationKind) {
-      auto identity = at.getDictionaryAttr(
-          {at.getNamedAttr("registration", rule->getAttr("occurrence")),
-           at.getNamedAttr("check",
-                           sourceOccurrence(at, symbol, check.statement)),
-           at.getNamedAttr("obligation", at.getI64IntegerAttr(0))});
-      auto kind = at.getStringAttr("assert");
-      auto location = sourceSpan(at, source.path, check.statement);
-      required.push_back(at.getDictionaryAttr(
-          {at.getNamedAttr("id", identity), at.getNamedAttr("kind", kind),
-           at.getNamedAttr("location", location)}));
-      SmallVector<NamedAttribute> attrs{
-          at.getNamedAttr("kind", kind), at.getNamedAttr("location", location),
-          at.getNamedAttr("ac.check_id", identity)};
-      if (check.message)
-        attrs.push_back(at.getNamedAttr("ac.message", check.message));
-      createOp(at, check.statement.location(b.getContext(), source.path),
-               ac::SourceExpectOp::getOperationName(),
-               ValueRange{rule->getResult(first + 2 * index),
-                          rule->getResult(first + 2 * index + 1)},
-               {}, attrs);
-      ++index;
-      continue;
-    }
-    // One `ac.observe` per source site: collect the consecutive entries the
-    // site contributed, then publish with the shared true path plus every
-    // hardware value operand. This is the same op shape the pure-module
-    // instrumentation pass emits for the same source statement.
-    size_t end = index + 1;
-    while (end < evaluation.checks.size() &&
-           sameSourceSite(evaluation.checks[end].statement, check.statement))
-      ++end;
-    SmallVector<Value> operands{rule->getResult(first + 2 * index + 1)};
-    for (size_t item = index; item < end; ++item) {
-      if (!evaluation.checks[item].observationCarriesValue)
-        continue;
-      operands.push_back(rule->getResult(first + 2 * item));
-      retypeValue(item, evaluation.checks[item]);
-    }
-    auto identity = at.getDictionaryAttr(
-        {at.getNamedAttr("registration",
-                         sourceOccurrence(at, symbol, check.observationRule)),
-         at.getNamedAttr("site", sourceOccurrence(at, symbol, check.statement)),
-         at.getNamedAttr("ordinal", at.getI64IntegerAttr(observationOrdinal++)),
-         at.getNamedAttr("invocation", at.getArrayAttr({})),
-         at.getNamedAttr("owner",
-                         at.getDictionaryAttr({at.getNamedAttr(
-                             "instance_path", at.getArrayAttr({}))}))});
-    createOp(at, check.statement.location(b.getContext(), source.path),
-             ac::SourceObserveOp::getOperationName(), operands, {},
-             {at.getNamedAttr("kind", check.observationKind),
-              at.getNamedAttr("spec", check.observationSpec),
-              at.getNamedAttr("ac.observation_id", identity),
-              at.getNamedAttr("ac.location",
-                              sourceSpan(at, source.path, check.statement))});
-    index = end;
-  }
-  rule->setAttr("ac.required_checks", at.getArrayAttr(required));
   return success();
 }
 
