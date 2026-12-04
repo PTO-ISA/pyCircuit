@@ -1108,24 +1108,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return error() << "queue ready_policy requires 'local_occupancy' or "
                         "'downstream_pop'";
     ac::HardwareAnalysis analysis(*body);
-    auto configuration = [&](ac::StaticExprAttr expr,
-                             int64_t fallback) -> FailureOr<int64_t> {
-      if (!expr)
-        return fallback;
-      auto value = analysis.evaluateStatic(
-          expr, {}, at.getBlock()->getParentOp());
-      if (failed(value))
-        return failure();
-      auto integer = dyn_cast<ac::MathIntAttr>(*value);
-      if (!integer)
-        return error() << "queue configuration requires a static integer";
-      int64_t parsed = 0;
-      if (integer.getCanonicalValue().getAsInteger(10, parsed))
-        return error() << "queue configuration requires a static integer";
-      return parsed;
+    auto configuration = [&](StringRef name, ac::StaticExprAttr expr,
+                             uint64_t fallback) -> FailureOr<IntegerAttr> {
+      uint64_t size = fallback;
+      if (expr) {
+        auto value = analysis.evaluateStatic(expr, {}, at.getBlock()->getParentOp());
+        if (failed(value))
+          return failure();
+        auto integer = dyn_cast<ac::MathIntAttr>(*value);
+        if (!integer)
+          return error() << "queue " << name << " requires a static integer";
+        if (integer.getCanonicalValue().getAsInteger(10, size) || !size)
+          return error() << "queue " << name << " must be positive and fit u64";
+      }
+      if (size <= uint64_t(std::numeric_limits<int64_t>::max()))
+        return at.getI64IntegerAttr(static_cast<int64_t>(size));
+      auto type = IntegerType::get(at.getContext(), 64, IntegerType::Unsigned);
+      return IntegerAttr::get(type, llvm::APInt(64, size));
     };
-    auto depth = configuration(depthExpr, 2);
-    auto latency = configuration(latencyExpr, 1);
+    auto depth = configuration("depth", depthExpr, 2);
+    auto latency = configuration("latency", latencyExpr, 1);
     if (failed(depth) || failed(latency))
       return failure();
     SmallVector<int32_t> segments;
@@ -1136,8 +1138,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         {ac::QueueType::get(b.getContext(), *payload)},
         {at.getNamedAttr("sym_name", at.getStringAttr(name)),
          at.getNamedAttr("element", TypeAttr::get(*payload)),
-         at.getNamedAttr("depth", at.getI64IntegerAttr(*depth)),
-         at.getNamedAttr("latency", at.getI64IntegerAttr(*latency)),
+         at.getNamedAttr("depth", *depth),
+         at.getNamedAttr("latency", *latency),
          at.getNamedAttr("policy", at.getStringAttr(policy)),
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(segments))});

@@ -154,9 +154,10 @@ FailureOr<RequestProjection> planRequests(
        !gap.getInitial().getDefiningOp<ac::BitsConstantOp>()))
     return root.emitOpError("interval 2 requires one known Bits1 wait state");
   for (auto queue : {ingress, egress})
-    if (queue.getPolicy() != "downstream_pop" || queue.getDepth() > 255 ||
-        queue.getLatency() > 255 || queue.getInValid() || queue.getInData() ||
-        queue.getOutReady())
+    if (queue.getPolicy() != "downstream_pop" ||
+        cast<IntegerAttr>(queue.getDepthAttr()).getValue().ugt(255) ||
+        cast<IntegerAttr>(queue.getLatencyAttr()).getValue().ugt(255) ||
+        queue.getInValid() || queue.getInData() || queue.getOutReady())
       return queue.emitOpError("request transport requires a bounded unbound downstream-pop FIFO");
   for (auto call : body.getOps<sac::CallOp>())
     if (call.getReceiver() != worker.getHandle() || call.getInterfaceAttr() ||

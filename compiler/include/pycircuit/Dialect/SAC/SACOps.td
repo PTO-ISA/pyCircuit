@@ -95,7 +95,8 @@ def SAC_QueueOp : SAC_Op<"queue", [
     transactions.
   }];
   let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$element,
-      I64Attr:$depth, I64Attr:$latency, StrAttr:$policy,
+      AnyAttrOf<[I64Attr, UI64Attr]>:$depth,
+      AnyAttrOf<[I64Attr, UI64Attr]>:$latency, StrAttr:$policy,
       Optional<ACIR_BitsType>:$in_valid, Optional<AnyType>:$in_data,
       Optional<ACIR_BitsType>:$out_ready);
   let results = (outs ACIR_QueueType:$handle);

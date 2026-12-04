@@ -523,11 +523,9 @@ ParseResult QueueOp::parse(OpAsmParser &parser, OperationState &result) {
       parser.parseKeyword("element") ||
       parser.parseAttribute(element, "element", result.attributes) ||
       parser.parseKeyword("depth") ||
-      parser.parseAttribute(depth, builder.getI64Type(), "depth",
-                            result.attributes) ||
+      parser.parseAttribute(depth, "depth", result.attributes) ||
       parser.parseKeyword("latency") ||
-      parser.parseAttribute(latency, builder.getI64Type(), "latency",
-                            result.attributes) ||
+      parser.parseAttribute(latency, "latency", result.attributes) ||
       parser.parseKeyword("policy") ||
       parser.parseAttribute(policy, "policy", result.attributes) ||
       parser.parseOptionalAttrDict(result.attributes))
@@ -560,10 +558,17 @@ void QueueOp::print(OpAsmPrinter &printer) {
   printer.printSymbolName(getSymName());
   printer << " element ";
   printer.printAttributeWithoutType(getElementAttr());
+  auto printSize = [&](Attribute size) {
+    auto type = cast<IntegerType>(cast<IntegerAttr>(size).getType());
+    if (type.isUnsigned())
+      printer.printAttribute(size);
+    else
+      printer.printAttributeWithoutType(size);
+  };
   printer << " depth ";
-  printer.printAttributeWithoutType(getDepthAttr());
+  printSize(getDepthAttr());
   printer << " latency ";
-  printer.printAttributeWithoutType(getLatencyAttr());
+  printSize(getLatencyAttr());
   printer << " policy ";
   printer.printAttributeWithoutType(getPolicyAttr());
   printer.printOptionalAttrDict(
@@ -594,8 +599,10 @@ void QueueOp::print(OpAsmPrinter &printer) {
 LogicalResult QueueOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
-  if (getDepthAttr().getInt() < 1)
-    return emitOpError("depth must be at least 1");
+  if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getDepthAttr())))
+    return emitOpError("depth must be positive and fit u64");
+  if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getLatencyAttr())))
+    return emitOpError("latency must be positive and fit u64");
   StringRef policy = getPolicy();
   if (policy != "local_occupancy" && policy != "downstream_pop")
     return emitOpError("policy must be local_occupancy or downstream_pop");

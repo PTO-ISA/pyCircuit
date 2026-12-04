@@ -1355,12 +1355,11 @@ LogicalResult verifyFifoPrimitive(PrimitiveOp primitive,
   auto element = primitive->getAttrOfType<TypeAttr>("element");
   auto policy = primitive->getAttrOfType<StringAttr>("ready_policy");
   auto positive = [&](StringRef key) {
-    auto value = primitive->getAttrOfType<IntegerAttr>(key);
-    return value && value.getType().isSignlessInteger(64) && value.getInt() > 0;
+    return ac::detail::isPositiveQueueSize(primitive->getAttrOfType<IntegerAttr>(key));
   };
   if (!element || !positive("depth") || !positive("latency") || !policy ||
       (policy.getValue() != "local_occupancy" && policy.getValue() != "downstream_pop"))
-    return primitive.emitOpError("FIFO requires element, positive i64 depth/latency and ready_policy");
+    return primitive.emitOpError("FIFO requires element, positive u64 depth/latency and ready_policy");
   if (failed(verifyValueType(hardware, element.getValue(), primitive)))
     return failure();
   return verifyPayloadConstraint(primitive, element.getValue(), hardware);

@@ -39,6 +39,17 @@ mlir::LogicalResult shapeSchema(mlir::ArrayAttr shape,
 
 using EmitError = llvm::function_ref<mlir::InFlightDiagnostic()>;
 
+// Queue geometry keeps the usual signless i64 representation and uses ui64
+// for the portion of the supported range above INT64_MAX.
+inline bool isPositiveQueueSize(mlir::IntegerAttr size) {
+  if (!size || size.getValue().isZero())
+    return false;
+  auto type = mlir::dyn_cast<mlir::IntegerType>(size.getType());
+  return type && type.getWidth() == 64 &&
+         (type.isUnsigned() ||
+          (type.isSignless() && !size.getValue().isNegative()));
+}
+
 // Observation grammar shared by the native SourceObserveOp and ModuleOp
 // verifiers (ops layer, where these are defined) and the staged check-plan
 // tier, which re-runs the structure before resolving the observation owner.
