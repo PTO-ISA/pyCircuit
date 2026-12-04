@@ -696,8 +696,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const auto &wide = wholeOutputs[program.rootIndex];
   llvm::SmallDenseSet<unsigned> declaredInputs;
   const auto *whole = wholeInput(definition);
-  for (const auto &output : definition.outputs)
-    if (!output.requiresPreparation && !wide.contains(output.port.port))
+  for (auto [index, output] : llvm::enumerate(definition.outputs))
+    if (!preparesOutput(program.rootIndex, index) && !wide.contains(output.port.port))
       declaredInputs.insert(output.inputs.begin(), output.inputs.end());
   if (!whole)
     declaredInputs.insert(definition.preparationInputs.begin(), definition.preparationInputs.end());
@@ -769,11 +769,14 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     if (leaf == leaves->end())
       return root.emitOpError("unresolved behavioral output layout");
     SmallVector<std::string> actuals;
-    if (!output.requiresPreparation)
+    if (!preparesOutput(program.rootIndex, index))
       for (unsigned input : output.inputs)
         actuals.push_back(wireName(input));
-    auto value = "pyc_body." + functionName(index) + '(' + join(actuals, ", ") + ')';
-    usedOutputs[program.rootIndex].set(index);
+    const bool shared = rootSampleOutputs.test(index);
+    auto accessor = shared ? sampleOutputName(index) : functionName(index);
+    auto value = "pyc_body." + accessor + '(' + join(actuals, ", ") + ')';
+    if (!shared)
+      usedOutputs[program.rootIndex].set(index);
     const auto &port = outputs[output.port.port];
     if (!reuseAll && pairedOutputs.test(index))
       work << "    if (!pyc_reuse_low_outputs)\n  ";
