@@ -315,8 +315,10 @@ SmallVector<Value, 3> exportRow(const Recovery &recovery) {
     producer->setAttr("output_names", builder.getArrayAttr(names));
     yield->setOperands(outputs);
     builder.setInsertionPoint(call);
+    SmallVector<Type> callTypes(call->getResultTypes());
+    llvm::append_range(callTypes, ArrayRef(types).drop_front(call.getNumResults()));
     result = makeOperation(builder, call.getLoc(), CallOp::getOperationName(),
-                           call.getInputs(), types, call->getAttrs());
+                           call.getInputs(), callTypes, call->getAttrs());
     call->replaceAllUsesWith(result->getResults().take_front(call.getNumResults()));
     call.erase();
   }

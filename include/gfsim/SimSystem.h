@@ -5,6 +5,7 @@
 #include "gfsim/SimModule.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -15,6 +16,13 @@ namespace gfsim {
 enum class SimSystemState { PreBuild, Built, Ready, Failed };
 enum class SimStepResult { InvalidState, Running, Quiescent, Failed };
 enum class SimFailurePhase { None, Build, Evaluate, Check, Drive, Xfer };
+
+struct SimWindowResult {
+  std::size_t completedSamples;
+  SimStepResult status;
+  // Closed generated replay reports fully committed cycles served from a preview.
+  std::size_t previewedCycles = 0;
+};
 
 struct SimFailureInfo {
   SimFailurePhase phase = SimFailurePhase::None;
@@ -48,6 +56,10 @@ public:
       return false;
     roots_.push_back(&module);
     return true;
+  }
+
+  bool OwnsOnly(const SimModule &module) const noexcept {
+    return roots_.size() == 1 && roots_.front() == &module;
   }
 
   void Build() {
@@ -93,6 +105,25 @@ public:
     }
 
     return Xfer() ? SimStepResult::Running : SimStepResult::Failed;
+  }
+
+  // Both callbacks receive the zero-based sample index. Sample observes the
+  // successful Step after the whole system has committed it.
+  template <class Drive, class Sample>
+  SimWindowResult Replay(std::size_t samples, Drive &&drive, Sample &&sample) {
+    if (state_ == SimSystemState::Failed)
+      return {0, SimStepResult::Failed};
+    if (state_ != SimSystemState::Ready)
+      return {0, SimStepResult::InvalidState};
+
+    for (std::size_t index = 0; index < samples; ++index) {
+      drive(index);
+      const auto status = Step();
+      if (status != SimStepResult::Running)
+        return {index, status};
+      sample(index);
+    }
+    return {samples, SimStepResult::Running};
   }
 
   void Reset() noexcept {

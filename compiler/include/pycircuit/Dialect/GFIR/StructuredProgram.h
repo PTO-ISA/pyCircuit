@@ -320,9 +320,15 @@ mlir::FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package);
 /// On change the old analysis no longer applies. Reverify before emission.
 bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &program);
 
+/// Preserve a proven local shift history as one logical Table state.
+/// On change the old analysis no longer applies. Reverify before emission.
+bool compactStructuredHistoryState(mlir::ModuleOp package,
+                                  const StructuredProgram &program);
+
 /// Export demanded committed fields through private structured calls.
-bool projectStructuredStateReads(mlir::ModuleOp package,
-                                 const StructuredProgram &program);
+bool projectStructuredFields(mlir::ModuleOp package,
+                             const StructuredProgram &program,
+                             bool committedStateOnly = false);
 void registerStructuredGFIRPasses();
 
 } // namespace acir::gfir

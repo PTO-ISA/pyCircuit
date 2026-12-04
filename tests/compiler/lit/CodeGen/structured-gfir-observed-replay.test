@@ -1,0 +1,9 @@
+# The same generated root supports sparse observation during ordinary four-state Steps.
+# RUN: %pycircuit_emit %S/structured-gfir-record-publication.mlir --input-stage gfir --target cpp --cpp-entry observed-replay > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-observed-replay.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: %t.exe
+# RUN: %pycircuit_emit %inputs/structured-gfir-availability.mlir --input-stage gfir --target cpp --cpp-entry observed-replay > %t.availability.json
+# RUN: %python %inputs/unpack_bundle.py %t.availability.json %t.availability.cpp
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -DTEST_CONDITIONAL_OUTPUT -I%include -I%t.availability.cpp %inputs/structured-gfir-observed-replay.cpp @%t.availability.cpp/sources.rsp "$RTLIB" -o %t.availability.exe
+# RUN: %t.availability.exe

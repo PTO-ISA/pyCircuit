@@ -14,25 +14,56 @@ namespace {
 
 using ProjectionPath = SmallVector<Operation *, 3>;
 
-bool isStaticRow(ac::TableGetOp lookup, ac::HardwareAnalysis &analysis) {
+bool isStaticRow(ac::TableGetOp lookup, ac::HardwareAnalysis &analysis,
+                 bool committedStateOnly) {
   auto table = cast<ac::TableType>(lookup.getInput().getType());
+  if (table.getShape().size() != 1)
+    return false;
   auto constant = lookup.getIndex().getDefiningOp<ac::BitsConstantOp>();
-  if (!constant || table.getShape().size() != 1)
+  auto literal = committedStateOnly ? ac::BitsConstant4Op{}
+                                   : lookup.getIndex().getDefiningOp<ac::BitsConstant4Op>();
+  if (!constant && !literal)
     return false;
   auto width = analysis.getPackedWidth(lookup.getIndex().getType(), {}, lookup);
   auto size = analysis.getTableSize(table, {}, lookup);
+  if (failed(width) || failed(size))
+    return false;
+  if (literal) {
+    auto pattern = literal.getPattern();
+    return pattern.find_first_not_of("01") == StringRef::npos &&
+           llvm::APInt(*width, pattern, 2).ult(*size);
+  }
   auto value = analysis.evaluateStatic(constant.getValue(), {}, constant);
-  if (failed(width) || failed(size) || failed(value))
+  if (failed(value))
     return false;
   auto integer = dyn_cast<ac::MathIntAttr>(*value);
   return integer && llvm::APSInt(integer.getCanonicalValue()).zextOrTrunc(*width).ult(*size);
 }
 
+Value constructedField(Value value, ac::StructGetOp projection,
+                       const ac::HardwareAnalysis &analysis) {
+  auto create = value.getDefiningOp<ac::StructCreateOp>();
+  if (!create)
+    return {};
+  auto record = analysis.lookupStruct(create.getResult().getType());
+  for (auto [index, field] : llvm::enumerate(record.getFields())) {
+    if (cast<DictionaryAttr>(field).getAs<StringAttr>("name") !=
+        projection.getFieldAttr())
+      continue;
+    Value source = create.getValues()[index];
+    if (ac::areEquivalentHardwareTypes(source.getType(),
+                                       projection.getResult().getType()))
+      return source;
+    break;
+  }
+  return {};
+}
+
 void collectProjections(Value value, Block *graph, ProjectionPath &projection,
                         SmallVectorImpl<ProjectionPath> &result,
-                        ac::HardwareAnalysis &analysis) {
+                        ac::HardwareAnalysis &analysis, bool committedStateOnly) {
   for (Operation *user : value.getUsers()) {
-    if (user->getBlock() != graph)
+    if (user->getBlock() != graph || user->use_empty())
       continue;
     if (auto field = dyn_cast<ac::StructGetOp>(user)) {
       projection.push_back(user);
@@ -40,10 +71,11 @@ void collectProjections(Value value, Block *graph, ProjectionPath &projection,
       if (isa<ac::BitsType, ac::EnumType>(member.getType()))
         result.push_back(projection);
       else
-        collectProjections(member, graph, projection, result, analysis);
+        collectProjections(member, graph, projection, result, analysis,
+                           committedStateOnly);
       projection.pop_back();
     } else if (auto lookup = dyn_cast<ac::TableGetOp>(user)) {
-      if (lookup.getInput() != value || !isStaticRow(lookup, analysis))
+      if (lookup.getInput() != value || !isStaticRow(lookup, analysis, committedStateOnly))
         continue;
       projection.push_back(user);
       result.push_back(projection);
@@ -58,11 +90,18 @@ Operation *projectOp(OpBuilder &builder, Operation *original, ValueRange operand
     return user->getBlock() == builder.getInsertionBlock() &&
         user->getName() == original->getName() &&
         user->getAttrs() == original->getAttrs() &&
-        llvm::equal(user->getResultTypes(), original->getResultTypes()) &&
+        user->getNumResults() == original->getNumResults() &&
+        llvm::all_of(llvm::zip_equal(user->getResultTypes(), original->getResultTypes()),
+                     [](auto pair) {
+                       return ac::areEquivalentHardwareTypes(std::get<0>(pair),
+                                                             std::get<1>(pair));
+                     }) &&
         llvm::equal(user->getOperands(), operands);
   };
   if (operands.empty()) {
     for (auto user : builder.getInsertionBlock()->getOps<ac::BitsConstantOp>())
+      if (match(user)) return user;
+    for (auto user : builder.getInsertionBlock()->getOps<ac::BitsConstant4Op>())
       if (match(user)) return user;
   } else {
     for (Operation *user : operands.front().getUsers())
@@ -78,8 +117,8 @@ Operation *projectOp(OpBuilder &builder, Operation *original, ValueRange operand
 
 } // namespace
 
-bool projectStructuredStateReads(mlir::ModuleOp package,
-                                 const StructuredProgram &program) {
+bool projectStructuredFields(mlir::ModuleOp package, const StructuredProgram &program,
+                             bool committedStateOnly) {
   ac::HardwareAnalysis analysis(package);
   llvm::StringMap<SmallVector<CallOp>> calls;
   for (const auto &definition : program.definitions) {
@@ -97,7 +136,12 @@ bool projectStructuredStateReads(mlir::ModuleOp package,
   }
 
   bool changed = false;
-  for (const auto &definition : program.definitions) {
+  // Follow new forwarding projections from callers to callees. Automatic
+  // emission keeps the committed-state path and its existing traversal.
+  const auto &definitions = program.definitions;
+  for (size_t ordinal = 0; ordinal < definitions.size(); ++ordinal) {
+    const auto &definition = definitions[
+        committedStateOnly ? ordinal : definitions.size() - ordinal - 1];
     auto module = definition.module;
     if (module == program.definitions[program.rootIndex].module)
       continue;
@@ -120,33 +164,57 @@ bool projectStructuredStateReads(mlir::ModuleOp package,
     };
     SmallVector<Replacement> replacements;
     llvm::DenseMap<Operation *, unsigned> projectedOps;
+    DenseMap<Operation *, DenseMap<unsigned, Type>> projectedTypes;
     // Find demands before changing any call signature or removing its users.
     for (CallOp caller : callers->second) {
       for (auto [port, input] : llvm::enumerate(yield.getValues())) {
-        if (!input.getDefiningOp<ReadOp>() || !isa<ac::StructType>(input.getType()))
+        if (!isa<ac::StructType, ac::TableType>(input.getType()) ||
+            (committedStateOnly &&
+             (!input.getDefiningOp<ReadOp>() || !isa<ac::StructType>(input.getType()))))
           continue;
         ProjectionPath projection;
         SmallVector<ProjectionPath> paths;
         collectProjections(caller->getResult(port), caller->getBlock(), projection,
-                           paths, analysis);
+                           paths, analysis, committedStateOnly);
         for (const auto &path : paths) {
           OpBuilder builder(yield);
           Value current = input;
           for (auto [depth, step] : llvm::enumerate(path)) {
             projectedOps.try_emplace(step, depth);
-            SmallVector<Value, 2> operands{current};
-            if (auto lookup = dyn_cast<ac::TableGetOp>(step))
-              operands.push_back(projectOp(builder, lookup.getIndex().getDefiningOp(), {})->getResult(0));
-            auto *copy = projectOp(builder, step, operands);
-            current = copy->getResult(0);
+            SmallVector<Value, 2> projectedResults;
+            if (auto field = dyn_cast<ac::StructGetOp>(step))
+              if (Value value = constructedField(current, field, analysis))
+                projectedResults.push_back(value);
+            if (projectedResults.empty()) {
+              SmallVector<Value, 2> operands{current};
+              if (auto lookup = dyn_cast<ac::TableGetOp>(step))
+                operands.push_back(
+                    projectOp(builder, lookup.getIndex().getDefiningOp(), {})->getResult(0));
+              llvm::append_range(projectedResults,
+                                 projectOp(builder, step, operands)->getResults());
+            }
+            current = projectedResults.front();
             if (step != path.back())
               continue;
-            for (auto [source, projected] : llvm::zip(step->getResults(), copy->getResults())) {
+            for (auto [source, projected] : llvm::zip(step->getResults(), projectedResults)) {
               if (source.use_empty())
                 continue;
-              auto existing = llvm::find(results, projected);
-              replacements.push_back({caller, source, static_cast<unsigned>(existing - results.begin())});
-              if (existing != results.end())
+              auto &callerTypes = projectedTypes[caller];
+              // A producer port can be shared across callers with different
+              // type provenance. Each call's SSA users require its exact type.
+              unsigned slot = 0;
+              for (; slot < results.size(); ++slot) {
+                if (results[slot] != projected)
+                  continue;
+                Type type = slot < caller.getNumResults()
+                    ? caller.getResult(slot).getType() : callerTypes.lookup(slot);
+                if (!type || type == source.getType())
+                  break;
+              }
+              replacements.push_back({caller, source, slot});
+              if (slot >= caller.getNumResults())
+                callerTypes.try_emplace(slot, source.getType());
+              if (slot < results.size())
                 continue;
               std::string name = "state_field_" + std::to_string(results.size());
               while (!used.insert(name).second)
@@ -176,7 +244,12 @@ bool projectStructuredStateReads(mlir::ModuleOp package,
       builder.setInsertionPoint(call);
       OperationState state(call.getLoc(), call->getName());
       state.addOperands(call.getInputs());
-      state.addTypes(types);
+      SmallVector<Type> callTypes(call->getResultTypes());
+      llvm::append_range(callTypes, ArrayRef(types).drop_front(call.getNumResults()));
+      if (auto found = projectedTypes.find(call); found != projectedTypes.end())
+        for (auto [slot, type] : found->second)
+          callTypes[slot] = type;
+      state.addTypes(callTypes);
       state.addAttributes(call->getAttrs());
       expanded[call] = builder.create(state);
     }

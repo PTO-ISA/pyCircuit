@@ -4,11 +4,13 @@
 #w5 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<5>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "row_write.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 #low = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<0>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "row_write.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 #w8 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "row_write.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+#w8_use = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "row_write.py", line = 2 : i64, column = 1 : i64, end_line = 2 : i64, end_column = 2 : i64}}>
 #w128 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<128>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "row_write.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 !b1 = !ac.bits<#w1>
 !b3 = !ac.bits<#w3>
 !b5 = !ac.bits<#w5>
 !b8 = !ac.bits<#w8>
+!b8_use = !ac.bits<#w8_use>
 !b128 = !ac.bits<#w128>
 !Table = !ac.table<[#w2], !b8>
 !Tag = !ac.struct<"Tag">
@@ -17,8 +19,8 @@
 module attributes {gfir.contract = 1 : i64} {
   ac.struct "Tag" fields [{name = "high", type = !b5}, {name = "low", type = !b3}]
   ac.struct "State" fields [{name = "wide", type = !b128}, {name = "rows", type = !Table}, {name = "tag", type = !Tag}]
-  gfir.module @Update(%old: !State, %outer: !b1, %inner: !b1, %index: !b1, %data: !b8, %tag: !b8) -> (!State)
-      attributes {source_owner = {package = "", path = "row_write.py"}, input_names = ["old", "outer", "inner", "index", "data", "tag"], output_names = ["next"]} {
+  gfir.module @Update(%old: !State, %outer: !b1, %inner: !b1, %index: !b1, %data: !b8, %tag: !b8) -> (!State, !b8)
+      attributes {source_owner = {package = "", path = "row_write.py"}, input_names = ["old", "outer", "inner", "index", "data", "tag"], output_names = ["next", "tag_echo"]} {
     %rows = ac.struct.get %old["rows"] : (!State) -> !Table
     %wide = ac.struct.get %old["wide"] : (!State) -> !b128
     %updated = "ac.table.map"(%rows, %index, %data) ({
@@ -41,7 +43,7 @@ module attributes {gfir.contract = 1 : i64} {
     %tag_low = "ac.bits.extract"(%tag) {low = #low} : (!b8) -> !b3
     %next_tag = ac.struct.create(%tag_high, %tag_low) : (!b5, !b3) -> !Tag
     %next = ac.struct.create(%wide, %next_rows, %next_tag) : (!b128, !Table, !Tag) -> !State
-    gfir.yield %next : !State
+    gfir.yield %next, %tag : !State, !b8
   }
   gfir.module @Top(%outer: !b1, %inner: !b1, %index: !b1, %data: !b8, %tag: !b8) -> (!State)
       attributes {source_owner = {package = "", path = "row_write.py"}, input_names = ["outer", "inner", "index", "data", "tag"], output_names = ["old"], domains = ["default"]} {
@@ -55,8 +57,9 @@ module attributes {gfir.contract = 1 : i64} {
     gfir.var @state init %state : !State
     %old = gfir.read @state : !State
     gfir.instance @update of @Update
-    %next = gfir.call @update(%old, %outer, %inner, %index, %data, %tag) : (!State, !b1, !b1, !b1, !b8, !b8) -> !State
-    gfir.rule @step(%candidate = %next : !State) -> () {
+    %next, %tag_echo = gfir.call @update(%old, %outer, %inner, %index, %data, %tag) : (!State, !b1, !b1, !b1, !b8, !b8) -> (!State, !b8_use)
+    // Recovery extends the call but the Rule capture keeps its use-site type.
+    gfir.rule @step(%candidate = %next : !State, %echo = %tag_echo : !b8_use) -> () {
       gfir.write @state, %candidate : !State
       gfir.yield
     }

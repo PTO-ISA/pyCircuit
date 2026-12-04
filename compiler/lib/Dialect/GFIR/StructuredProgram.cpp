@@ -1450,6 +1450,54 @@ public:
   }
 };
 
+class CompactStructuredHistoryStatePass
+    : public PassWrapper<CompactStructuredHistoryStatePass, OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CompactStructuredHistoryStatePass)
+  StringRef getArgument() const final { return "gfir-compact-history-state"; }
+  StringRef getDescription() const final {
+    return "Compact a proven single-writer guarded history into a logical Table";
+  }
+  void runOnOperation() final {
+    auto package = getOperation();
+    auto program = analyzeStructured(package);
+    if (failed(program)) {
+      signalPassFailure();
+      return;
+    }
+    if (!compactStructuredHistoryState(package, *program)) {
+      markAllAnalysesPreserved();
+      return;
+    }
+    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+      signalPassFailure();
+  }
+};
+
+class ProjectStructuredFieldsPass
+    : public PassWrapper<ProjectStructuredFieldsPass, OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ProjectStructuredFieldsPass)
+  StringRef getArgument() const final { return "gfir-project-fields"; }
+  StringRef getDescription() const final {
+    return "Forward demanded fields through verified private module outputs";
+  }
+  void runOnOperation() final {
+    auto package = getOperation();
+    auto program = analyzeStructured(package);
+    if (failed(program)) {
+      signalPassFailure();
+      return;
+    }
+    if (!projectStructuredFields(package, *program)) {
+      markAllAnalysesPreserved();
+      return;
+    }
+    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+      signalPassFailure();
+  }
+};
+
 } // namespace
 
 FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
@@ -1459,6 +1507,8 @@ FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
 void registerStructuredGFIRPasses() {
   PassRegistration<VerifyStructuredPass>();
   PassRegistration<RecoverStructuredRowWritePass>();
+  PassRegistration<CompactStructuredHistoryStatePass>();
+  PassRegistration<ProjectStructuredFieldsPass>();
 }
 
 } // namespace acir::gfir

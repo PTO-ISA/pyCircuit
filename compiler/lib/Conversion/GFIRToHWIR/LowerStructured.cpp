@@ -15,6 +15,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -27,6 +28,79 @@ using namespace mlir;
 
 namespace acir {
 namespace {
+
+OwningOpRef<mlir::ModuleOp>
+pruneUnusedAggregates(mlir::ModuleOp package,
+                      const gfir::StructuredProgram &program) {
+  llvm::StringMap<SmallVector<gfir::CallOp>> calls;
+  for (const auto &definition : program.definitions) {
+    auto module = definition.module;
+    for (auto call : module.getBody().front().getOps<gfir::CallOp>()) {
+      auto receiver = call.getReceiverAttr();
+      if (!receiver || call.getInterfaceAttr())
+        continue;
+      auto instance = cast<gfir::InstanceOp>(
+          SymbolTable::lookupSymbolIn(module, receiver.getRootReference()));
+      calls[instance.getCallee()].push_back(call);
+    }
+  }
+
+  // Keep the logical package and its prepared snapshots for behavioral
+  // emission. Only the physical lowering needs to trim these private ports.
+  OwningOpRef<mlir::ModuleOp> reduced;
+  IRMapping mapping;
+  OpBuilder builder(package.getContext());
+  const auto root = program.definitions[program.rootIndex].module;
+  for (const auto &definition : llvm::reverse(program.definitions)) {
+    auto module = definition.module;
+    auto found = calls.find(module.getSymName());
+    if (module == root || found == calls.end())
+      continue;
+    auto current = [&](gfir::CallOp call) {
+      return cast<gfir::CallOp>(reduced ? mapping.lookup(call.getOperation())
+                                      : call.getOperation());
+    };
+    auto signature = module.getFunctionType();
+    llvm::BitVector kept(signature.getNumResults(), true);
+    for (auto [ordinal, type] : llvm::enumerate(signature.getResults()))
+      if (isa<ac::StructType, ac::TableType>(type) &&
+          llvm::all_of(found->second, [&](gfir::CallOp call) {
+            return current(call).getResult(ordinal).use_empty();
+          }))
+        kept.reset(ordinal);
+    if (kept.all())
+      continue;
+    if (!reduced)
+      reduced = cast<mlir::ModuleOp>(package->clone(mapping));
+    module = cast<gfir::ModuleOp>(mapping.lookup(module.getOperation()));
+    auto yield = cast<gfir::YieldOp>(module.getBody().front().getTerminator());
+    SmallVector<Value> values;
+    SmallVector<Attribute> names;
+    for (unsigned ordinal : kept.set_bits()) {
+      values.push_back(yield.getOperand(ordinal));
+      names.push_back(module.getOutputNames()[ordinal]);
+    }
+    module->setAttr("function_type", TypeAttr::get(
+        builder.getFunctionType(signature.getInputs(), ValueRange(values).getTypes())));
+    module->setAttr("output_names", builder.getArrayAttr(names));
+    yield->setOperands(values);
+
+    for (auto original : found->second) {
+      auto call = current(original);
+      builder.setInsertionPoint(call);
+      OperationState state(call.getLoc(), call.getOperationName());
+      state.addAttributes(call->getAttrs());
+      state.addOperands(call.getInputs());
+      for (unsigned ordinal : kept.set_bits())
+        state.addTypes(call.getResult(ordinal).getType());
+      auto *updated = builder.create(state);
+      for (auto [index, ordinal] : llvm::enumerate(kept.set_bits()))
+        call.getResult(ordinal).replaceAllUsesWith(updated->getResult(index));
+      call.erase();
+    }
+  }
+  return reduced;
+}
 
 DictionaryAttr instanceOccurrence(gfir::ModuleOp parent,
                                   gfir::InstanceOp instance, unsigned ordinal,
@@ -375,6 +449,15 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
+  auto reduced = pruneUnusedAggregates(package, *program);
+  if (reduced) {
+    if (failed(verify(*reduced)))
+      return failure();
+    package = *reduced;
+    program = gfir::analyzeStructured(package);
+    if (failed(program))
+      return failure();
+  }
   OwningOpRef<mlir::ModuleOp> candidate =
       mlir::ModuleOp::create(package.getLoc());
   OpBuilder builder(package.getContext());

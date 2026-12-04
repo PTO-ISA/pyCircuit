@@ -1303,7 +1303,53 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                                std::optional<uint64_t> ordinal) {
   for (auto [argument, input] : llvm::zip(body.getArguments(), inputs))
     mapping.map(argument, input);
+
+  // Disjoint field assignments to one candidate do not observe each other.
+  // Materialize them together before any other statement can observe the
+  // candidate or change which writes are reached.
+  unsigned fieldTarget = 0;
+  SmallVector<ArrayAttr> fields;
+  SmallVector<Value> fieldValues;
+  auto flushFields = [&]() -> LogicalResult {
+    if (fields.empty())
+      return success();
+    Value base = local[fieldTarget];
+    SmallVector<Value> guards(fields.size(), one);
+    if (fields.size() > 1 &&
+        failed(hardware.normalizeMergeOperands(base.getType(), fields, guards,
+                                               fieldValues, {}, body.getParentOp())))
+      return failure();
+    SmallVector<Value> operands{base};
+    operands.append(guards);
+    operands.append(fieldValues);
+    auto count = static_cast<int32_t>(fields.size());
+    local[fieldTarget] = make(ac::ValueMergeOp::getOperationName(), operands,
+        {base.getType(), bit}, {
+        builder.getNamedAttr("paths", builder.getArrayAttr(
+            SmallVector<Attribute>(fields.begin(), fields.end()))),
+        builder.getNamedAttr("operandSegmentSizes",
+                             builder.getDenseI32ArrayAttr({1, count, count}))})->getResult(0);
+    fields.clear();
+    fieldValues.clear();
+    return success();
+  };
+
   for (Operation &op : body) {
+    auto write = dyn_cast<gfir::WriteOp>(op);
+    const auto path = plan.writePaths.find(&op);
+    const bool groupedWrite = write && path != plan.writePaths.end() &&
+                              !write.getIndex() && !plan.dataCaptureUses.contains(&op);
+    const unsigned writeTarget = write ? plan.stateAccesses.lookup(write) : 0;
+    if (!fields.empty() &&
+        (!groupedWrite || fieldTarget != writeTarget ||
+         llvm::any_of(fields, [&](ArrayAttr previous) {
+           auto next = path->second.fields;
+           auto common = std::min(previous.size(), next.size());
+           return std::equal(previous.begin(), previous.begin() + common, next.begin());
+         })) &&
+        failed(flushFields()))
+      return failure();
+
     if (sampled) {
       if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end()) {
         for (const auto &use : uses->second) {
@@ -1418,16 +1464,22 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
     } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
       mapping.map(read.getValue(), local[plan.stateAccesses.lookup(read)]);
-    } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
-      unsigned target = plan.stateAccesses.lookup(write);
+    } else if (write) {
+      unsigned target = writeTarget;
       Value value = mapping.lookup(write.getValue());
-      Value previous = local[target];
-      auto path = plan.writePaths.find(write);
-      if (path != plan.writePaths.end())
-        for (auto [field, type] : llvm::zip(path->second.fields, path->second.types))
-          previous = make(ac::StructGetOp::getOperationName(), {previous}, {type}, {
-              builder.getNamedAttr("field", field)})->getResult(0);
+      localIntents[target] = one;
+      if (groupedWrite) {
+        fieldTarget = target;
+        fields.push_back(path->second.fields);
+        fieldValues.push_back(value);
+        continue;
+      }
       if (write.getIndex()) {
+        Value previous = local[target];
+        if (path != plan.writePaths.end())
+          for (auto [field, type] : llvm::zip(path->second.fields, path->second.types))
+            previous = make(ac::StructGetOp::getOperationName(), {previous}, {type}, {
+                builder.getNamedAttr("field", field)})->getResult(0);
         auto next = indexedWrite(previous, mapping.lookup(write.getIndex()), value);
         if (failed(next))
           return failure();
@@ -1440,7 +1492,6 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
             builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})
                     ->getResult(0);
       local[target] = value;
-      localIntents[target] = one;
     } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
       auto &snapshot = sampled->effects[effect];
       snapshot.path = sampled->path;

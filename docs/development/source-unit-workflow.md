@@ -82,8 +82,9 @@ legalized port names and declaration order as the root. Scalar carriers hold up 
 Table input borrows its owning gfsim wire for the duration of the call; the caller
 must keep it alive and stable. The native function checks the selected rows and
 publishes every result together on success. A false return preserves the caller's
-output object. For four-state inputs, the ordinary root `Work()` checks scalar
-masks and selects the existing four-state evaluation when needed. The emitter
+output object. The ordinary `Work()` also uses native evaluation for eligible scalar getters,
+including modules with a single result. If a required input or row contains X/Z,
+it uses the four-state evaluator. The emitter
 diagnoses roots whose result dataflow cannot use this entry.
 
 In the module graph, `ac.table.view` with `kind = "rotate"` reorders the
@@ -92,11 +93,22 @@ rows of a one-dimensional Table of Bits. For length `N` and static offset
 bits. A Rule can combine the rotated value with a new sample and write the
 result to a state variable to advance a delay line.
 
+Behavioral emission also compacts a verified scalar delay line into this
+representation when one Rule owns the full shift, all writes share the same
+hold condition, and the delay states have the same initial value.
+The rewrite preserves the original computations, sampled state ownership and
+four-state selection. Use `pycircuit-opt --gfir-compact-history-state` to
+materialize the same logical Table in a closed GFIR file before hardware
+lowering.
+
 ```mermaid
 flowchart LR
     G["Closed GFIR package"] --> V["Structured verification"]
     V --> N["Recover indexed Table writes when proven"]
-    N --> B["Behavioral C++ with gfsim"]
+    N --> D["Compact same-enable history when proven"]
+    D --> B["Behavioral C++ with gfsim"]
+    V -->|"Optional explicit history compaction"| D
+    D -->|"With pycircuit-opt"| H
     V --> H["Verified HWIR"]
     H --> C["Final C++ with gfsim"]
     H --> R["Verilog"]
@@ -109,6 +121,30 @@ pycircuit-opt verified.gfir.mlir --gfir-to-hwir --ac-verify-hardware -o final.ml
 pycircuit-emit final.mlir --target cpp > final-cpp.json
 pycircuit-emit final.mlir --target verilog > rtl.json
 ```
+
+For closed four-state replay, emit the same verified GFIR with
+`--input-stage gfir --target cpp --cpp-entry observed-replay`. The generated
+`pyc_dut::ObservedReplay` owns a single module root without source
+observations and runs its ordinary samples in order. The driver supplies
+`pyc_dut::Inputs` for each sample and a
+`Projection<Result, Low, Width>` for each output or bit range it needs. Each
+projection pairs increasing sample indices with writable record slots of the
+same length. Keep inputs and indices immutable and use disjoint writable
+record spans during the call. Use the generated port map for result ordinals
+and field offsets. Read a result with an availability companion as a whole.
+
+The runner fills a record only after the corresponding sample succeeds. Its
+value comes from that sample's Work, and its epoch identifies the successful
+commit. A failed sample leaves its record slots untouched and stops replay.
+Unrequested outputs that directly expose committed aggregate state can skip
+publication. Ordinary DUT and RTL output interfaces remain eager.
+
+Use `pycircuit-opt --gfir-project-fields --gfir-verify` to materialize private
+field projections in a closed GFIR package for both backends. The pass follows
+static Struct fields and in-bounds constant Table rows through private calls.
+It keeps the original public root signatures and preserves the producing
+Rule's availability. Apply it explicitly when evaluating a projected package.
+HWIR can omit a private aggregate result with no consumers in the linked graph.
 
 Use `pyc_dut(workers)` or a generated System's `--workers` option to let a
 behavioral model dispatch eligible sibling module preparations through the

@@ -29,6 +29,7 @@ target_include_directories(GFIRDialect PUBLIC
 
 # The structured verifier consumes typed operations from both dialects.
 add_acir_library(GFIRStructured SOURCES
+  CompactStructuredHistoryState.cpp
   ProjectStructuredStateReads.cpp
   RecoverStructuredRowWrite.cpp
   StructuredClocked.cpp
