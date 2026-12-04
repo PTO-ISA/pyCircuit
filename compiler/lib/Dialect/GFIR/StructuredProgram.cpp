@@ -655,7 +655,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         if (failed(expected))
           return failure();
         if (!ac::areEquivalentHardwareTypes(actual, *expected))
-          return op.emitOpError("explicit storage pin type differs from its declaration");
+          return op.emitOpError(memory ? "explicit Memory pin type differs from its declaration"
+                                       : "explicit register pin type differs from its declaration");
         return success();
       };
       for (auto [actual, formal] :
