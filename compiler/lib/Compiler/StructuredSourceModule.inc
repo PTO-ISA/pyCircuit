@@ -497,8 +497,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // immutable result names and participates in the same graph wiring.
   std::optional<llvm::StringMap<unsigned>> graphWrites;
   llvm::StringSet<> graphResultNames;
+  llvm::StringSet<> explicitPinNames;
   for (size_t index = 0; index < decl.node.array("body").size(); ++index) {
     auto statement = decl.node.item("body", index);
+    if (statement.kind() == "Expr") {
+      auto call = statement.child("value");
+      auto receiver = call.child("func");
+      if (call.kind() == "Call" && receiver.kind() == "Name")
+        explicitPinNames.insert(receiver.string("id"));
+    }
     if (statement.kind() != "Assign" || statement.array("targets").size() != 1)
       continue;
     auto rhs = statement.child("value");
@@ -532,6 +539,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     GraphBindings bindings;
   };
   SmallVector<PendingModuleInputs, 0> pendingModuleInputs;
+  struct ExplicitModuleInputs {
+    size_t pending;
+    SmallVector<StringRef> formals;
+    std::unique_ptr<Instance> ports;
+  };
+  llvm::StringMap<ExplicitModuleInputs> explicitModuleInputs;
   struct PendingQueueSides {
     Operation *queue;
     SmallVector<std::optional<AstNode>, 3> sides;
@@ -588,11 +601,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     for (const AstNode &actual : actuals)
       collectActualNames(collectActualNames, actual.value, namesUsed, &directNames);
     for (StringRef name : namesUsed.keys()) {
-      if (Value value = values.lookup(name)) {
+      Value value = values.lookup(name);
+      Instance *instance = instances.lookup(name);
+      if (value)
         result.values.try_emplace(name, value);
-      } else if (Instance *reg = instances.lookup(name)) {
-        result.registers.try_emplace(name, reg);
-      } else if (directNames.contains(name) && graphResultNames.contains(name)) {
+      if (instance)
+        result.registers.try_emplace(name, instance);
+      if (!value && !instance && directNames.contains(name) &&
+          graphResultNames.contains(name)) {
         if (!graphWrites)
           graphWrites.emplace(sourceNameWrites(decl.node));
         if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
@@ -608,6 +624,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       -> LogicalResult {
     for (StringRef name : bindings.forwardNames) {
       Value value = moduleValues.lookup(name);
+      if (explicitModuleInputs.contains(name)) {
+        bindings.registers.try_emplace(name, instances.lookup(name));
+        bindings.values.try_emplace(name, value);
+        continue;
+      }
       if (!value ||
           isa<ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
         return site->emitOpError()
@@ -685,12 +706,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
+    bool explicitPins = !bindingName.empty() && explicitPinNames.contains(bindingName);
     SmallVector<Attribute> integerActuals;
     auto actuals = [&]() -> FailureOr<SmallVector<AstNode>> {
-      if (!parameterFormals || parameterFormals.empty())
+      if (!parameterFormals || parameterFormals.empty()) {
+        if (explicitPins) {
+          if (!call.array("args").empty() || !call.array("keywords").empty())
+            return error() << "explicit Module allocation accepts only static parameters";
+          return SmallVector<AstNode>{};
+        }
         return normalizeCallArguments(
             call, formals, error,
             "module call arguments differ from the callee declaration");
+      }
 
       // The direct-call binder keeps static keywords out of the SSA arguments.
       SmallVector<Attribute> portFormals;
@@ -703,7 +731,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           b.getNamedAttr("type_parameters", b.getArrayAttr({})),
           b.getNamedAttr("ac.parameters", b.getArrayAttr(portFormals))});
       auto bound = bindParameters(callSignature, call, decl.symbol,
-                                  /*directCall=*/true);
+                                  /*directCall=*/!explicitPins);
       if (failed(bound))
         return failure();
       integerActuals = std::move(*bound);
@@ -712,6 +740,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (failed(specialized))
         return failure();
       signature = cast<FunctionType>(*specialized);
+      if (explicitPins)
+        return SmallVector<AstNode>{};
       return moduleActuals(callSignature, call);
     }();
     if (failed(actuals))
@@ -720,7 +750,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(bindings))
       return failure();
     ModuleCallInputs pins;
-    if (bindings->forwardNames.empty()) {
+    if (!explicitPins && bindings->forwardNames.empty()) {
       auto lowered = lowerModuleCallInputs(*actuals, signature, values, instances);
       if (failed(lowered))
         return failure();
@@ -760,7 +790,24 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(
                              {1, static_cast<int32_t>(pins.inputs.size())}))});
-    if (!bindings->forwardNames.empty())
+    if (explicitPins) {
+      // The separate binding supplies the same ports as a direct call.
+      auto ports = std::make_unique<Instance>();
+      ports->op = evaluation;
+      if (provider) {
+        for (auto [result, port] : llvm::zip_equal(signature.getResults(), provider->outputs))
+          ports->outputs.push_back({port.name, result, call});
+      } else {
+        auto names = binding->declaration->getAttrOfType<ArrayAttr>("output_names");
+        for (auto [result, raw] : llvm::zip_equal(signature.getResults(), names))
+          ports->outputs.push_back({cast<StringAttr>(raw).getValue().str(), result, call});
+      }
+      instances[bindingName] = ports.get();
+      explicitModuleInputs.try_emplace(
+          bindingName, ExplicitModuleInputs{pendingModuleInputs.size(),
+                                           std::move(formals), std::move(ports)});
+    }
+    if (explicitPins || !bindings->forwardNames.empty())
       pendingModuleInputs.push_back(
           {instance, evaluation, signature, std::move(*actuals), std::move(*bindings)});
     // The source kind of a scalar result is separate from its packed type.
@@ -791,7 +838,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     // discards the handle, and an assignment of exactly one Name to an
     // output-free module binds the handle itself.
     SmallVector<Value> callResults{instance->getResult(0)};
-    llvm::append_range(callResults, evaluation->getResults());
+    if (!explicitPins)
+      llvm::append_range(callResults, evaluation->getResults());
     return callResults;
   };
 
@@ -3563,7 +3611,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(call))
           return failure();
         results.assign(call->begin(), call->end());
-        if (target.kind() == "Name" && call->size() == 2)
+        if (target.kind() == "Name" &&
+            (call->size() == 2 || explicitModuleInputs.contains(bindingName)))
           instanceHandles[targets.front().string("id")] = call->front();
       } else {
         auto value = expression(rhs, at, decl.symbol, values, instances);
@@ -3585,6 +3634,28 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }
     if (statement.kind() == "Expr") {
       AstNode call = statement.child("value");
+      auto receiver = call.child("func");
+      if (call.kind() == "Call" && receiver.kind() == "Name") {
+        auto found = explicitModuleInputs.find(receiver.string("id"));
+        if (found != explicitModuleInputs.end()) {
+          auto &binding = found->second;
+          if (binding.ports->bound)
+            return error() << "each structural instance requires one complete binding";
+          auto actuals = normalizeCallArguments(
+              call, binding.formals, error,
+              "Module binding arguments differ from the callee declaration");
+          if (failed(actuals))
+            return failure();
+          auto bindings = freezeGraphBindings(call, *actuals, expressionValues());
+          if (failed(bindings))
+            return failure();
+          auto &pending = pendingModuleInputs[binding.pending];
+          pending.actuals = std::move(*actuals);
+          pending.bindings = std::move(*bindings);
+          binding.ports->bound = true;
+          continue;
+        }
+      }
       if (call.kind() == "Call" && call.child("func").kind() == "Name" &&
           instances.contains(call.child("func").string("id"))) {
         auto bound = moduleInstanceBinding(call, at, decl.symbol,
@@ -3632,6 +3703,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   for (const auto &storage : explicitStorage)
     if (!storage->bound)
       return storage->op->emitOpError("explicit storage requires one complete pin binding");
+  for (const auto &entry : explicitModuleInputs)
+    if (!entry.second.ports->bound)
+      return entry.second.ports->op->emitOpError("structural Module requires one complete pin binding");
   for (PendingModuleInputs &pending : pendingModuleInputs) {
     if (failed(bindForwardResults(pending.evaluation, pending.bindings)))
       return failure();

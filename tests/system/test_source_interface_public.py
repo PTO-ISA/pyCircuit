@@ -29,8 +29,9 @@ from checks.child import Child
 def Parent(
     x: Annotated[int, range(1 << 8)], unused: Annotated[int, range(1 << 8)]
 ) -> {"y": Annotated[int, range(1 << 8)]}:
-    child = Child(x=x, N=5)
-    return {"y": child}
+    child = Child(N=5)
+    child(x=x)
+    return {"y": child.y}
 """
 
 TOP = "checks.parent.Parent"
@@ -103,6 +104,8 @@ def test_native_interface_witness_preserves_prior_output_on_malformed_body(
     body, header = _payload(parent, "body"), _payload(parent, "interface")
     text = body.read_text()
     assert "#ac.math_int<5>" in text
+    assert text.count("sac.instance ") == 1
+    assert text.count("sac.call ") == 1
     assert text.count(before) == 1
     malformed = tmp_path / "malformed.sac"
     malformed.write_text(text.replace(before, after, 1))
@@ -137,10 +140,9 @@ def test_combinational_feedback_cannot_publish_or_replace_final(tmp_path, parent
         assert [(row["name"], row["width"]) for row in ports["outputs"]] == [("y", 8)]
         emitted[output] = _tree(output)
 
-    # The canonical graph form can express feedback without a retired separate
-    # port bind. Only the closed program knows whether the provider is a
-    # passthrough or breaks the dependency with clocked state.
-    path.write_text(PARENT.replace("Child(x=x", "Child(x=child"))
+    # SAC represents the complete binding. The closed graph distinguishes a
+    # combinational cycle from feedback through clocked storage.
+    path.write_text(PARENT.replace("child(x=x)", "child(x=child.y)"))
     cyclic = tmp_path / "cyclic"
     _ok(_compile(path.parent, path.name, cyclic, [child], ir="sac"))
     saved = tmp_path / "cyclic GFIR"
@@ -162,3 +164,30 @@ def test_combinational_feedback_cannot_publish_or_replace_final(tmp_path, parent
     assert final.read_bytes() == before
     for output, expected in emitted.items():
         assert _tree(output) == expected
+
+
+@pytest.mark.parametrize(
+    "binding,diagnostic",
+    (
+        ("child()", "Module binding arguments"),
+        ("child(x=x)\n    child(x=unused)", "requires one complete binding"),
+        ("child(unknown=x)", "unknown callable keyword argument"),
+    ),
+)
+def test_structural_pins_require_one_complete_binding(
+    tmp_path, parent_units, binding, diagnostic
+):
+    path, child, parent = parent_units
+    before = _tree(parent)
+    path.write_text(PARENT.replace("child(x=x)", binding))
+    fresh = tmp_path / "unpublished"
+    result = _compile(path.parent, path.name, fresh, [child], ir="sac")
+    assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+    assert not fresh.exists()
+    result = _cli(
+        "compile", "-c", str(path), "--source-root", str(path.parent),
+        "--package-prefix", "checks", "-I", str(child),
+        "-o", str(parent), "--replace",
+    )
+    assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+    assert _tree(parent) == before

@@ -4360,8 +4360,9 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
     if (node.child("value").kind() == "Name" &&
         !queryBound(node.child("value").string("id"))) {
       auto found = instances.find(node.child("value").string("id"));
+      Value binding = values.lookup(node.child("value").string("id"));
       if (found != instances.end() &&
-          !values.contains(node.child("value").string("id"))) {
+          (!binding || isa<ac::ModuleRefType>(binding.getType()))) {
         for (const Port &port : found->second->outputs)
           if (port.name == node.string("attr"))
             return port.type;

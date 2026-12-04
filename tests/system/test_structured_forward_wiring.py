@@ -33,6 +33,16 @@ def output_pair(earlier: ac.u8, data: ac.u8) -> Pair:
 
 
 @ac.module
+def named_combine(later: ac.u8, local: ac.u8) -> {"data": ac.u8}:
+    return {"data": later ^ local}
+
+
+@ac.module
+def named_pair(earlier: ac.u8, data: ac.u8) -> {"value": Pair}:
+    return {"value": Pair(earlier=earlier, field=data)}
+
+
+@ac.module
 def Top(first: ac.u8, second: ac.u8) -> tuple[ac.u8, ac.u8]:
 """
 
@@ -42,6 +52,16 @@ REBOUND_LOCAL = """\
     x = second
     b = output_pair(a, x)
     return a, b.field
+"""
+
+SEPARATE_PINS = """\
+    x = first
+    a = named_combine()
+    a(later=b.value.field, local=x)
+    x = second
+    b = named_pair()
+    b(earlier=a.data, data=x)
+    return a.data, b.value.field
 """
 
 CPP_DRIVER = """\
@@ -110,9 +130,9 @@ def _run(*command: str | Path) -> str:
     return result.stdout
 
 
-@pytest.fixture
-def forward_final(tmp_path: Path) -> Path:
-    return _link(_compile(tmp_path, REBOUND_LOCAL))
+@pytest.fixture(params=[REBOUND_LOCAL, SEPARATE_PINS], ids=["direct", "separate-pins"])
+def forward_final(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    return _link(_compile(tmp_path, request.param))
 
 
 def test_direct_forward_field_uses_call_site_binding(forward_final: Path) -> None:

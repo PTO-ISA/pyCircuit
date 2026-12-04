@@ -224,7 +224,8 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
   // Route those roots through the ordinary attribute descent instead: the
   // base name resolves to a sac.load payload,
   // and the field projection applies to that payload struct.
-  if (!queryBound(root) && values.contains(root) &&
+  Value binding = values.lookup(root);
+  if (!queryBound(root) && binding && !isa<ac::ModuleRefType>(binding.getType()) &&
       !(structuredSource &&
         isa<ac::StateType>(values.lookup(root).getType()))) {
     // A structured module graph binds queue names to !ac.queue handles;
@@ -261,11 +262,14 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
     return readAccessPath(*path, at, ownerSymbol, values, instances, captures);
   }
 }
+Value attributeBase = node.kind() == "Attribute"
+                          ? values.lookup(node.child("value").string("id"))
+                          : Value();
 if (node.kind() == "Attribute" && !sourceLiteral &&
     !(node.child("value").kind() == "Name" &&
       !queryBound(node.child("value").string("id")) &&
       instances.contains(node.child("value").string("id")) &&
-      !values.contains(node.child("value").string("id")))) {
+      (!attributeBase || isa<ac::ModuleRefType>(attributeBase.getType())))) {
   auto base = expression(node.child("value"), at, ownerSymbol, values,
                          instances, {}, captures);
   if (failed(base))
