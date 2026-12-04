@@ -1350,8 +1350,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                 owners.emplace_back(index, &owner->second);
                 continue;
               }
-              auto value = expression(actualNode, callAt, decl.symbol,
-                                      callValues, instances, formal.type);
+              auto value = lowerBoundExpression(
+                  actualNode, BindingBoundary{formal, true}, callAt, decl.symbol,
+                  callValues, instances);
               if (failed(value))
                 return failure();
               auto converted = exactType(*value, formal.type, actualNode,
