@@ -5354,11 +5354,16 @@ private:
           state.clock = *clock;
           if (!eventPolicy)
             state.reset = *reset;
+          bool rootIndexedCandidate = isa<TableType>(state.payload);
+          SmallVector<Value> indexedWrites;
           for (auto [ordinal, domain] : llvm::enumerate(sampled->writeDomains)) {
             if (domain.candidate != candidateOrdinal) continue;
             auto checked = finalWriteDomain(domain, writer.rule, entry.scope, *stateIndex);
             if (failed(checked) || failed(privateRoute(writer.rule->getResult(domain.maskResult),
                   entry.scope, *stateIndex, PrivateRoute::Mask))) return failure();
+            rootIndexedCandidate &= bool(checked->indexedData) && domain.prefix.empty();
+            if (rootIndexedCandidate)
+              indexedWrites.push_back(checked->indexedData);
             if (!indexedDomains.empty() && checked->index) {
               if (failed(payScope(checked->index->scope, budget, writer.rule)) ||
                   failed(payScope(checked->path.scope, budget, writer.rule)))
@@ -5366,6 +5371,10 @@ private:
               indexedDomains[ordinal] = IndexedWriteEndpoints{*checked->index, checked->path};
             }
           }
+          if (rootIndexedCandidate &&
+              failed(verifyIndexedCandidateHistory(writer.rule, candidate.dataIndex,
+                                                   indexedWrites)))
+            return failure();
           bool dff = state.endpoint.form == StateEndpointForm::DFF;
           if (failed(privateRoute(candidate.data, entry.scope, *stateIndex,
                                   PrivateRoute::Data)))

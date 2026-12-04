@@ -243,10 +243,10 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
     )
     actual = _verified_generic_final(tmp_path, source)
     lines = actual.splitlines()
-    selected = next(
+    selected, following, *_ = [
         i for i, line in enumerate(lines)
         if '"ac.table.map"(' in line and "array<i32: 4, 0>" in line
-    )
+    ]
     _, _, address, payload, _ = re.findall(r"(%arg\d+):", lines[selected + 1])
     extract = lines[selected + 2]
     assert '"ac.bits.extract"(' in extract and _native_operands(extract) == [address]
@@ -254,6 +254,10 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
     assert '"ac.bits.compare"(' in equality and 'predicate = "eq"' in equality
     merge = lines[selected + 4]
     assert '"ac.value.merge"(' in merge and _native_operands(merge)[2] == payload
+    first_data = re.search(r"(%\d+):2 =", lines[selected])[1] + "#0"
+    next_write = lines[following]
+    assert _native_operands(next_write)[0] == first_data
+    before_first_write = _native_operands(lines[selected])[0]
     storage = next(
         line for line in lines
         if '"ac.collection"(' in line and 'instance_name = "entries"' in line
@@ -274,6 +278,8 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
          "selected-write address requires ordinary four-state equality"),
         ("initial-instead-of-table-q", composition, _replace_native_operand(composition, 0, initial),
          "write-domain unordered old-Q origin differs"),
+        ("stale-candidate", next_write, _replace_native_operand(next_write, 0, before_first_write),
+         "indexed write candidate drops a selected Table predecessor"),
     ):
         _reject_forged_final(tmp_path, actual, name, operation, changed, diagnostic)
 

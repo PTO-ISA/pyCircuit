@@ -4,6 +4,7 @@
     ArrayAttr selectors;
     HardwareIdentityEndpoint mask, path;
     std::optional<HardwareIdentityEndpoint> index;
+    Value indexedData;
   };
   struct DomainUse { ArrayRef<Attribute> path; HardwareIdentityEndpoint mask; };
 
@@ -36,7 +37,7 @@
     auto mask = normal(domain.mask, scope);
     auto exported = normal(rule->getResult(domain.maskResult), scope);
     if (failed(mask) || failed(exported)) return failure();
-    FinalWriteDomain result{domain.selectors, *exported, *mask, {}};
+    FinalWriteDomain result{domain.selectors, *exported, *mask, {}, {}};
     if (!domain.table) return result;
     auto output = dyn_cast<OpResult>(mask->value);
     auto map = output ? dyn_cast<TableMapOp>(output.getOwner()) : TableMapOp();
@@ -93,8 +94,54 @@
         merge.getValues()[0] != body.getArgument(3) || merge.getPaths().size() != 1 ||
         merge.getPaths()[0] != domain.suffix || !merge.getEn().use_empty())
       return map->emitOpError() << "selected-write data/mask does not share the exact address and selected field";
-    result.path = *path; result.index = *index;
+    result.path = *path;
+    result.index = *index;
+    result.indexedData = map->getResult(0);
     return result;
+  }
+
+  // Follow only the carried Table through authenticated selected writes and
+  // branch joins. An address or RHS data dependency cannot stand in for a
+  // previous write to another field. Whole-owner replacements have a distinct
+  // write domain and may legitimately overwrite these intermediate writes.
+  LogicalResult verifyIndexedCandidateHistory(RuleOp rule, unsigned dataIndex,
+                                               ArrayRef<Value> writes) {
+    if (writes.empty())
+      return success();
+    llvm::SmallDenseSet<Value> pendingWrites;
+    for (Value write : writes) {
+      if (failed(charge(budget, rule, 1, sizeof(Value))))
+        return failure();
+      if (!pendingWrites.insert(write).second)
+        return rule.emitOpError("indexed write domains reuse a selected data result");
+    }
+    auto yield = cast<YieldOp>(rule.getBody().front().getTerminator());
+    SmallVector<Value> worklist{yield.getOperand(dataIndex)};
+    llvm::SmallDenseSet<Value> seen;
+    while (!worklist.empty()) {
+      auto current = worklist.pop_back_val();
+      if (failed(charge(budget, rule, 1, sizeof(Value))))
+        return failure();
+      if (!seen.insert(current).second)
+        continue;
+      if (pendingWrites.erase(current)) {
+        if (pendingWrites.empty())
+          return success();
+        worklist.push_back(current.getDefiningOp<TableMapOp>().getTables().front());
+        continue;
+      }
+      auto merge = current.getDefiningOp<ValueMergeOp>();
+      if (!merge || merge.getNext() != current)
+        continue;
+      worklist.push_back(merge.getBase());
+      for (auto [path, data] : llvm::zip_equal(merge.getPaths(), merge.getValues())) {
+        if (failed(budget.debit(1, merge)))
+          return failure();
+        if (cast<ArrayAttr>(path).empty())
+          worklist.push_back(data);
+      }
+    }
+    return rule.emitOpError("indexed write candidate drops a selected Table predecessor");
   }
 
   Location writerRegistrationLocation(RuleOp rule) {
