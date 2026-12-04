@@ -1234,7 +1234,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     const bool namedMapping = decl.returnShape == ReturnShape::Mapping;
     auto bindOutput = [&](Value value, const Port &port,
                           const AstNode &site) -> FailureOr<Value> {
-      if (port.sourceKind == ac::detail::ValueKind::Boolean) {
+      // The named structural profile binds compatible hardware pins.
+    // An ordinary typed result retains its declared logical source kind.
+    if (!namedMapping && port.sourceKind == ac::detail::ValueKind::Boolean) {
         auto converted = applyBindingBoundary(
             value, BindingBoundary{port, true}, site, at, decl.symbol);
         if (failed(converted))
