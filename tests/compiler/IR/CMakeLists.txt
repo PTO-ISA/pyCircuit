@@ -213,8 +213,8 @@ string(CONCAT _lit_gate_filter
   "(IR/|Transforms/|Source/(source-checks|source-observation-behavioral)\\.test"
   "|CodeGen/(output-preservation|two-leaves|constant-field-planes|work-function-outline|bits-case-equality|sampled-admission)\\.test"
   "|CodeGen/structured-gfir-(rob|table-map"
-  "|availability|recover-row-write|observed-replay)\\.test"
-  "|CodeGen/structured-gfir-(known-pure|compact-history)\\.mlir)")
+  "|availability|recover-row-write|observed-replay|sample-reuse)\\.test"
+  "|CodeGen/structured-gfir-(known-pure|compact-history|history-cursor)\\.mlir)")
 add_test(NAME ACIRLitGateTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv
   --filter "${_lit_gate_filter}" "${_lit_binary}")
 add_test(NAME ACIRLitNightlyTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv

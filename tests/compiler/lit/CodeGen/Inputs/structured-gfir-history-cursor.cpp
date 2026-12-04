@@ -29,10 +29,11 @@ int main() {
   const Byte initial{7};
   std::array<Byte, 5> rows;
   rows.fill(initial);
-  Byte last = initial;
+  Byte last = initial, received{};
   auto check = [&] {
     for (unsigned i = 0; i < rows.size(); ++i) rows[i].check(root.rows.element(i));
     last.check(root.last);
+    received.check(root.received);
   };
   auto sample = [&](bool high, bool discard = false) {
     root.pyc_7079635f636c6b = bits<1>(high, 1);
@@ -50,6 +51,7 @@ int main() {
     unsigned indexMask = tick == 11 ? 6 : 7;
     root.index = bits<3>(index, indexMask);
     Byte data = tick == 8 ? Byte{0x85, 0xe7, 0x10} : Byte{19 * tick % 256};
+    received = {255u ^ data.value, data.known};
     root.data = bits<8>(data.value, data.known, data.z);
     sample(false);
     if (tick == 6) {
@@ -74,7 +76,7 @@ int main() {
           old.z &= data.z;
         }
       }
-      last = data;
+      last = received;
     }
   }
   sample(false);

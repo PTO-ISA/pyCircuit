@@ -1,3 +1,4 @@
+// The root also publishes the input transform used in its whole-state proposal.
 // RUN: %pycircuit_opt %s --gfir-verify -o %t.gfir
 // RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
 // RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
@@ -19,8 +20,8 @@
 
 module attributes {gfir.contract = 1 : i64} {
   ac.struct "HistoryState" fields [{name = "rows", type = !Rows}, {name = "last", type = !b8}]
-  gfir.module @History(%enable: !b1, %index: !b3, %data: !b8) -> (!Rows, !b8)
-      attributes {source_owner = {package = "", path = "history.py"}, domains = ["default"], input_names = ["enable", "index", "data"], output_names = ["rows", "last"]} {
+  gfir.module @History(%enable: !b1, %index: !b3, %data: !b8) -> (!Rows, !b8, !b8)
+      attributes {source_owner = {package = "", path = "history.py"}, domains = ["default"], input_names = ["enable", "index", "data"], output_names = ["rows", "last", "received"]} {
     %initial = "ac.bits.constant4"() {pattern = "00000111"} : () -> !b8
     %init = "ac.table.splat"(%initial) {shape = [#w5]} : (!b8) -> !Rows
     %state0 = ac.struct.create(%init, %initial) : (!Rows, !b8) -> !State
@@ -35,7 +36,8 @@ module attributes {gfir.contract = 1 : i64} {
       %chosen = "ac.bits.select"(%hit, %new, %previous) : (!b1, !b8, !b8) -> !b8
       "ac.yield"(%chosen) : (!b8) -> ()
     }) {shape = [#w5], operandSegmentSizes = array<i32: 1, 2>} : (!Rows, !b3, !b8) -> !Rows
-    %next = ac.struct.create(%patched, %data) : (!Rows, !b8) -> !State
+    %received = "ac.bits.unary"(%data) {opcode = "not"} : (!b8) -> !b8
+    %next = ac.struct.create(%patched, %received) : (!Rows, !b8) -> !State
     gfir.rule @advance(%proposed = %next : !State, %active = %enable : !b1) -> () {
       %committed = gfir.read @state : !State
       %choice = gfir.if %active : !b1 -> (!State) {
@@ -46,7 +48,7 @@ module attributes {gfir.contract = 1 : i64} {
       gfir.write @state, %choice : !State
       gfir.yield
     }
-    gfir.yield %old, %last : !Rows, !b8
+    gfir.yield %old, %last, %received : !Rows, !b8, !b8
   }
   gfir.root @History kind "module" {domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]}
 }
