@@ -3679,6 +3679,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failure();
         continue;
       }
+      if (call.kind() == "Call") {
+        auto helper = resolveValueHelper(call.child("func"), decl.symbol);
+        if (failed(helper))
+          return failure();
+        if (*helper) {
+          auto callValues = expressionValues();
+          if (failed(valueHelperCall(call, at, decl.symbol, callValues, instances)))
+            return failure();
+          continue;
+        }
+      }
       return error() << "directly nested SAC Rules register automatically; "
                         "other module expression statements are not in the "
                         "initial frontend slice";
