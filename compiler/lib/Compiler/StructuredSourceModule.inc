@@ -520,6 +520,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // immutable result names and participates in the same graph wiring.
   std::optional<llvm::StringMap<unsigned>> graphWrites;
   llvm::StringSet<> graphResultNames;
+  llvm::StringMap<AstNode> graphModuleResults;
   llvm::StringSet<> explicitPinNames;
   for (size_t index = 0; index < decl.node.array("body").size(); ++index) {
     auto statement = decl.node.item("body", index);
@@ -539,8 +540,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         !(memory && memory->handleName.empty()))
       continue;
     auto record = [&](const AstNode &leaf) {
-      if (leaf.kind() == "Name")
-        graphResultNames.insert(leaf.string("id"));
+      if (leaf.kind() == "Name") {
+        StringRef name = leaf.string("id");
+        graphResultNames.insert(name);
+        if (moduleCall(rhs))
+          graphModuleResults.try_emplace(name, statement);
+      }
       return success();
     };
     if (failed(forEachAssignmentLeaf(target, record)))
@@ -664,7 +669,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values,
                                   llvm::StringMap<Instance *> &registers,
-                                  StringRef bindingName = {})
+                                  StringRef bindingName = {},
+                                  bool deferPins = false)
       -> FailureOr<SmallVector<Value>> {
     AstNode function = call.child("func");
     auto binding = lookupBinding(function);
@@ -783,11 +789,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }();
     if (failed(actuals))
       return failure();
-    auto bindings = freezeGraphBindings(call, *actuals, values);
-    if (failed(bindings))
-      return failure();
+    GraphBindings bindings;
+    if (!deferPins) {
+      auto frozen = freezeGraphBindings(call, *actuals, values);
+      if (failed(frozen))
+        return failure();
+      bindings = std::move(*frozen);
+    }
     ModuleCallInputs pins;
-    if (!explicitPins && bindings->forwardNames.empty()) {
+    if (!explicitPins && !deferPins && bindings.forwardNames.empty()) {
       auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, registers);
       if (failed(lowered))
         return failure();
@@ -844,10 +854,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           bindingName, ExplicitModuleInputs{pendingModuleInputs.size(),
                                            std::move(formals), std::move(ports)});
     }
-    if (explicitPins || !bindings->forwardNames.empty())
+    if (explicitPins || deferPins || !bindings.forwardNames.empty())
       pendingModuleInputs.push_back(
           {instance, evaluation, signature, std::move(logicalInputs),
-           std::move(*actuals), std::move(*bindings)});
+           std::move(*actuals), std::move(bindings)});
     // The source kind of a scalar result is separate from its packed type.
     // For imported modules, the header carries the same facts as the body.
     if (provider) {
@@ -879,6 +889,84 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!explicitPins)
       llvm::append_range(callResults, evaluation->getResults());
     return callResults;
+  };
+
+  struct PredeclaredModuleCall {
+    SmallVector<Value> results;
+    size_t pending;
+  };
+  llvm::DenseMap<DictionaryAttr, PredeclaredModuleCall> predeclaredModuleCalls;
+  auto completeGraphExpressionValues = [&](const AstNode &expression,
+                                           llvm::StringMap<Value> &values)
+      -> LogicalResult {
+    llvm::StringSet<> names, directNames;
+    collectActualNames(collectActualNames, expression.value, names, &directNames);
+    auto namesInOrder = llvm::to_vector(directNames.keys());
+    llvm::sort(namesInOrder);
+    for (StringRef name : namesInOrder) {
+      auto provider = graphModuleResults.find(name);
+      if (values.contains(name) || instances.contains(name) ||
+          provider == graphModuleResults.end())
+        continue;
+      if (!graphWrites)
+        graphWrites.emplace(sourceNameWrites(decl.node));
+      if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
+        return mlir::emitError(expression.location(b.getContext(), source.path))
+               << "ambiguous forward graph result '" << name << "'";
+
+      const AstNode &statement = provider->second;
+      AstNode target = statement.item("targets", 0);
+      AstNode call = statement.child("value");
+      StringRef bindingName;
+      size_t ordinal = 0;
+      size_t arity = 1;
+      if (target.kind() == "Name") {
+        bindingName = target.string("id");
+        if (explicitPinNames.contains(bindingName))
+          continue;
+      } else if (target.kind() == "Tuple") {
+        arity = target.array("elts").size();
+        while (ordinal < arity && target.item("elts", ordinal).string("id") != name)
+          ++ordinal;
+        if (ordinal == arity)
+          continue;
+      } else {
+        continue;
+      }
+      auto existing = predeclaredModuleCalls.find(call.value);
+      if (existing == predeclaredModuleCalls.end()) {
+        // The source site owns one allocation. Its results can have uses now,
+        // but its actuals must be bound where the declaration is authored.
+        size_t pending = pendingModuleInputs.size();
+        auto outputs = structuredModuleCall(call, values, instances, bindingName,
+                                            /*deferPins=*/true);
+        if (failed(outputs))
+          return failure();
+        existing = predeclaredModuleCalls
+            .try_emplace(call.value, PredeclaredModuleCall{std::move(*outputs), pending})
+            .first;
+      }
+      const auto &outputs = existing->second.results;
+      if (outputs.size() != arity + 1)
+        return mlir::emitError(call.location(b.getContext(), source.path))
+               << "forward Module result target arity must match its declaration";
+      values.try_emplace(name, outputs[ordinal + 1]);
+    }
+    return success();
+  };
+  auto bindDeclaredModuleCall = [&](const AstNode &call,
+                                   llvm::StringMap<Value> &values,
+                                   StringRef bindingName)
+      -> FailureOr<SmallVector<Value>> {
+    auto existing = predeclaredModuleCalls.find(call.value);
+    if (existing == predeclaredModuleCalls.end())
+      return structuredModuleCall(call, values, instances, bindingName);
+    auto &pending = pendingModuleInputs[existing->second.pending];
+    auto frozen = freezeGraphBindings(call, pending.actuals, values);
+    if (failed(frozen))
+      return failure();
+    pending.bindings = std::move(*frozen);
+    return std::move(existing->second.results);
   };
 
   Block *graphBlock = at.getInsertionBlock();
@@ -3710,7 +3798,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       } else if (moduleCall(rhs)) {
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
-        auto call = structuredModuleCall(rhs, values, instances, bindingName);
+        auto call = bindDeclaredModuleCall(rhs, values, bindingName);
         if (failed(call))
           return failure();
         results.assign(call->begin(), call->end());
@@ -3718,6 +3806,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             (call->size() == 2 || explicitModuleInputs.contains(bindingName)))
           instanceHandles[targets.front().string("id")] = call->front();
       } else {
+        if (failed(completeGraphExpressionValues(rhs, values)))
+          return failure();
         auto value = expression(rhs, at, decl.symbol, values, instances);
         if (failed(value))
           return failure();
