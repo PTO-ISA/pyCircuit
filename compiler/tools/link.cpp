@@ -412,17 +412,14 @@ bool publishNoClobber(llvm::StringRef path, llvm::StringRef contents) {
   }
   llvm::raw_fd_ostream output(descriptor, true);
   output << contents;
-  output.flush();
-  if (output.has_error()) {
-    llvm::errs() << "error: failed writing output '" << path << "'\n";
-    output.close();
-    llvm::sys::fs::remove(path);
-    return false;
-  }
   output.close();
   if (output.has_error()) {
-    llvm::errs() << "error: failed closing output '" << path << "'\n";
-    llvm::sys::fs::remove(path);
+    llvm::errs() << "error: failed writing output '" << path
+                 << "': " << output.error().message() << '\n';
+    output.clear_error();
+    if (auto cleanup = llvm::sys::fs::remove(path))
+      llvm::errs() << "error: failed to roll back output '" << path
+                   << "': " << cleanup.message() << '\n';
     return false;
   }
   return true;
@@ -566,6 +563,9 @@ bool publishStructuredDirectory(const Options &options, llvm::StringRef design,
   if (publishNoClobberOutputs(outputs))
     return true;
   std::filesystem::remove(*options.output, error);
+  if (error)
+    llvm::errs() << "error: failed to roll back output directory '" << *options.output
+                 << "': " << error.message() << '\n';
   return false;
 }
 
