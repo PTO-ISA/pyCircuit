@@ -437,6 +437,9 @@ private:
                                const ac::WireEndpoint &endpoint, Operation *site);
   LogicalResult addValue(StructuredDefinition &definition, Value value);
   FailureOr<SmallVector<ac::WireEndpoint>> dependencies(ac::WireEndpoint endpoint);
+  FailureOr<bool> isCommittedSnapshot(ac::WireEndpoint endpoint,
+                                      const llvm::SmallDenseSet<Operation *, 2> &reads,
+                                      RuleOp rule);
   FailureOr<uint64_t> verifyPureLoop(LoopOp loop);
   FailureOr<SmallVector<ac::WireEndpoint>>
   pureLoopDependencies(LoopOp loop, unsigned result, ac::FieldPath path);
@@ -1183,6 +1186,37 @@ FailureOr<unsigned> Analyzer::findWire(const StructuredDefinition &definition,
   return site->emitOpError("unresolved field dependency in structured GFIR");
 }
 
+FailureOr<bool>
+Analyzer::isCommittedSnapshot(ac::WireEndpoint endpoint,
+                              const llvm::SmallDenseSet<Operation *, 2> &reads,
+                              RuleOp rule) {
+  SmallVector<ac::WireEndpoint> pending{std::move(endpoint)};
+  llvm::DenseMap<Value, SmallVector<ac::FieldPath>> seen;
+  bool dependsOnState = false;
+  while (!pending.empty()) {
+    auto current = pending.pop_back_val();
+    auto &paths = seen[current.value];
+    if (failed(budget.debit(1 + paths.size() + current.path.size(), rule)))
+      return failure();
+    if (llvm::is_contained(paths, current.path))
+      continue;
+    paths.push_back(current.path);
+    auto *producer = current.value.getDefiningOp();
+    if (reads.contains(producer)) {
+      dependsOnState = true;
+      continue;
+    }
+    if (!producer || producer->getBlock() != &rule.getBody().front() ||
+        !detail::isCombinational(producer))
+      return false;
+    auto inputs = dependencies(std::move(current));
+    if (failed(inputs))
+      return failure();
+    pending.append(inputs->begin(), inputs->end());
+  }
+  return dependsOnState;
+}
+
 LogicalResult Analyzer::appendReadyDependencies(
     const StructuredDefinition &definition, const StructuredFifo &fifo,
     std::optional<unsigned> rule, SmallVectorImpl<unsigned> &dependencies) {
@@ -1715,6 +1749,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   definition.explicitDomains = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
   auto &body = module.getBody().front();
   llvm::StringMap<unsigned> rules;
+  SmallVector<llvm::SmallDenseSet<Operation *, 2>> committedReads;
   if (clockedModules.contains(module)) {
     auto plan = detail::analyzeClocked(module, hardware, budget,
         [&](StructuredClocked &analysis) -> FailureOr<ArrayRef<StructuredChildState>> {
@@ -1725,9 +1760,11 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     if (failed(plan))
       return failure();
     definition.clocked = std::move(*plan);
+    committedReads.resize(definition.clocked->rules.size());
     for (auto [index, rule] : llvm::enumerate(definition.clocked->rules))
       rules.try_emplace(rule.operation.getSymName(), index);
-    for (auto &rule : definition.clocked->rules) {
+    auto demands = inputDemands.find(module);
+    for (auto [index, rule] : llvm::enumerate(definition.clocked->rules)) {
       if (rule.resultUses.empty() || rule.writes.empty() || rule.sampled ||
           !rule.requirements.empty())
         continue;
@@ -1735,6 +1772,23 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       // freeze the yield operands before evaluating later proposals.
       auto &ordered = rule.operation.getBody().front();
       auto yield = cast<YieldOp>(ordered.getTerminator());
+      // Availability may promote a Rule to sampled. A committed snapshot may
+      // bypass Work only when every capture is independently available.
+      if (llvm::all_of(rule.operation.getCaptures(), [&](Value capture) {
+            auto input = dyn_cast<BlockArgument>(capture);
+            return input && input.getOwner() == &body &&
+                   (demands == inputDemands.end() ||
+                    !demands->second.contains(input.getArgNumber()));
+          })) {
+        for (Operation &op : ordered.without_terminator()) {
+          if (failed(budget.debit(1, &op)))
+            return failure();
+          if (isa<ReadOp>(op))
+            committedReads[index].insert(&op);
+          else if (!detail::isCombinational(&op))
+            break;
+        }
+      }
       llvm::SmallDenseSet<Operation *> producers;
       for (Value result : yield.getValues())
         if (auto *producer = result.getDefiningOp())
@@ -1869,9 +1923,23 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     } else if (auto read = dyn_cast_or_null<ReadOp>(op)) {
       wire.state = definition.clocked->stateAccesses.lookup(read);
     } else if (auto output = dyn_cast_or_null<ResultOp>(op)) {
-      unsigned rule = rules.lookup(output.getRuleAttr().getValue());
-      wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
-      wire.dependencies.push_back(definition.wires.size() + rule);
+      unsigned ruleIndex = rules.lookup(output.getRuleAttr().getValue());
+      unsigned ordinal = output.getOrdinalAttr().getInt();
+      wire.ruleResult = std::pair(ruleIndex, ordinal);
+      bool committed = false;
+      if (!committedReads[ruleIndex].empty()) {
+        RuleOp rule = definition.clocked->rules[ruleIndex].operation;
+        auto yield = cast<YieldOp>(rule.getBody().front().getTerminator());
+        // The result can be wrapped after a candidate write and still
+        // depend only on a read of the state committed before the Rule.
+        auto snapshot = isCommittedSnapshot(
+            {yield.getValues()[ordinal], endpoint.path}, committedReads[ruleIndex], rule);
+        if (failed(snapshot))
+          return failure();
+        committed = *snapshot;
+      }
+      if (!committed)
+        wire.dependencies.push_back(definition.wires.size() + ruleIndex);
     } else if (auto memory = dyn_cast_or_null<ExplicitMemoryOp>(op)) {
       unsigned result = cast<OpResult>(endpoint.value).getResultNumber();
       for (const ac::OutputDependency &dependency :
