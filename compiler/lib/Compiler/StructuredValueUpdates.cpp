@@ -94,10 +94,10 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
     return failure();
   if (shape->size() != 1 || update.getIndices().size() != 1)
     return update.emitOpError("expected a rank-one structured table update");
-  auto element = dyn_cast<ac::BitsType>(type.getElementType());
+  Type element = type.getElementType();
   Value replacement = update.getValue();
-  if (!element || !ac::areEquivalentHardwareTypes(element, replacement.getType()))
-    return update.emitOpError("structured table replacement requires matching Bits rows");
+  if (!ac::areEquivalentHardwareTypes(element, replacement.getType()))
+    return update.emitOpError("structured table replacement requires matching row types");
   if (!ac::areEquivalentHardwareTypes(type, table.getType()))
     return update.emitOpError("structured table result type differs from its input");
 
@@ -141,13 +141,91 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
                     {ordinal, selected}, {bits(context, 1)},
                     {row.getNamedAttr("predicate", row.getStringAttr("eq"))})
                    ->getResult(0);
-  auto value = make(row, loc, ac::BitsSelectOp::getOperationName(),
-                    {equal, next, previous}, {element})->getResult(0);
-  make(row, loc, ac::YieldOp::getOperationName(), {value}, {});
+  auto value = selectStructuredValue(hardware, *update, row, equal, next,
+                                     previous, element);
+  if (failed(value))
+    return failure();
+  make(row, loc, ac::YieldOp::getOperationName(), {*value}, {});
   return builder.create(state)->getResult(0);
 }
 
 } // namespace
+
+FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
+                                       Operation &site, OpBuilder &builder,
+                                       Value condition, Value yes, Value no,
+                                       Type type,
+                                       llvm::function_ref<LogicalResult()> charge) {
+  if (charge && failed(charge()))
+    return failure();
+  if (!ac::areEquivalentHardwareTypes(yes.getType(), type) ||
+      !ac::areEquivalentHardwareTypes(no.getType(), type))
+    return site.emitOpError("conditional value result type mismatch");
+  if (yes == no)
+    return yes;
+  if (isa<ac::BitsType>(type))
+    return make(builder, site.getLoc(), ac::BitsSelectOp::getOperationName(),
+                {condition, yes, no}, {type})->getResult(0);
+  if (auto structure = dyn_cast<ac::StructType>(type)) {
+    auto declaration = hardware.lookupStruct(structure);
+    if (!declaration)
+      return site.emitOpError("missing helper result Struct declaration");
+    SmallVector<Value> fields;
+    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
+      auto field = cast<DictionaryAttr>(raw);
+      auto name = field.getAs<StringAttr>("name");
+      Type fieldType = field.getAs<TypeAttr>("type").getValue();
+      auto getField = [&](Value record) -> Value {
+        if (auto constructed = record.getDefiningOp<ac::StructCreateOp>())
+          return constructed->getOperand(ordinal);
+        return make(builder, site.getLoc(), ac::StructGetOp::getOperationName(),
+                    {record}, {fieldType},
+                    {builder.getNamedAttr("field", name)})->getResult(0);
+      };
+      Value onTrue = getField(yes);
+      Value onFalse = getField(no);
+      auto selected = selectStructuredValue(hardware, site, builder, condition,
+                                            onTrue, onFalse, fieldType, charge);
+      if (failed(selected))
+        return failure();
+      fields.push_back(*selected);
+    }
+    return make(builder, site.getLoc(), ac::StructCreateOp::getOperationName(), fields,
+                {type})->getResult(0);
+  }
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    Type element = table.getElementType();
+    auto shape = hardware.getTableShape(table, {}, &site);
+    if (failed(shape))
+      return failure();
+    if (shape->size() != 1 || !shape->front())
+      return site.emitOpError("conditional value requires rank-one Table results");
+    unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(shape->front()));
+    auto *ctx = builder.getContext();
+    auto ordinalType = ac::BitsType::get(
+        ctx, ac::MathIntAttr::get(ctx, llvm::APSInt::getUnsigned(ordinalWidth)));
+    OperationState state(site.getLoc(), ac::TableMapOp::getOperationName());
+    state.addOperands({yes, no, condition});
+    state.addTypes(type);
+    state.addAttribute("shape", table.getShape());
+    state.addAttribute("operandSegmentSizes",
+                       builder.getDenseI32ArrayAttr({2, 1}));
+    auto *block = &state.addRegion()->emplaceBlock();
+    block->addArgument(ordinalType, site.getLoc());
+    Value onTrue = block->addArgument(element, site.getLoc());
+    Value onFalse = block->addArgument(element, site.getLoc());
+    Value predicate = block->addArgument(condition.getType(), site.getLoc());
+    OpBuilder row(ctx);
+    row.setInsertionPointToEnd(block);
+    auto selected = selectStructuredValue(hardware, site, row, predicate,
+                                          onTrue, onFalse, element, charge);
+    if (failed(selected))
+      return failure();
+    make(row, site.getLoc(), ac::YieldOp::getOperationName(), {*selected}, {});
+    return builder.create(state)->getResult(0);
+  }
+  return site.emitOpError("unsupported conditional value result type ") << type;
+}
 
 LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
   ac::HardwareAnalysis hardware(package);

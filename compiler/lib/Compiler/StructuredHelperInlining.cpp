@@ -1,4 +1,5 @@
 #include "StructuredHelperInlining.h"
+#include "StructuredValueUpdates.h"
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
@@ -12,7 +13,6 @@
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <limits>
 
@@ -41,8 +41,6 @@ private:
                         IRMapping &mapping);
   FailureOr<SmallVector<Value>> lowerArm(Block &block, OpBuilder &builder,
                                          IRMapping mapping);
-  FailureOr<Value> choose(Operation &site, OpBuilder &builder, Value condition,
-                          Value yes, Value no, Type type);
   Operation *make(OpBuilder &builder, Operation &site, StringRef name,
                   ValueRange operands, TypeRange results,
                   ArrayRef<NamedAttribute> attrs = {});
@@ -62,77 +60,6 @@ Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
   state.addTypes(results);
   state.addAttributes(attrs);
   return builder.create(state);
-}
-
-FailureOr<Value> HelperInliner::choose(Operation &site, OpBuilder &builder,
-                                       Value condition, Value yes, Value no,
-                                       Type type) {
-  if (failed(budget.debit(8, &site)))
-    return failure();
-  if (!ac::areEquivalentHardwareTypes(yes.getType(), type) ||
-      !ac::areEquivalentHardwareTypes(no.getType(), type))
-    return site.emitOpError("conditional helper result type mismatch");
-  if (yes == no)
-    return yes;
-  if (isa<ac::BitsType>(type))
-    return make(builder, site, ac::BitsSelectOp::getOperationName(),
-                {condition, yes, no}, {type})->getResult(0);
-  if (auto structure = dyn_cast<ac::StructType>(type)) {
-    auto declaration = hardware.lookupStruct(structure);
-    if (!declaration)
-      return site.emitOpError("missing helper result Struct declaration");
-    SmallVector<Value> fields;
-    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
-      auto field = cast<DictionaryAttr>(raw);
-      auto name = field.getAs<StringAttr>("name");
-      Type fieldType = field.getAs<TypeAttr>("type").getValue();
-      auto getField = [&](Value record) -> Value {
-        if (auto constructed = record.getDefiningOp<ac::StructCreateOp>())
-          return constructed->getOperand(ordinal);
-        return make(builder, site, ac::StructGetOp::getOperationName(),
-                    {record}, {fieldType},
-                    {builder.getNamedAttr("field", name)})->getResult(0);
-      };
-      Value onTrue = getField(yes);
-      Value onFalse = getField(no);
-      auto selected = choose(site, builder, condition, onTrue, onFalse, fieldType);
-      if (failed(selected))
-        return failure();
-      fields.push_back(*selected);
-    }
-    return make(builder, site, ac::StructCreateOp::getOperationName(), fields,
-                {type})->getResult(0);
-  }
-  if (auto table = dyn_cast<ac::TableType>(type)) {
-    auto element = dyn_cast<ac::BitsType>(table.getElementType());
-    auto shape = hardware.getTableShape(table, {}, &site);
-    if (failed(shape))
-      return failure();
-    if (!element || shape->size() != 1 || !shape->front())
-      return site.emitOpError("conditional helper requires rank-one Bits Table results");
-    unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(shape->front()));
-    auto *ctx = builder.getContext();
-    auto ordinalType = ac::BitsType::get(
-        ctx, ac::MathIntAttr::get(ctx, llvm::APSInt::getUnsigned(ordinalWidth)));
-    OperationState state(site.getLoc(), ac::TableMapOp::getOperationName());
-    state.addOperands({yes, no, condition});
-    state.addTypes(type);
-    state.addAttribute("shape", table.getShape());
-    state.addAttribute("operandSegmentSizes",
-                       builder.getDenseI32ArrayAttr({2, 1}));
-    auto *block = &state.addRegion()->emplaceBlock();
-    block->addArgument(ordinalType, site.getLoc());
-    Value onTrue = block->addArgument(element, site.getLoc());
-    Value onFalse = block->addArgument(element, site.getLoc());
-    Value predicate = block->addArgument(condition.getType(), site.getLoc());
-    OpBuilder row(ctx);
-    row.setInsertionPointToEnd(block);
-    Value selected = make(row, site, ac::BitsSelectOp::getOperationName(),
-                          {predicate, onTrue, onFalse}, {element})->getResult(0);
-    make(row, site, ac::YieldOp::getOperationName(), {selected}, {});
-    return builder.create(state)->getResult(0);
-  }
-  return site.emitOpError("unsupported conditional helper result type ") << type;
 }
 
 FailureOr<SmallVector<Value>>
@@ -170,7 +97,9 @@ LogicalResult HelperInliner::lowerIf(Operation &branch, OpBuilder &builder,
   Value condition = mapping.lookup(branch.getOperand(0));
   for (auto [result, onTrue, onFalse] :
        llvm::zip_equal(branch.getResults(), *yes, *no)) {
-    auto value = choose(branch, builder, condition, onTrue, onFalse, result.getType());
+    auto value = selectStructuredValue(
+        hardware, branch, builder, condition, onTrue, onFalse, result.getType(),
+        [&] { return budget.debit(8, &branch); });
     if (failed(value))
       return failure();
     mapping.map(result, *value);
