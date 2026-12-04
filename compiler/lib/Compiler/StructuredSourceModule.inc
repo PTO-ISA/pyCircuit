@@ -3232,16 +3232,19 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       captures = std::move(*captured);
     }
 
-    // A callable captures the module values and states its body and guard
-    // name, nothing else: an unused capture could bar a Method from the
-    // emitter's input-and-literal contract.
-    llvm::StringSet<> used;
+    // A local assignment target does not read the module's value of that
+    // name. State writes still require the owning state handle.
+    llvm::StringSet<> used, reads;
     std::function<void(const AstNode &)> collectNames =
         [&](const AstNode &node) {
       if (!node)
         return;
-      if (node.kind() == "Name")
-        used.insert(node.string("id"));
+      if (node.kind() == "Name") {
+        StringRef name = node.string("id");
+        used.insert(name);
+        if (node.child("ctx").kind() != "Store")
+          reads.insert(name);
+      }
       for (NamedAttribute field : node.fields()) {
         if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
           if (child.getAs<StringAttr>("kind"))
@@ -3258,7 +3261,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     collectNames(callable.syntax.guard);
     SmallVector<StringRef> valueNames;
     for (const auto &entry : moduleValues)
-      if (used.contains(entry.first()) && !formalNames.contains(entry.first()))
+      if (reads.contains(entry.first()) && !formalNames.contains(entry.first()))
         valueNames.push_back(entry.first());
     llvm::sort(valueNames);
     for (StringRef name : valueNames) {
