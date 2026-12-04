@@ -49,6 +49,7 @@ private:
   ac::HardwareAnalysis hardware;
   ac::detail::SourceCheckBudget budget{ac::HardwareSourceCheckLimits{}};
   llvm::SmallPtrSet<Operation *, 8> active;
+  uint64_t remainingOccurrences = 0;
 };
 
 Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
@@ -288,6 +289,11 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
 
 FailureOr<SmallVector<Value>>
 HelperInliner::call(func::CallOp site, ValueRange operands, OpBuilder &builder) {
+  if (active.empty())
+    remainingOccurrences = ac::detail::maxExpansionOccurrences;
+  if (!remainingOccurrences)
+    return site.emitOpError("structured helper expansion exceeds the occurrences budget");
+  --remainingOccurrences;
   auto helper = symbols.lookup<func::FuncOp>(site.getCallee());
   if (!helper || !helper.getBody().hasOneBlock() || helper.getBody().front().empty())
     return site.emitOpError("expected a defined single-block structured helper");

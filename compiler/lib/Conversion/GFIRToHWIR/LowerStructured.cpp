@@ -3,6 +3,7 @@
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
+#include "Dialect/ACIR/SourceCheckBudget.h"
 
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
@@ -35,6 +36,14 @@ Value pureLoopConstant(OpBuilder &builder, Location loc, Type type, uint64_t val
   literal.addAttribute("value", ac::MathIntAttr::get(
       builder.getContext(), llvm::APSInt::getUnsigned(value)));
   return builder.create(literal)->getResult(0);
+}
+
+uint64_t pureLoopOccurrences(gfir::LoopOp loop) {
+  using Budget = ac::detail::SourceCheckBudget;
+  uint64_t occurrences = 1;
+  for (auto child : loop.getBody().front().getOps<gfir::LoopOp>())
+    occurrences = Budget::add(occurrences, pureLoopOccurrences(child));
+  return Budget::multiply(occurrences, loop.getTripCountAttr().getInt());
 }
 
 void materializePureLoop(gfir::LoopOp loop, OpBuilder &builder, IRMapping &mapping) {
@@ -549,10 +558,19 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
+  bool requiresExpansion = false;
+  for (auto module : package.getOps<gfir::ModuleOp>()) {
+    uint64_t remaining = ac::detail::maxExpansionOccurrences;
+    for (auto loop : module.getBody().front().getOps<gfir::LoopOp>()) {
+      requiresExpansion = true;
+      uint64_t occurrences = pureLoopOccurrences(loop);
+      if (occurrences > remaining)
+        return loop.emitOpError("pure loop expansion exceeds the hardware occurrences budget");
+      remaining -= occurrences;
+    }
+  }
   OwningOpRef<mlir::ModuleOp> expanded;
-  if (llvm::any_of(package.getOps<gfir::ModuleOp>(), [](gfir::ModuleOp module) {
-        return !module.getBody().front().getOps<gfir::LoopOp>().empty();
-      })) {
+  if (requiresExpansion) {
     expanded = cast<mlir::ModuleOp>(package->clone());
     for (auto module : expanded->getOps<gfir::ModuleOp>())
       for (auto loop : llvm::make_early_inc_range(module.getBody().front().getOps<gfir::LoopOp>())) {
