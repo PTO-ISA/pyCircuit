@@ -1237,8 +1237,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     auto bindOutput = [&](Value value, const Port &port,
                           const AstNode &site) -> FailureOr<Value> {
       // The named structural profile binds compatible hardware pins.
-    // An ordinary typed result retains its declared logical source kind.
-    if (!namedMapping && port.sourceKind == ac::detail::ValueKind::Boolean) {
+      // An ordinary typed result retains its declared logical source kind.
+      if (!namedMapping && port.sourceKind == ac::detail::ValueKind::Integer &&
+          valueInfo(value).sourceKind == ac::detail::ValueKind::Boolean)
+        return emitError(site.location(b.getContext(), source.path))
+               << "source Boolean and Integer kinds cannot be implicitly converted";
+      if (!namedMapping && port.sourceKind == ac::detail::ValueKind::Boolean) {
         auto converted = applyBindingBoundary(
             value, BindingBoundary{port, true}, site, at, decl.symbol);
         if (failed(converted))
