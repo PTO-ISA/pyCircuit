@@ -233,7 +233,7 @@ def _assert_flattened_source_is_authenticated(final, directory):
             ]
         )
         assert result.returncode != 0
-        assert "flattened observation span must equal its authored source reference" in result.stderr
+        assert "flattened effect span must equal its authored source reference" in result.stderr
 
 
 @pytest.mark.parametrize("latency", [1, 3], ids=["available", "delayed"])
