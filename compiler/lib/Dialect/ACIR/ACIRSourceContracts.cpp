@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
@@ -52,10 +53,34 @@ bool isExplicitRegisterImport(ModuleImportOp imported) {
   if (!imported)
     return false;
   auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
-  return kind && ((kind.getValue() == "dff" &&
-                   imported.getSymName() == "pycircuit.__builtins__.dff") ||
-                  (kind.getValue() == "dffe" &&
-                   imported.getSymName() == "pycircuit.__builtins__.dffe"));
+  auto symbol =
+      imported->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (!kind || !symbol)
+    return false;
+  return (kind.getValue() == "dff" &&
+          symbol.getValue() == "pycircuit.__builtins__.dff") ||
+         (kind.getValue() == "dffe" &&
+          symbol.getValue() == "pycircuit.__builtins__.dffe");
+}
+
+bool isExplicitMemoryImport(ModuleImportOp imported) {
+  if (!imported)
+    return false;
+  auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
+  auto symbol =
+      imported->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (!kind || !symbol)
+    return false;
+  return (kind.getValue() == "sync_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem") ||
+         (kind.getValue() == "sync_mem_dp" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem_dp") ||
+         (kind.getValue() == "byte_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.byte_mem");
+}
+
+bool isExplicitStorageImport(ModuleImportOp imported) {
+  return isExplicitRegisterImport(imported) || isExplicitMemoryImport(imported);
 }
 
 bool hasCompactStructuredSource(Operation *operation) {

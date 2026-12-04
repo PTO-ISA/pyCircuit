@@ -48,6 +48,62 @@ def GFIR_RegisterOp : GFIR_Op<"register"> {
   let hasVerifier = 1;
 }
 
+def GFIR_ExplicitMemoryOp : GFIR_Op<"memory.explicit"> {
+  let summary = "Retain a native Memory with authored clock and reset pins";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$parameters, ArrayAttr:$type_arguments,
+      DictionaryAttr:$occurrence, Variadic<AnyType>:$inputs);
+  let results = (outs Variadic<AnyType>:$outputs);
+  let hasVerifier = 1;
+}
+
+def GFIR_AsyncRegOp : GFIR_Op<"async_reg"> {
+  let summary = "Sample a level from another explicit clock domain";
+  let description = [{
+    The source clock identifies the input level's domain. Only the target
+    clock samples the level. Reset asserts asynchronously and releases in the
+    target domain. The final hardware refinement supplies the synchronizer.
+  }];
+  let arguments = (ins StrAttr:$instance_name, DictionaryAttr:$occurrence,
+      StrAttr:$source_domain, StrAttr:$target_domain, StrAttr:$target_edge,
+      StrAttr:$reset_polarity, ACIR_BitsType:$source_clock,
+      ACIR_BitsType:$target_clock, ACIR_BitsType:$reset, ACIR_BitsType:$input);
+  let results = (outs ACIR_BitsType:$output);
+  let hasVerifier = 1;
+}
+
+def GFIR_AsyncFifoOp : GFIR_Op<"async_fifo"> {
+  let summary = "Transfer ordered values between explicit clock domains";
+  let description = [{
+    Passing the same reset value with the same polarity selects a shared
+    reset. With distinct values, either reset flushes the FIFO. Each side
+    releases in its own clock domain and waits for its peer. Requests are
+    sampled in their respective domains, subject to local availability.
+  }];
+  let arguments = (ins StrAttr:$instance_name, DictionaryAttr:$occurrence,
+      I64Attr:$depth, StrAttr:$write_domain, StrAttr:$read_domain,
+      StrAttr:$write_edge, StrAttr:$read_edge,
+      StrAttr:$write_reset_polarity, StrAttr:$read_reset_polarity,
+      ACIR_BitsType:$write_clock, ACIR_BitsType:$read_clock,
+      ACIR_BitsType:$write_reset, ACIR_BitsType:$read_reset,
+      ACIR_HardwareType:$input, ACIR_BitsType:$push, ACIR_BitsType:$pop);
+  let results = (outs ACIR_HardwareType:$head, ACIR_BitsType:$write_available,
+      ACIR_BitsType:$read_available);
+  let hasVerifier = 1;
+}
+
+def GFIR_ClockSourceOp : GFIR_Op<"clock_source"> {
+  let summary = "Declare a named clock sourced from a registered bit";
+  let description = [{
+    This is an identity wire. The final HWIR planner authenticates the actual
+    storage bit and its parent clock, preserving the derived event's identity.
+  }];
+  let arguments = (ins ACIR_BitsType:$input, StrAttr:$domain,
+      StrAttr:$source_domain, DictionaryAttr:$occurrence);
+  let results = (outs ACIR_BitsType:$result);
+  let hasVerifier = 1;
+}
+
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";
@@ -72,9 +128,15 @@ def GFIR_PrimitiveOp : GFIR_Op<"primitive", [Symbol]> {
 def GFIR_VarOp : GFIR_Op<"var", [Symbol,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Declare persistent state owned by this module instance";
-  let arguments = (ins SymbolNameAttr:$sym_name, AnyType:$initial);
+  let description = [{
+    Initialization and reset may use different closed values. When a
+    reset value is absent, reset restores the initializer.
+  }];
+  let arguments = (ins SymbolNameAttr:$sym_name, AnyType:$initial,
+      Optional<AnyType>:$reset_value);
   let assemblyFormat =
-      "$sym_name `init` $initial attr-dict `:` type($initial)";
+      "$sym_name `init` $initial (`reset` `(` $reset_value^ `:` type($reset_value) `)`)?"
+      " attr-dict `:` type($initial)";
   let hasVerifier = 1;
 }
 
@@ -91,7 +153,8 @@ def GFIR_WriteOp : GFIR_Op<"write", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Update a transaction candidate, nested field or indexed row";
   let arguments = (ins FlatSymbolRefAttr:$state, AnyType:$value,
-      Optional<AnyType>:$index, OptionalAttr<StrArrayAttr>:$fields);
+      Optional<AnyType>:$index, OptionalAttr<StrArrayAttr>:$fields,
+      OptionalAttr<StrArrayAttr>:$row_fields);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
@@ -149,7 +212,7 @@ def GFIR_LoopOp : GFIR_Op<"loop", [SingleBlock, RecursiveMemoryEffects]> {
 def GFIR_StepOp : GFIR_Op<"step", [Terminator, MemoryEffects<[]>, AttrSizedOperandSegments]> {
   let summary = "Carry values to the next fixed-range iteration";
   let arguments = (ins Variadic<AnyType>:$values, Optional<AnyType>:$break_if);
-  let assemblyFormat = "`(` $values `)` attr-dict `:` `(` type($values) `)` (`break_if` $break_if^ `:` type($break_if))?";
+  let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
 
@@ -173,7 +236,8 @@ def GFIR_EffectOp : GFIR_Op<"effect", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Capture an ordered assertion or observation";
   let arguments = (ins Variadic<AnyType>:$values, StrAttr:$kind,
-      OptionalAttr<StrAttr>:$message, OptionalAttr<DictionaryAttr>:$spec);
+      OptionalAttr<StrAttr>:$message, OptionalAttr<DictionaryAttr>:$spec,
+      OptionalAttr<StrArrayAttr>:$logical_owner);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

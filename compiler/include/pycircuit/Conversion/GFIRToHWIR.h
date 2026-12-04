@@ -29,7 +29,11 @@ namespace acir::detail {
 /// Materialize a closed structured GFIR graph without changing the input.
 /// The returned candidate has passed native and common HWIR verification.
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
-materializeStructuredHardware(mlir::ModuleOp package);
+materializeStructuredHardware(mlir::ModuleOp package,
+                              ac::detail::SourceCheckBudget *linkBudget = nullptr);
+
+/// Replace compact Structured CDC operations in a private final candidate.
+mlir::LogicalResult materializeStructuredCDC(mlir::ModuleOp candidate);
 
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>> materializeTransactionResetMasks(
     mlir::ModuleOp routed, ac::detail::SourceCheckBudget &budget);

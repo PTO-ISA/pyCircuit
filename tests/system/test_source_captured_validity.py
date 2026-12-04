@@ -95,3 +95,75 @@ def test_private_captured_payload_stalls_outer_rule_but_unused_input_does_not(tm
             transcripts.append([row for row in records if row["kind"] != "result"])
     assert transcripts[0] == transcripts[1] == transcripts[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("target", ("cpp", "verilog"))
+def test_selected_capture_requires_only_the_active_data(tmp_path, target):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "selection.py").write_text(
+        """import pycircuit as ac
+
+@ac.module
+def Producer(enabled: ac.u1, payload: ac.u16) -> ac.u16:
+    @ac.rule(guard=lambda: enabled)
+    def produce() -> ac.u16:
+        return payload
+
+    return produce
+
+@ac.system
+def Exercise():
+    phase: ac.u8 = 0
+    payload: ac.u16 = 0x1234
+    memory = Producer(phase > 1, payload)
+    alternate = Producer(phase == 3, payload)
+
+    @ac.rule
+    def consume() -> None:
+        selected: ac.u16 = 0
+        if phase != 0:
+            narrow: ac.u16 = memory[0:8]
+            selected = memory if phase == 3 else narrow
+            selected = alternate if phase == 3 else selected
+        ac.log("info", "selected", phase, selected)
+
+    @ac.rule
+    def tick() -> None:
+        phase = phase + 1
+"""
+    )
+    unit = tmp_path / "unit"
+    gfir = tmp_path / "selection.gfir"
+    final = tmp_path / "selection.ac"
+    _ok(_compile(source, "selection.py", unit))
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            "checks.selection.Exercise",
+            "--target",
+            "gfir",
+            "-o",
+            str(gfir),
+        )
+    )
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+    binary = _bundle(final, tmp_path, target)
+    args = ["--cycles", "4", "--workers", "1"] if target == "cpp" else ["+cycles=4"]
+    records = _records(_ok(_run([str(binary), *args], timeout=30)))
+    observed = [
+        (
+            int(row["evaluation_epoch"]),
+            tuple(int(value["value"]) for value in row["values"]),
+        )
+        for row in records
+        if row["kind"] == "log" and row["spec"]["event"] == "selected"
+    ]
+    expected = [
+        (2 * phase + edge, (phase, data))
+        for phase, data in ((0, 0), (2, 0x34), (3, 0x1234))
+        for edge in (0, 1)
+    ]
+    assert observed == expected

@@ -1,4 +1,5 @@
 #include "SourceHeaderHelpers.h"
+#include "ArtifactDigest.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -250,6 +251,15 @@ Attribute normalizedAttribute(Attribute attribute, StringRef key = {}) {
     return ArrayAttr::get(attribute.getContext(), values);
   }
   return attribute;
+}
+
+std::string moduleContractDigest(Operation *declaration) {
+  NamedAttrList attrs(declaration->getAttrs());
+  attrs.erase("ac.origin");
+  std::string serialized;
+  llvm::raw_string_ostream stream(serialized);
+  normalizedAttribute(attrs.getDictionary(declaration->getContext())).print(stream);
+  return artifactSha256(stream.str());
 }
 
 bool sameDeclaration(Operation *definition, Operation *snapshot) {

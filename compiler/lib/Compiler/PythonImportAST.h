@@ -80,7 +80,8 @@ struct LiteralForSyntax {
   llvm::StringRef spelling;
 };
 mlir::FailureOr<LiteralForSyntax>
-readLiteralForSyntax(const AstNode &node, ac::detail::EmitError emitError);
+readLiteralForSyntax(const AstNode &node, ac::detail::EmitError emitError,
+                     bool allowElse = false);
 
 mlir::DictionaryAttr sourceSpan(mlir::OpBuilder &builder,
                                 llvm::StringRef sourcePath,

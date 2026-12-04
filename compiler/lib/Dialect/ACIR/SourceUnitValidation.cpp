@@ -93,6 +93,39 @@ bool retainedDeclaration(Operation *operation) {
          structuredModuleImport(operation);
 }
 
+FailureOr<SourceUnitStructure>
+readStructuredInterface(mlir::ModuleOp unit, detail::EmitError emitError) {
+  auto stage = unit->getAttrOfType<StringAttr>("sac.stage");
+  auto kind = unit->getAttrOfType<StringAttr>("sac.unit_kind");
+  auto imports = unit->getAttrOfType<ArrayAttr>("sac.imports");
+  SourceUnitStructure result;
+  result.owner = unit->getAttrOfType<DictionaryAttr>("ac.source_owner");
+  result.exports = unit->getAttrOfType<ArrayAttr>("sac.exports");
+  result.importBindings = unit->getAttrOfType<ArrayAttr>("sac.import_bindings");
+  if (!stage || stage.getValue() != "source" || !kind ||
+      kind.getValue() != "interface" || !imports || !result.exports ||
+      !result.importBindings)
+    return emitError() << "SAC interface envelope is incomplete";
+  if (failed(detail::verifySourceOwner(result.owner, emitError)))
+    return failure();
+
+  // The registry indexes the complete closure with the publishing owner first.
+  llvm::DenseSet<Attribute> seen{result.owner};
+  SmallVector<DictionaryAttr> dependencies;
+  for (Attribute raw : imports) {
+    auto dependency = dyn_cast<DictionaryAttr>(raw);
+    if (!dependency || failed(detail::verifySourceOwner(dependency, emitError)))
+      return emitError() << "sac.imports must contain source owners";
+    if (seen.insert(dependency).second)
+      dependencies.push_back(dependency);
+  }
+  llvm::sort(dependencies, ownerLess);
+  SmallVector<Attribute> closure{result.owner};
+  llvm::append_range(closure, dependencies);
+  result.interfaces = ArrayAttr::get(unit.getContext(), closure);
+  return result;
+}
+
 LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
                                 ArrayAttr interfaces, bool body,
                                 detail::EmitError emitError) {
@@ -140,7 +173,8 @@ LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
 }
 
 FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
-                                               detail::EmitError emitError) {
+                                               detail::EmitError emitError,
+                                               bool structured = false) {
   if (!unit)
     return emitError() << "source unit is required";
   auto forged = unit.walk([&](Operation *operation) {
@@ -259,18 +293,60 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
     return emitError()
            << "source body unit_kind must be implementation or declarations";
   bool implementation = body && kind.getValue() == "implementation";
-  auto owner =
-      verifyEnvelope(unit, body ? kind.getValue() : "interface", emitError);
-  if (failed(owner) ||
-      failed(detail::verifyNamespaceRecordShapes(unit, emitError)))
-    return failure();
   SourceUnitStructure result;
-  result.owner = *owner;
-  auto interfaces = unit->getAttrOfType<ArrayAttr>("ac.interfaces");
+  if (structured) {
+    auto interface = readStructuredInterface(unit, emitError);
+    if (failed(interface))
+      return failure();
+    result = std::move(*interface);
+    SmallVector<Attribute> exports(result.exports.begin(), result.exports.end());
+    bool expanded = false;
+    Builder builder(unit.getContext());
+    for (Attribute &raw : exports) {
+      auto entry = dyn_cast<DictionaryAttr>(raw);
+      if (!entry || !entry.get("import_binding"))
+        continue;
+      auto name = entry.getAs<StringAttr>("name");
+      auto ordinal = entry.getAs<IntegerAttr>("import_binding");
+      if (!name || !ordinal || !ordinal.getType().isInteger(64) ||
+          ordinal.getInt() < 0 ||
+          static_cast<uint64_t>(ordinal.getInt()) >= result.importBindings.size() ||
+          entry.size() != 2)
+        return emitError() << "external SAC export requires an explicit nominal "
+                              "import or constant import binding";
+      auto binding = dyn_cast<DictionaryAttr>(result.importBindings[ordinal.getInt()]);
+      auto target = binding ? binding.getAs<FlatSymbolRefAttr>("target")
+                            : FlatSymbolRefAttr();
+      auto site = binding ? binding.getAs<DictionaryAttr>("site") : DictionaryAttr();
+      if (!target || !site)
+        return emitError() << "external SAC export requires an explicit nominal "
+                              "import or constant import with a target and source site";
+      raw = builder.getDictionaryAttr({builder.getNamedAttr("name", name),
+                                       builder.getNamedAttr("target", target),
+                                       builder.getNamedAttr("site", site)});
+      expanded = true;
+    }
+    if (expanded)
+      result.exports = builder.getArrayAttr(exports);
+  } else {
+    auto owner =
+        verifyEnvelope(unit, body ? kind.getValue() : "interface", emitError);
+    if (failed(owner))
+      return failure();
+    result.owner = *owner;
+    result.interfaces = unit->getAttrOfType<ArrayAttr>("ac.interfaces");
+    result.exports = unit->getAttrOfType<ArrayAttr>("ac.exports");
+    result.importBindings =
+        unit->getAttrOfType<ArrayAttr>("ac.import_bindings");
+  }
+  if (failed(detail::verifyNamespaceRecordShapes(
+          unit, result.interfaces, result.exports, result.importBindings,
+          emitError)))
+    return failure();
   unsigned modules = 0;
   for (Operation &operation : unit.getBody()->getOperations()) {
-    if (failed(
-            verifyDeclaration(&operation, *owner, interfaces, body, emitError)))
+    if (failed(verifyDeclaration(&operation, result.owner, result.interfaces,
+                                 body, emitError)))
       return failure();
     if (isa<ModuleOp>(operation))
       ++modules;
@@ -297,9 +373,28 @@ FailureOr<SourceUnitStructure> verifyStructure(mlir::ModuleOp unit, bool body,
                 result.declarations.lookup(symbol.getValue()));
           })))
     return failure();
-  if (failed(detail::verifyRetainedNamespaceTargets(unit, result.declarations,
-                                                    emitError)))
+  if (failed(detail::verifyRetainedNamespaceTargets(
+          result.owner, result.exports, result.importBindings,
+          result.declarations, emitError)))
     return failure();
+  if (structured) {
+    llvm::DenseSet<std::pair<Attribute, Attribute>> importedSites;
+    for (Attribute raw : result.importBindings) {
+      auto binding = cast<DictionaryAttr>(raw);
+      importedSites.insert({binding.get("target"), binding.get("site")});
+    }
+    for (Attribute raw : result.exports) {
+      auto binding = cast<DictionaryAttr>(raw);
+      auto target = binding.getAs<FlatSymbolRefAttr>("target");
+      Operation *declaration = result.declarations.lookup(target.getValue());
+      if (detail::declarationSourceOwner(declaration) != result.owner &&
+          (!isa<StructOp, EnumOp, ConstantOp>(declaration) ||
+           !importedSites.contains({target, binding.get("site")})))
+        return emitError() << "external SAC export requires an explicit nominal "
+                              "import or constant import at the same source site: "
+                           << target;
+    }
+  }
   return std::move(result);
 }
 } // namespace
@@ -356,5 +451,11 @@ FailureOr<SourceUnitStructure>
 verifySourceInterfaceStructure(mlir::ModuleOp unit,
                                detail::EmitError emitError) {
   return verifyStructure(unit, false, emitError);
+}
+
+FailureOr<SourceUnitStructure>
+verifyStructuredSourceInterfaceStructure(mlir::ModuleOp unit,
+                                         detail::EmitError emitError) {
+  return verifyStructure(unit, false, emitError, /*structured=*/true);
 }
 } // namespace acir::ac

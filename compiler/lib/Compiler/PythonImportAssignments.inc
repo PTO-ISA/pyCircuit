@@ -1,3 +1,7 @@
+static constexpr StringRef sourceGrammarBindings[] = {
+    "pyc_clk", "pyc_rst", "module", "rule", "system", "log",
+    "report", "bool", "int", "range", "Annotated"};
+
 // Preparation owns the destination contract; evaluation still receives its
 // contextual type before any conversion. No environment entry changes until
 // every result has passed its boundary.
@@ -125,11 +129,7 @@ Importer::fixedResultTargets(const AstNode &assignment) {
     if (element.kind() != "Name")
       return diagnostic() << producer << " targets must be ordinary Names";
     StringRef name = element.string("id");
-    bool reserved = llvm::is_contained(
-        ArrayRef<StringRef>{"pyc_clk", "pyc_rst", "module", "rule", "system",
-                            "log", "report", "bool", "int", "range",
-                            "Annotated"},
-        name);
+    bool reserved = llvm::is_contained(sourceGrammarBindings, name);
     if (failed(requireNestedRuleDataTarget(name, assignment))) return failure();
     if (name.empty() || reserved || names.contains(name) ||
         structs.contains(name) ||
@@ -618,31 +618,43 @@ LogicalResult Importer::updateAssignment(
     return failure();
   llvm::StringMap<Instance *> noInstances;
   if (structuredSource && !path.steps.empty()) {
-    // Functional source updates retain exactly the accessed path.  The common
-    // access resolver has already proved the root, fields, index types and
-    // selected replacement boundary; no whole-record reconstruction is needed.
+    // Keep the fields after the innermost index on the table update. Reading
+    // that row to form a whole-row replacement would lose untouched fields
+    // when the index is unknown.
+    size_t stepCount = path.steps.size();
+    SmallVector<Attribute, 2> rowFields;
+    for (size_t i = stepCount; i > 0; --i) {
+      if (path.steps[i - 1].field)
+        continue;
+      stepCount = i;
+      for (const auto &step : ArrayRef(path.steps).drop_front(stepCount))
+        rowFields.push_back(step.field.getAs<StringAttr>("name"));
+      break;
+    }
+    auto prefix = MutableArrayRef(path.steps).take_front(stepCount);
     auto container = readAccessPath(path, at, symbol, values, noInstances,
-                                    nullptr, path.steps.size() - 1);
+                                    nullptr, stepCount - 1);
     if (failed(container))
       return failure();
-    path.steps.back().parent = *container;
-    if (failed(bindAccessIndex(path, path.steps.back(), at, symbol, values,
+    prefix.back().parent = *container;
+    if (failed(bindAccessIndex(path, prefix.back(), at, symbol, values,
                                noInstances)))
       return failure();
-    for (auto &step : llvm::reverse(path.steps)) {
+    for (auto &step : llvm::reverse(prefix)) {
       Location loc = node.location(b.getContext(), source.path);
+      Type destination = rowFields.empty() ? step.type : path.steps.back().type;
       // sac.struct.set and sac.table.set are typed exactly. A Bits value whose
       // spelling differs from the path endpoint only by provenance is retyped
       // with an identity, the same way a structured branch join is.
-      if (replacement.getType() != step.type) {
+      if (replacement.getType() != destination) {
         if (!isa<ac::BitsType>(replacement.getType()) ||
-            !isa<ac::BitsType>(step.type) ||
-            !ac::areEquivalentHardwareTypes(replacement.getType(), step.type))
+            !isa<ac::BitsType>(destination) ||
+            !ac::areEquivalentHardwareTypes(replacement.getType(), destination))
           return error() << "structured assignment changes the hardware type: "
                             "expected "
-                         << step.type << ", got "
+                         << destination << ", got "
                          << replacement.getType();
-        replacement = boundaryBitsIdentity(replacement, step.type, node, at,
+        replacement = boundaryBitsIdentity(replacement, destination, node, at,
                                            symbol);
       }
       if (step.field) {
@@ -656,9 +668,14 @@ LogicalResult Importer::updateAssignment(
       } else {
         if (!isa<ac::TableType>(step.parentType))
           return error() << "indexed assignment requires a Table payload";
+        SmallVector<NamedAttribute, 1> attrs;
+        if (!rowFields.empty()) {
+          attrs.emplace_back(at.getStringAttr("row_fields"), at.getArrayAttr(rowFields));
+          rowFields.clear();
+        }
         replacement = createOp(at, loc, "sac.table.set",
                                {step.parent, replacement, step.index},
-                               {step.parent.getType()}, {})
+                               {step.parent.getType()}, attrs)
                           ->getResult(0);
       }
     }

@@ -439,7 +439,8 @@ Value resolve(Ref ref, const SmallVector<Operation *, 0> &nodes,
 }
 LogicalResult verifyNodes(ArrayRef<Node> equations,
     const SmallVector<Operation *, 0> &nodes, const IRMapping &mapping,
-    Operation *source, SourceCheckBudget &budget, Block *block) {
+    Operation *source, SourceCheckBudget &budget, Block *block,
+    bool compareLocations) {
   auto reject = [&]() { return source->emitOpError("CDC component equation/region correspondence differs"); };
   if (equations.size() != nodes.size()) return reject();
   for (auto [equation, actual] : llvm::zip(equations, nodes)) {
@@ -448,7 +449,7 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
     if (actual->getName().getStringRef() != equation.operation ||
         actual->getAttrDictionary() != equation.attributes.getDictionary(source->getContext()) ||
         !llvm::equal(actual->getResultTypes(), equation.types) ||
-        actual->getLoc() != source->getLoc() ||
+        (compareLocations && actual->getLoc() != source->getLoc()) ||
         actual->getNumOperands() != equation.inputs.size() ||
         actual->getNumRegions() != (equation.body.empty() ? 0u : 1u) ||
         actual->getNumSuccessors()) return reject();
@@ -458,7 +459,8 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
       auto &body = region.front();
       if (!llvm::equal(body.getArgumentTypes(), equation.arguments)) return reject();
       for (auto argument : body.getArguments())
-        if (argument.getLoc() != source->getLoc()) return reject();
+        if (compareLocations && argument.getLoc() != source->getLoc())
+          return reject();
     }
   }
   // Storage pins may refer forward. Establish every node's complete result
@@ -471,7 +473,8 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
       auto &body = actual->getRegion(0).front();
       SmallVector<Operation *, 0> children;
       for (auto &child : body) children.push_back(&child);
-      if (failed(verifyNodes(equation.body, children, mapping, source, budget, &body)))
+      if (failed(verifyNodes(equation.body, children, mapping, source, budget,
+                             &body, compareLocations)))
         return failure();
     }
   }
@@ -524,8 +527,11 @@ LogicalResult verifyFinalHardwareCDCComponent(Operation *witness) {
   for (auto operand : witness->getOperands())
     identity.map(operand, operand);
   llvm::DenseSet<Operation *> owned(nodes.begin(), nodes.end());
-  if (failed(detail::cdc::verifyNodes(equations->nodes, nodes, identity,
-                                      witness, budget)))
+  // Standard Structured assembly omits locations. Re-parsing gives each
+  // operation its own textual location while preserving the hardware graph.
+  bool compareLocations = package->hasAttr("ac.routed_contract");
+  if (failed(detail::cdc::verifyNodes(equations->nodes, nodes, identity, witness,
+                                     budget, nullptr, compareLocations)))
     return failure();
   llvm::DenseSet<Value> exposed;
   unsigned outputBase = reg ? 4 : (independent ? 7 : 6);

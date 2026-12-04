@@ -7,6 +7,7 @@
 #include "HardwareGrantProof.h"
 #include "ACIRSourceContracts.h"
 #include "SourceCheckBudget.h"
+#include "SourceProvenance.h"
 #include "HardwareSourceChecks.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/APSInt.h"
@@ -488,8 +489,9 @@ parseSampledAdmission(RuleOp rule, const HardwareAnalysis &analysis,
   bool eventPolicy = row && row.get("resets");
   if (masked && !eventPolicy) return rule.emitOpError("reset masks require the current event-context schema");
   auto packageContract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  if (eventPolicy != bool(packageContract && packageContract.getInt() == 7))
-    return rule.emitOpError("sampled event schema must match routed contract");
+  if (packageContract ? eventPolicy != (packageContract.getInt() == 7)
+                      : eventPolicy && !usesNamedHardwareDomains(analysis.getPackage()))
+    return rule.emitOpError("sampled event schema must match the hardware clock model");
   SmallVector<StringRef, 7> fields{"clock_capture", "fire_result", "controls",
                                     "body_checks", "observations"};
   if (eventPolicy)
@@ -906,6 +908,52 @@ parseSampledAdmission(RuleOp rule, const HardwareAnalysis &analysis,
   }
   if (requirements && nextRequirement != requirements.size())
     return rule->emitOpError() << "unlisted or duplicate sampled value requirement";
+  if (!analysis.getPackage()->hasAttr("ac.routed_contract")) {
+    // Argument admission is a prefix of the actual invocation. Authenticate
+    // its caller, receiver frame and selected path instead of accepting an
+    // unrelated value witness elsewhere in the Rule.
+    for (size_t i = 0; i < result.requirements.size();) {
+      const auto &first = result.requirements[i];
+      if (first.kind.getValue() != "call_argument") {
+        ++i;
+        continue;
+      }
+      const auto &caller = result.controls[first.control];
+      auto samePath = [](SampledPathRef left, SampledPathRef right) {
+        return left.selectionControl == right.selectionControl &&
+               (!left.selectionControl || left.whenTrue == right.whenTrue);
+      };
+      size_t control = first.control;
+      std::optional<uint64_t> prior;
+      for (; i < result.requirements.size(); ++i, ++control) {
+        const auto &argument = result.requirements[i];
+        if (argument.control != control || argument.kind.getValue() != "call_argument" ||
+            argument.occurrence != first.occurrence)
+          break;
+        if (failed(budget.debit(1, rule)))
+          return failure();
+        const auto &site = result.controls[control];
+        if ((prior && *prior >= argument.operand) || site.invocation != caller.invocation ||
+            !samePath(site.executionPath, caller.executionPath))
+          return rule->emitOpError("call argument admission differs from ordered actuals");
+        prior = argument.operand;
+      }
+      if (control >= result.controls.size())
+        return rule->emitOpError("call argument admission lacks its actual invocation");
+      const auto &callee = result.controls[control];
+      auto frame = callee.invocation.size() == caller.invocation.size() + 1
+                       ? dyn_cast<DictionaryAttr>(callee.invocation.getValue().back())
+                       : DictionaryAttr{};
+      if (failed(budget.debit(caller.invocation.size() + 1, rule)))
+        return failure();
+      if (callee.kind != SampledControlKind::CallableGuard || !frame ||
+          frame.get("call") != first.occurrence ||
+          !llvm::equal(caller.invocation,
+                       callee.invocation.getValue().take_front(caller.invocation.size())) ||
+          !samePath(callee.executionPath, caller.executionPath))
+        return rule->emitOpError("call argument admission lacks its actual invocation");
+    }
+  }
   uint64_t nextResource = 0;
   if (resources && failed(charge(budget, rule, resources.size(),
                                  sizeof(SampledResourceView)))) return failure();
@@ -3470,6 +3518,8 @@ struct BoundWriterAdmission {
   SampledAdmissionView sampled;
 };
 struct EffectProofCache {
+  explicit EffectProofCache(bool namedDomains) : namedDomains(namedDomains) {}
+  bool namedDomains;
   SmallVector<EffectTerminalIndex, 0> terminals;
   SmallVector<EffectOwnerProof, 0> owners;
   // Complete definition/binding admission proofs belong to this one immutable
@@ -3856,8 +3906,7 @@ private:
   LogicalResult equalClocks(const HardwareIdentityEndpoint &left,
                             const HardwareIdentityEndpoint &right) {
     if (sameEndpoint(left, right)) return success();
-    auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (!contract || contract.getInt() != 7 || left.scope.root != right.scope.root)
+    if (!effectProofCache.namedDomains || left.scope.root != right.scope.root)
       return failure();
     if (!domainPlan) {
       auto plan = getHardwareDomainPlan(analysis.getPackage());
@@ -3912,8 +3961,7 @@ private:
                                           sizeof(InstanceOp))))
       return failure();
     receiver->path.append(logical.path.begin(), logical.path.end());
-    auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (contract && contract.getInt() == 7) {
+    if (effectProofCache.namedDomains) {
       if (!domainPlan) {
         auto plan = getHardwareDomainPlan(analysis.getPackage());
         if (failed(plan)) return failure();
@@ -4319,7 +4367,7 @@ private:
   }
   FailureOr<bool> guardedResultCapture(const Occurrence &entry,
       const TransactionWriterView &producer, size_t producerOccurrence,
-      RuleOp consumer, unsigned capture) {
+      RuleOp consumer, unsigned capture, ArrayRef<StringAttr> captureFields) {
     if ((consumer == producer.rule &&
          size_t(&entry - occurrences.data()) == producerOccurrence) ||
         consumer->getParentOp() != entry.module ||
@@ -4337,12 +4385,102 @@ private:
     const auto &view = **admission;
     auto &body = consumer.getBody().front();
     Value payload = body.getArgument(capture);
+    if (payload.use_empty())
+      return true;
     auto isOne = [&](Value value) -> FailureOr<bool> {
       auto endpoint = normal(value, entry.scope);
       if (failed(endpoint)) return failure();
       auto known = literal(*endpoint, analysis, budget);
       if (failed(known)) return failure();
       return known->value_or(false);
+    };
+    auto samePath = [](SampledPathRef left, SampledPathRef right) {
+      return left.selectionControl == right.selectionControl &&
+             (!left.selectionControl || left.whenTrue == right.whenTrue);
+    };
+    auto matchesPath = [&](Value value, SampledPathRef path) -> FailureOr<bool> {
+      if (!path.selectionControl)
+        return isOne(value);
+      while (path.selectionControl) {
+        if (*path.selectionControl >= view.controls.size() || failed(budget.debit(1, consumer)))
+          return failure();
+        const auto &selection = view.controls[*path.selectionControl];
+        Value predicate = value;
+        if (selection.executionPath.selectionControl) {
+          auto pair = value.getDefiningOp<BitsBinaryOp>();
+          if (!pair || pair.getOpcode() != "and") return false;
+          value = pair.getLhs();
+          predicate = pair.getRhs();
+        }
+        auto compare = predicate.getDefiningOp<BitsCompareOp>();
+        if (!compare || compare.getPredicate() != "case_eq") return false;
+        auto actual = normal(compare.getLhs(), entry.scope);
+        auto expected = normal(selection.raw, entry.scope);
+        auto level = normal(compare.getRhs(), entry.scope);
+        if (failed(actual) || failed(expected) || failed(level)) return failure();
+        auto known = literal(*level, analysis, budget);
+        if (failed(known)) return failure();
+        if (!sameEndpoint(*actual, *expected) || !*known || **known != path.whenTrue)
+          return false;
+        path = selection.executionPath;
+      }
+      return true;
+    };
+    auto matchesIndexedPath = [&](Value value, const SampledValueRequirement &use)
+        -> FailureOr<bool> {
+      SmallVector<Value> factors;
+      while (auto pair = value.getDefiningOp<BitsBinaryOp>()) {
+        if (pair.getOpcode() != "and")
+          break;
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        factors.push_back(pair.getRhs());
+        value = pair.getLhs();
+      }
+      auto initial = isOne(value);
+      if (failed(initial) || !*initial)
+        return initial;
+      SmallVector<std::pair<Value, bool>> branches;
+      for (auto path = view.controls[use.control].executionPath;
+           path.selectionControl;) {
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        const auto &branch = view.controls[*path.selectionControl];
+        branches.emplace_back(branch.raw, path.whenTrue);
+        path = branch.executionPath;
+      }
+      if (factors.size() <= branches.size())
+        return false;
+      auto guards = factors.size() - branches.size() - 1;
+      auto end = isOne(factors[guards]);
+      if (failed(end) || !*end)
+        return end;
+      for (Value guard : ArrayRef<Value>(factors).take_front(guards)) {
+        if (failed(budget.debit(use.control, consumer)))
+          return failure();
+        if (llvm::none_of(ArrayRef<SampledControlView>(view.controls)
+                             .take_front(use.control),
+                         [&](const SampledControlView &control) {
+              return control.kind == SampledControlKind::OrderedGuard &&
+                     !control.executionPath.selectionControl &&
+                     control.invocation.empty() && control.raw == guard;
+            }))
+          return false;
+      }
+      for (auto [factor, branch] : llvm::zip_equal(
+               ArrayRef<Value>(factors).drop_front(guards + 1),
+               llvm::reverse(branches))) {
+        Value actual = factor;
+        if (!branch.second) {
+          auto negated = actual.getDefiningOp<BitsUnaryOp>();
+          if (!negated || negated.getOpcode() != "not")
+            return false;
+          actual = negated.getInput();
+        }
+        if (actual != branch.first)
+          return false;
+      }
+      return true;
     };
     auto capturedAvailability = [&](Value root) -> FailureOr<bool> {
       SmallVector<Value> pending{root};
@@ -4355,61 +4493,195 @@ private:
           if (argument.getOwner() != &body) return false;
           continue;
         }
-        auto conjunction = value.getDefiningOp<BitsBinaryOp>();
-        if (!conjunction || conjunction->getParentOp() != consumer ||
-            conjunction.getOpcode() != "and") return false;
-        pending.append(conjunction->getOperands().begin(), conjunction->getOperands().end());
+        Operation *producer = value.getDefiningOp();
+        if (!producer || producer->getParentOp() != consumer)
+          return false;
+        if (auto conjunction = dyn_cast<BitsBinaryOp>(producer);
+            conjunction && conjunction.getOpcode() == "and") {
+          llvm::append_range(pending, conjunction->getOperands());
+        } else if (auto select = dyn_cast<BitsSelectOp>(producer)) {
+          // The raw selector is authenticated against the payload SSA by
+          // verifyHardwareValueAvailability, together with both validity arms.
+          pending.append({select.getTrueValue(), select.getFalseValue()});
+        } else if (isa<BitsConstantOp, BitsConstant4Op>(producer)) {
+          auto one = isOne(value);
+          if (failed(one) || !*one)
+            return one;
+        } else {
+          return false;
+        }
       }
       return true;
     };
-    // A direct data consumer may expose the captured payload only through a
-    // checked whole-state proposal or its ordinary return. Admission parsing
-    // authenticates the complete prefix and the proposal's final enable;
-    // the independent availability proof authenticates the supplied masks.
+    // Admission parsing authenticated these prefix outputs. Track their
+    // selection operators separately from ordinary data computation, and
+    // stop at raw controls: those still need their own payload witness.
+    llvm::DenseSet<unsigned> prefixSlots;
+    if (llvm::any_of(view.requirements, [](const auto &requirement) {
+          return requirement.kind.getValue() == "branch";
+        })) {
+      SmallVector<Value> prefixes;
+      auto prefix = [&](unsigned slot) {
+        if (prefixSlots.insert(slot).second)
+          prefixes.push_back(body.getTerminator()->getOperand(slot));
+      };
+      prefix(view.fireResult);
+      llvm::DenseSet<Value> rawInputs;
+      for (const auto &control : view.controls) {
+        if (failed(budget.debit(1, consumer))) return failure();
+        prefix(control.reachedResult);
+        rawInputs.insert(control.raw);
+      }
+      for (const auto &check : view.bodyChecks) prefix(check.pathResult);
+      for (const auto &observation : view.observations) prefix(observation.pathResult);
+      if (writer)
+        for (const auto &candidate : writer->candidates) prefix(candidate.enableIndex);
+      llvm::DenseSet<Value> visited;
+      while (!prefixes.empty()) {
+        Value value = prefixes.pop_back_val();
+        if (failed(budget.debit(1, consumer))) return failure();
+        if (rawInputs.contains(value) || !visited.insert(value).second) continue;
+        auto *op = value.getDefiningOp();
+        if (!op || op->getParentOp() != consumer) continue;
+        if (!isa<BitsSelectOp>(op) && !isStrictBitsOperation(op)) continue;
+        llvm::append_range(prefixes, op->getOperands());
+      }
+    }
+
+    // A checked data consumer may use an unavailable capture only through
+    // the exact statement and payload certified by its requirement.
+    auto wholeValueMerge = [](Operation *operation) -> ValueMergeOp {
+      auto merge = dyn_cast_or_null<ValueMergeOp>(operation);
+      if (merge && merge.getGuards().size() == 1 &&
+          merge.getValues().size() == 1 && merge.getPaths().size() == 1 &&
+          cast<ArrayAttr>(merge.getPaths()[0]).empty())
+        return merge;
+      return {};
+    };
     llvm::DenseSet<Operation *> dataRequirements;
     llvm::DenseSet<unsigned> dataSlots;
     llvm::DenseSet<Value> dataValues;
     llvm::DenseSet<Operation *> computations;
-    SmallVector<Value> work{payload};
+    DenseMap<Value, SmallVector<FieldPath>> propagated;
+    SmallVector<std::pair<Value, FieldPath>> work;
+    work.emplace_back(payload, FieldPath(captureFields.begin(), captureFields.end()));
     dataValues.insert(payload);
     while (!work.empty()) {
-      Value value = work.pop_back_val();
-      for (Operation *user : value.getUsers()) {
+      auto [value, path] = work.pop_back_val();
+      auto &paths = propagated[value];
+      if (failed(budget.debit(1 + path.size() * (1 + paths.size()) + paths.size(), consumer)))
+        return failure();
+      if (llvm::is_contained(paths, path))
+        continue;
+      paths.push_back(path);
+      for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
         if (failed(budget.debit(1, user))) return failure();
-        if (user->getParentOp() != consumer || !isStrictBitsOperation(user)) continue;
+        if (user->getParentOp() != consumer)
+          continue;
+        if (auto get = dyn_cast<StructGetOp>(user)) {
+          computations.insert(user);
+          if (path.empty() || path.front() == get.getFieldAttr()) {
+            auto rest = ArrayRef<StringAttr>(path).drop_front(path.empty() ? 0 : 1);
+            dataValues.insert(get.getResult());
+            work.emplace_back(get.getResult(), FieldPath(rest.begin(), rest.end()));
+          }
+          continue;
+        }
+        if (auto create = dyn_cast<StructCreateOp>(user)) {
+          auto shape = analysis.lookupStruct(create.getResult().getType());
+          if (!shape || use.getOperandNumber() >= shape.getFields().size())
+            return false;
+          auto field = cast<DictionaryAttr>(shape.getFields()[use.getOperandNumber()])
+                           .getAs<StringAttr>("name");
+          FieldPath fieldPath{field};
+          fieldPath.append(path);
+          computations.insert(user);
+          dataValues.insert(create.getResult());
+          work.emplace_back(create.getResult(), std::move(fieldPath));
+          continue;
+        }
+        if (auto merge = wholeValueMerge(user)) {
+          computations.insert(user);
+          dataValues.insert(merge.getNext());
+          work.emplace_back(merge.getNext(), path);
+          if (use.getOperandNumber() == 1 && !merge->getResult(1).use_empty()) {
+            dataValues.insert(merge->getResult(1));
+            work.emplace_back(merge->getResult(1), FieldPath{});
+          }
+          continue;
+        }
+        if (!path.empty() ||
+            (!isStrictBitsOperation(user) && !isa<BitsSelectOp>(user)))
+          continue;
         computations.insert(user);
-        for (Value result : user->getResults())
-          if (dataValues.insert(result).second) work.push_back(result);
+        for (Value result : user->getResults()) {
+          dataValues.insert(result);
+          work.emplace_back(result, FieldPath{});
+        }
       }
     }
     auto *terminator = body.getTerminator();
+    llvm::DenseSet<Value> admittedPredicates;
     for (const auto &requirement : view.requirements) {
       auto operation = requirement.operation;
       Value requiredPayload = operation.getPayload();
       if (!dataValues.contains(requiredPayload))
         continue;
       auto kind = requirement.kind.getValue();
-      if (kind != "state_write" && kind != "return" && kind != "log")
+      bool memoryArgument = kind == "memory_argument" &&
+                            !analysis.getPackage()->hasAttr("ac.routed_contract");
+      if (kind != "state_write" && kind != "call_argument" && kind != "return" && kind != "log" &&
+          kind != "assert" && kind != "branch" && !memoryArgument)
         continue;
       if (failed(budget.debit(1, consumer))) return failure();
       const auto &control = view.controls[requirement.control];
       auto available = capturedAvailability(operation.getAvailability());
-      auto reached = isOne(operation.getPath());
+      bool indexedAddress = kind == "state_write" && requirement.operand == 2;
+      // A Memory witness uses the proposal's raw path. The independent
+      // proposal proof checks this path and the reached or committing prefix.
+      auto reached = memoryArgument ? FailureOr<bool>(true)
+          : indexedAddress ? matchesIndexedPath(operation.getPath(), requirement)
+                           : matchesPath(operation.getPath(), control.executionPath);
       if (failed(reached) || failed(available)) return failure();
       if (!*reached || !*available ||
-          control.executionPath.selectionControl || !control.invocation.empty())
+          (kind != "state_write" && kind != "call_argument" && !memoryArgument &&
+           !control.invocation.empty()) ||
+          (kind == "return" && control.executionPath.selectionControl))
         return false;
       bool matched = false;
-      if (kind == "state_write" && requirement.operand == 1 && writer) {
+      if (memoryArgument) {
+        for (const auto &proposal : view.memoryProposals) {
+          if (failed(budget.debit(1, consumer))) return failure();
+          if (proposal.occurrence != requirement.occurrence ||
+              proposal.location != requirement.location ||
+              requirement.operand >= proposal.arguments.size() ||
+              proposal.arguments[requirement.operand] != requiredPayload)
+            continue;
+          dataSlots.insert(proposal.argumentResults[requirement.operand]);
+          matched = true;
+        }
+      } else if (kind == "call_argument" && !analysis.getPackage()->hasAttr("ac.routed_contract")) {
+        matched = true; // The admission parser has checked the actual entry.
+      } else if (indexedAddress && writer) {
+        // indexedWriteRequirements binds this witness to the exact selected
+        // address and mask in the ordered write domains.
+        matched = true;
+      } else if (kind == "state_write" && requirement.operand == 1 && writer) {
         // A reached write retains its demand after a later write replaces D.
         // A surviving output must still be the exact demanded payload.
         for (const auto &candidate : writer->candidates) {
           if (failed(budget.debit(1, consumer))) return failure();
           Value data = terminator->getOperand(candidate.dataIndex);
-          if (!areEquivalentHardwareTypes(data.getType(), requiredPayload.getType()))
+          Type type = data.getType();
+          auto table = dyn_cast<TableType>(type);
+          if (!areEquivalentHardwareTypes(type, requiredPayload.getType()) &&
+              !(table && table.getShape().size() == 1 &&
+                areEquivalentHardwareTypes(table.getElementType(),
+                                           requiredPayload.getType())))
             continue;
           matched = true;
-          if (data == requiredPayload)
+          if (data == requiredPayload && !control.executionPath.selectionControl)
             dataSlots.insert(candidate.dataIndex);
         }
       } else if (kind == "return") {
@@ -4422,14 +4694,38 @@ private:
           dataSlots.insert(requirement.operand);
           matched = true;
         }
-      }
-      if (kind == "log") {
+      } else if (kind == "branch") {
+        if (requirement.operand != 0 || requirement.control + 1 >= view.controls.size())
+          return false;
+        const auto &selection = view.controls[requirement.control + 1];
+        matched = selection.kind == SampledControlKind::BranchSelect &&
+                  selection.raw == requiredPayload && selection.invocation.empty() &&
+                  selection.id.get("check") == requirement.occurrence &&
+                  samePath(selection.executionPath, control.executionPath);
+        if (matched) {
+          dataSlots.insert(selection.rawResult);
+          admittedPredicates.insert(requiredPayload);
+        }
+      } else if (kind == "assert") {
+        if (requirement.operand != 0)
+          return false;
+        for (const auto &check : view.bodyChecks) {
+          if (failed(budget.debit(1, consumer)))
+            return failure();
+          if (check.id.get("check") != requirement.occurrence ||
+              !samePath(check.executionPath, control.executionPath) ||
+              !check.invocation.empty() || check.condition != requiredPayload)
+            continue;
+          dataSlots.insert(check.conditionResult);
+          matched = true;
+        }
+      } else if (kind == "log") {
         for (const auto &observation : view.observations) {
           if (failed(budget.debit(1, consumer))) return failure();
           // Bind this demand to the actual ordered observation instance and
           // operand, not merely another equal payload in the Rule's suffix.
           if (observation.id.get("site") != requirement.occurrence ||
-              observation.executionPath.selectionControl ||
+              !samePath(observation.executionPath, control.executionPath) ||
               observation.id.getAs<ArrayAttr>("invocation").size() ||
               requirement.operand >= observation.values.size()) continue;
           if (observation.values[requirement.operand] != requiredPayload) continue;
@@ -4440,6 +4736,203 @@ private:
       if (!matched) return false;
       dataRequirements.insert(requirement.operation);
     }
+    DenseMap<Value, SmallVector<const SampledValueRequirement *>> callCoverage;
+    for (const auto &requirement : view.requirements) {
+      if (requirement.kind.getValue() != "call_argument" ||
+          !dataRequirements.contains(requirement.operation))
+        continue;
+      auto operation = requirement.operation;
+      SmallVector<Value> pending{operation.getPayload()};
+      DenseSet<Value> visited;
+      while (!pending.empty()) {
+        Value value = pending.pop_back_val();
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        if (!dataValues.contains(value) || !visited.insert(value).second)
+          continue;
+        callCoverage[value].push_back(&requirement);
+        for (Operation *user : value.getUsers())
+          if (computations.contains(user))
+            llvm::append_range(pending, user->getResults());
+      }
+    }
+    auto coverCallEffect = [&](Value value, ArrayAttr invocation,
+                               SampledPathRef path, unsigned slot) -> LogicalResult {
+      if (failed(budget.debit(1, consumer)))
+        return failure();
+      auto found = callCoverage.find(value);
+      if (found == callCoverage.end())
+        return success();
+      for (const auto *requirement : found->second) {
+        const auto &control = view.controls[requirement->control];
+        size_t callerDepth = control.invocation.size();
+        if (failed(budget.debit(callerDepth + 1, consumer)))
+          return failure();
+        if (callerDepth >= invocation.size() ||
+            !llvm::equal(control.invocation, invocation.getValue().take_front(callerDepth)))
+          continue;
+        auto frame = dyn_cast<DictionaryAttr>(invocation[callerDepth]);
+        if (!frame || frame.get("call") != requirement->occurrence)
+          continue;
+        auto effectPath = path;
+        while (!samePath(effectPath, control.executionPath) &&
+               effectPath.selectionControl) {
+          if (failed(budget.debit(1, consumer)))
+            return failure();
+          effectPath = view.controls[*effectPath.selectionControl].executionPath;
+        }
+        if (samePath(effectPath, control.executionPath)) {
+          dataSlots.insert(slot);
+          break;
+        }
+      }
+      return success();
+    };
+    // The checked actual is available throughout its authenticated Method
+    // invocation. An observation of that actual does not need a second guard.
+    if (!callCoverage.empty()) {
+      for (const auto &check : view.bodyChecks)
+        if (failed(coverCallEffect(check.condition, check.invocation,
+                                   check.executionPath, check.conditionResult)))
+          return failure();
+      for (const auto &observation : view.observations)
+        for (auto [index, value] : llvm::enumerate(observation.values))
+          if (failed(coverCallEffect(value, observation.id.getAs<ArrayAttr>("invocation"),
+                                     observation.executionPath,
+                                     observation.firstValueResult + index)))
+            return failure();
+    }
+    // Table updates and candidate merges carry the scalar through an
+    // aggregate. Follow the actual candidate expression before permitting
+    // a capture use at a row update. Every path that can publish that value
+    // must imply a reached demand of the exact replacement operand.
+    llvm::DenseSet<OpOperand *> candidateUses;
+    SmallVector<std::pair<Value, bool>> selected;
+    auto covers = [&](Value value, unsigned writeOperand = 1) -> FailureOr<bool> {
+      auto pathCovered = [&](const SampledValueRequirement &requirement)
+          -> FailureOr<bool> {
+        auto path = view.controls[requirement.control].executionPath;
+        while (path.selectionControl) {
+          if (failed(budget.debit(selected.size() + 1, consumer)))
+            return failure();
+          const auto &selection = view.controls[*path.selectionControl];
+          if (!llvm::is_contained(selected, std::pair{selection.raw, path.whenTrue}))
+            return false;
+          path = selection.executionPath;
+        }
+        return true;
+      };
+      for (const auto *entry : callCoverage.lookup(value)) {
+        auto covered = pathCovered(*entry);
+        if (failed(covered) || *covered)
+          return covered;
+      }
+      for (const auto &requirement : view.requirements) {
+        if (failed(budget.debit(1, consumer)))
+          return failure();
+        auto operation = requirement.operation;
+        if (!dataRequirements.contains(operation) ||
+            requirement.kind.getValue() != "state_write" ||
+            requirement.operand != writeOperand || operation.getPayload() != value)
+          continue;
+        auto covered = pathCovered(requirement);
+        if (failed(covered) || *covered)
+          return covered;
+      }
+      return false;
+    };
+    auto candidateData = [&](auto &&self, OpOperand &edge) -> FailureOr<bool> {
+      if (failed(budget.debit(1, consumer)))
+        return failure();
+      Value value = edge.get();
+      bool tracked = dataValues.contains(value);
+      if (tracked) {
+        auto accepted = covers(value);
+        if (failed(accepted))
+          return failure();
+        if (*accepted) {
+          candidateUses.insert(&edge);
+          return true;
+        }
+      }
+      auto *operation = value.getDefiningOp();
+      if (!operation || operation->getParentOp() != consumer)
+        return !tracked;
+      if (auto update = dyn_cast<TableMapOp>(operation)) {
+        bool compact = update.getTables().size() == 1 &&
+                       update.getCaptures().size() == 2;
+        bool indexed = update.getTables().size() == 4 &&
+                       update.getCaptures().empty() &&
+                       update->getNumResults() == 2;
+        if (!compact && !indexed)
+          return true;
+        auto previous = self(self, update->getOpOperand(0));
+        if (failed(previous) || !*previous)
+          return previous;
+        if (compact)
+          return self(self, update->getOpOperand(2));
+        if (failed(budget.debit(view.writeDomains.size(), consumer)))
+          return failure();
+        if (llvm::none_of(view.writeDomains, [&](const SampledWriteDomainView &domain) {
+              return domain.table && domain.mask == update->getResult(1);
+            }))
+          return true;
+        auto index = update.getOperand(1).getDefiningOp<TableSplatOp>();
+        auto replacement = update.getOperand(2).getDefiningOp<TableSplatOp>();
+        if (!index || !replacement)
+          return false;
+        if (dataValues.contains(index.getInput())) {
+          auto accepted = covers(index.getInput(), /*writeOperand=*/2);
+          if (failed(accepted) || !*accepted)
+            return accepted;
+          candidateUses.insert(&index->getOpOperand(0));
+        }
+        return self(self, replacement->getOpOperand(0));
+      }
+      auto merge = wholeValueMerge(operation);
+      if (!merge || merge.getNext() != value)
+        return !tracked;
+      Value predicate = merge.getGuards().front();
+      if (dataValues.contains(predicate) && !admittedPredicates.contains(predicate))
+        return false;
+      if (failed(budget.debit(view.controls.size(), consumer)))
+        return failure();
+      bool branch = llvm::any_of(view.controls, [&](const auto &control) {
+        return control.kind == SampledControlKind::BranchSelect && control.raw == predicate;
+      });
+      auto predicateEndpoint = normal(predicate, entry.scope);
+      if (failed(predicateEndpoint))
+        return failure();
+      auto known = literal(*predicateEndpoint, analysis, budget);
+      if (failed(known))
+        return failure();
+      for (bool whenTrue : {false, true}) {
+        // An authenticated branch still has syntactic uses in both arms
+        // when a particular instance binds its input to a constant.
+        if (!branch && *known && bool(**known) != whenTrue)
+          continue;
+        if (branch)
+          selected.emplace_back(predicate, whenTrue);
+        auto result = self(self, merge->getOpOperand(whenTrue ? 2 : 0));
+        if (branch)
+          selected.pop_back();
+        if (failed(result) || !*result)
+          return result;
+      }
+      if (tracked)
+        candidateUses.insert(&edge);
+      return true;
+    };
+    if (writer && !dataRequirements.empty())
+      for (const auto &candidate : writer->candidates) {
+        auto &edge = terminator->getOpOperand(candidate.dataIndex);
+        if (!dataValues.contains(edge.get()) && !isa<TableType>(edge.get().getType()) &&
+            !edge.get().getDefiningOp<ValueMergeOp>())
+          continue;
+        auto accepted = candidateData(candidateData, edge);
+        if (failed(accepted) || !*accepted)
+          return accepted;
+      }
     llvm::DenseSet<Operation *> requirements;
     llvm::DenseSet<unsigned> rawSlots;
     auto required = consumer->getAttrOfType<ArrayAttr>("ac.required_checks");
@@ -4522,16 +5015,22 @@ private:
       unsigned operand = use.getOperandNumber();
       if (failed(budget.debit(1, owner))) return failure();
       if (computations.contains(owner)) continue;
+      if (candidateUses.contains(&use)) continue;
       if (operand == 0 && (requirements.contains(owner) ||
                            dataRequirements.contains(owner)))
+        continue;
+      if ((operand == 1 || operand == 2) && dataRequirements.contains(owner))
         continue;
       if (owner != terminator) return false;
       if (dataSlots.contains(operand) ||
           (value == payload && rawSlots.contains(operand)))
         continue;
-      if (!guardValues.contains(value) || !guardSlots.contains(operand))
+      if (guardValues.contains(value) && guardSlots.contains(operand)) {
+        livePrefix = true;
+        continue;
+      }
+      if (admittedPredicates.empty() || !prefixSlots.contains(operand))
         return false;
-      livePrefix = true;
     }
     return requirements.empty() || livePrefix;
   }
@@ -4596,7 +5095,36 @@ private:
             pending.emplace_back(*at.parent, at.allocation->getResult(operand), path);
           }
           provedUse = true;
+        } else if (auto require = dyn_cast<ValueRequireOp>(owner);
+                   require && operand == 0 && require->getParentOp() == module) {
+          // This payload association is a proof edge, not a live data use.
+          // Every actual consumer is visited separately.
+          continue;
         } else if (auto instance = dyn_cast<InstanceOp>(owner)) {
+          if (isQueueInstance(instance) && operand >= 2 && operand <= 4 &&
+              !analysis.getPackage()->hasAttr("ac.routed_contract") &&
+              instance.getInputs().size() == 5) {
+            // The availability verifier authenticates every gate and its
+            // actual pin. Payload must be covered by a gate on write-valid.
+            Value control = instance.getInputs()[operand == 4 ? 4 : 2];
+            bool protectedPin = false;
+            while (auto selection = control.getDefiningOp<BitsSelectOp>()) {
+              auto require = rawFifoAvailabilityGate(selection);
+              if (!require)
+                break;
+              if (failed(budget.debit(1, instance)))
+                return failure();
+              if (operand != 3 || require.getPayload() == value) {
+                protectedPin = true;
+                break;
+              }
+              control = selection.getTrueValue();
+            }
+            if (!protectedPin)
+              return false;
+            provedUse = true;
+            continue;
+          }
           auto target = dyn_cast_or_null<ModuleOp>(analysis.resolveCallee(instance));
           if (!target || !target.getBody().hasOneBlock()) return false;
           auto ports = getModulePortLayout(target);
@@ -4613,8 +5141,7 @@ private:
           if (!child || operand >= target.getBody().front().getNumArguments()) return false;
           pending.emplace_back(*child, target.getBody().front().getArgument(operand), path);
         } else if (auto consumer = dyn_cast<RuleOp>(owner)) {
-          if (!path.empty()) return false;
-          auto guarded = guardedResultCapture(at, writer, root, consumer, operand);
+          auto guarded = guardedResultCapture(at, writer, root, consumer, operand, path);
           if (failed(guarded)) return failure();
           if (!*guarded) return false;
           provedUse = true;
@@ -4966,11 +5493,16 @@ private:
           state.clock = *clock;
           if (!eventPolicy)
             state.reset = *reset;
+          bool rootIndexedCandidate = isa<TableType>(state.payload);
+          SmallVector<Value> indexedWrites;
           for (auto [ordinal, domain] : llvm::enumerate(sampled->writeDomains)) {
             if (domain.candidate != candidateOrdinal) continue;
             auto checked = finalWriteDomain(domain, writer.rule, entry.scope, *stateIndex);
             if (failed(checked) || failed(privateRoute(writer.rule->getResult(domain.maskResult),
                   entry.scope, *stateIndex, PrivateRoute::Mask))) return failure();
+            rootIndexedCandidate &= bool(checked->indexedData) && domain.prefix.empty();
+            if (rootIndexedCandidate)
+              indexedWrites.push_back(checked->indexedData);
             if (!indexedDomains.empty() && checked->index) {
               if (failed(payScope(checked->index->scope, budget, writer.rule)) ||
                   failed(payScope(checked->path.scope, budget, writer.rule)))
@@ -4978,6 +5510,10 @@ private:
               indexedDomains[ordinal] = IndexedWriteEndpoints{*checked->index, checked->path};
             }
           }
+          if (rootIndexedCandidate &&
+              failed(verifyIndexedCandidateHistory(writer.rule, candidate.dataIndex,
+                                                   indexedWrites)))
+            return failure();
           bool dff = state.endpoint.form == StateEndpointForm::DFF;
           if (failed(privateRoute(candidate.data, entry.scope, *stateIndex,
                                   PrivateRoute::Data)))
@@ -6005,7 +6541,7 @@ verifyTransactionWiring(const HardwareAnalysis &analysis,
                 "descendant writer";
   }
   SmallVector<const std::pair<ModuleOp, HardwareBindings> *, 0> verifiedRoots;
-  EffectProofCache effectProofCache;
+  EffectProofCache effectProofCache(usesNamedHardwareDomains(analysis.getPackage()));
   bool provedAvailability = false;
   for (const auto &entry : scopes) {
     const auto &[module, bindings] = entry;

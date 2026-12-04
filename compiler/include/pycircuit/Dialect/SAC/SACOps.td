@@ -35,6 +35,8 @@ def SAC_ModuleOp : SAC_Op<"module", [
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<DictionaryAttr>:$argument_kinds,
+      OptionalAttr<DictionaryAttr>:$result_kinds,
       OptionalAttr<StrArrayAttr>:$domains,
       OptionalAttr<ArrayAttr>:$parameters,
       OptionalAttr<StrAttr>:$root_kind,
@@ -51,14 +53,17 @@ def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
   let summary = "Declare a module exported by another source unit";
   let description = [{
     The interface half of an imported module: its signature, whether it is
-    pure or clocked, and the method table callers may invoke. Bodies, state
-    and resources of the imported module are implementation details of the
-    providing unit and are never named here.
+    pure or clocked, and the method table callers may invoke. A root-only
+    System also retains its role. Bodies, state and resources belong to the
+    providing unit.
   }];
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
-      StrAttr:$kind, ArrayAttr:$methods);
+      OptionalAttr<DictionaryAttr>:$argument_kinds,
+      OptionalAttr<DictionaryAttr>:$result_kinds,
+      StrAttr:$kind, ArrayAttr:$methods, OptionalAttr<ArrayAttr>:$parameters,
+      OptionalAttr<StrAttr>:$root_kind);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
@@ -90,7 +95,8 @@ def SAC_QueueOp : SAC_Op<"queue", [
     transactions.
   }];
   let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$element,
-      I64Attr:$depth, I64Attr:$latency, StrAttr:$policy,
+      AnyAttrOf<[I64Attr, UI64Attr]>:$depth,
+      AnyAttrOf<[I64Attr, UI64Attr]>:$latency, StrAttr:$policy,
       Optional<ACIR_BitsType>:$in_valid, Optional<AnyType>:$in_data,
       Optional<ACIR_BitsType>:$out_ready);
   let results = (outs ACIR_QueueType:$handle);
@@ -114,10 +120,13 @@ def SAC_InstanceOp : SAC_Op<"instance"> {
     One child instance written in the source, named after the source binding
     or synthesized from the callee. The operands supply the callee's declared
     module_ref-typed instance parameters in declaration order; the handle
-    result is the callee-typed module reference used by sac.call.
+    result is the callee-typed module reference used by sac.call. The optional
+    integer_actuals attribute binds the callee's static Integer parameters in
+    declaration order, with expressions in the caller's scope.
   }];
   let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee,
-      OptionalAttr<DictionaryAttr>:$domains, Variadic<AnyType>:$params);
+      OptionalAttr<DictionaryAttr>:$domains,
+      OptionalAttr<ArrayAttr>:$integer_actuals, Variadic<AnyType>:$params);
   let results = (outs ACIR_ModuleRefType:$handle);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
@@ -129,6 +138,15 @@ def SAC_RegisterOp : SAC_Op<"register"> {
       ArrayAttr:$type_arguments, DictionaryAttr:$occurrence,
       Variadic<AnyType>:$inputs);
   let results = (outs AnyType:$q);
+  let hasVerifier = 1;
+}
+
+def SAC_ExplicitMemoryOp : SAC_Op<"memory.explicit"> {
+  let summary = "Retain a native Memory with authored clock and reset pins";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$parameters, ArrayAttr:$type_arguments,
+      DictionaryAttr:$occurrence, Variadic<AnyType>:$inputs);
+  let results = (outs Variadic<AnyType>:$outputs);
   let hasVerifier = 1;
 }
 
@@ -183,7 +201,8 @@ def SAC_StoreOp : SAC_Op<"store", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Write a transaction candidate, nested field or indexed row";
   let arguments = (ins ACIR_StateType:$state, AnyType:$value,
-      Variadic<ACIR_BitsType>:$indices, OptionalAttr<StrArrayAttr>:$fields);
+      Variadic<ACIR_BitsType>:$indices, OptionalAttr<StrArrayAttr>:$fields,
+      OptionalAttr<StrArrayAttr>:$row_fields);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
@@ -197,9 +216,14 @@ def SAC_StructSetOp : SAC_Op<"struct.set", [Pure]> {
 }
 
 def SAC_TableSetOp : SAC_Op<"table.set", [Pure]> {
-  let summary = "Functionally update one table element of a value";
+  let summary = "Functionally update a table element or one field of it";
+  let description = [{
+    A row field path selects only that field or subtree of a rank-one table
+    element. Other fields keep their value in every row, even for unknown
+    indices. Without a field path the replacement is the entire element.
+  }];
   let arguments = (ins ACIR_TableType:$table, AnyType:$value,
-      Variadic<ACIR_BitsType>:$indices);
+      Variadic<ACIR_BitsType>:$indices, OptionalAttr<StrArrayAttr>:$row_fields);
   let results = (outs ACIR_TableType:$result);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;

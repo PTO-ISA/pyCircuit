@@ -3,6 +3,7 @@
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareGrantProof.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceDeclarationContext.h"
 #include "SourceRuleWrites.h"
 
@@ -16,11 +17,13 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Transforms/SourceControlFlow.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
@@ -44,6 +47,13 @@ using namespace mlir;
 
 namespace acir::compiler::detail {
 namespace {
+
+Operation *sourceHardwareOwner(Operation *operation) {
+  for (auto *owner = operation; owner; owner = owner->getParentOp())
+    if (isa<ac::ModuleOp, sac::ModuleOp, func::FuncOp>(owner))
+      return owner;
+  return nullptr;
+}
 
 struct Parameter {
   std::string name;
@@ -416,6 +426,26 @@ bool docstring(const AstNode &node) {
   return value.kind() == "Constant" && isa<StringAttr>(value.get("value"));
 }
 
+bool containsSourceWhile(const AstNode &node) {
+  if (node.kind() == "FunctionDef" || node.kind() == "Lambda")
+    return false;
+  if (node.kind() == "While")
+    return true;
+  for (NamedAttribute field : node.fields()) {
+    if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
+      if (child.getAs<StringAttr>("kind") &&
+          containsSourceWhile(node.child(field.getName().getValue())))
+        return true;
+    } else if (auto children = dyn_cast<ArrayAttr>(field.getValue()))
+      for (size_t index = 0; index < children.size(); ++index)
+        if (auto child = dyn_cast<DictionaryAttr>(children[index]);
+            child && child.getAs<StringAttr>("kind") &&
+            containsSourceWhile(node.item(field.getName().getValue(), index)))
+          return true;
+  }
+  return false;
+}
+
 std::string moduleName(DictionaryAttr owner) {
   std::string result = owner.getAs<StringAttr>("package").getValue().str();
   StringRef path = owner.getAs<StringAttr>("path").getValue();
@@ -493,6 +523,13 @@ private:
   DictionaryAttr sourceOccurrence(OpBuilder &at, FlatSymbolRefAttr symbol,
                                   const AstNode &node) {
     return occurrence(at, symbol, node, activeSourceExpansion);
+  }
+  void recordSourceSite(StringRef operation, FlatSymbolRefAttr definition,
+                        const AstNode &node, StringAttr anchor = {}) {
+    authoredSites.push_back({b.getStringAttr(operation),
+                             sourceOccurrence(b, definition, node),
+                             node.location(b.getContext(), source.path),
+                             anchor});
   }
   LogicalResult preflightForCapabilities(const AstNode &statement,
                                          LoopAdmissionSummary &summary);
@@ -883,6 +920,7 @@ private:
   FailureOr<std::optional<size_t>> addressDomainSlot(StringRef formal,
                                                      const AstNode &assignment,
                                                      const AstNode &index);
+  bool isUnsignedIndex(const NumericValue &index) const;
   FailureOr<SourceIndexAdmission> proveIndex(Value table, Value index, const AstNode &node);
   LogicalResult proveIndexExtent(Value index, uint64_t extent,
                                  const AstNode &node, StringRef indexedKind);
@@ -894,6 +932,7 @@ private:
                                           const AstNode &node, OpBuilder &at,
                                           FlatSymbolRefAttr symbol,
                                           bool requireClosed);
+  bool isLiveStructuredOrdinal(Value value, const AstNode &site) const;
   FailureOr<Value> fixedUnsignedShift(Value input, const llvm::APSInt &count,
                                       StringRef opcode, const AstNode &node,
                                       OpBuilder &at, FlatSymbolRefAttr symbol);
@@ -912,6 +951,14 @@ private:
   FailureOr<Value> materializeMatchKey(const MatchPatternKey &key, Type type,
                                        OpBuilder &at, FlatSymbolRefAttr owner,
                                        bool fixedBits);
+  struct PreparedMatch {
+    SmallVector<CapturedMatchArmSyntax> arms;
+    SmallVector<Value> predicates;
+  };
+  FailureOr<PreparedMatch> prepareMatch(const AstNode &statement, OpBuilder &at,
+                                        FlatSymbolRefAttr owner,
+                                        llvm::StringMap<Value> &values,
+                                        llvm::StringMap<Instance *> &instances);
   LogicalResult matchStatement(const AstNode &statement, OpBuilder &at,
                                FlatSymbolRefAttr owner,
                                BranchEnvironment &environment,
@@ -932,6 +979,9 @@ private:
   LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
                                       FlatSymbolRefAttr symbol,
                                       BranchEnvironment &environment);
+  LogicalResult structuredForStatement(const AstNode &statement, OpBuilder &at,
+                                       FlatSymbolRefAttr symbol,
+                                       BranchEnvironment &environment);
   LogicalResult structuredStatements(const AstNode &parent, StringRef field,
                                      OpBuilder &at, FlatSymbolRefAttr symbol,
                                      BranchEnvironment &environment,
@@ -1004,7 +1054,9 @@ private:
   FailureOr<ModuleDecl> signature(const AstNode &node);
   FailureOr<Type> portType(const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<ac::StaticExprAttr> staticExpr(const AstNode &node,
-                                           FlatSymbolRefAttr owner);
+                                           FlatSymbolRefAttr owner,
+                                           const llvm::StringMap<Value> *locals = nullptr,
+                                           bool recordSource = true);
   FailureOr<SliceShape> resolveSlice(const AstNode &slice, Type base,
                                      FlatSymbolRefAttr owner);
   bool concatCall(const AstNode &node) const;
@@ -1167,7 +1219,9 @@ private:
   llvm::DenseMap<Value, Value> originalCaptures;
   llvm::DenseMap<Block *, llvm::DenseMap<Value, Value>> helperCaptureBindings;
   SmallVector<DictionaryAttr> activeSourceExpansion;
+  SmallVector<ac::detail::AuthoredSite> authoredSites;
   LoopLoweringContext *activeLoop = nullptr;
+  SmallVector<std::pair<StringRef, Value>> structuredInductions;
   SmallVector<SmallVector<StringRef>> queryArguments;
   bool queryBound(StringRef name) const {
     return llvm::any_of(queryArguments, [&](const auto &frame) {
@@ -1696,8 +1750,7 @@ FailureOr<Type> Importer::resolveBranchPayloadType(
     Type type, OpBuilder &at, const AstNode &node) {
   Operation *parent = at.getInsertionBlock()->getParentOp();
   ac::HardwareBindings bindings;
-  bindings.owner = isa<ac::ModuleOp>(parent)
-                       ? parent : parent->getParentOfType<ac::ModuleOp>().getOperation();
+  bindings.owner = sourceHardwareOwner(parent);
   auto chargeAdmission = [&](uint64_t work, uint64_t bytes) -> LogicalResult {
     TableQueryCharge charge;
     std::string reason;
@@ -1744,12 +1797,8 @@ FailureOr<PreparedNominalJoin> Importer::prepareNominalJoin(
     return error() << "changed branch local requires matching Bits or nominal payloads";
   if (yes.getType() != no.getType())
     return error() << "branch values require identical nominal types";
-  auto lexicalOwner = [](OpBuilder &at) {
-    Operation *parent = at.getInsertionBlock()->getParentOp();
-    return isa<ac::ModuleOp>(parent)
-               ? parent : parent->getParentOfType<ac::ModuleOp>().getOperation();
-  };
-  if (lexicalOwner(thenAt) != lexicalOwner(elseAt))
+  if (sourceHardwareOwner(thenAt.getInsertionBlock()->getParentOp()) !=
+      sourceHardwareOwner(elseAt.getInsertionBlock()->getParentOp()))
     return error() << "nominal branch arms require the same lexical module";
   auto trueType = resolveBranchPayloadType(yes.getType(), thenAt, node);
   if (failed(trueType)) return failure();
@@ -1870,6 +1919,13 @@ FailureOr<Value> Importer::applyBindingBoundary(Value value,
                   "type";
       return value;
     }
+    // An unsigned Integer carried by the same symbolic Bits width already
+    // satisfies this range boundary. Specialization evaluates the shared width.
+    auto sourceBits = dyn_cast<ac::BitsType>(value.getType());
+    if (!info.interval && sourceBits && !sourceBits.getLiteralWidth() &&
+        !arithmeticValues.contains(value) &&
+        ac::areEquivalentHardwareTypes(sourceBits, contract.type))
+      return value;
     auto converted =
         lowerExactIntegerBoundary(at, numericSite(node, ownerSymbol), info,
                                   dyn_cast<ac::BitsType>(contract.type));
@@ -2567,17 +2623,34 @@ LogicalResult Importer::stageEnums() {
 }
 
 FailureOr<ac::StaticExprAttr>
-Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol) {
+Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
+                     const llvm::StringMap<Value> *locals, bool recordSource) {
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};
     llvm::append_range(fields, payload);
-    fields.push_back(
-        b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)));
-    fields.push_back(
-        b.getNamedAttr("location", sourceSpan(b, source.path, node)));
+    if (recordSource) {
+      fields.push_back(
+          b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)));
+      fields.push_back(
+          b.getNamedAttr("location", sourceSpan(b, source.path, node)));
+    }
     return ac::StaticExprAttr::get(b.getContext(), b.getDictionaryAttr(fields));
   };
+  if (locals && node.kind() == "Name") {
+    if (Value value = locals->lookup(node.string("id"))) {
+      auto facts = valueInfo(value);
+      auto integer = dyn_cast_or_null<ac::MathIntAttr>(facts.closedSourceConstant);
+      if (!integer || facts.sourceKind != ac::detail::ValueKind::Integer ||
+          fixedValues.contains(value))
+        return error() << "a range bound requires a closed Integer value";
+      auto literal = b.getDictionaryAttr({
+          b.getNamedAttr("kind", b.getStringAttr("integer")),
+          b.getNamedAttr("value", integer)});
+      NamedAttribute field = b.getNamedAttr("value", literal);
+      return wrap("literal", field);
+    }
+  }
   if (node.kind() == "Constant" || sourceConstant(node)) {
     DictionaryAttr value = node.kind() == "Constant"
                                ? staticValue(b, node.get("value"), error)
@@ -2608,8 +2681,8 @@ Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol) {
                                           : StringRef();
     if (opcode.empty())
       return error() << "unsupported static binary operator";
-    auto lhs = staticExpr(node.child("left"), ownerSymbol);
-    auto rhs = staticExpr(node.child("right"), ownerSymbol);
+    auto lhs = staticExpr(node.child("left"), ownerSymbol, locals, recordSource);
+    auto rhs = staticExpr(node.child("right"), ownerSymbol, locals, recordSource);
     if (failed(lhs) || failed(rhs))
       return failure();
     SmallVector<NamedAttribute> fields{
@@ -2650,7 +2723,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
         return Type(ac::BitsType::get(b.getContext(), *width));
       }
     }
-    auto width = staticExpr(widthNode, ownerSymbol);
+    auto width = staticExpr(widthNode, ownerSymbol,
+                            /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     if (failed(width))
       return failure();
     if (structuredSource) {
@@ -2678,7 +2752,10 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     if (!fixedAnnotation(elementNode) && !nominalAnnotation(elementNode))
       return error() << "table element requires explicitly unsigned bits or "
                         "nominal struct/enum";
-    auto extent = staticExpr(tuple.item("elts", 0), ownerSymbol);
+    // One Structured Table shape must have the same type everywhere within
+    // the module, including input/output annotations and update candidates.
+    auto extent = staticExpr(tuple.item("elts", 0), ownerSymbol,
+                             /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     auto element = portType(tuple.item("elts", 1), ownerSymbol);
     if (failed(extent) || failed(element))
       return failure();
@@ -3115,7 +3192,8 @@ Importer::moduleSignatureAttrs(const ModuleDecl &target) {
   for (const Parameter &parameter : target.parameters) {
     ac::StaticExprAttr defaultValue;
     if (parameter.value) {
-      auto value = staticExpr(*parameter.value, target.symbol);
+      auto value = staticExpr(*parameter.value, target.symbol,
+                              /*locals=*/nullptr, /*recordSource=*/!structuredSource);
       if (failed(value))
         return failure();
       defaultValue = *value;
@@ -3174,7 +3252,8 @@ Importer::bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
         ordinal = j;
     if (ordinal == formals.size() || values[ordinal])
       return error() << "unknown or repeated instance parameter";
-    auto value = staticExpr(kw.child("value"), parent);
+    auto value = staticExpr(kw.child("value"), parent,
+                            /*locals=*/nullptr, /*recordSource=*/!structuredSource);
     if (failed(value))
       return failure();
     values[ordinal] = *value;
@@ -3287,6 +3366,20 @@ Attribute Importer::substituteParameterAttribute(
 FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
                                    ArrayRef<Attribute> actuals,
                                    ArrayRef<Attribute> typeActuals) {
+  if (auto signature = dyn_cast<FunctionType>(type); structuredSource && signature) {
+    SmallVector<Type> specialized(signature.getInputs());
+    llvm::append_range(specialized, signature.getResults());
+    for (Type &entry : specialized) {
+      auto bound = substitute(entry, calleeAttrs, actuals, typeActuals);
+      if (failed(bound))
+        return failure();
+      entry = *bound;
+    }
+    ArrayRef<Type> types = specialized;
+    unsigned inputCount = signature.getNumInputs();
+    return Type(FunctionType::get(b.getContext(), types.take_front(inputCount),
+                                  types.drop_front(inputCount)));
+  }
   if (auto parameter = dyn_cast<ac::TypeParamType>(type)) {
     auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
     for (auto [index, formal] : llvm::enumerate(formals))
@@ -3304,9 +3397,24 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
   auto bits = dyn_cast<ac::BitsType>(type);
   if (!bits || isa<ac::MathIntAttr>(bits.getWidthSpec()))
     return type;
-  return Type(ac::BitsType::get(
+  auto bound = ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
-                          bits.getWidth(), calleeAttrs, actuals, typeActuals))));
+                          bits.getWidth(), calleeAttrs, actuals, typeActuals)));
+  if (!structuredSource)
+    return Type(bound);
+  if (auto literal = bound.getLiteralWidth())
+    return Type(ac::BitsType::get(b.getContext(), literal));
+  ac::HardwareAnalysis analysis(*body);
+  if (analysis.isStaticEvaluable(bound.getWidth(), {})) {
+    auto width = analysis.evaluateStatic(bound.getWidth(), {}, body->getOperation());
+    if (failed(width))
+      return failure();
+    auto integer = dyn_cast<ac::MathIntAttr>(*width);
+    if (!integer)
+      return error() << "specialized Bits width requires a static Integer";
+    return Type(ac::BitsType::get(b.getContext(), integer));
+  }
+  return Type(bound);
 }
 
 LogicalResult Importer::normalizeFixedIntegerPeer(
@@ -3352,6 +3460,12 @@ LogicalResult Importer::normalizeFixedIntegerPeer(
     return failure();
   peer = *converted;
   return success();
+}
+
+bool Importer::isLiveStructuredOrdinal(Value value, const AstNode &site) const {
+  return !fixedValues.contains(value) && site.kind() == "Name" &&
+         llvm::is_contained(structuredInductions,
+                            std::pair(site.string("id"), value));
 }
 
 FailureOr<Value>
@@ -3500,12 +3614,18 @@ FailureOr<Value> Importer::expression(
         return mlir::emitError(node.location(b.getContext(), source.path))
                << "a Rule read as a value requires exactly one result: '"
                << name << "'";
-      return createOp(at, node.location(b.getContext(), source.path),
-                      "sac.result", {}, {rule->second.results.front()},
-                      {at.getNamedAttr("rule",
-                                       FlatSymbolRefAttr::get(b.getContext(), name)),
-                       at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
-          ->getResult(0);
+      Value result =
+          createOp(at, node.location(b.getContext(), source.path),
+                   "sac.result", {}, {rule->second.results.front()},
+                   {at.getNamedAttr("rule",
+                                    FlatSymbolRefAttr::get(b.getContext(), name)),
+                    at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
+              ->getResult(0);
+      const Port &output = rule->second.resultContracts.front();
+      remember(result, output.sourceKind);
+      if (output.fixedBits)
+        fixedValues.insert(result);
+      return result;
     }
   }
   if (node.kind() == "Name" &&
@@ -3882,15 +4002,47 @@ FailureOr<Value> Importer::expression(
                              instances, {}, captures);
         if (failed(input))
           return failure();
-        if (!fixedValues.contains(*input))
-          return staticCountError();
-        auto amount = expression(node.child("right"), at, ownerSymbol, values,
+        AstNode countSite = node.child("right");
+        auto amount = expression(countSite, at, ownerSymbol, values,
                                  instances, {}, captures);
-        if (failed(amount) || !fixedValues.contains(*amount))
+        if (failed(amount))
           return staticCountError();
-        return fixedUnsignedShift(
+        bool liveOrdinal = isLiveStructuredOrdinal(*amount, countSite);
+        std::optional<IntegerInterval> shiftedInteger;
+        if (!fixedValues.contains(*input)) {
+          auto info = valueInfo(*input);
+          if (form != "RShift" || !liveOrdinal ||
+              info.sourceKind != ValueKind::Integer || !info.interval ||
+              info.interval->lower.isNegative())
+            return staticCountError();
+          // A logical right shift is exact for nonnegative Integers. Keep the
+          // original range as an upper bound across all ordinals.
+          shiftedInteger = IntegerInterval{llvm::APSInt::getUnsigned(0),
+                                            info.interval->upper};
+          input = unsignedBoundary(*input, input->getType(), node.child("left"),
+                                   at, ownerSymbol);
+          if (failed(input))
+            return failure();
+        }
+        if (!fixedValues.contains(*amount)) {
+          // The compact loop represents the live binder as a bounded ordinal.
+          // An alias or a rebinding has no authority as the induction binder.
+          if (!liveOrdinal)
+            return staticCountError();
+          amount = unsignedBoundary(*amount, amount->getType(), countSite, at,
+                                    ownerSymbol);
+          if (failed(amount))
+            return failure();
+        }
+        auto result = fixedUnsignedShift(
             *input, *amount, form == "LShift" ? "shl" : "lshr", node,
-            node.child("left"), node.child("right"), at, ownerSymbol);
+            node.child("left"), countSite, at, ownerSymbol);
+        if (succeeded(result) && shiftedInteger) {
+          fixedValues.erase(*result);
+          remember(*result, ValueKind::Integer, shiftedInteger);
+          arithmeticValues.insert(*result);
+        }
+        return result;
       }
       if (count->isNegative())
         return error() << (form == "RShift"
@@ -4214,8 +4366,11 @@ Importer::compareSourceValues(Value lhs, Value rhs, StringRef predicate,
     left = *a;
     right = *c;
   } else {
+    const bool requireClosed =
+        !isLiveStructuredOrdinal(lhs, leftSite) &&
+        !isLiveStructuredOrdinal(rhs, rightSite);
     if (failed(normalizeFixedIntegerPeer(left, right, site, at, ownerSymbol,
-                                         /*requireClosed=*/true)))
+                                         requireClosed)))
       return failure();
     auto a = valueInfo(left), c = valueInfo(right);
     if (a.sourceKind && c.sourceKind && a.sourceKind != c.sourceKind)
@@ -4376,6 +4531,11 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
                                              : std::max(1u, integer.getActiveBits()));
   }
   if (node.kind() == "Name") {
+    if (structuredSource && activeSourceEffects && activeSourceEffects->states) {
+      auto state = activeSourceEffects->states->find(node.string("id"));
+      if (state != activeSourceEffects->states->end())
+        return state->second.type;
+    }
     auto found = values.find(node.string("id"));
     if (found == values.end() && activeBehavioralDecl &&
         activeBehavioralDecl->symbol == ownerSymbol &&
@@ -4393,8 +4553,9 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
     if (node.child("value").kind() == "Name" &&
         !queryBound(node.child("value").string("id"))) {
       auto found = instances.find(node.child("value").string("id"));
+      Value binding = values.lookup(node.child("value").string("id"));
       if (found != instances.end() &&
-          !values.contains(node.child("value").string("id"))) {
+          (!binding || isa<ac::ModuleRefType>(binding.getType()))) {
         for (const Port &port : found->second->outputs)
           if (port.name == node.string("attr"))
             return port.type;
@@ -4616,6 +4777,10 @@ FailureOr<Value> Importer::lowerObservationValue(
     const AstNode &node, OpBuilder &at, FlatSymbolRefAttr symbol,
     llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances,
     llvm::StringMap<SmallVector<Value>> *captures) {
+  // SAC lowers a state handle to its payload at the reached read. Querying
+  // its type in the surface bindings would inspect the handle instead.
+  if (structuredSource)
+    return expression(node, at, symbol, values, instances, {}, captures);
   // The prequery preserves contextual literal typing and the existing
   // observation admission boundary. The actual lowering remains authoritative
   // for the published SSA type, and the expression is evaluated only once.
@@ -5205,7 +5370,8 @@ LogicalResult Importer::emitModule(ModuleDecl &decl) {
     module->setAttr("ac.reference_parameters", decl.references);
   if (decl.executionModel)
     module->setAttr("ac.execution_model", decl.executionModel);
-  if (failed(validateExecutionModelDeclaration(module))) return failure();
+  if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
+    return failure();
   if (decl.system)
     module->setAttr("ac.root_kind", b.getStringAttr("system"));
   if (decl.systemSamples)
@@ -6389,6 +6555,12 @@ LogicalResult Importer::prepare() {
   Location loc = source.module.location(b.getContext(), source.path);
   body = unit(b.getContext(), loc, owner, "declarations",
               b.getArrayAttr(interfaces));
+  if (structuredSource) {
+    // Imported compact declarations already lack inline provenance. Use the
+    // same verification contract while staging them and after publication.
+    (*body)->setAttr("sac.compact", b.getUnitAttr());
+    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
+  }
   if (failed(scanConstants()) || failed(scanNominals()) ||
       failed(stageImports()) || failed(stageEnums()) || failed(scanStructs()))
     return failure();
@@ -6486,7 +6658,6 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
       for (Attribute raw : interfaces)
         if (raw != owner)
           imports.push_back(raw);
-    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
     (*body)->setAttr("sac.stage", b.getStringAttr("source"));
     (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
     (*body)->removeAttr("ac.unit_kind");
@@ -6527,10 +6698,11 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
       continue;
-    // Imported declarations are callable through sac.import_bindings, not new
-    // exports owned by this unit.  The provider remains the sole definition.
+    // Structured interfaces can re-export a retained nominal or literal
+    // declaration under the local name and record its provider binding.
     if (structuredSource && item.declaration &&
-        (item.provider ||
+        ((item.provider &&
+          !isa<ac::StructOp, ac::EnumOp, ac::ConstantOp>(item.declaration)) ||
          (item.builtin && ac::detail::isExplicitRegisterImport(
                               dyn_cast<ac::ModuleImportOp>(item.declaration)))))
       continue;
@@ -6579,8 +6751,32 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
                                                     right.get("target")) < 0;
   });
   if (structuredSource) {
+    llvm::DenseMap<std::pair<Attribute, Attribute>, unsigned> importOrdinals;
+    for (auto [ordinal, raw] : llvm::enumerate(imports)) {
+      auto binding = cast<DictionaryAttr>(raw);
+      importOrdinals.try_emplace({binding.get("target"), binding.get("site")},
+                                ordinal);
+    }
+    for (Attribute &raw : exports) {
+      auto binding = cast<DictionaryAttr>(raw);
+      auto imported =
+          importOrdinals.find({binding.get("target"), binding.get("site")});
+      if (imported != importOrdinals.end())
+        raw = b.getDictionaryAttr({
+            b.getNamedAttr("name", binding.get("name")),
+            b.getNamedAttr("import_binding", b.getI64IntegerAttr(imported->second))});
+    }
     (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
+    for (Operation &declaration : *body->getBody())
+      if (isa<ac::StructOp, ac::EnumOp>(declaration) &&
+          declaration.getAttr("ac.source_owner") == owner)
+        if (auto origin = declaration.getAttrOfType<DictionaryAttr>("ac.origin"))
+          authoredSites.push_back({declaration.getName().getIdentifier(),
+                                   origin, declaration.getLoc(), {}});
+    if (!authoredSites.empty())
+      (*body)->setAttr(ac::detail::sourceSitesAttr,
+                      ac::detail::encodeAuthoredSites(owner, authoredSites));
   } else {
     (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));

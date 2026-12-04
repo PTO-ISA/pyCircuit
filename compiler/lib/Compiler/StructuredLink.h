@@ -17,7 +17,9 @@ struct StructuredLinkUnit {
 mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
 linkStructuredUnits(llvm::ArrayRef<StructuredLinkUnit> units,
                     llvm::StringRef top, ac::detail::EmitError emitError,
-                    llvm::StringRef resetSemantics = "strict");
+                    llvm::StringRef resetSemantics = "strict",
+                    mlir::DictionaryAttr parameterOverrides = {},
+                    llvm::StringRef execution = {});
 
 // Read-only admission of one already published SAC body/interface pair.
 mlir::LogicalResult

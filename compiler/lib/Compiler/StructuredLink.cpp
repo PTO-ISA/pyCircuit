@@ -2,14 +2,18 @@
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceHeaderHelpers.h"
+#include "StructuredExecutionProjection.h"
 #include "StructuredHelperInlining.h"
 #include "StructuredNativeResources.h"
 #include "StructuredSource.h"
 #include "StructuredTransactionClosure.h"
 #include "StructuredValueUpdates.h"
+#include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -23,6 +27,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -42,6 +47,7 @@ StringRef structuredName(StringRef name) {
       .Case("sac.state", "gfir.var")
       .Case("sac.instance", "gfir.instance")
       .Case("sac.register", "gfir.register")
+      .Case("sac.memory.explicit", "gfir.memory.explicit")
       .Case("sac.call", "gfir.call")
       .Case("sac.result", "gfir.result")
       .Case("sac.load", "gfir.read")
@@ -89,11 +95,10 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
           owner, [&] { return unit.emitOpError(); })))
     return failure();
   for (Operation &op : unit.getBody()->getOperations()) {
-    bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op);
+    bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, ac::ConstantOp>(op);
     if (kind == "implementation")
-      allowed |= isa<ac::ConstantOp, func::FuncOp, sac::ModuleOp,
-                     sac::ModuleImportOp>(op) ||
-                 ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op));
+      allowed |= isa<func::FuncOp, sac::ModuleOp, sac::ModuleImportOp>(op) ||
+                 ac::detail::isExplicitStorageImport(dyn_cast<ac::ModuleImportOp>(op));
     else
       allowed |= isa<sac::ModuleImportOp, func::FuncOp>(op);
     if (!allowed)
@@ -108,6 +113,144 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
           return WalkResult::advance();
         }).wasInterrupted())
       return failure();
+  return success();
+}
+
+// SAC carries one authored assertion row per source site. A registered
+// template or a private specialization may have several bodies for that site.
+LogicalResult verifyAuthoredAssertions(sac::ModuleOp module, DictionaryAttr owner,
+                                       ArrayAttr group, bool compact,
+                                       ac::detail::SourceCheckBudget &budget) {
+  if (!group && !compact)
+    return success();
+
+  Builder builder(module.getContext());
+  using Sites = llvm::SetVector<Attribute>;
+  struct Callable {
+    Operation *operation;
+    ArrayAttr declaration;
+    StringAttr oldTemplate;
+    Sites present;
+  };
+  SmallVector<Callable> callables;
+  DenseMap<ArrayAttr, Sites> byDeclaration;
+  SmallVector<size_t, 2> depths;
+  for (Operation &op : module.getBody().front()) {
+    if (!isa<sac::MethodOp, sac::RuleOp>(op))
+      continue;
+    if (failed(budget.debit(1, &op)))
+      return failure();
+    ArrayAttr declaration;
+    StringAttr oldTemplate;
+    if (auto row = op.getAttrOfType<DictionaryAttr>("template")) {
+      declaration = row.getAs<ArrayAttr>("declaration_path");
+      if (!declaration)
+        oldTemplate = row.getAs<StringAttr>("callee");
+    } else if (auto occurrence = op.getAttrOfType<DictionaryAttr>("occurrence")) {
+      if (auto site = occurrence.getAs<DictionaryAttr>("site"))
+        declaration = site.getAs<ArrayAttr>("ast_path");
+    }
+    if (declaration) {
+      if (declaration.empty())
+        declaration = {};
+      else if (byDeclaration.try_emplace(declaration).second &&
+               !llvm::is_contained(depths, declaration.size()))
+        depths.push_back(declaration.size());
+    }
+    callables.push_back({&op, declaration, oldTemplate, {}});
+  }
+
+  llvm::sort(depths, std::greater<size_t>());
+  llvm::MapVector<DictionaryAttr, LocationAttr> authored;
+  if (group && failed(ac::detail::readAuthoredSites(
+                   owner, builder.getArrayAttr({group}),
+                   [&](ac::detail::AuthoredSite row) -> LogicalResult {
+      if (failed(budget.debit(1, module)))
+        return failure();
+      if (row.operation.getValue() != "ac.expect")
+        return success();
+      auto site = row.occurrence.getAs<DictionaryAttr>("site");
+      auto path = site.getAs<ArrayAttr>("ast_path");
+      if (!authored.try_emplace(site, row.location).second)
+        return module.emitOpError("duplicate authored SAC assertion");
+      for (size_t depth : depths) {
+        if (depth >= path.size())
+          continue;
+        if (failed(budget.debit(depth, module)))
+          return failure();
+        auto prefix = builder.getArrayAttr(path.getValue().take_front(depth));
+        auto declared = byDeclaration.find(prefix);
+        if (declared != byDeclaration.end()) {
+          declared->second.insert(site);
+          break;
+        }
+      }
+      return success();
+    }, [&] { return module.emitOpError(); })))
+    return failure();
+
+  auto missing = [&](Operation *callable, DictionaryAttr site) -> LogicalResult {
+    Location location = callable->getLoc();
+    if (auto source = authored.lookup(site))
+      location = source;
+    auto error = mlir::emitError(
+        location, "authored assertion is missing from its SAC callable body");
+    error.attachNote(callable->getLoc()) << "SAC callable declared here";
+    return failure();
+  };
+  DenseSet<Attribute> present;
+  DenseMap<StringAttr, const Callable *> oldTemplates;
+  for (auto &callable : callables) {
+    Sites *scope = callable.declaration
+                       ? &byDeclaration.find(callable.declaration)->second
+                       : nullptr;
+    auto walked = callable.operation->walk([&](sac::EffectOp effect) {
+      if (effect.getKind() != "assert")
+        return WalkResult::advance();
+      if (failed(budget.debit(1, effect)))
+        return WalkResult::interrupt();
+      auto site = effect.getSiteAttr();
+      if (!site || !authored.count(site) || (scope && !scope->contains(site))) {
+        effect.emitOpError("assertion has no authored site in its SAC callable");
+        return WalkResult::interrupt();
+      }
+      if (!callable.present.insert(site)) {
+        effect.emitOpError("duplicate authored assertion in its SAC callable");
+        return WalkResult::interrupt();
+      }
+      present.insert(site);
+      return WalkResult::advance();
+    });
+    if (walked.wasInterrupted())
+      return failure();
+    if (scope && scope->size() != callable.present.size()) {
+      for (auto site : *scope)
+        if (!callable.present.contains(site))
+          return missing(callable.operation, cast<DictionaryAttr>(site));
+    }
+    if (callable.oldTemplate) {
+      auto [first, inserted] = oldTemplates.try_emplace(callable.oldTemplate, &callable);
+      if (inserted)
+        continue;
+      const auto &other = *first->second;
+      for (auto site : other.present) {
+        if (failed(budget.debit(1, callable.operation)))
+          return failure();
+        if (!callable.present.contains(site))
+          return missing(callable.operation, cast<DictionaryAttr>(site));
+      }
+      for (auto site : callable.present) {
+        if (failed(budget.debit(1, other.operation)))
+          return failure();
+        if (!other.present.contains(site))
+          return missing(other.operation, cast<DictionaryAttr>(site));
+      }
+    }
+  }
+  if (present.size() != authored.size())
+    for (const auto &entry : authored)
+      if (!present.contains(entry.first))
+        return missing(module, entry.first);
   return success();
 }
 
@@ -146,13 +289,17 @@ bool isStructuredHandle(Type type) {
 // refers to those same declarations by symbol, including in isolated Rules.
 class StructuredCloner {
 public:
-  StructuredCloner(ModuleOp package, IRMapping &mapping)
-      : package(package), context(package.getContext()), mapping(mapping) {
+  StructuredCloner(ModuleOp package, IRMapping &mapping,
+                   const llvm::StringMap<Operation *> &modules)
+      : package(package), context(package.getContext()), mapping(mapping),
+        modules(modules) {
     captureBudget.setPhase("structured Method data captures");
   }
 
   FailureOr<Operation *> clone(Operation &source, Block *destination = nullptr,
                                bool guardYield = false) {
+    if (source.hasAttr("ac.exact_width"))
+      return source.emitOpError("exact Bits width must resolve before GFIR");
     Builder builder(context);
     if (isa<sac::QueueOp, sac::MemoryOp>(source)) {
       auto declarations = materializeStructuredResource(source, package);
@@ -169,8 +316,9 @@ public:
 
     OperationState state(source.getLoc(), OperationName(target, context));
     NamedAttrList attrs(source.getAttrs());
-    attrs.erase("ac.origin");
-    if (!isa<sac::RegisterOp>(source))
+    if (!source.hasAttr("ac.verification_observer"))
+      attrs.erase("ac.origin");
+    if (!isa<sac::RegisterOp, sac::ExplicitMemoryOp>(source))
       attrs.erase("occurrence");
     if (isa<ac::ModuleImportOp>(source))
       attrs.erase("ac.declaration_role");
@@ -178,6 +326,8 @@ public:
     SmallVector<Type> results(source.getResultTypes());
     if (auto module = dyn_cast<sac::ModuleOp>(source)) {
       attrs.erase("parameters");
+      attrs.erase("argument_kinds");
+      attrs.erase("result_kinds");
       attrs.erase("root_kind");
       attrs.erase("execution_model");
       attrs.erase("system_samples");
@@ -188,7 +338,7 @@ public:
       results.clear();
     }
     if (auto instance = dyn_cast<sac::InstanceOp>(source)) {
-      if (!instance.getParams().empty())
+      if (!instance.getParams().empty() || instance->hasAttr("integer_actuals"))
         return instance.emitOpError("symbolic GFIR requires a statically specialized instance");
       results.clear();
     }
@@ -235,7 +385,7 @@ public:
       if (auto interface = call.getInterfaceAttr())
         attrs.set("interface", interface);
       operands.assign(call.getInputs().begin(), call.getInputs().end());
-      if (!receiver && failed(appendLocalCallCaptures(call, operands)))
+      if (failed(appendCallCaptures(call, operands)))
         return failure();
     }
     if (isa<sac::RuleOp, sac::MethodOp>(source)) {
@@ -276,11 +426,68 @@ public:
   }
 
 private:
-  sac::MethodOp localMethod(sac::CallOp call) {
-    if (call.getReceiver() || !call.getInterfaceAttr())
-      return {};
-    return sac::findMethod(call->getParentOfType<sac::ModuleOp>(),
-                           call.getInterfaceAttr());
+  FailureOr<SmallVector<Value>> callCaptures(sac::CallOp call) {
+    auto interface = call.getInterfaceAttr();
+    if (!interface)
+      return SmallVector<Value>{};
+    if (call.getSelf()) {
+      auto method = sac::findMethod(call->getParentOfType<sac::ModuleOp>(),
+                                    interface);
+      if (method)
+        return dataCaptures(*method);
+      return SmallVector<Value>{};
+    }
+    auto owner = resolveHandle(call.getReceiver());
+    if (failed(owner))
+      return failure();
+    auto instance = dyn_cast<sac::InstanceOp>(*owner);
+    if (!instance)
+      return SmallVector<Value>{};
+    auto module = dyn_cast_or_null<sac::ModuleOp>(modules.lookup(instance.getCallee()));
+    auto method = module ? sac::findMethod(module, interface) : sac::MethodOp{};
+    if (!method)
+      return SmallVector<Value>{};
+    auto captures = dataCaptures(*method);
+    if (failed(captures) || captures->empty())
+      return captures;
+
+    // The graph already has exactly one structural binding for this instance.
+    // Forward its actual inputs or outputs into the Method's ordered caller.
+    sac::CallOp binding;
+    for (auto *user : instance.getHandle().getUsers()) {
+      if (failed(captureBudget.debit(1, call)))
+        return failure();
+      auto evaluation = dyn_cast<sac::CallOp>(user);
+      if (!evaluation || evaluation.getInterfaceAttr() ||
+          evaluation.getReceiver() != instance.getHandle())
+        continue;
+      if (binding)
+        return call.emitOpError("Method receiver has multiple structural bindings");
+      binding = evaluation;
+    }
+    if (!binding)
+      return call.emitOpError("Method receiver is missing its structural binding");
+
+    Block &graph = module.getBody().front();
+    auto outputs = cast<sac::YieldOp>(graph.back()).getOperands();
+    SmallVector<Value> actuals;
+    for (Value value : *captures) {
+      if (auto argument = dyn_cast<BlockArgument>(value);
+          argument && argument.getOwner() == &graph) {
+        unsigned index = llvm::count_if(
+            graph.getArguments().take_front(argument.getArgNumber()),
+            [](BlockArgument prior) { return !isa<ac::ModuleRefType>(prior.getType()); });
+        if (index >= binding.getInputs().size())
+          return call.emitOpError("Method capture is missing its bound input");
+        actuals.push_back(binding.getInputs()[index]);
+      } else {
+        auto output = llvm::find(outputs, value);
+        if (output == outputs.end())
+          return call.emitOpError("cross-instance Method data capture must be a bound graph input or output");
+        actuals.push_back(binding.getOutputs()[output - outputs.begin()]);
+      }
+    }
+    return actuals;
   }
 
   FailureOr<SmallVector<Value>> dataCaptures(Operation &owner) {
@@ -297,12 +504,12 @@ private:
       if (!isStructuredHandle(value.getType()))
         values.insert(value);
     if (owner.walk([&](sac::CallOp call) {
-          auto callee = localMethod(call);
-          if (!callee)
+          auto inherited = callCaptures(call);
+          if (failed(inherited))
+            return WalkResult::interrupt();
+          if (inherited->empty())
             return WalkResult::advance();
-          auto inherited = dataCaptures(*callee);
-          if (failed(inherited) ||
-              failed(captureBudget.debit(1 + inherited->size(), call)))
+          if (failed(captureBudget.debit(1 + inherited->size(), call)))
             return WalkResult::interrupt();
           values.insert(inherited->begin(), inherited->end());
           return WalkResult::advance();
@@ -324,6 +531,8 @@ private:
     if (isa<sac::MethodOp>(owner)) {
       llvm::append_range(signatureInputs, signature.getInputs());
       attrs.erase("argument_names");
+      attrs.erase("sym_visibility");
+      attrs.erase("result_kinds");
       operands.clear();
     } else {
       attrs.erase("template");
@@ -335,12 +544,9 @@ private:
     return success();
   }
 
-  LogicalResult appendLocalCallCaptures(sac::CallOp call,
-                                        SmallVectorImpl<Value> &operands) {
-    auto callee = localMethod(call);
-    if (!callee)
-      return success();
-    auto captures = dataCaptures(*callee);
+  LogicalResult appendCallCaptures(sac::CallOp call,
+                                   SmallVectorImpl<Value> &operands) {
+    auto captures = callCaptures(call);
     if (failed(captures))
       return failure();
     if (captures->empty())
@@ -522,6 +728,7 @@ private:
   ModuleOp package;
   MLIRContext *context;
   IRMapping &mapping;
+  const llvm::StringMap<Operation *> &modules;
   ac::detail::SourceCheckBudget captureBudget{ac::HardwareSourceCheckLimits{}};
   DenseSet<Operation *> activeCaptures;
   DenseMap<Operation *, SmallVector<Value>> capturedValues;
@@ -536,7 +743,9 @@ public:
 
   LogicalResult verifyOnly() { return admit(/*requireOwningDefinitions=*/false); }
 
-  FailureOr<OwningOpRef<ModuleOp>> run(StringRef top, StringRef resetSemantics) {
+  FailureOr<OwningOpRef<ModuleOp>> run(StringRef top, StringRef resetSemantics,
+                                      DictionaryAttr parameterOverrides,
+                                      StringRef execution) {
     if (resetSemantics != "strict" && resetSemantics != "if_one")
       return emitError() << "reset semantics must be strict or if_one";
     if (failed(admit(/*requireOwningDefinitions=*/true)))
@@ -554,10 +763,59 @@ public:
     auto root = modules_.find(rootName);
     if (root == modules_.end())
       return emitError() << "no supplied SAC unit provides @" << rootName;
-    root_ = cast<sac::ModuleOp>(root->second);
+    auto entry = cast<sac::ModuleOp>(root->second);
+    auto supplied = modules_;
+    auto result = buildSelection(entry, resetSemantics, parameterOverrides, execution);
+    if (failed(result))
+      return failure();
+    if (!execution.empty()) {
+      auto model = (**result)->getAttrOfType<DictionaryAttr>("gfir.execution_model");
+      auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
+      if (!profile || (profile.getValue() != "clocked_fixedpoint_v1" &&
+                       profile.getValue() != "request_response_v1"))
+        return emitError() << "structured execution selection requires a checked model";
+      // Private hardware validation must see the same strategy as the
+      // published package. Functional projection has a distinct root ABI.
+      (**result)->setAttr("gfir.execution_selection", builder.getStringAttr(execution));
+    }
+    if (failed(validateUnselectedWrites(supplied, resetSemantics, **result)))
+      return failure();
+    return result;
+  }
+
+private:
+  // A validation root shares the already admitted source declarations. Its
+  // specialization, closure and GFIR are private to that root.
+  Linker(const Linker &admitted,
+         const llvm::StringMap<Operation *> &supplied)
+      : units(admitted.units), emitError(admitted.emitError),
+        context(admitted.context), builder(context), modules_(supplied),
+        functions_(admitted.functions_), declarations_(admitted.declarations_),
+        storageImports_(admitted.storageImports_),
+        operationOwners_(admitted.operationOwners_), sourceSites_(admitted.sourceSites_),
+        constantSymbols_(admitted.constantSymbols_), admittedOwners_(admitted.admittedOwners_) {}
+
+  FailureOr<OwningOpRef<ModuleOp>>
+  buildSelection(sac::ModuleOp entry, StringRef resetSemantics,
+                 DictionaryAttr parameterOverrides, StringRef execution) {
+    root_ = entry;
     if (llvm::any_of(root_.getFunctionType().getInputs(),
                      [](Type type) { return isa<ac::ModuleRefType>(type); }))
       return root_.emitOpError("structured root has unbound instance parameters");
+    auto sourceUnit = root_->getParentOfType<ModuleOp>();
+    if (failed(specializeRoot(parameterOverrides)))
+      return failure();
+    if (auto model = root_.getExecutionModelAttr(); model && model.get("worker")) {
+      auto projected = projectStructuredRequests(root_, sourceUnit, modules_, execution);
+      if (failed(projected))
+        return failure();
+      operationOwners_[projected->get()] = operationOwners_.lookup(root_);
+      if (auto sites = sourceSites_.lookup(root_))
+        sourceSites_[projected->get()] = sites;
+      modules_[root_.getSymName()] = projected->get();
+      projectedRoot_ = std::move(*projected);
+      root_ = projectedRoot_.get();
+    }
     request(root_);
 
     for (size_t index = 0; index < worklist_.size(); ++index)
@@ -570,9 +828,251 @@ public:
     return std::move(package_);
   }
 
-private:
+  LogicalResult validateUnselectedWrites(
+      const llvm::StringMap<Operation *> &supplied, StringRef resetSemantics,
+      ModuleOp selectedPackage) {
+    SmallVector<sac::ModuleOp> candidates;
+    for (auto &entry : supplied) {
+      auto module = cast<sac::ModuleOp>(entry.getValue());
+      auto kind = module.getRootKindAttr();
+      if (selected_.contains(module) || (kind && kind.getValue() == "system") ||
+          llvm::any_of(module.getFunctionType().getInputs(),
+                       [](Type type) { return isa<ac::ModuleRefType>(type); }))
+        continue;
+      if (auto parameters = module.getParametersAttr(); parameters &&
+          llvm::any_of(parameters, [](Attribute parameter) {
+            return !cast<DictionaryAttr>(parameter).get("default");
+          }))
+        continue;
+      if (mayShareStructuredState(module))
+        candidates.push_back(module);
+    }
+    llvm::sort(candidates, [](sac::ModuleOp left, sac::ModuleOp right) {
+      return left.getSymName() < right.getSymName();
+    });
+    if (candidates.empty())
+      return success();
+    // Private proof closures share the same work budget as the selected one.
+    // None of their expanded operations enter the published GFIR.
+    ac::detail::SourceCheckBudget budget(ac::HardwareSourceCheckLimits{});
+    if (failed(acir::detail::materializeStructuredHardware(selectedPackage, &budget)))
+      return failure();
+    DenseSet<Operation *> verified;
+    for (sac::ModuleOp module : candidates) {
+      if (verified.contains(module))
+        continue;
+      Linker validation(*this, supplied);
+      auto program = validation.buildSelection(module, resetSemantics, {}, {});
+      if (failed(program) ||
+          failed(acir::detail::materializeStructuredHardware(**program, &budget)))
+        return failure();
+      for (Operation *definition : validation.selected_)
+        if (auto checked = dyn_cast<sac::ModuleOp>(definition);
+            checked && supplied.lookup(checked.getSymName()) == definition)
+          verified.insert(definition);
+    }
+    return success();
+  }
+
+  LogicalResult specializeRoot(DictionaryAttr overrides) {
+    if ((!overrides || overrides.empty()) &&
+        llvm::none_of(modules_, [](auto &entry) {
+          auto parameters = cast<sac::ModuleOp>(entry.second).getParametersAttr();
+          return parameters && !parameters.empty();
+        }))
+      return success();
+
+    specializedRootBody_ = OwningOpRef<ModuleOp>(ModuleOp::create(root_.getLoc()));
+    originalModules_ = modules_;
+    specializationBudget_.setPhase("structured integer specialization");
+    auto specialized = specializeModule(root_, {}, {}, overrides, root_);
+    if (failed(specialized))
+      return failure();
+    stripStructuredProvenance(*specializedRootBody_);
+    root_ = *specialized;
+    return success();
+  }
+
+  // Group all references with the same bound integer values under one
+  // definition in the closed GFIR. The selected root keeps its public symbol.
+  FailureOr<sac::ModuleOp>
+  specializeModule(sac::ModuleOp source, ArrayAttr actuals,
+                   const ac::HardwareBindings &parent, DictionaryAttr overrides,
+                   Operation *site) {
+    if (!activeSpecializations_.insert(source).second)
+      return site->emitOpError("module instance graph is cyclic");
+    auto leave = llvm::make_scope_exit(
+        [&] { activeSpecializations_.erase(source); });
+    if (failed(specializationBudget_.debit(1, site)))
+      return failure();
+
+    auto parameters = source.getParametersAttr();
+    if (actuals && actuals.size() != (parameters ? parameters.size() : 0))
+      return site->emitOpError("integer instance parameter arity mismatch");
+    auto sourceUnit = source->getParentOfType<ModuleOp>();
+    ac::HardwareAnalysis analysis(sourceUnit);
+    ac::HardwareBindings bindings;
+    bindings.owner = source.getOperation();
+    SmallVector<Attribute> boundValues;
+    if (parameters) {
+      for (auto [index, raw] : llvm::enumerate(parameters)) {
+        auto parameter = dyn_cast<DictionaryAttr>(raw);
+        auto name =
+            parameter ? parameter.getAs<StringAttr>("name") : StringAttr();
+        if (!name || bindings.integers.contains(name.getValue()))
+          return source.emitOpError("invalid or duplicate integer parameter");
+        Attribute value =
+            actuals ? actuals[index] : overrides ? overrides.get(name) : Attribute();
+        if (!value)
+          value = parameter.getAs<ac::StaticExprAttr>("default");
+        if (!value)
+          return source.emitOpError("missing required integer parameter ")
+                 << name;
+        auto evaluated = analysis.evaluateStatic(value,
+                                                 actuals ? parent : bindings,
+                                                 site);
+        if (failed(evaluated))
+          return failure();
+        if (!isa<ac::MathIntAttr>(*evaluated))
+          return source.emitOpError("integer parameter requires a static integer ")
+                 << name;
+        bindings.integers.try_emplace(name.getValue(), *evaluated);
+        boundValues.push_back(*evaluated);
+      }
+    }
+    if (overrides)
+      for (NamedAttribute binding : overrides)
+        if (!bindings.integers.contains(binding.getName().getValue()))
+          return source.emitOpError("unknown integer root parameter ")
+                 << binding.getName();
+
+    auto key = std::make_pair(source.getOperation(),
+                              Attribute(builder.getArrayAttr(boundValues)));
+    if (sac::ModuleOp cached = specializations_.lookup(key))
+      return cached;
+
+    SmallVector<std::pair<sac::InstanceOp, sac::ModuleOp>> children;
+    for (auto instance : source.getBody().front().getOps<sac::InstanceOp>()) {
+      auto child = dyn_cast_or_null<sac::ModuleOp>(
+          originalModules_.lookup(instance.getCallee()));
+      if (!child)
+        return instance.emitOpError("no supplied SAC unit provides @")
+               << instance.getCallee();
+      auto staticArguments =
+          instance->getAttrOfType<ArrayAttr>("integer_actuals");
+      auto selected =
+          specializeModule(child, staticArguments, bindings, {}, instance);
+      if (failed(selected))
+        return failure();
+      if (*selected != child || staticArguments)
+        children.emplace_back(instance, *selected);
+    }
+    if (boundValues.empty() && children.empty()) {
+      specializations_.try_emplace(key, source);
+      return source;
+    }
+
+    IRMapping mapping;
+    Operation *copy = source->clone(mapping);
+    specializedRootBody_->getBody()->push_back(copy);
+    copy->removeAttr("parameters");
+    if (source != root_ && !boundValues.empty()) {
+      std::string symbol;
+      do {
+        symbol = (Twine(source.getSymName()) + "__pyc_int_" +
+                  Twine(nextIntegerSpecialization_++)).str();
+      } while (modules_.contains(symbol));
+      SymbolTable::setSymbolName(copy, builder.getStringAttr(symbol));
+    }
+    LogicalResult status = success();
+    AttrTypeReplacer replacer;
+    replacer.addReplacement(
+        [&](ac::StaticExprAttr expression) -> std::optional<Attribute> {
+          Attribute bound = analysis.substituteAttribute(expression, bindings);
+          return bound != expression ? std::optional<Attribute>(bound)
+                                     : std::nullopt;
+        });
+    replacer.addReplacement([&](Type type) -> std::optional<Type> {
+      if (!isa<ac::BitsType, ac::TableType>(type))
+        return std::nullopt;
+      auto bound = analysis.resolveType(type, bindings, source);
+      if (failed(bound)) {
+        status = failure();
+        return std::nullopt;
+      }
+      return *bound != type ? std::optional<Type>(*bound) : std::nullopt;
+    });
+    replacer.recursivelyReplaceElementsIn(copy, /*replaceAttrs=*/true,
+                                          /*replaceLocs=*/false,
+                                          /*replaceTypes=*/true);
+    if (failed(status))
+      return failure();
+    auto checked = copy->walk([&](ac::BitsExtractOp boundary) {
+      if (!boundary->hasAttr("ac.exact_width"))
+        return WalkResult::advance();
+      auto input = analysis.getPackedWidth(boundary.getInput().getType(), {},
+                                           boundary);
+      auto output = analysis.getPackedWidth(boundary.getResult().getType(), {},
+                                            boundary);
+      if (failed(input) || failed(output))
+        return WalkResult::interrupt();
+      if (*input != *output) {
+        boundary.emitOpError("bound Bits widths disagree at an exact boundary");
+        return WalkResult::interrupt();
+      }
+      boundary->removeAttr("ac.exact_width");
+      return WalkResult::advance();
+    });
+    if (checked.wasInterrupted())
+      return failure();
+    for (auto [instance, child] : children) {
+      auto occurrence = cast<sac::InstanceOp>(mapping.lookup(instance.getOperation()));
+      auto callee = FlatSymbolRefAttr::get(context, child.getSymName());
+      occurrence->setAttr("callee", callee);
+      occurrence->removeAttr("integer_actuals");
+      occurrence.getHandle().setType(ac::ModuleRefType::get(context, callee));
+    }
+    if (!children.empty())
+      retypeSpecializedCalls(cast<sac::ModuleOp>(copy));
+    operationOwners_[copy] = operationOwners_.lookup(source);
+    if (auto sites = sourceSites_.lookup(source))
+      sourceSites_[copy] = sites;
+    auto variant = cast<sac::ModuleOp>(copy);
+    modules_[variant.getSymName()] = variant;
+    specializations_.try_emplace(key, variant);
+    return variant;
+  }
+
+  void retypeSpecializedCalls(sac::ModuleOp module) {
+    auto retypeCaptures = [&](auto callable, unsigned explicitInputs) {
+      for (auto [index, capture] : llvm::enumerate(callable.getCaptures())) {
+        unsigned argument = explicitInputs + index;
+        callable.getBody().front().getArgument(argument).setType(capture.getType());
+        if (!callable.getGuard().empty())
+          callable.getGuard().front().front().getArgument(argument).setType(
+              capture.getType());
+      }
+    };
+    for (Operation &op : module.getBody().front()) {
+      if (auto rule = dyn_cast<sac::RuleOp>(op)) {
+        retypeCaptures(rule, 0);
+        rule->setAttr("function_type", TypeAttr::get(FunctionType::get(
+            context, rule.getCaptures().getTypes(),
+            rule.getFunctionType().getResults())));
+      } else if (auto method = dyn_cast<sac::MethodOp>(op)) {
+        retypeCaptures(method, method.getFunctionType().getNumInputs());
+      }
+    }
+    module.walk([&](sac::CallOp call) {
+      call->setAttr("function_type", TypeAttr::get(FunctionType::get(
+          context, call->getOperandTypes(), call->getResultTypes())));
+    });
+  }
+
   LogicalResult admit(bool requireOwningDefinitions) {
-    DenseSet<Attribute> owners;
+    SmallVector<ModuleOp> headers;
+    bool hasNamespaceImports = false;
+    bool hasModuleContracts = false;
     for (StructuredLinkUnit unit : units) {
       if (!unit.body || !unit.header)
         return emitError() << "structured link requires body/interface pairs";
@@ -581,7 +1081,8 @@ private:
           failed(verify(unit.body)) || failed(verify(unit.header)))
         return failure();
       auto owner = unit.body->getAttrOfType<DictionaryAttr>("ac.source_owner");
-      if (!owners.insert(owner).second)
+      bool compact = unit.body->hasAttr("sac.compact");
+      if (!admittedOwners_.insert(owner).second)
         return unit.body.emitOpError("duplicate SAC source owner in link input");
       auto expected = extractStructuredSourceInterface(unit.body);
       if (failed(expected))
@@ -590,7 +1091,29 @@ private:
               (*expected)->getOperation(), unit.header.getOperation(),
               OperationEquivalence::IgnoreLocations))
         return unit.header.emitOpError(
-            "SAC interface is stale or differs from the body-derived interface");
+            "SAC interface is stale or differs from the body-derived interface. "
+            "Rebuild the source unit.");
+      auto interface =
+          ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
+      if (failed(interface))
+        return failure();
+      hasNamespaceImports |= interface->interfaces.size() > 1;
+      if (Attribute raw = unit.header->getAttr(detail::moduleContractsAttr)) {
+        auto contracts = dyn_cast<DictionaryAttr>(raw);
+        if (!contracts)
+          return unit.header.emitOpError("SAC Module import contracts must be a dictionary");
+        for (NamedAttribute record : contracts) {
+          auto digest = dyn_cast<StringAttr>(record.getValue());
+          if (!digest || digest.getValue().size() != 64 ||
+              !llvm::all_of(digest.getValue(), [](char character) {
+                return llvm::isDigit(character) ||
+                       (character >= 'a' && character <= 'f');
+              }))
+            return unit.header.emitOpError("invalid SAC Module import contract digest");
+        }
+        hasModuleContracts = true;
+      }
+      headers.push_back(unit.header);
       // Rich SAC artifacts remain linkable alongside new compact units.
       if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {
         OwningOpRef<ModuleOp> compact(cast<ModuleOp>(unit.body->clone()));
@@ -598,12 +1121,33 @@ private:
         unit.body = *compact;
         normalizedBodies_.push_back(std::move(compact));
       }
+      if (Attribute rawSites = unit.body->getAttr(ac::detail::sourceSitesAttr)) {
+        auto table = dyn_cast<ArrayAttr>(rawSites);
+        if (!table)
+          return unit.body.emitOpError("source provenance must be an array");
+        SymbolTable symbols(unit.body);
+        for (Attribute raw : table) {
+          auto group = dyn_cast<ArrayAttr>(raw);
+          auto definition = group && group.size() == 3
+                                ? dyn_cast<FlatSymbolRefAttr>(group[0])
+                                : FlatSymbolRefAttr();
+          Operation *subject = definition ? symbols.lookup(definition.getValue())
+                                          : nullptr;
+          if (!isa_and_nonnull<sac::ModuleOp, ac::StructOp, ac::EnumOp>(subject) ||
+              isImportSnapshot(subject) ||
+              !sourceSites_.try_emplace(subject, group).second)
+            return unit.body.emitOpError("invalid source provenance subject");
+        }
+      }
       for (Operation &op : unit.body.getBody()->getOperations()) {
         StringAttr name = SymbolTable::getSymbolName(&op);
         if (!name)
           return op.emitOpError("SAC top-level declaration requires a symbol");
         operationOwners_[&op] = owner;
         if (auto module = dyn_cast<sac::ModuleOp>(op)) {
+          if (failed(verifyAuthoredAssertions(module, owner, sourceSites_.lookup(&op),
+                                             compact, authoredCheckBudget_)))
+            return failure();
           if (!modules_.try_emplace(module.getSymName(), module).second)
             return module.emitOpError("duplicate module definition in link input");
         } else if (auto function = dyn_cast<func::FuncOp>(op)) {
@@ -634,11 +1178,40 @@ private:
           constantSymbols_.insert(
               FlatSymbolRefAttr::get(context, constant.getSymName()));
         } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
-          auto [existing, inserted] = registerImports_.try_emplace(imported.getSymName(), &op);
+          auto [existing, inserted] = storageImports_.try_emplace(imported.getSymName(), &op);
           if (!inserted &&
               !OperationEquivalence::isEquivalentTo(existing->second, &op,
                                                      OperationEquivalence::IgnoreLocations))
-            return imported.emitOpError("conflicting explicit register declaration");
+            return imported.emitOpError("conflicting explicit storage declaration");
+        }
+      }
+    }
+    if (requireOwningDefinitions && (hasNamespaceImports || hasModuleContracts)) {
+      auto registry =
+          SourceHeaderRegistry::create(context, headers, emitError, /*structured=*/true);
+      if (failed(registry))
+        return failure();
+      llvm::StringMap<std::string> digests;
+      for (ModuleOp header : headers) {
+        auto contracts = header->getAttrOfType<DictionaryAttr>(detail::moduleContractsAttr);
+        if (!contracts)
+          continue;
+        for (NamedAttribute record : contracts) {
+          StringRef name = record.getName().getValue();
+          auto digest = digests.find(name);
+          if (digest == digests.end()) {
+            auto symbol = FlatSymbolRefAttr::get(context, name);
+            Operation *declaration = registry->lookupDeclaration(symbol);
+            if (!isa_and_nonnull<sac::ModuleImportOp>(declaration))
+              return header.emitOpError()
+                     << "SAC Module import contract has no owning declaration: " << symbol;
+            digest = digests.try_emplace(name,
+                         detail::moduleContractDigest(declaration)).first;
+          }
+          if (digest->second != cast<StringAttr>(record.getValue()).getValue())
+            return header.emitOpError()
+                   << "SAC Module import contract differs from its owning declaration: @"
+                   << name << ". Rebuild the consumer source unit.";
         }
       }
     }
@@ -659,18 +1232,17 @@ private:
   }
 
   void request(Operation *definition) {
-    if (selected_.insert(definition).second) {
+    if (selected_.insert(definition).second)
       worklist_.push_back(definition);
-      auto owner = operationOwners_.find(definition);
-      if (owner != operationOwners_.end())
-        usedOwners_.insert(owner->second);
-    }
   }
 
   LogicalResult requestModule(StringRef name, Operation &use) {
     auto found = modules_.find(name);
     if (found == modules_.end())
       return use.emitOpError() << "no supplied SAC unit provides @" << name;
+    if (auto role = cast<sac::ModuleOp>(found->second).getRootKindAttr();
+        role && role.getValue() == "system")
+      return use.emitOpError("a System is root-only and cannot be a structural child");
     request(found->second);
     return success();
   }
@@ -704,10 +1276,11 @@ private:
       if (auto instance = dyn_cast<sac::InstanceOp>(op))
         if (failed(requestModule(instance.getCallee(), *instance.getOperation())))
           status = failure();
-      if (auto reg = dyn_cast<sac::RegisterOp>(op)) {
-        Operation *imported = registerImports_.lookup(reg.getCallee());
+      if (isa<sac::RegisterOp, sac::ExplicitMemoryOp>(op)) {
+        auto callee = op.getAttrOfType<FlatSymbolRefAttr>("callee");
+        Operation *imported = storageImports_.lookup(callee.getValue());
         if (!imported)
-          status = reg.emitOpError("explicit register has no imported primitive definition");
+          status = op.emitOpError("explicit storage has no imported primitive definition");
         else
           request(imported);
       }
@@ -793,7 +1366,7 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping);
+    StructuredCloner cloner(*package_, mapping, modules_);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
@@ -824,8 +1397,15 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping);
-    auto copy = cloner.clone(*definition);
+    StructuredCloner cloner(*package_, mapping, modules_);
+    OwningOpRef<sac::ModuleOp> queueStatus;
+    if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
+      auto captured = captureStructuredQueueStatus(module);
+      if (failed(captured))
+        return failure();
+      queueStatus = std::move(*captured);
+    }
+    auto copy = cloner.clone(queueStatus ? *queueStatus->getOperation() : *definition);
     if (failed(copy)) return failure();
     if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
       DictionaryAttr owner = module.getSourceOwnerAttr();
@@ -963,7 +1543,9 @@ private:
     package_ = OwningOpRef<ModuleOp>(ModuleOp::create(root_.getLoc()));
     (*package_)->setAttr("gfir.contract", builder.getI64IntegerAttr(1));
     (*package_)->setAttr("gfir.profile", builder.getStringAttr("pycircuit-v1"));
-    SmallVector<Attribute> owners(usedOwners_.begin(), usedOwners_.end());
+    // Preserve ownership for all admitted source units, including facades and
+    // empty units. Only selected definitions are emitted into the package.
+    SmallVector<Attribute> owners(admittedOwners_.begin(), admittedOwners_.end());
     llvm::sort(owners, [](Attribute left, Attribute right) {
       return ac::detail::compareClosedSourceStructure(left, right) < 0;
     });
@@ -973,10 +1555,7 @@ private:
           failed(emitDeclaration(definition)))
         return failure();
     emissionState_.clear();
-    bool closeTransactions = llvm::any_of(worklist_, [](Operation *op) {
-      auto module = dyn_cast<sac::ModuleOp>(op);
-      return module && needsStructuredTransactionClosure(module);
-    });
+    bool closeTransactions = needsStructuredTransactionClosure(worklist_, modules_);
     for (Operation *definition : worklist_) {
       if ((isa<func::FuncOp>(definition) ||
            (!closeTransactions && isa<sac::ModuleOp>(definition))) &&
@@ -996,6 +1575,7 @@ private:
     if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
       return failure();
     stripStructuredProvenance(*package_);
+    attachSourceSites(owners);
     if (failed(verify(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
@@ -1009,6 +1589,39 @@ private:
     return success();
   }
 
+  void attachSourceSites(ArrayRef<Attribute> owners) {
+    DenseMap<Attribute, SmallVector<Attribute>> tables;
+    DenseSet<Attribute> retainedGroups;
+    DenseMap<Attribute, NamedAttrList> aliases;
+    for (const auto &[subject, group] : sourceSites_) {
+      // Declaration-only sources keep their inventory, including unused
+      // nominals. Modules contribute only when selected for this design.
+      if (!isa<ac::StructOp, ac::EnumOp>(subject) && !selected_.contains(subject))
+        continue;
+      auto owner = operationOwners_.lookup(subject);
+      if (retainedGroups.insert(group).second)
+        tables[owner].push_back(group);
+      auto actual = SymbolTable::getSymbolName(subject);
+      if (cast<FlatSymbolRefAttr>(group[0]).getValue() != actual.getValue())
+        aliases[owner].set(actual, group[0]);
+    }
+    SmallVector<Attribute> records;
+    for (Attribute owner : owners) {
+      auto found = tables.find(owner);
+      if (found == tables.end())
+        continue;
+      auto &groups = found->second;
+      llvm::sort(groups, [](Attribute lhs, Attribute rhs) {
+        return cast<FlatSymbolRefAttr>(cast<ArrayAttr>(lhs)[0]).getValue() <
+               cast<FlatSymbolRefAttr>(cast<ArrayAttr>(rhs)[0]).getValue();
+      });
+      records.push_back(builder.getArrayAttr(
+          {owner, builder.getArrayAttr(groups), aliases[owner].getDictionary(context)}));
+    }
+    if (!records.empty())
+      (*package_)->setAttr(ac::detail::sourceSitesAttr, builder.getArrayAttr(records));
+  }
+
   ArrayRef<StructuredLinkUnit> units;
   ac::detail::EmitError emitError;
   MLIRContext *context;
@@ -1018,15 +1631,24 @@ private:
   llvm::StringMap<Operation *> functions_;
   SmallVector<func::FuncOp> helperSnapshots_;
   llvm::StringMap<Operation *> declarations_;
-  llvm::StringMap<Operation *> registerImports_;
+  llvm::StringMap<Operation *> storageImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
+  DenseMap<Operation *, ArrayAttr> sourceSites_;
   DenseSet<Attribute> constantSymbols_;
   DenseSet<Operation *> selected_;
   SmallVector<Operation *> worklist_;
-  DenseSet<Attribute> usedOwners_;
+  DenseSet<Attribute> admittedOwners_;
   DenseMap<Operation *, unsigned> emissionState_;
   bool emissionFailed_ = false;
   sac::ModuleOp root_;
+  OwningOpRef<ModuleOp> specializedRootBody_;
+  llvm::StringMap<Operation *> originalModules_;
+  DenseMap<std::pair<Operation *, Attribute>, sac::ModuleOp> specializations_;
+  DenseSet<Operation *> activeSpecializations_;
+  ac::detail::SourceCheckBudget authoredCheckBudget_{ac::HardwareSourceCheckLimits{}};
+  ac::detail::SourceCheckBudget specializationBudget_{ac::HardwareSourceCheckLimits{}};
+  unsigned nextIntegerSpecialization_ = 0;
+  OwningOpRef<sac::ModuleOp> projectedRoot_;
   OwningOpRef<ModuleOp> package_;
 };
 
@@ -1034,11 +1656,12 @@ private:
 
 FailureOr<OwningOpRef<ModuleOp>>
 linkStructuredUnits(ArrayRef<StructuredLinkUnit> units, StringRef top,
-                    ac::detail::EmitError emitError, StringRef resetSemantics) {
+                    ac::detail::EmitError emitError, StringRef resetSemantics,
+                    DictionaryAttr parameterOverrides, StringRef execution) {
   if (units.empty())
     return emitError() << "structured link requires at least one SAC unit";
   Linker linker(units, emitError);
-  return linker.run(top, resetSemantics);
+  return linker.run(top, resetSemantics, parameterOverrides, execution);
 }
 
 LogicalResult verifyStructuredSourceUnit(ModuleOp body, ModuleOp header,
@@ -1077,7 +1700,7 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   for (Operation &op : package.getBody()->getOperations()) {
     if (!isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, func::FuncOp,
              gfir::ModuleOp, gfir::PrimitiveOp, gfir::RootOp>(op) &&
-        !ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op)))
+        !ac::detail::isExplicitStorageImport(dyn_cast<ac::ModuleImportOp>(op)))
       return op.emitOpError("operation is not part of a structured package");
     if (auto function = dyn_cast<func::FuncOp>(op))
       if (function.isExternal())

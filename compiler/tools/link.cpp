@@ -1,19 +1,23 @@
 #include "Compiler/SourceLink.h"
 #include "Compiler/StructuredLink.h"
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "Compiler/AnchorArtifact.h"
+#include "Compiler/ArtifactDigest.h"
 #include "Compiler/SourceUnit.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/GFIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
+#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/SmallString.h"
@@ -56,6 +60,7 @@ struct Options {
   std::optional<std::string> transactionInputOutput;
   std::optional<std::string> transactionOutputOutput;
   bool verifyOnly = false;
+  bool requireFinal = false;
 };
 
 // Minimal strict JSON string escaping for the private report channels. The
@@ -107,7 +112,8 @@ bool parseOptions(int argc, char **argv, Options &options) {
         arg != "--target" && arg != "--output" &&
         arg != "--glue-output" && arg != "--entry-owner-out" &&
         arg != "--unit-owner-out" && arg != "--transaction-input-out" &&
-        arg != "--transaction-output-out" && arg != "--verify-only") {
+        arg != "--transaction-output-out" && arg != "--verify-only" &&
+        arg != "--require-final") {
       llvm::errs() << "error: unknown option '" << arg << "'\n";
       return false;
     }
@@ -117,6 +123,14 @@ bool parseOptions(int argc, char **argv, Options &options) {
         return false;
       }
       options.verifyOnly = true;
+      continue;
+    }
+    if (arg == "--require-final") {
+      if (options.requireFinal) {
+        llvm::errs() << "error: duplicate --require-final\n";
+        return false;
+      }
+      options.requireFinal = true;
       continue;
     }
     if (++i == argc || llvm::StringRef(argv[i]).starts_with("--")) {
@@ -171,6 +185,11 @@ bool parseOptions(int argc, char **argv, Options &options) {
     }
   }
 
+  if (options.requireFinal && (!options.verifyOnly || !options.design)) {
+    llvm::errs() << "error: --require-final requires --verify-only with --design\n";
+    return false;
+  }
+
   const bool structured = options.ir && *options.ir == "structured";
   if (options.ir && *options.ir != "structured" && *options.ir != "acir") {
     llvm::errs() << "error: --ir must be acir or structured\n";
@@ -178,11 +197,17 @@ bool parseOptions(int argc, char **argv, Options &options) {
   }
   if (structured) {
     if (options.fromAnchor || options.verifyOnly || options.design ||
-        options.parameters || options.execution || options.glueOutput ||
+        options.glueOutput ||
         options.entryOwnerOutput || options.unitOwnerOutput ||
         options.transactionInputOutput || options.transactionOutputOutput) {
       llvm::errs() << "error: --ir structured accepts only body/interface link "
-                      "inputs, --top, --reset-semantics and --output\n";
+                      "inputs, --top, --parameters, --reset-semantics, "
+                      "--execution and --output\n";
+      return false;
+    }
+    if (options.execution && *options.execution != "timing" &&
+        *options.execution != "functional") {
+      llvm::errs() << "error: --execution must be timing or functional\n";
       return false;
     }
     if (options.bodies.empty() || options.bodies.size() != options.headers.size() ||
@@ -446,6 +471,25 @@ bool jsonOwnerObject(mlir::DictionaryAttr owner, std::string &out) {
   return true;
 }
 
+using StructuredSourceOwners = std::set<std::string>;
+
+mlir::FailureOr<StructuredSourceOwners>
+structuredSourceOwners(mlir::ModuleOp package,
+                       acir::ac::detail::EmitError emitError) {
+  auto sources = package->getAttrOfType<mlir::ArrayAttr>("ac.source_units");
+  if (!sources)
+    return emitError() << "structured design has no admitted source owners";
+  StructuredSourceOwners owners;
+  for (auto source : sources) {
+    std::string owner;
+    auto identity = mlir::dyn_cast<mlir::DictionaryAttr>(source);
+    if (!identity || !jsonOwnerObject(identity, owner) ||
+        !owners.insert(std::move(owner)).second)
+      return emitError() << "structured design has an invalid or repeated source owner";
+  }
+  return owners;
+}
+
 bool writeReport(llvm::StringRef path, llvm::StringRef text) {
   int descriptor = -1;
   std::error_code error = llvm::sys::fs::openFileForWrite(
@@ -520,17 +564,14 @@ bool publishNoClobber(llvm::StringRef path, llvm::StringRef contents) {
   }
   llvm::raw_fd_ostream output(descriptor, true);
   output << contents;
-  output.flush();
-  if (output.has_error()) {
-    llvm::errs() << "error: failed writing output '" << path << "'\n";
-    output.close();
-    llvm::sys::fs::remove(path);
-    return false;
-  }
   output.close();
   if (output.has_error()) {
-    llvm::errs() << "error: failed closing output '" << path << "'\n";
-    llvm::sys::fs::remove(path);
+    llvm::errs() << "error: failed writing output '" << path
+                 << "': " << output.error().message() << '\n';
+    output.clear_error();
+    if (auto cleanup = llvm::sys::fs::remove(path))
+      llvm::errs() << "error: failed to roll back output '" << path
+                   << "': " << cleanup.message() << '\n';
     return false;
   }
   return true;
@@ -618,7 +659,7 @@ mlir::LogicalResult runLink(const Options &options, mlir::MLIRContext &context,
       auto originalBody = llvm::MemoryBuffer::getFile(options.bodies[i]);
       auto originalHeader = llvm::MemoryBuffer::getFile(options.headers[i]);
       if (!originalBody || !originalHeader) return mlir::failure();
-      provenance.push_back({units.back(), acir::compiler::anchorSha256((*originalBody)->getBuffer()),
+      provenance.push_back({units.back(), acir::compiler::artifactSha256((*originalBody)->getBuffer()),
                             (*originalHeader)->getBuffer().str()});
     }
   }
@@ -686,8 +727,22 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
+  mlir::NamedAttrList overrides;
+  if (options.parameters) {
+    auto parameters = readParameterBindings(*options.parameters);
+    if (mlir::failed(parameters))
+      return mlir::failure();
+    for (const auto &binding : *parameters) {
+      auto value = acir::ac::detail::parseMathIntAttr(&context, binding.value,
+                                                     emitError);
+      if (mlir::failed(value))
+        return mlir::failure();
+      overrides.set(binding.name, *value);
+    }
+  }
   auto program = acir::compiler::linkStructuredUnits(
-      units, *options.top, emitError, options.resetSemantics.value_or("strict"));
+      units, *options.top, emitError, options.resetSemantics.value_or("strict"),
+      overrides.getDictionary(&context), options.execution.value_or(""));
   if (mlir::failed(program))
     return mlir::failure();
   llvm::raw_string_ostream output(result);
@@ -702,26 +757,13 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   llvm::raw_string_ostream json(manifest);
   json << "{\"kind\":\"pycircuit-structured-gfir\",\"root\":"
        << jsonString(root) << ",\"design\":{\"path\":\"design.gfir.mlir\",\"sha256\":"
-       << jsonString(acir::compiler::anchorSha256(result)) << "},\"sources\":[";
-  for (size_t i = 0; i < units.size(); ++i) {
-    auto owner = units[i].body->getAttrOfType<mlir::DictionaryAttr>(
-        "ac.source_owner");
-    std::string ownerText;
-    if (!jsonOwnerObject(owner, ownerText))
-      return emitError() << "structured source owner is not a package/path pair";
-    auto body = llvm::MemoryBuffer::getFile(options.bodies[i]);
-    auto header = llvm::MemoryBuffer::getFile(options.headers[i]);
-    if (!body || !header)
-      return emitError() << "cannot hash structured input files";
-    if (i) json << ',';
-    json << "{\"source\":" << ownerText << ",\"body\":"
-         << jsonString(options.bodies[i]) << ",\"body_sha256\":"
-         << jsonString(acir::compiler::anchorSha256((*body)->getBuffer()))
-         << ",\"interface\":" << jsonString(options.headers[i])
-         << ",\"interface_sha256\":"
-         << jsonString(acir::compiler::anchorSha256((*header)->getBuffer()))
-         << '}';
-  }
+       << jsonString(acir::compiler::artifactSha256(result)) << "},\"sources\":[";
+  auto owners = structuredSourceOwners(**program, emitError);
+  if (mlir::failed(owners))
+    return mlir::failure();
+  llvm::interleaveComma(*owners, json, [&](const std::string &owner) {
+    json << "{\"source\":" << owner << '}';
+  });
   json << "]}\n";
   json.flush();
   return mlir::success();
@@ -745,6 +787,9 @@ bool publishStructuredDirectory(const Options &options, llvm::StringRef design,
   if (publishNoClobberOutputs(outputs))
     return true;
   std::filesystem::remove(*options.output, error);
+  if (error)
+    llvm::errs() << "error: failed to roll back output directory '" << *options.output
+                 << "': " << error.message() << '\n';
   return false;
 }
 
@@ -770,11 +815,30 @@ mlir::LogicalResult runAnchor(const Options &options, mlir::MLIRContext &context
 struct StructuredManifestExpectation {
   std::string root;
   std::string designHash;
+  StructuredSourceOwners owners;
 };
 
 mlir::FailureOr<StructuredManifestExpectation>
 readStructuredManifest(llvm::StringRef directory,
                        acir::ac::detail::EmitError emitError) {
+  std::error_code error;
+  std::filesystem::path packagePath(directory.str());
+  if (!std::filesystem::is_directory(
+          std::filesystem::symlink_status(packagePath, error)) || error)
+    return emitError() << "structured program must be a real directory";
+  unsigned files = 0;
+  for (std::filesystem::directory_iterator it(packagePath, error), end;
+       !error && it != end; it.increment(error)) {
+    auto name = it->path().filename();
+    if ((name != "gfir.json" && name != "design.gfir.mlir") ||
+        !std::filesystem::is_regular_file(it->symlink_status(error)) ||
+        error)
+      return emitError() << "structured program file set is not closed";
+    ++files;
+  }
+  if (error || files != 2)
+    return emitError() << "structured program file set is not closed";
+
   llvm::SmallString<256> path(directory);
   llvm::sys::path::append(path, "gfir.json");
   auto input = llvm::MemoryBuffer::getFile(path);
@@ -788,12 +852,25 @@ readStructuredManifest(llvm::StringRef directory,
   auto kind = object ? object->getString("kind") : std::nullopt;
   auto root = object ? object->getString("root") : std::nullopt;
   auto design = object ? object->getObject("design") : nullptr;
+  auto sources = object ? object->getArray("sources") : nullptr;
   auto designPath = design ? design->getString("path") : std::nullopt;
   auto designHash = design ? design->getString("sha256") : std::nullopt;
   if (!object || kind != "pycircuit-structured-gfir" || !root ||
-      root->empty() || designPath != "design.gfir.mlir" || !designHash)
+      root->empty() || designPath != "design.gfir.mlir" || !designHash || !sources)
     return emitError() << "structured gfir.json has an invalid root/design record";
-  return StructuredManifestExpectation{root->str(), designHash->str()};
+  StructuredSourceOwners owners;
+  for (const auto &entry : *sources) {
+    auto row = entry.getAsObject();
+    auto source = row ? row->getObject("source") : nullptr;
+    auto package = source ? source->getString("package") : std::nullopt;
+    auto path = source ? source->getString("path") : std::nullopt;
+    if (!source || source->size() != 2 || !package || !path ||
+        !owners.insert("{\"package\":" + jsonString(*package) +
+                       ",\"path\":" + jsonString(*path) + "}").second)
+      return emitError() << "structured gfir.json has an invalid or repeated source owner";
+  }
+  return StructuredManifestExpectation{root->str(), designHash->str(),
+                                       std::move(owners)};
 }
 
 bool looksSacUnit(mlir::ModuleOp unit) {
@@ -831,6 +908,8 @@ mlir::LogicalResult runVerify(const Options &options,
     if (filesystemError)
       return emitError() << "cannot inspect design path: "
                          << filesystemError.message();
+    if (options.requireFinal && structuredDirectory)
+      return emitError() << "expected a final HWIR file";
     std::optional<StructuredManifestExpectation> manifest;
     if (structuredDirectory) {
       llvm::SmallString<256> path(artifactPath);
@@ -846,7 +925,13 @@ mlir::LogicalResult runVerify(const Options &options,
       llvm::errs() << "error: cannot parse artifact '" << artifactPath << "'\n";
       return mlir::failure();
     }
-    if (structuredDirectory || looksStructuredPackage(*input)) {
+    const bool structured = structuredDirectory || looksStructuredPackage(*input);
+    if (options.requireFinal) {
+      auto stage = (*input)->getAttrOfType<mlir::StringAttr>("ac.stage");
+      if (structured || !stage || stage.getValue() != "final")
+        return emitError() << "expected a final HWIR file with ac.stage=final";
+    }
+    if (structured) {
       auto root = acir::compiler::verifyStructuredPackage(*input, emitError);
       if (mlir::failed(root))
         return mlir::failure();
@@ -855,12 +940,21 @@ mlir::LogicalResult runVerify(const Options &options,
         if (!design)
           return emitError() << "cannot read structured design for hash verification";
         std::string actualHash =
-            acir::compiler::anchorSha256((*design)->getBuffer());
+            acir::compiler::artifactSha256((*design)->getBuffer());
         std::string actualRoot = "@" + root->getSymName().str();
         if (actualHash != manifest->designHash ||
             actualRoot != manifest->root)
           return emitError() << "structured design does not match gfir.json";
+        auto owners = structuredSourceOwners(*input, emitError);
+        if (mlir::failed(owners))
+          return mlir::failure();
+        if (*owners != manifest->owners)
+          return emitError() << "structured source owners do not match gfir.json";
       }
+      if (((*input)->hasAttr("gfir.execution_model") ||
+           (*input)->hasAttr("gfir.execution_selection")) &&
+          mlir::failed(acir::gfir::analyzeStructured(*input)))
+        return mlir::failure();
       if (options.entryOwnerOutput &&
           !writeEntryOwner(*options.entryOwnerOutput, root->getSourceOwner(),
                            root->getSymName()))

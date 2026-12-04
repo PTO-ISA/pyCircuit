@@ -3,6 +3,7 @@
 #include "mlir/IR/Builders.h"
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -76,10 +77,11 @@ bool isBitOne(const ac::HardwareAnalysis &hardware, Type type, Operation *op) {
 }
 
 LogicalResult verifyValueType(const ac::HardwareAnalysis &hardware, Type type,
-                              Operation *site, bool allowTable = false) {
-  if (auto table = dyn_cast<ac::TableType>(type); allowTable && table) {
-    if (table.getShape().size() != 1)
-      return site->emitOpError("clocked GFIR requires rank-one Tables");
+                              Operation *site, unsigned maxTableRank = 0) {
+  if (auto table = dyn_cast<ac::TableType>(type); maxTableRank && table) {
+    if (table.getShape().empty() || table.getShape().size() > maxTableRank)
+      return site->emitOpError("clocked GFIR Table exceeds supported rank ")
+             << maxTableRank;
     auto size = hardware.getTableSize(table, {}, site);
     if (failed(size) || *size == 0)
       return failure();
@@ -107,8 +109,9 @@ LogicalResult verifyInitializer(Value root, Operation *site,
     if (!visited.insert(current).second)
       continue;
     auto *op = current.getDefiningOp();
-    if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op,
-                         ac::StructCreateOp, ac::TableSplatOp>(op))
+    if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op, ac::EnumCreateOp,
+                         ac::StructCreateOp, ac::TableCreateOp,
+                         ac::TableSplatOp>(op))
       return site->emitOpError("initializer requires a closed constant value");
     if (failed(budget.debit(1 + op->getNumOperands(), site)))
       return failure();
@@ -117,14 +120,20 @@ LogicalResult verifyInitializer(Value root, Operation *site,
   return success();
 }
 
+struct FifoPaths {
+  llvm::SmallDenseSet<unsigned> pushes, pops, precedingPops;
+};
+
 struct BodyUses {
-  SmallVector<unsigned> methods, states, writes;
+  SmallVector<std::pair<unsigned, uint64_t>> methods;
+  SmallVector<unsigned> states, writes;
   SmallVector<unsigned> formalWrites;
   SmallVector<CallOp> forwardingCalls;
   llvm::SmallDenseSet<unsigned> childStates;
-  llvm::SmallDenseSet<unsigned> poppedFifos;
+  FifoPaths fifoPaths;
   uint64_t expandedWork = 0;
   uint64_t sampledControls = 0;
+  uint64_t effects = 0;
 };
 
 class ClockedAnalyzer {
@@ -140,12 +149,13 @@ private:
                           Value index, BodyUses *body, bool write);
   LogicalResult bindMethod(CallOp call, BodyUses &body);
   LogicalResult bindFifo(CallOp call, std::optional<unsigned> rule,
-                         llvm::SmallDenseSet<unsigned> &popped);
+                        FifoPaths *paths = nullptr);
   LogicalResult bindRawMemory(CallOp call, unsigned index);
   LogicalResult bindTransactionMemory(CallOp call, unsigned index, unsigned rule);
   LogicalResult verifyBody(Operation *owner, Block &block, BodyUses &uses,
                            std::optional<unsigned> rule);
-  LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site);
+  LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site,
+                          uint64_t repetitions = 1);
   LogicalResult resolveMethodEffects();
   LogicalResult resolveBranchWrites();
   LogicalResult resolveRuleEffects(ArrayRef<StructuredChildState> childStates);
@@ -163,9 +173,12 @@ LogicalResult ClockedAnalyzer::collect() {
   for (Operation &op : module.getBody().front()) {
     if (auto var = dyn_cast<VarOp>(op)) {
       if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint"})) ||
-          failed(verifyValueType(hardware, var.getInitial().getType(), var, true)) ||
+          failed(verifyValueType(hardware, var.getInitial().getType(), var, /*maxTableRank=*/1)) ||
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
+        return failure();
+      if (Value reset = var.getResetValue();
+          reset && failed(verifyInitializer(reset, var, budget)))
         return failure();
       variables.try_emplace(var.getSymName(), plan.variables.size());
       plan.variables.push_back(var);
@@ -284,10 +297,6 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
     if (inputs.size() != 1 || !bits(0, memory.addressWidth) || outputs.size() != 1 ||
         !ac::areEquivalentHardwareTypes(outputs.front(), memory.element))
       return call.emitOpError("Memory read requires (address) -> element");
-    if (memory.reader)
-      return call.emitOpError("Memory read port has multiple contributors");
-    memory.reader = call;
-    plan.rules[rule].readsByteMemory = true;
   } else if (access == StructuredMemoryAccess::Result) {
     if (!inputs.empty() || outputs.size() != 1 ||
         !ac::areEquivalentHardwareTypes(outputs.front(), memory.element))
@@ -295,17 +304,11 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
   } else if (access == StructuredMemoryAccess::Request) {
     if (inputs.size() != 1 || !outputs.empty() || !bits(0, memory.addressWidth))
       return call.emitOpError("Memory request requires (address) -> ()");
-    if (memory.requests[port])
-      return call.emitOpError("Memory read port has multiple contributors");
-    memory.requests[port] = call;
   } else {
     if (inputs.size() != 3 || !outputs.empty() || !bits(0, memory.addressWidth) ||
         !ac::areEquivalentHardwareTypes(inputs[1], memory.element) ||
         !bits(2, memory.maskWidth))
       return call.emitOpError("Memory write requires (address, element, mask) -> ()");
-    if (memory.writer)
-      return call.emitOpError("Memory write port has multiple contributors");
-    memory.writer = call;
   }
   plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port, rule});
   return success();
@@ -314,7 +317,7 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
 LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target,
                                           Value value, Value index,
                                           BodyUses *body, bool write) {
-  if (failed(verifyAttributes(op, write ? ArrayRef<StringRef>{"state", "fields"}
+  if (failed(verifyAttributes(op, write ? ArrayRef<StringRef>{"state", "fields", "row_fields"}
                                        : ArrayRef<StringRef>{"state"})))
     return failure();
   auto found = variables.find(target.getValue());
@@ -347,12 +350,25 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     auto table = dyn_cast<ac::TableType>(type);
     if (!table || !isa<ac::BitsType>(index.getType()))
       return op->emitOpError("indexed state write requires Table and Bits index");
-    if (plan.writePaths.contains(op) &&
+    auto rowFields = op->getAttrOfType<ArrayAttr>("row_fields");
+    if (rowFields && table.getShape().size() != 1)
+      return op->emitOpError("indexed row fields require a rank-one Table");
+    if (!rowFields && plan.writePaths.contains(op) &&
         (table.getShape().size() != 1 || !isa<ac::BitsType>(table.getElementType())))
       return op->emitOpError("indexed field writes require a rank-one Bits Table");
-    if (failed(hardware.verifySourceIndex(index, table, {}, op)))
+    ac::HardwareBindings bindings;
+    bindings.owner = op->getParentOfType<ModuleOp>();
+    if (failed(hardware.verifySourceIndex(index, table, bindings, op,
+                                          resolveRuleCapture,
+                                          loopOrdinalLimit)))
       return failure();
     type = table.getElementType();
+    if (rowFields) {
+      auto path = describeStateFields(hardware, budget, type, rowFields, op);
+      if (failed(path))
+        return failure();
+      type = path->types.back();
+    }
   }
   if (!ac::areEquivalentHardwareTypes(value.getType(), type))
     return op->emitOpError("state access payload type does not match its target");
@@ -406,13 +422,13 @@ LogicalResult ClockedAnalyzer::bindMethod(CallOp call, BodyUses &body) {
     }
     body.forwardingCalls.push_back(call);
   }
-  body.methods.push_back(found->second);
+  body.methods.emplace_back(found->second, 1);
   plan.methodCalls.try_emplace(call, found->second);
   return success();
 }
 
 LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rule,
-                                       llvm::SmallDenseSet<unsigned> &popped) {
+                                       FifoPaths *paths) {
   auto interface = call.getInterfaceAttr();
   auto receiver = call.getReceiverAttr();
   if (!interface || !receiver)
@@ -439,19 +455,19 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   };
   auto inputs = call.getInputs().getTypes();
   auto outputs = call.getOutputs().getTypes();
-  auto duplicate = [&] { return call.emitOpError("FIFO direction has multiple drive bindings"); };
+  auto duplicate = [&] { return call.emitOpError("Queue physical port conflict"); };
   switch (*access) {
   case Access::RawIn:
     if (rule || !check(inputs, {false, true}) || !check(outputs, {false}))
       return call.emitOpError("raw_in requires graph signature (bit, element) -> bit");
-    if (fifo.rawInput || fifo.producer)
+    if (fifo.rawInput || !fifo.producers.empty())
       return duplicate();
     fifo.rawInput = call;
     break;
   case Access::RawOut:
     if (rule || !check(inputs, {false}) || !check(outputs, {false, true}))
       return call.emitOpError("raw_out requires graph signature (bit) -> (bit, element)");
-    if (fifo.rawOutput || fifo.consumer)
+    if (fifo.rawOutput || !fifo.consumers.empty())
       return duplicate();
     fifo.rawOutput = call;
     break;
@@ -462,19 +478,21 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   case Access::In:
     if (!rule || !check(inputs, {true}) || !outputs.empty())
       return call.emitOpError("in requires Rule signature (element) -> ()");
-    if (fifo.rawInput || fifo.producer)
+    if (fifo.rawInput || !paths->pushes.insert(found->second).second)
       return duplicate();
-    fifo.producer = *rule;
+    if (fifo.producers.empty() || fifo.producers.back() != *rule)
+      fifo.producers.push_back(*rule);
     plan.rules[*rule].requirements.push_back(
-        {found->second, true, popped.contains(found->second)});
+        {found->second, true, paths->precedingPops.contains(found->second)});
     break;
   case Access::Out:
     if (!rule || !inputs.empty() || !check(outputs, {true}))
       return call.emitOpError("out requires Rule signature () -> element");
-    if (fifo.rawOutput || fifo.consumer)
+    if (fifo.rawOutput || !paths->pops.insert(found->second).second)
       return duplicate();
-    fifo.consumer = *rule;
-    popped.insert(found->second);
+    if (fifo.consumers.empty() || fifo.consumers.back() != *rule)
+      fifo.consumers.push_back(*rule);
+    paths->precedingPops.insert(found->second);
     plan.rules[*rule].requirements.push_back({found->second, false, false});
     break;
   case Access::View:
@@ -492,6 +510,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                          std::optional<unsigned> rule) {
   bool isArm = isa<IfOp>(owner);
   bool isLoop = isa<LoopOp>(owner);
+  bool inLoop = isLoop || bool(owner->getParentOfType<LoopOp>());
   if (isLoop && failed(verifyAttributes(owner, {"trip_count"})))
     return failure();
   if (isa<MethodOp>(owner) &&
@@ -499,13 +518,19 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
     return failure();
   if (isa<RuleOp>(owner) && failed(verifyAttributes(owner, {"sym_name", "function_type"})))
     return failure();
-  auto &popped = uses.poppedFifos;
+  auto &fifoPaths = uses.fifoPaths;
   for (BlockArgument argument : block.getArguments().drop_front(isLoop ? 1 : 0))
-    if (failed(verifyValueType(hardware, argument.getType(), owner, isa<MethodOp>(owner))))
+    if (failed(verifyValueType(hardware, argument.getType(), owner,
+                               isa<LoopOp, RuleOp, MethodOp>(owner) ? 1 : 0)))
       return failure();
   for (Operation &op : block) {
-    if (isLoop && isa<LoopOp, IfOp, CallOp, GuardOp, YieldOp>(op))
-      return op.emitOpError("fixed-range body supports values and state accesses only");
+    if (inLoop) {
+      auto call = dyn_cast<CallOp>(op);
+      if (isa<GuardOp>(op) || (call && call.getReceiverAttr()))
+        return op.emitOpError("fixed-range body requires local Method calls");
+    }
+    if (isLoop && isa<YieldOp>(op))
+      return op.emitOpError("fixed-range body requires a step terminator");
     auto work = 1 + uint64_t(op.getNumOperands()) + op.getNumResults();
     if (failed(budget.debit(work, &op)))
       return failure();
@@ -514,7 +539,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (failed(verifyAttributes(loop, {"trip_count"})))
         return failure();
       for (Type type : loop.getInitial().getTypes())
-        if (failed(verifyValueType(hardware, type, loop)))
+        if (failed(verifyValueType(hardware, type, loop, /*maxTableRank=*/1)))
           return failure();
       if (!isBitOne(hardware, loop.getResults().back().getType(), loop))
         return loop.emitOpError("natural completion result requires Bits1");
@@ -529,9 +554,16 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (count != 0) {
         uses.states.append(iteration.states.begin(), iteration.states.end());
         uses.writes.append(iteration.writes.begin(), iteration.writes.end());
+        uses.formalWrites.append(iteration.formalWrites);
+        for (auto [method, calls] : iteration.methods)
+          uses.methods.emplace_back(
+              method, ac::detail::SourceCheckBudget::multiply(count, calls));
+        uses.forwardingCalls.append(iteration.forwardingCalls);
         uses.sampledControls = ac::detail::SourceCheckBudget::add(
             uses.sampledControls,
             ac::detail::SourceCheckBudget::multiply(count, iteration.sampledControls));
+        uses.effects = ac::detail::SourceCheckBudget::add(
+            uses.effects, ac::detail::SourceCheckBudget::multiply(count, iteration.effects));
       }
     } else if (auto ordinal = dyn_cast<OrdinalBitsOp>(op)) {
       if (!isLoop || failed(verifyAttributes(ordinal, {})))
@@ -555,6 +587,9 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (auto child = plan.childMethodCalls.find(call);
           child != plan.childMethodCalls.end()) {
         const auto &invocation = child->second;
+        // Entering a bound Method is an ordered event in a selected arm,
+        // including calls that would not otherwise need sampling.
+        uses.sampledControls += invocation.requiresSampling || isArm;
         if (invocation.path.empty()) {
           const auto &effects = plan.directMethodEffects.find(invocation.method)->second;
           uses.states.append(effects.states);
@@ -585,21 +620,22 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
             return failure();
           uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
         } else {
-          if (failed(bindFifo(call, rule, popped)))
+          if (failed(bindFifo(call, rule, &fifoPaths)))
             return failure();
         }
       } else if (failed(bindMethod(call, uses))) {
         return failure();
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
-      if (!rule || (!isArm && owner != plan.rules[*rule].operation) ||
-          failed(verifyAttributes(effect, {"kind", "message", "spec"})))
-        return effect.emitOpError("effect requires a Rule body or selected arm");
-      auto &record = plan.rules[*rule];
+      if ((!isArm && !isLoop && !isa<RuleOp, MethodOp>(owner)) ||
+          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner"})))
+        return effect.emitOpError("effect requires an ordered Rule or Method body");
+      ++uses.effects;
       if (effect.getKind() == "assert") {
         if (!isBitOne(hardware, effect.getValues().front().getType(), effect))
           return effect.emitOpError("assertion requires Bits1");
-        record.assertions.push_back(effect);
+        if (rule)
+          plan.rules[*rule].assertions.push_back(effect);
       } else {
         auto error = [&] { return effect.emitOpError(); };
         if (auto items = effect.getSpecAttr().getAs<ArrayAttr>("items");
@@ -621,7 +657,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           if (failed(budget.debit(6 * (*width / 64 + (*width % 64 != 0)), effect)))
             return failure();
         }
-        record.observations.push_back({effect, {}, {}});
+        if (rule)
+          plan.rules[*rule].observations.push_back({effect, {}, {}});
       }
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
       if (failed(verifyAttributes(guard, {})))
@@ -635,28 +672,39 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (!isBitOne(hardware, branch.getPredicate().getType(), branch))
         return branch.emitOpError("condition requires one bit");
       for (Type type : branch.getResultTypes())
-        if (failed(verifyValueType(hardware, type, branch, /*allowTable=*/true)))
+        if (failed(verifyValueType(hardware, type, branch, /*maxTableRank=*/1)))
           return failure();
       unsigned firstWrite = uses.writes.size();
       size_t firstCall = uses.methods.size();
       uint64_t earlierControls = uses.sampledControls;
+      uint64_t earlierEffects = uses.effects;
       size_t firstObservation = rule ? plan.rules[*rule].observations.size() : 0;
       size_t firstAssertion = rule ? plan.rules[*rule].assertions.size() : 0;
       size_t firstResource = rule ? plan.rules[*rule].requirements.size() : 0;
-      auto beforeBranch = popped;
+      if (failed(budget.debit(fifoPaths.pushes.size() + fifoPaths.pops.size() +
+                                  fifoPaths.precedingPops.size(), branch)))
+        return failure();
+      auto beforeBranch = fifoPaths;
       if (failed(verifyBody(branch, branch.getThenBody().front(), uses, rule)))
         return failure();
-      auto afterThen = std::move(popped);
-      popped = std::move(beforeBranch);
+      auto afterThen = std::move(fifoPaths);
+      fifoPaths = std::move(beforeBranch);
       if (failed(verifyBody(branch, branch.getElseBody().front(), uses, rule)))
         return failure();
-      // Later uses can count earlier pops only if both arms executed them.
-      auto afterElse = std::move(popped);
-      popped.clear();
-      for (unsigned fifo : afterThen)
-        if (afterElse.contains(fifo))
-          popped.insert(fifo);
-      if (uses.methods.size() != firstCall || uses.sampledControls != earlierControls ||
+      // A later write can collide with either arm. Guaranteed prior pop
+      // credit, however, must be available through both arms.
+      if (failed(budget.debit(afterThen.pushes.size() + afterThen.pops.size() +
+                                  fifoPaths.precedingPops.size(), branch)))
+        return failure();
+      fifoPaths.pushes.insert(afterThen.pushes.begin(), afterThen.pushes.end());
+      fifoPaths.pops.insert(afterThen.pops.begin(), afterThen.pops.end());
+      llvm::SmallDenseSet<unsigned> precedingPops;
+      for (unsigned fifo : fifoPaths.precedingPops)
+        if (afterThen.precedingPops.contains(fifo))
+          precedingPops.insert(fifo);
+      fifoPaths.precedingPops = std::move(precedingPops);
+      if (inLoop || uses.methods.size() != firstCall ||
+          uses.sampledControls != earlierControls || uses.effects != earlierEffects ||
           (rule && (plan.rules[*rule].observations.size() != firstObservation ||
                     plan.rules[*rule].assertions.size() != firstAssertion ||
                     plan.rules[*rule].requirements.size() != firstResource))) {
@@ -695,7 +743,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         uses.expandedWork = Budget::add(uses.expandedWork, rowWork);
       }
       for (Type type : op.getResultTypes())
-        if (failed(verifyValueType(hardware, type, &op, /*allowTable=*/true)))
+        if (failed(verifyValueType(hardware, type, &op, /*maxTableRank=*/2)))
           return failure();
     }
   }
@@ -703,7 +751,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
 }
 
 LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
-                                        Operation *site) {
+                                        Operation *site, uint64_t repetitions) {
   if (failed(budget.debit(into.states.size() + into.writes.size() +
                               from.states.size() + from.writes.size(), site)))
     return failure();
@@ -715,27 +763,30 @@ LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
   append(into.states, from.states);
   append(into.writes, from.writes);
   append(into.formalWrites, {});
-  into.expandedWork =
-      ac::detail::SourceCheckBudget::add(into.expandedWork, from.expandedWork);
-  into.sampledControls =
-      ac::detail::SourceCheckBudget::add(into.sampledControls, from.sampledControls);
+  using Budget = ac::detail::SourceCheckBudget;
+  into.expandedWork = Budget::add(
+      into.expandedWork, Budget::multiply(repetitions, from.expandedWork));
+  into.sampledControls = Budget::add(
+      into.sampledControls, Budget::multiply(repetitions, from.sampledControls));
+  into.effects = Budget::add(into.effects, Budget::multiply(repetitions, from.effects));
   return success();
 }
 
 LogicalResult ClockedAnalyzer::resolveMethodEffects() {
-  SmallVector<SmallVector<unsigned>> users(methodUses.size());
+  SmallVector<SmallVector<std::pair<unsigned, uint64_t>>> users(methodUses.size());
   SmallVector<unsigned> pending(methodUses.size()), order;
   for (auto [index, body] : llvm::enumerate(methodUses)) {
     pending[index] = body.methods.size();
     if (body.methods.empty())
       order.push_back(index);
-    for (unsigned callee : body.methods)
-      users[callee].push_back(index);
+    for (auto [callee, calls] : body.methods)
+      users[callee].emplace_back(index, calls);
   }
   for (unsigned head = 0; head < order.size(); ++head) {
     unsigned done = order[head];
-    for (unsigned caller : users[done]) {
-      if (failed(mergeUses(methodUses[caller], methodUses[done], plan.methods[caller])))
+    for (auto [caller, calls] : users[done]) {
+      if (failed(mergeUses(methodUses[caller], methodUses[done],
+                           plan.methods[caller], calls)))
         return failure();
       if (--pending[caller] == 0)
         order.push_back(caller);
@@ -744,6 +795,7 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
   if (order.size() != methodUses.size())
     return module.emitOpError("recursive GFIR methods are unsupported");
   plan.methodOrder = std::move(order);
+  SmallVector<uint64_t> callableEntries(plan.methods.size());
   for (unsigned index : plan.methodOrder) {
     auto method = plan.methods[index];
     auto &body = methodUses[index];
@@ -756,29 +808,34 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
     if (failed(mergeUses(methodUses[index], BodyUses{}, method)))
       return failure();
     const auto &uses = methodUses[index];
-    if (uses.sampledControls != 0) {
+    bool requiresSampling = uses.sampledControls != 0 || uses.effects != 0;
+    if (requiresSampling)
       plan.sampledMethods.insert(index);
-      continue;
-    }
-    if (llvm::any_of(method.getBody().front(), [](Operation &op) {
-          return !isa<ReadOp, WriteOp, YieldOp, CallOp, ac::TableGetOp>(op) &&
-                 !isCombinational(&op);
-        }))
-      continue;
+    using Budget = ac::detail::SourceCheckBudget;
+    uint64_t entries = 1; // Callable entry.
+    // verifyBody already authenticated every ordinary computation, including
+    // pure Table regions. The call-order walk below closes their effects.
     unsigned depth = 1;
-    for (unsigned callee : uses.methods) {
+    for (auto [callee, calls] : uses.methods) {
       auto effects = plan.directMethodEffects.find(callee);
       if (effects == plan.directMethodEffects.end()) {
         depth = 0;
         break;
       }
       depth = std::max(depth, effects->second.depth + 1);
+      entries = Budget::add(entries, Budget::multiply(calls, callableEntries[callee]));
     }
+    // The structured body analysis already counted controls at every reached
+    // iteration and in every invocation. Add one check per callable entry.
     // Use the same source transaction call depth as the staged ownership proof.
-    if (depth && depth <= 128)
+    if (depth && depth <= 128) {
+      callableEntries[index] = entries;
       plan.directMethodEffects.try_emplace(
-          index, StructuredMethodEffects{uses.expandedWork, depth, uses.states,
+          index, StructuredMethodEffects{uses.expandedWork,
+                                         Budget::add(entries, uses.sampledControls),
+                                         depth, requiresSampling, uses.states,
                                          uses.writes, uses.formalWrites});
+    }
   }
   return success();
 }
@@ -813,11 +870,13 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     return loop && !loop.getBody().front().getOps<WriteOp>().empty();
   };
   SmallVector<unsigned> writers(plan.variables.size(), 0);
-  bool hasOrderedFifo = false;
+  bool hasOrderedFifo = llvm::any_of(plan.fifos, [](const auto &fifo) {
+    return fifo.producers.size() > 1 || fifo.consumers.size() > 1;
+  });
   for (auto [index, body] : llvm::enumerate(ruleUses)) {
     auto &rule = plan.rules[index];
-    for (unsigned callee : body.methods)
-      if (failed(mergeUses(body, methodUses[callee], rule.operation)))
+    for (auto [callee, calls] : body.methods)
+      if (failed(mergeUses(body, methodUses[callee], rule.operation, calls)))
         return failure();
     if (failed(mergeUses(body, BodyUses{}, rule.operation)))
       return failure();
@@ -827,15 +886,16 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
       ++writers[state];
     rule.states = std::move(body.states);
     rule.writes = std::move(body.writes);
-    rule.sampled = body.sampledControls != 0 ||
+    rule.sampled = body.sampledControls != 0 || body.effects != 0 ||
         llvm::any_of(rule.childStates, [&](unsigned receiver) {
           return childStates[receiver].writer == index;
         });
     if (!rule.assertions.empty() || !rule.observations.empty()) {
       auto unsupported = rule.operation.walk([&](Operation *op) {
         bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (loopWritesState(op) || (isa<CallOp>(op) && !resource)) {
-          op->emitOpError("effect Rule requires direct resources and value-only loops");
+        if (isa<CallOp>(op) && !resource &&
+            !plan.methodCalls.contains(op) && !plan.childMethodCalls.contains(op)) {
+          op->emitOpError("effect Rule requires verified Methods or direct resources");
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -858,8 +918,8 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
         if (auto write = dyn_cast<WriteOp>(op)) {
           if (auto state = plan.stateAccesses.find(write);
               state != plan.stateAccesses.end() && shared(state->second) &&
-              (write.getIndex() || write->getParentOfType<LoopOp>())) {
-            write.emitOpError("shared state requires directly sampled whole or field writes");
+              write->getParentOfType<LoopOp>()) {
+            write.emitOpError("shared state requires directly sampled writes outside loops");
             return WalkResult::interrupt();
           }
         } else if (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&
@@ -882,61 +942,34 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
     // The HWIR Queue wiring inventory covers every local transactional driver.
     // Keep each direction in this Module under the checked proposal contract.
     for (auto &fifo : plan.fifos) {
-      if (fifo.producer) {
-        if (fifo.downstreamPop && !fifo.rawOutput) {
-          unsigned index = &fifo - plan.fifos.data();
-          bool earlierPop = fifo.consumer == fifo.producer &&
-              llvm::any_of(plan.rules[*fifo.producer].requirements,
-                  [&](const StructuredRequirement &requirement) {
-                    return requirement.fifo == index && requirement.requiresReady &&
-                           requirement.ownPop;
-                  });
-          if (!fifo.consumer || (fifo.consumer == fifo.producer && !earlierPop))
-            return fifo.instance->emitOpError(
-                "ordered downstream FIFO ingress requires a raw recipient or prior consuming access");
-          if (earlierPop) {
-            auto rule = plan.rules[*fifo.producer].operation;
-            auto selected = rule.walk([&](CallOp call) {
-              auto use = plan.fifoCalls.find(call);
-              if (use == plan.fifoCalls.end() || use->second.fifo != index ||
-                  use->second.access != Access::Out)
-                return WalkResult::advance();
-              auto branch = dyn_cast<IfOp>(call->getParentOp());
-              if (!branch) return WalkResult::advance();
-              auto argument = dyn_cast<BlockArgument>(branch.getPredicate());
-              Value capture = argument && argument.getOwner() == &rule.getBody().front()
-                  ? rule.getCaptures()[argument.getArgNumber()] : Value{};
-              auto input = dyn_cast_if_present<BlockArgument>(capture);
-              if (!input || input.getOwner() != &module.getBody().front()) {
-                branch.emitOpError("selected own-pop credit requires a scalar Module input capture");
-                return WalkResult::interrupt();
-              }
-              return WalkResult::advance();
-            });
-            if (selected.wasInterrupted()) return failure();
-          }
-          fifo.localPopCredit = true;
-        }
-        plan.rules[*fifo.producer].sampled = true;
-      }
-      if (fifo.consumer)
-        plan.rules[*fifo.consumer].sampled = true;
+      // An unbound downstream direction receives the root's default-zero
+      // incoming route plus other Rules' admitted pops. The current Rule
+      // can count only earlier actual pop paths in its own ordered body.
+      fifo.localPopCredit = !fifo.producers.empty() &&
+                            fifo.downstreamPop && !fifo.rawOutput;
+      for (unsigned producer : fifo.producers)
+        plan.rules[producer].sampled = true;
+      for (unsigned consumer : fifo.consumers)
+        plan.rules[consumer].sampled = true;
     }
   }
   for (auto [index, rule] : llvm::enumerate(plan.rules)) {
     if (!rule.sampled)
       continue;
-    if (llvm::any_of(rule.states, [&](unsigned index) {
-          return isa<ac::TableType>(plan.variables[index].getInitial().getType());
-        }))
-      return rule.operation.emitOpError("sampled guards require scalar or Struct state");
     if (rule.requirements.empty())
       continue;
     auto invalid = rule.operation.walk([&](Operation *op) {
+      auto localMethod = plan.methodCalls.find(op);
+      // Read-only Methods may contribute ordered guards without changing the
+      // FIFO demand or proposing writes outside the Rule's resource inventory.
+      bool readOnlyMethod = localMethod != plan.methodCalls.end() &&
+          methodUses[localMethod->second].writes.empty() &&
+          methodUses[localMethod->second].formalWrites.empty() &&
+          methodUses[localMethod->second].effects == 0;
       if (loopWritesState(op) ||
           (isa<CallOp>(op) && !plan.fifoCalls.contains(op) &&
-           !plan.transactionMemoryCalls.contains(op))) {
-        op->emitOpError("ordered FIFO admission requires direct resource effects");
+           !plan.transactionMemoryCalls.contains(op) && !readOnlyMethod)) {
+        op->emitOpError("ordered FIFO admission requires direct resource effects or read-only Methods");
         return WalkResult::interrupt();
       }
       return WalkResult::advance();
@@ -950,8 +983,11 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
 } // namespace
 
 LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
+                                 ArrayRef<StructuredDefinition> definitions,
                                  ac::detail::SourceCheckBudget &budget) {
-  if (llvm::none_of(plan.rules, [](const StructuredRule &rule) { return rule.sampled; }))
+  bool hasSampledRules =
+      llvm::any_of(plan.rules, [](const StructuredRule &rule) { return rule.sampled; });
+  if (!hasSampledRules && plan.directMethodEffects.empty())
     return success();
   using Budget = ac::detail::SourceCheckBudget;
   Builder builder(module.getContext());
@@ -976,47 +1012,79 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
   });
   if (indexed.wasInterrupted())
     return failure();
+  if (!hasSampledRules)
+    return success();
 
   SmallVector<uint64_t> methodSizes(plan.methods.size());
-  std::optional<std::pair<LoopOp, uint64_t>> activeIteration;
-  auto visit = [&](auto &&recurse, Block &body, auto &&onCheck, auto &&onCall) -> void {
+  struct ActiveIteration {
+    const StructuredClocked *owner;
+    LoopOp loop;
+    uint64_t ordinal;
+  };
+  SmallVector<ActiveIteration> activeIterations;
+  SmallVector<Operation *, 2> activeCalls;
+  auto visit = [&](auto &&recurse, Block &body, const StructuredClocked &owner,
+                   bool bound, auto &&onCheck, auto &&onCall,
+                   auto &&onBoundCall, auto &&onEffect) -> void {
     for (Operation &op : body) {
-      if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end())
+      auto check = [&] { onCheck(owner, &op); };
+      if (auto uses = owner.dataCaptureUses.find(&op);
+          uses != owner.dataCaptureUses.end() &&
+          !owner.transactionMemoryCalls.contains(&op))
         for (const auto &use : uses->second)
-          onCheck(&op);
-      if (plan.guardedCaptureUses.contains(&op))
-        onCheck(&op);
-      if (isa<GuardOp>(op) || plan.checkedBranches.contains(&op))
-        onCheck(&op);
+          if (use.calls == activeCalls &&
+              std::equal(use.iterations.begin(), use.iterations.end(),
+                         activeIterations.begin(), activeIterations.end(),
+                         [](auto recorded, ActiveIteration current) {
+                           return recorded.first == current.loop.getOperation() &&
+                                  recorded.second == current.ordinal;
+                         }))
+            check();
+      if (owner.guardedCaptureUses.contains(&op))
+        check();
+      if (isa<GuardOp>(op) || owner.checkedBranches.contains(&op))
+        check();
       if (auto step = dyn_cast<StepOp>(op); step && step.getBreakIf())
-        onCheck(&op);
-      if (plan.fifoCalls.contains(&op))
-        onCheck(&op);
-      if (auto memory = plan.transactionMemoryCalls.find(&op);
-          memory != plan.transactionMemoryCalls.end())
+        check();
+      if (owner.fifoCalls.contains(&op))
+        check();
+      if (auto memory = owner.transactionMemoryCalls.find(&op);
+          memory != owner.transactionMemoryCalls.end())
         for (unsigned i = 0, count = std::max<unsigned>(1, op.getNumOperands()); i < count; ++i)
-          onCheck(&op);
-      if (auto method = plan.methodCalls.find(&op); method != plan.methodCalls.end())
-        onCall(&op, method->second);
+          check();
+      if (auto child = owner.childMethodCalls.find(&op);
+          child != owner.childMethodCalls.end()) {
+        const auto &binding = child->second;
+        const auto &callee = binding.path.empty()
+            ? owner : *definitions[binding.definition].clocked;
+        onBoundCall(owner, &op, callee, binding.method,
+                    ArrayRef<InstanceOp>(binding.path));
+      } else if (auto method = owner.methodCalls.find(&op); method != owner.methodCalls.end()) {
+        if (bound)
+          onBoundCall(owner, &op, owner, method->second, ArrayRef<InstanceOp>{});
+        else
+          onCall(&op, method->second);
+      }
+      if (auto effect = dyn_cast<EffectOp>(op))
+        onEffect(owner, effect);
       if (auto branch = dyn_cast<IfOp>(op)) {
-        recurse(recurse, branch.getThenBody().front(), onCheck, onCall);
-        recurse(recurse, branch.getElseBody().front(), onCheck, onCall);
+        recurse(recurse, branch.getThenBody().front(), owner, bound,
+                onCheck, onCall, onBoundCall, onEffect);
+        recurse(recurse, branch.getElseBody().front(), owner, bound,
+                onCheck, onCall, onBoundCall, onEffect);
       } else if (auto loop = dyn_cast<LoopOp>(op)) {
-        auto step = cast<StepOp>(loop.getBody().front().getTerminator());
-        if (step.getBreakIf()) {
-          auto saved = activeIteration;
-          for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
-            activeIteration = std::pair{loop, i};
-            recurse(recurse, loop.getBody().front(), onCheck, onCall);
-          }
-          activeIteration = saved;
+        for (uint64_t i = 0, count = loop.getTripCountAttr().getInt(); i < count; ++i) {
+          activeIterations.push_back({&owner, loop, i});
+          recurse(recurse, loop.getBody().front(), owner, bound,
+                  onCheck, onCall, onBoundCall, onEffect);
+          activeIterations.pop_back();
         }
       }
     }
   };
   auto assignOffsets = [&](Block &body) {
     uint64_t next = 1;
-    visit(visit, body, [&](Operation *op) {
+    visit(visit, body, plan, false, [&](const StructuredClocked &, Operation *op) {
             if (plan.guardedCaptureUses.contains(op))
               plan.checkOffsets[op] = next;
             else
@@ -1026,7 +1094,11 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           [&](Operation *call, unsigned method) {
             plan.checkOffsets.try_emplace(call, next);
             next = Budget::add(next, methodSizes[method]);
-          });
+          },
+          [&](const StructuredClocked &, Operation *, const StructuredClocked &owner,
+              unsigned method, ArrayRef<InstanceOp>) {
+            next = Budget::add(next, owner.directMethodEffects.find(method)->second.boundChecks);
+          }, [](const StructuredClocked &, EffectOp) {});
     return next;
   };
   for (unsigned method : plan.methodOrder)
@@ -1036,13 +1108,14 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;
     uint64_t col = loc ? std::max<uint64_t>(loc.getColumn(), 1) : 1;
     return builder.getDictionaryAttr({
-        builder.getNamedAttr("path", sitePath),
+        builder.getNamedAttr("path",
+            op->getParentOfType<ModuleOp>().getSourceOwner().getAs<StringAttr>("path")),
         builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
         builder.getNamedAttr("column", builder.getI64IntegerAttr(col)),
         builder.getNamedAttr("end_line", builder.getI64IntegerAttr(line)),
         builder.getNamedAttr("end_column", builder.getI64IntegerAttr(col + 1))});
   };
-  llvm::StringSet<> reportNames;
+  llvm::DenseMap<ArrayAttr, llvm::StringSet<>> reportNames;
   uint64_t firstSlot = 0;
   for (auto &rule : plan.rules) {
     if (!rule.sampled)
@@ -1054,15 +1127,15 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
     if (failed(budget.debit(count, rule.operation)))
       return failure();
     rule.checks.reserve(count);
-    auto add = [&](Operation *op) {
-      auto occurrence = plan.orderedOccurrences.lookup(op);
-      if (activeIteration) {
-        auto [loop, ordinal] = *activeIteration;
+    auto expandedOccurrence = [&](const StructuredClocked &owner, Operation *op) {
+      auto occurrence = owner.orderedOccurrences.lookup(op);
+      if (!activeIterations.empty()) {
         auto originalExpansion = occurrence.getAs<ArrayAttr>("expansion");
         SmallVector<Attribute> expansion(originalExpansion.begin(), originalExpansion.end());
-        expansion.push_back(builder.getDictionaryAttr({
+        for (auto [iterationOwner, loop, ordinal] : activeIterations)
+          expansion.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("kind", builder.getStringAttr("iteration")),
-            builder.getNamedAttr("site", plan.orderedOccurrences.lookup(loop).get("site")),
+            builder.getNamedAttr("site", iterationOwner->orderedOccurrences.lookup(loop).get("site")),
             builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
             builder.getNamedAttr("value", builder.getDictionaryAttr({
                 builder.getNamedAttr("kind", builder.getStringAttr("integer")),
@@ -1072,43 +1145,115 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
             builder.getNamedAttr("site", occurrence.get("site")),
             builder.getNamedAttr("expansion", builder.getArrayAttr(expansion))});
       }
+      return occurrence;
+    };
+    auto addCheck = [&](Operation *op, DictionaryAttr occurrence,
+                        DictionaryAttr callSite = {}) {
       auto id = builder.getDictionaryAttr({
           builder.getNamedAttr("registration", registration),
           builder.getNamedAttr("check", occurrence),
           builder.getNamedAttr("obligation", builder.getI64IntegerAttr(rule.checks.size()))});
-      rule.checks.push_back({id, location(op), op});
+      rule.checks.push_back({id, location(op), op, callSite});
     };
-    add(rule.operation);
-    auto expand = [&](auto &&self, Operation *, unsigned method) -> void {
-      auto definition = plan.methods[method];
-      add(definition);
-      visit(visit, definition.getBody().front(), add,
-            [&](Operation *call, unsigned next) { self(self, call, next); });
+    auto add = [&](const StructuredClocked &owner, Operation *op) {
+      addCheck(op, expandedOccurrence(owner, op));
     };
-    visit(visit, body, add,
-          [&](Operation *call, unsigned method) { expand(expand, call, method); });
-    for (auto assertion : rule.assertions) {
-      plan.checkOffsets.try_emplace(assertion, rule.checks.size());
-      add(assertion);
-    }
-    for (auto [ordinal, observation] : llvm::enumerate(rule.observations)) {
-      auto effect = observation.operation;
-      if (effect.getKind() == "report" &&
-          !reportNames.insert(effect.getSpecAttr().getAs<StringAttr>("name").getValue()).second)
-        return effect.emitOpError("report name is already used for this logical owner");
+    rule.assertions.clear();
+    rule.observations.clear();
+    SmallVector<DictionaryAttr> assertionOccurrences;
+    ArrayAttr logicalReceiver = empty;
+    LogicalResult effectStatus = success();
+    auto rememberEffect = [&](const StructuredClocked &owner, EffectOp effect) {
+      if (failed(effectStatus))
+        return;
       uint64_t slots = std::max<std::size_t>(1, effect.getValues().size());
-      if (slots > std::numeric_limits<unsigned>::max() - firstSlot)
-        return effect.emitOpError("observation slot inventory exceeds Runtime capacity");
-      observation.firstSlot = firstSlot;
-      firstSlot += slots;
-      observation.location = location(effect);
-      observation.id = builder.getDictionaryAttr({
+      if (failed(budget.debit(1 + slots + activeIterations.size(), effect))) {
+        effectStatus = failure();
+        return;
+      }
+      auto occurrence = expandedOccurrence(owner, effect);
+      if (effect.getKind() == "assert") {
+        rule.assertions.push_back(effect);
+        assertionOccurrences.push_back(occurrence);
+        return;
+      }
+      auto flattenedOwner = effect.getLogicalOwnerAttr();
+      if (effect.getKind() == "report") {
+        auto name = effect.getSpecAttr().getAs<StringAttr>("name").getValue();
+        auto reportOwner = flattenedOwner ? flattenedOwner : logicalReceiver;
+        if (!reportNames[reportOwner].insert(name).second) {
+          effectStatus = effect.emitOpError("report name must be unique within logical owner: ")
+                         << name;
+          return;
+        }
+      }
+      if (slots > std::numeric_limits<unsigned>::max() - firstSlot) {
+        effectStatus = effect.emitOpError("observation slot inventory exceeds Runtime capacity");
+        return;
+      }
+      NamedAttrList identity({
           builder.getNamedAttr("registration", registration),
-          builder.getNamedAttr("site", plan.orderedOccurrences.lookup(effect)),
-          builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(ordinal)),
+          builder.getNamedAttr("site", occurrence),
+          builder.getNamedAttr("ordinal", builder.getI64IntegerAttr(rule.observations.size())),
           builder.getNamedAttr("invocation", empty),
           builder.getNamedAttr("owner", builder.getDictionaryAttr({
               builder.getNamedAttr("instance_path", empty)}))});
+      if (flattenedOwner)
+        identity.append("flattened_owner", flattenedOwner);
+      rule.observations.push_back(
+          {effect, identity.getDictionary(builder.getContext()), location(effect),
+           static_cast<unsigned>(firstSlot)});
+      firstSlot += slots;
+    };
+    add(plan, rule.operation);
+    auto expand = [&](auto &&self, const StructuredClocked &owner, unsigned method,
+                      bool bound, ArrayRef<InstanceOp> path, Operation *call,
+                      DictionaryAttr callSite) -> void {
+      ArrayAttr prior = logicalReceiver;
+      if (!path.empty()) {
+        SmallVector<Attribute> instances;
+        for (auto instance : path)
+          instances.push_back(instance.getSymNameAttr());
+        logicalReceiver = builder.getArrayAttr(instances);
+      }
+      if (!bound)
+        activeCalls.push_back(call);
+      auto restore = llvm::scope_exit([&] {
+        logicalReceiver = prior;
+        if (!bound)
+          activeCalls.pop_back();
+      });
+      auto definition = owner.methods[method];
+      addCheck(definition, expandedOccurrence(owner, definition), callSite);
+      visit(visit, definition.getBody().front(), owner, bound, add,
+            [&](Operation *nested, unsigned next) {
+              self(self, owner, next, false, {}, nested,
+                   expandedOccurrence(owner, nested));
+            },
+            [&](const StructuredClocked &caller, Operation *site,
+                const StructuredClocked &callee, unsigned next, ArrayRef<InstanceOp> path) {
+              self(self, callee, next, true, path, nullptr,
+                   expandedOccurrence(caller, site));
+            },
+            rememberEffect);
+    };
+    visit(visit, body, plan, false, add,
+          [&](Operation *call, unsigned method) {
+            expand(expand, plan, method, false, {}, call,
+                   expandedOccurrence(plan, call));
+          },
+          [&](const StructuredClocked &caller, Operation *site,
+              const StructuredClocked &callee, unsigned method, ArrayRef<InstanceOp> path) {
+            expand(expand, callee, method, true, path, nullptr,
+                   expandedOccurrence(caller, site));
+          },
+          rememberEffect);
+    if (failed(effectStatus))
+      return failure();
+    for (auto [assertion, occurrence] :
+         llvm::zip_equal(rule.assertions, assertionOccurrences)) {
+      plan.checkOffsets.try_emplace(assertion, rule.checks.size());
+      addCheck(assertion, occurrence);
     }
   }
   return success();
@@ -1121,7 +1266,6 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
     return failure();
   methodUses.resize(plan.methods.size());
   ruleUses.resize(plan.rules.size());
-  llvm::SmallDenseSet<unsigned> popped;
   for (Operation &op : module.getBody().front()) {
     if (auto call = dyn_cast<CallOp>(op); call && call.getInterfaceAttr()) {
       auto receiver = call.getReceiverAttr();
@@ -1130,7 +1274,7 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
         if (failed(bindRawMemory(call, memory->second)))
           return failure();
       } else if (failed(verifyAttributes(call, {"receiver", "interface"})) ||
-                 failed(bindFifo(call, std::nullopt, popped))) {
+                 failed(bindFifo(call, std::nullopt))) {
         return failure();
       }
     } else if (auto read = dyn_cast<ReadOp>(op)) {
@@ -1199,12 +1343,11 @@ LogicalResult verifyFifoPrimitive(PrimitiveOp primitive,
   auto element = primitive->getAttrOfType<TypeAttr>("element");
   auto policy = primitive->getAttrOfType<StringAttr>("ready_policy");
   auto positive = [&](StringRef key) {
-    auto value = primitive->getAttrOfType<IntegerAttr>(key);
-    return value && value.getType().isSignlessInteger(64) && value.getInt() > 0;
+    return ac::detail::isPositiveQueueSize(primitive->getAttrOfType<IntegerAttr>(key));
   };
   if (!element || !positive("depth") || !positive("latency") || !policy ||
       (policy.getValue() != "local_occupancy" && policy.getValue() != "downstream_pop"))
-    return primitive.emitOpError("FIFO requires element, positive i64 depth/latency and ready_policy");
+    return primitive.emitOpError("FIFO requires element, positive u64 depth/latency and ready_policy");
   if (failed(verifyValueType(hardware, element.getValue(), primitive,
                              /*maxTableRank=*/1)))
     return failure();
@@ -1229,8 +1372,6 @@ describeRawMemory(PrimitiveOp primitive, const ac::HardwareAnalysis &hardware) {
     return primitive.emitOpError("expected Memory v1 with access, kind, element and positive i64 depth");
   auto type = element.getValue();
   bool transactional = access.getValue() == "transaction";
-  if (transactional && !isa<ac::BitsType>(type))
-    return primitive.emitOpError("transaction Memory requires Bits storage");
   if (failed(verifyValueType(hardware, type, primitive)) ||
       failed(verifyPayloadConstraint(primitive, type, hardware)))
     return failure();

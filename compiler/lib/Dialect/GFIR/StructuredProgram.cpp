@@ -1,6 +1,7 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareValueAvailability.h"
+#include "Dialect/ACIR/HardwareValueProofs.h"
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
@@ -32,35 +33,71 @@ bool isCombinational(Operation *op) {
              ac::EnumToBitsOp, ac::EnumFromBitsOp>(op);
 }
 
+Value resolveRuleCapture(BlockArgument argument) {
+  auto rule = dyn_cast<RuleOp>(argument.getOwner()->getParentOp());
+  unsigned ordinal = argument.getArgNumber();
+  if (!rule || ordinal >= rule.getCaptures().size())
+    return {};
+  return rule.getCaptures()[ordinal];
+}
+
+std::optional<uint64_t> loopOrdinalLimit(Value value) {
+  auto conversion = value.getDefiningOp<OrdinalBitsOp>();
+  if (!conversion)
+    return std::nullopt;
+  auto loop = dyn_cast<LoopOp>(conversion->getParentOp());
+  auto ordinal = dyn_cast<BlockArgument>(conversion.getOrdinal());
+  if (!loop || !ordinal || ordinal.getOwner() != conversion->getBlock() ||
+      ordinal.getArgNumber() != 0)
+    return std::nullopt;
+  auto count = loop.getTripCountAttr().getValue();
+  if (count.isNegative())
+    return std::nullopt;
+  return count.getZExtValue();
+}
+
 LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                   Operation *op, StringRef scope) {
   if (auto view = dyn_cast<ac::TableViewOp>(op)) {
     auto input = cast<ac::TableType>(view.getInput().getType());
-    if (view.getKind() != "reshape" &&
+    if (view.getKind() != "reshape" && view.getKind() != "slice" &&
+        view.getKind() != "transpose" &&
         (view.getKind() != "rotate" || input.getShape().size() != 1))
-      return view.emitOpError("structured GFIR supports reshapes and rank-one rotations");
+      return view.emitOpError(
+          "structured GFIR supports reshapes, slices, transposes and rank-one rotations");
   } else if (!isCombinational(op) &&
              !isa<ac::TableCreateOp, ac::TableIndexOp, ac::TableReadOp,
                   ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp,
-                  ac::TableMatchOp, ac::TableChooseOp>(op)) {
+                  ac::TableMatchOp, ac::TableChooseOp, ac::TableFoldOp>(op)) {
     return op->emitOpError() << "operation is unavailable in " << scope;
   }
-  if (failed(hardware.verifyResolvedOperation(op, {})))
-    return failure();
-  if (isa<ac::TableMapOp, ac::TableMatchOp>(op))
-    for (Operation &row : op->getRegion(0).front().without_terminator()) {
-      if (!isCombinational(&row))
-        return row.emitOpError("GFIR Table rows require pure value operations");
-      if (failed(hardware.verifyResolvedOperation(&row, {})))
-        return failure();
-    }
-  return success();
+  ac::HardwareBindings bindings;
+  bindings.owner = op->getParentOfType<ModuleOp>();
+  auto verifyBound = [&](Operation *value) {
+    if (isa<ac::TableReadOp>(value))
+      return hardware.verifyCollectionOperation(value, bindings, true,
+                                                resolveRuleCapture,
+                                                loopOrdinalLimit);
+    return hardware.verifyResolvedOperation(value, bindings);
+  };
+  if (!isa<ac::TableMapOp, ac::TableMatchOp>(op))
+    return verifyBound(op);
+  // The native region verifiers enforce the pure Table row grammar.
+  // Check the resolved types and bounds of those operations here.
+  auto checked = op->walk([&](Operation *row) {
+    return !isa<ac::YieldOp>(row) && failed(verifyBound(row))
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
+  });
+  return success(!checked.wasInterrupted());
 }
 
-bool isStructuredLeaf(Type type) {
-  if (auto table = dyn_cast<ac::TableType>(type))
-    return table.getShape().size() == 1 &&
+bool isStructuredLeaf(Type type, unsigned maxTableRank) {
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    const size_t rank = table.getShape().size();
+    return rank > 0 && rank <= maxTableRank &&
            isa<ac::BitsType, ac::StructType, ac::EnumType>(table.getElementType());
+  }
   return isa<ac::BitsType, ac::EnumType>(type);
 }
 
@@ -99,21 +136,175 @@ LogicalResult verifyRoot(RootOp root) {
   if (failed(verifyAttributes(root, {"callee", "kind", "domains", "execution_policy",
                                      "system_samples", "functional_step"})))
     return failure();
-  if (root.getKind() == "system" && !detail::hasGeneratedDomain(root))
-    return root.emitOpError("System requires the generated default domain");
-  if (root.getKind() != "system" && root.getSystemSamplesAttr())
+  auto rawDomains = root->getAttr("domains");
+  auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
+  if (rawDomains && !domains)
+    return root.emitOpError("domains require an array of domain bindings");
+  auto samples = root.getSystemSamplesAttr();
+  if (root.getKind() == "system" && !detail::hasGeneratedDomain(root) &&
+      (!domains || domains.empty() || !samples || !samples.get("inputs")))
+    return root.emitOpError("System requires a generated default or explicitly sampled domains");
+  if (root.getKind() != "system" && samples)
     return root.emitOpError("only a System can declare sample rows");
-  if (Attribute raw = root->getAttr("domains")) {
-    auto domains = dyn_cast<ArrayAttr>(raw);
-    if (!domains || (!domains.empty() && !detail::hasGeneratedDomain(root) && root.getKind() != "module"))
-      return root.emitOpError("structured roots support a single generated rising default domain");
-  }
   if (Attribute raw = root->getAttr("execution_policy")) {
     auto policy = dyn_cast<DictionaryAttr>(raw);
     auto reset = policy ? policy.getAs<StringAttr>("reset") : StringAttr();
     if (!policy || policy.size() != 1 || !reset ||
         (reset.getValue() != "strict" && reset.getValue() != "if_one"))
       return root.emitOpError("execution policy requires reset = strict or if_one");
+  }
+  return success();
+}
+
+LogicalResult verifyReplayValue(Operation *op, const ac::HardwareAnalysis &hardware,
+                                StringRef scope) {
+  if (auto constant = dyn_cast<ac::BitsConstant4Op>(op))
+    if (constant.getPattern().find_first_of("xXzZ") != StringRef::npos)
+      return op->emitOpError() << scope << " requires known literals";
+  if (auto binary = dyn_cast<ac::BitsBinaryOp>(op))
+    if ((binary.getOpcode() == "udiv" || binary.getOpcode() == "urem") &&
+        !ac::detail::nonzero(binary.getRhs(), hardware, op))
+      return op->emitOpError() << scope << " division requires a proven nonzero denominator";
+  return success();
+}
+
+// Stutter reduction requires a complete finite-state witness. The caller
+// checks that the witness is a whole read of the root's sole variable; the
+// closed program analysis supplies instance/domain and resource identities.
+LogicalResult verifyFixedPointExecution(
+    const StructuredProgram &program, const ac::HardwareAnalysis &hardware,
+    ac::detail::SourceCheckBudget &budget) {
+  budget.setPhase("structured fixed-point execution");
+  for (auto [index, definition] : llvm::enumerate(program.definitions)) {
+    auto module = definition.module;
+    const bool isRoot = index == program.rootIndex;
+    if (definition.explicitDomains || !definition.childStates.empty() ||
+        !definition.incomingStates.empty())
+      return module.emitOpError(
+          "fixed-point execution requires a single inherited domain and local state");
+    if (const auto &clocked = definition.clocked) {
+      if (!clocked->fifos.empty() || !clocked->memories.empty() ||
+          (!isRoot && !clocked->variables.empty()))
+        return module.emitOpError(
+            "fixed-point execution does not admit hidden state or native resources");
+      if (isRoot && clocked->rules.size() != 1)
+        return module.emitOpError(
+            "fixed-point root requires one atomic clocked Rule");
+    }
+    if (module.walk([&](Operation *op) {
+          if (failed(budget.debit(1, op)))
+            return WalkResult::interrupt();
+          auto reject = [&](StringRef message) {
+            op->emitOpError(message);
+            return WalkResult::interrupt();
+          };
+          if (isa<RegisterOp, ExplicitMemoryOp, EffectOp>(op))
+            return reject("fixed-point execution does not admit explicit "
+                          "storage, assertions or observations");
+          if (auto guard = dyn_cast<GuardOp>(op))
+            if (!ac::detail::literalIs(guard.getPredicate(), 1, hardware, op))
+              return reject("fixed-point callable guards must be total and unconditional");
+          return failed(verifyReplayValue(op, hardware, "fixed-point execution"))
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        }).wasInterrupted())
+      return failure();
+  }
+  return success();
+}
+
+LogicalResult verifyRequestInterface(
+    ModuleOp module, const StructuredClocked &clocked, StringAttr publication,
+    const ac::HardwareAnalysis &hardware, bool timing) {
+  auto signature = module.getFunctionType();
+  auto inputs = module.getInputNames();
+  auto outputs = module.getOutputNames();
+  auto error = [&] {
+    return module.emitOpError("request execution requires the checked request/response ABI for its strategy");
+  };
+  if (!publication || signature.getNumInputs() != (timing ? 3u : 2u) || signature.getNumResults() < 2 ||
+      inputs[0] != StringAttr::get(module.getContext(), "request") ||
+      inputs[1] != StringAttr::get(module.getContext(), "active") ||
+      (timing && inputs[2] != StringAttr::get(module.getContext(), "consume")) ||
+      outputs[0] != StringAttr::get(module.getContext(), "ack") ||
+      outputs[1] != StringAttr::get(module.getContext(), "completion") ||
+      clocked.fifos.size() != (timing ? 2u : 0u) || !clocked.memories.empty())
+    return error();
+  auto bitOne = [&](Type type) {
+    auto width = hardware.getPackedWidth(type, {}, module);
+    return isa<ac::BitsType>(type) && succeeded(width) && *width == 1;
+  };
+  if (!bitOne(signature.getInput(1)) || (timing && !bitOne(signature.getInput(2))) ||
+      !bitOne(signature.getResult(0)))
+    return error();
+  auto request = dyn_cast<ac::StructType>(signature.getInput(0));
+  auto response = dyn_cast<ac::StructType>(signature.getResult(1));
+  auto declaration = response ? hardware.lookupStruct(response) : ac::StructOp();
+  if (!request || !declaration || !llvm::any_of(declaration.getFields(), [&](Attribute raw) {
+        auto field = cast<DictionaryAttr>(raw);
+        return field.getAs<StringAttr>("name") == publication &&
+               bitOne(field.getAs<TypeAttr>("type").getValue());
+      }))
+    return error();
+  auto *yield = module.getBody().front().getTerminator();
+  auto ruleIndex = [&](unsigned result) -> std::optional<unsigned> {
+    auto value = yield->getOperand(result).getDefiningOp<ResultOp>();
+    if (value)
+      for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
+        auto operation = rule.operation;
+        if (operation.getSymName() == value.getRule())
+          return index;
+      }
+    return std::nullopt;
+  };
+  auto offer = ruleIndex(0), consume = ruleIndex(1);
+  if (!offer || !consume || offer == consume)
+    return error();
+  for (unsigned port = 2; port < outputs.size(); ++port)
+    if (!isa<ac::BitsType>(signature.getResult(port)) ||
+        outputs[port] != StringAttr::get(module.getContext(), "snapshot_" + std::to_string(port - 2)))
+      return error();
+  if (!timing)
+    return success();
+  for (auto [index, ingress] : llvm::enumerate(clocked.fifos)) {
+    const auto &egress = clocked.fifos[1 - index];
+    if (ingress.producers.size() == 1 && ingress.producers.front() == *offer &&
+        egress.consumers.size() == 1 && egress.consumers.front() == *consume &&
+        ingress.consumers.size() == 1 && ingress.consumers == egress.producers &&
+        ingress.consumers.front() != *offer && ingress.consumers.front() != *consume &&
+        ac::areEquivalentHardwareTypes(ingress.element, request) &&
+        ac::areEquivalentHardwareTypes(egress.element, response))
+      return success();
+  }
+  return error();
+}
+
+LogicalResult verifyFunctionalRequestClosure(
+    const StructuredProgram &program, const ac::HardwareAnalysis &hardware,
+    ac::detail::SourceCheckBudget &budget) {
+  budget.setPhase("structured functional request execution");
+  for (const auto &definition : program.definitions) {
+    auto module = definition.module;
+    if (definition.explicitDomains ||
+        (definition.clocked && (!definition.clocked->fifos.empty() || !definition.clocked->memories.empty())))
+      return module.emitOpError("functional requests require scalar state and a resource-free closure");
+    if (module.walk([&](Operation *op) {
+          if (failed(budget.debit(1, op)))
+            return WalkResult::interrupt();
+          if (auto variable = dyn_cast<VarOp>(op))
+            if (!isa<ac::BitsType>(variable.getInitial().getType())) {
+              variable.emitOpError("functional requests require finite scalar state");
+              return WalkResult::interrupt();
+            }
+          if (isa<RegisterOp, ExplicitMemoryOp>(op)) {
+            op->emitOpError("functional requests do not admit explicit storage");
+            return WalkResult::interrupt();
+          }
+          return failed(verifyReplayValue(op, hardware, "functional request execution"))
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        }).wasInterrupted())
+      return failure();
   }
   return success();
 }
@@ -229,6 +420,7 @@ public:
 
 private:
   llvm::StringMap<std::pair<unsigned, unsigned>> explicitInputs;
+  llvm::StringMap<ClockSourceOp> derivedInputs;
   LogicalResult verifyDefinition(ModuleOp module, bool clocked);
   FailureOr<StructuredDefinition> analyzeDefinition(ModuleOp module);
   LogicalResult bindOrderedMethods(StructuredDefinition &definition,
@@ -243,25 +435,35 @@ private:
   LogicalResult analyzeAvailability(
       StructuredDefinition &definition,
       const llvm::DenseMap<Operation *, unsigned> &clockedCallNodes);
+  LogicalResult analyzeOrderedCaptureAvailability(
+      StructuredDefinition &definition, ArrayRef<StructuredAvailability> wireSources);
   FailureOr<SmallVector<unsigned>> orderDefinitions(ArrayRef<ModuleOp> modules);
   FailureOr<unsigned> findWire(const StructuredDefinition &definition,
                                const ac::WireEndpoint &endpoint, Operation *site);
   LogicalResult addValue(StructuredDefinition &definition, Value value);
   FailureOr<SmallVector<ac::WireEndpoint>> dependencies(ac::WireEndpoint endpoint);
+  FailureOr<bool> isCommittedSnapshot(ac::WireEndpoint endpoint,
+                                      const llvm::SmallDenseSet<Operation *, 2> &reads,
+                                      RuleOp rule);
+  FailureOr<uint64_t> verifyPureLoop(LoopOp loop);
+  FailureOr<SmallVector<ac::WireEndpoint>>
+  pureLoopDependencies(LoopOp loop, unsigned result, ac::FieldPath path);
   LogicalResult bindCall(CallOp call, InstanceOp receiver,
                          ModuleOp callee);
   LogicalResult describeFifoQuery(StructuredDefinition &definition,
                                   StructuredWire &wire, CallOp call,
                                   StructuredFifoUse use);
-  FailureOr<std::optional<unsigned>>
-  readyDependency(const StructuredDefinition &definition, const StructuredFifo &fifo,
-                  std::optional<unsigned> rule);
+  LogicalResult appendReadyDependencies(const StructuredDefinition &definition,
+                                        const StructuredFifo &fifo,
+                                        std::optional<unsigned> rule,
+                                        SmallVectorImpl<unsigned> &dependencies);
 
   mlir::ModuleOp package;
   ac::HardwareAnalysis hardware;
   ac::detail::SourceCheckBudget budget{{}};
   llvm::DenseMap<Operation *, unsigned> done;
   llvm::DenseMap<Operation *, InstanceOp> receivers;
+  llvm::DenseMap<Operation *, SmallVector<ac::OutputDependency>> explicitMemoryDependencies;
   llvm::DenseMap<Operation *, llvm::BitVector> usedResultPorts;
   llvm::DenseSet<Operation *> clockedModules;
   llvm::DenseMap<Operation *, llvm::SmallDenseSet<unsigned>> inputDemands;
@@ -272,20 +474,46 @@ private:
 LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
-                                       "input_names", "output_names", "domains"})))
+                                       "input_names", "output_names", "domains",
+                                       "ac.port_domains", "reset_kind"})))
     return failure();
+  if (Attribute raw = module->getAttr("reset_kind")) {
+    auto kind = dyn_cast<StringAttr>(raw);
+    if (!clocked || !result.namedClockDomains || !kind ||
+        (kind.getValue() != "sync" && kind.getValue() != "async"))
+      return module.emitOpError("reset_kind requires a clocked Module in a named clock graph");
+  }
   Attribute rawDomains = module->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   bool explicitRoot = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
+  llvm::StringSet<> derivedDomains;
+  for (auto clock : body->getOps<ClockSourceOp>()) {
+    if (!explicitRoot)
+      return clock.emitOpError("registered clock source requires the explicit domain root");
+    if (failed(verifyAttributes(clock, {"domain", "source_domain", "occurrence"})))
+      return failure();
+    if (explicitInputs.count(clock.getDomain()) ||
+        !derivedDomains.insert(clock.getDomain()).second)
+      return clock.emitOpError("repeated clock domain name");
+    derivedInputs.try_emplace(clock.getDomain(), clock);
+  }
+  if (module->hasAttr("ac.port_domains") &&
+      (!explicitRoot || !module->getAttrOfType<DictionaryAttr>("ac.port_domains")))
+    return module.emitOpError("port domains require an explicit named root");
   if (explicitRoot) {
-    if (!domains || domains.size() != explicitInputs.size())
-      return module.emitOpError("formal domains must match explicit root domains");
+    if (!domains || domains.size() != explicitInputs.size() + derivedDomains.size())
+      return module.emitOpError("formal domains must match external and derived clock names");
     llvm::StringSet<> seen;
     for (Attribute raw : domains) {
       auto name = dyn_cast<StringAttr>(raw);
-      if (!name || !explicitInputs.count(name.getValue()) || !seen.insert(name.getValue()).second)
+      if (!name || (!explicitInputs.count(name.getValue()) &&
+                    !derivedDomains.contains(name.getValue())) ||
+          !seen.insert(name.getValue()).second)
         return module.emitOpError("unknown or repeated explicit domain");
     }
+    for (auto clock : body->getOps<ClockSourceOp>())
+      if (!seen.contains(clock.getSourceDomain()))
+        return clock.emitOpError("source_domain must be an existing clock domain");
     for (Operation &op : *body)
       if (isa<VarOp, MethodOp, RuleOp>(op))
         return op.emitOpError("explicit domain wrapper cannot own local transactions");
@@ -331,7 +559,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (explicitRoot && inheritsClock) {
       auto binding = instance->getAttrOfType<DictionaryAttr>("domains");
       auto name = binding ? binding.getAs<StringAttr>("default") : StringAttr();
-      if (!binding || binding.size() != 1 || !name || !explicitInputs.count(name.getValue()))
+      if (!binding || binding.size() != 1 || !name ||
+          (!explicitInputs.count(name.getValue()) && !derivedDomains.contains(name.getValue())))
         return instance.emitOpError("clocked child requires an explicit named domain binding");
     } else if (auto raw = instance->getAttr("domains")) {
       auto binding = dyn_cast<DictionaryAttr>(raw);
@@ -346,8 +575,14 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     instances.try_emplace(instance.getSymName(), instance);
   }
   llvm::StringSet<> registers;
+  auto matchesDomainInputs = [&](StringRef domain, Value clock, Value reset = {}) {
+    auto pins = explicitInputs.find(domain);
+    return pins != explicitInputs.end() &&
+           clock == body->getArgument(pins->second.first) &&
+           (!reset || reset == body->getArgument(pins->second.second));
+  };
   for (Operation &op : *body) {
-    if (isa<InstanceOp>(op) ||
+    if (isa<InstanceOp, ClockSourceOp>(op) ||
         (clocked && isa<VarOp, MethodOp, RuleOp, ReadOp>(op)))
       continue;
     if (clocked && isa<ResultOp>(op)) {
@@ -360,40 +595,94 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return failure();
       continue;
     }
-    if (auto reg = dyn_cast<RegisterOp>(op)) {
-      if (failed(verifyAttributes(reg, {"instance_name", "callee",
-                                        "type_arguments", "occurrence"})))
+    if (auto async = dyn_cast<AsyncRegOp>(op)) {
+      if (failed(verifyAttributes(async, {"instance_name", "occurrence",
+                                          "source_domain", "target_domain",
+                                          "target_edge", "reset_polarity"})))
         return failure();
-      if (!registers.insert(reg.getInstanceName()).second ||
-          instances.contains(reg.getInstanceName()))
-        return reg.emitOpError("explicit register instance name is repeated");
+      if (!explicitRoot)
+        return async.emitOpError("requires explicit clock domains on the root");
+      if (!registers.insert(async.getInstanceName()).second ||
+          instances.contains(async.getInstanceName()))
+        return async.emitOpError("CDC instance name is repeated");
+      if (!matchesDomainInputs(async.getSourceDomain(), async.getSourceClock()) ||
+          !matchesDomainInputs(async.getTargetDomain(), async.getTargetClock(),
+                               async.getReset()))
+        return async.emitOpError("pins must match their declared domain inputs");
+      continue;
+    }
+    if (auto fifo = dyn_cast<AsyncFifoOp>(op)) {
+      if (failed(verifyAttributes(fifo, {"instance_name", "occurrence", "depth",
+                                         "write_domain", "read_domain", "write_edge",
+                                         "read_edge", "write_reset_polarity",
+                                         "read_reset_polarity"})))
+        return failure();
+      if (!explicitRoot)
+        return fifo.emitOpError("requires explicit clock domains on the root");
+      if (!registers.insert(fifo.getInstanceName()).second ||
+          instances.contains(fifo.getInstanceName()))
+        return fifo.emitOpError("CDC instance name is repeated");
+      if (!matchesDomainInputs(fifo.getWriteDomain(), fifo.getWriteClock(),
+                               fifo.getWriteReset()) ||
+          !matchesDomainInputs(fifo.getReadDomain(), fifo.getReadClock(),
+                               fifo.getReadReset()))
+        return fifo.emitOpError("pins must match their declared domain inputs");
+      continue;
+    }
+    if (isa<RegisterOp, ExplicitMemoryOp>(op)) {
+      const bool memory = isa<ExplicitMemoryOp>(op);
+      if (failed(memory
+                     ? verifyAttributes(&op, {"instance_name", "callee", "parameters",
+                                               "type_arguments", "occurrence"})
+                     : verifyAttributes(&op, {"instance_name", "callee",
+                                               "type_arguments", "occurrence",
+                                               "edge", "reset_kind", "reset_polarity",
+                                               "init_kind"})))
+        return failure();
+      auto name = op.getAttrOfType<StringAttr>("instance_name").getValue();
+      if (!registers.insert(name).second || instances.contains(name))
+        return op.emitOpError("explicit storage instance name is repeated");
+      auto callee = op.getAttrOfType<FlatSymbolRefAttr>("callee");
       auto imported = dyn_cast_or_null<ac::ModuleImportOp>(
-          hardware.lookupDefinition(reg.getCallee()));
-      if (!ac::detail::isExplicitRegisterImport(imported))
-        return reg.emitOpError("requires a canonical DFF/DFFE declaration");
+          hardware.lookupDefinition(callee.getValue()));
+      if (!(memory ? ac::detail::isExplicitMemoryImport(imported)
+                   : ac::detail::isExplicitRegisterImport(imported)))
+        return op.emitOpError("requires a canonical explicit storage declaration");
       auto signature = imported.getFunctionType();
-      if (reg.getInputs().size() != signature.getNumInputs())
-        return reg.emitOpError("explicit register requires all declared pins");
+      if (op.getNumOperands() != signature.getNumInputs() ||
+          op.getNumResults() != signature.getNumResults())
+        return op.emitOpError("explicit storage requires all declared pins");
+      auto parameters = memory ? cast<ExplicitMemoryOp>(op).getParameters()
+                               : Builder(op.getContext()).getArrayAttr({});
       auto bindings = hardware.bindCallee(
-          imported, Builder(reg.getContext()).getArrayAttr({}),
-          reg.getTypeArguments(), {}, reg);
+          imported, parameters, op.getAttrOfType<ArrayAttr>("type_arguments"), {}, &op);
       if (failed(bindings))
         return failure();
       auto check = [&](Type actual, Type formal) -> LogicalResult {
-        auto expected = hardware.resolveType(formal, *bindings, reg);
+        auto expected = hardware.resolveType(formal, *bindings, &op);
         if (failed(expected))
           return failure();
         if (!ac::areEquivalentHardwareTypes(actual, *expected))
-          return reg.emitOpError("explicit register pin type differs from its declaration");
+          return op.emitOpError(memory ? "explicit Memory pin type differs from its declaration"
+                                       : "explicit register pin type differs from its declaration");
         return success();
       };
-      for (auto [input, type] :
-           llvm::zip_equal(reg.getInputs(), signature.getInputs()))
-        if (failed(check(input.getType(), type)))
+      for (auto [actual, formal] :
+           llvm::zip_equal(op.getOperandTypes(), signature.getInputs()))
+        if (failed(check(actual, formal)))
           return failure();
-      if (failed(check(reg.getQ().getType(), signature.getResult(0))) ||
-          failed(hardware.verifyResolvedOperation(reg, {})))
+      for (auto [actual, formal] :
+           llvm::zip_equal(op.getResultTypes(), signature.getResults()))
+        if (failed(check(actual, formal)))
+          return failure();
+      if (failed(hardware.verifyResolvedOperation(&op, {})))
         return failure();
+      if (memory) {
+        auto dependencies = hardware.getImportDependencies(imported, *bindings);
+        if (failed(dependencies))
+          return failure();
+        explicitMemoryDependencies.try_emplace(&op, std::move(*dependencies));
+      }
       continue;
     }
     if (auto call = dyn_cast<CallOp>(op)) {
@@ -413,6 +702,12 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
       if (!bound.insert(receiver).second)
         return call.emitOpError("instance already has a call binding");
       if (failed(bindCall(call, receiver, callee)))
+        return failure();
+      continue;
+    }
+    if (auto loop = dyn_cast<LoopOp>(op)) {
+      auto work = verifyPureLoop(loop);
+      if (failed(work) || failed(budget.debit(*work, loop)))
         return failure();
       continue;
     }
@@ -565,8 +860,12 @@ LogicalResult Analyzer::bindMethodFormals(StructuredDefinition &caller,
           !isa<ac::BitsType>(table.getElementType()))
         return call.emitOpError("indexed writable binding requires a rank-one Bits Table");
       bound.indexOperand = rowIndex.getValue().getZExtValue();
+      ac::HardwareBindings indexBindings;
+      indexBindings.owner = caller.module;
       if (failed(hardware.verifySourceIndex(call.getInputs()[*bound.indexOperand],
-                                            table, {}, call)))
+                                            table, indexBindings, call,
+                                            detail::resolveRuleCapture,
+                                            detail::loopOrdinalLimit)))
         return failure();
       bound.table = table;
       actual = table.getElementType();
@@ -598,9 +897,14 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
   auto module = definition.module;
   auto &body = module.getBody().front();
   for (auto [index, rule] : llvm::enumerate(body.getOps<RuleOp>())) {
-    auto &ordered = rule.getBody().front();
+    SmallVector<CallOp> orderedCalls;
+    rule.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+      if (auto call = dyn_cast<CallOp>(operation))
+        orderedCalls.push_back(call);
+      return isa<RuleOp, IfOp>(operation) ? WalkResult::advance() : WalkResult::skip();
+    });
     bool usesChild = false;
-    for (auto call : ordered.getOps<CallOp>()) {
+    for (auto call : orderedCalls) {
       auto receiver = call.getReceiverAttr();
       if (!receiver && !call.getBindingsAttr())
         continue;
@@ -636,11 +940,12 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
       unsigned methodIndex = found - callee.methods.begin();
       auto effects = callee.directMethodEffects.find(methodIndex);
       if (effects == callee.directMethodEffects.end())
-        return call.emitOpError("bound Method requires a bounded guard-free chain of state and value operations");
+        return call.emitOpError("bound Method requires a bounded chain of state, value and ordered control operations");
       const auto &effect = effects->second;
       if (failed(budget.debit(effect.expandedWork, call)))
         return failure();
-      StructuredChildMethod binding{path->instances, calleeIndex, methodIndex, {}, {}};
+      StructuredChildMethod binding{path->instances, calleeIndex, methodIndex,
+                                    effect.requiresSampling, {}, {}};
       if (receiver)
         for (unsigned state : effect.states) {
           const bool writes = llvm::is_contained(effect.writes, state);
@@ -655,9 +960,9 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
       usesChild = true;
     }
     if (usesChild)
-      for (Operation &op : ordered)
-        if (isa<IfOp, LoopOp>(op) || (isa<CallOp>(op) && !calls.contains(&op)))
-          return op.emitOpError("child Method caller requires a direct ordered body");
+      for (auto call : orderedCalls)
+        if (call.getReceiverAttr() && !calls.contains(call))
+          return call.emitOpError("bound Methods cannot share a Rule with native resource calls");
   }
   return success();
 }
@@ -693,8 +998,13 @@ LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) 
     return failure();
   auto &ids = definition.valueWires[value];
   auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
+  // A row-dependent Table query broadcasts its lookup grid before reshaping
+  // and mapping it. All three operations can produce rank-two intermediates.
+  const unsigned maxTableRank =
+      isa_and_nonnull<ac::TableSplatOp, ac::TableViewOp, ac::TableMapOp>(
+          value.getDefiningOp()) ? 2 : 1;
   for (const auto &leaf : *leaves) {
-    if (!detail::isStructuredLeaf(leaf.type) || leaf.width == 0 ||
+    if (!detail::isStructuredLeaf(leaf.type, maxTableRank) || leaf.width == 0 ||
         leaf.width > std::numeric_limits<unsigned>::max() - leaf.low)
       return site->emitOpError("structured value has an unsupported packed leaf");
     auto add = [&](ac::FieldPath path, bool tableField) -> LogicalResult {
@@ -728,8 +1038,118 @@ LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) 
   return success();
 }
 
+FailureOr<uint64_t> Analyzer::verifyPureLoop(LoopOp loop) {
+  using Budget = ac::detail::SourceCheckBudget;
+  if (failed(detail::verifyAttributes(loop, {"trip_count"})))
+    return failure();
+  auto width = hardware.getPackedWidth(loop.getResults().back().getType(), {}, loop);
+  if (failed(width) || *width != 1)
+    return loop.emitOpError("pure loop continuation result must be Bits1");
+  auto &body = loop.getBody().front();
+  auto step = cast<StepOp>(body.getTerminator());
+  if (step.getBreakIf())
+    return step.emitOpError("pure loop requires a fixed number of iterations");
+  uint64_t count = loop.getTripCountAttr().getInt();
+  uint64_t iterationWork = body.getNumArguments();
+  for (Operation &operation : body.without_terminator()) {
+    uint64_t work = 1 + operation.getNumOperands() + operation.getNumResults();
+    if (failed(budget.debit(work, &operation)))
+      return failure();
+    if (auto nested = dyn_cast<LoopOp>(operation)) {
+      auto nestedWork = verifyPureLoop(nested);
+      if (failed(nestedWork))
+        return failure();
+      work = Budget::add(work, *nestedWork);
+    } else if (auto ordinal = dyn_cast<OrdinalBitsOp>(operation)) {
+      auto bits = hardware.getPackedWidth(ordinal.getValue().getType(), {}, ordinal);
+      if (failed(bits) || !*bits || (*bits < 64 && count > 1 && (count - 1) >> *bits))
+        return ordinal.emitOpError("Bits width cannot represent every range ordinal");
+    } else if (failed(detail::verifyValueOperation(hardware, &operation,
+                                                   "the pure loop body"))) {
+      return failure();
+    }
+    iterationWork = Budget::add(iterationWork, work);
+  }
+  return Budget::multiply(count, iterationWork);
+}
+
+FailureOr<SmallVector<ac::WireEndpoint>> Analyzer::pureLoopDependencies(
+    LoopOp loop, unsigned result, ac::FieldPath path) {
+  auto &body = loop.getBody().front();
+  auto step = cast<StepOp>(body.getTerminator());
+  SmallVector<ac::WireEndpoint> captures;
+  if (result == loop.getInitial().size())
+    return captures;
+  SmallVector<ac::WireEndpoint> carries{{body.getArgument(result + 1), std::move(path)}};
+  auto append = [&](SmallVectorImpl<ac::WireEndpoint> &values, ac::WireEndpoint edge) {
+    if (failed(budget.debit(1 + values.size() + edge.path.size(), loop)))
+      return failure();
+    if (!llvm::is_contained(values, edge))
+      values.push_back(std::move(edge));
+    return success();
+  };
+  // Compose the carried field dependencies in reverse. Stable transfers can
+  // reuse the same captured inputs for the remaining iterations.
+  uint64_t count = loop.getTripCountAttr().getInt();
+  for (uint64_t iteration = 0; iteration < count && !carries.empty(); ++iteration) {
+    SmallVector<ac::WireEndpoint> pending;
+    for (const auto &carried : carries) {
+      unsigned ordinal = cast<BlockArgument>(carried.value).getArgNumber() - 1;
+      pending.push_back({step.getValues()[ordinal], carried.path});
+    }
+    SmallVector<ac::WireEndpoint> previous;
+    llvm::DenseMap<Value, SmallVector<ac::FieldPath>> visited;
+    while (!pending.empty()) {
+      auto edge = pending.pop_back_val();
+      auto &seen = visited[edge.value];
+      if (failed(budget.debit(1 + seen.size() + edge.path.size(), loop)))
+        return failure();
+      if (llvm::is_contained(seen, edge.path))
+        continue;
+      seen.push_back(edge.path);
+      if (auto argument = dyn_cast<BlockArgument>(edge.value);
+          argument && argument.getOwner() == &body) {
+        if (argument.getArgNumber() && failed(append(previous, std::move(edge))))
+          return failure();
+        continue;
+      }
+      auto *owner = edge.value.getDefiningOp();
+      if (!owner)
+        owner = edge.value.getParentBlock()->getParentOp();
+      if (!loop->isProperAncestor(owner)) {
+        if (failed(append(captures, std::move(edge))))
+          return failure();
+      } else if (!isa<OrdinalBitsOp>(owner)) {
+        auto edges = dependencies(std::move(edge));
+        if (failed(edges))
+          return failure();
+        llvm::append_range(pending, *edges);
+      }
+    }
+    if (failed(budget.debit(ac::detail::SourceCheckBudget::multiply(
+                                carries.size(), previous.size()), loop)))
+      return failure();
+    const bool stable = previous.size() == carries.size() &&
+                        llvm::all_of(previous, [&](const ac::WireEndpoint &edge) {
+                          return llvm::is_contained(carries, edge);
+                        });
+    carries = std::move(previous);
+    if (stable)
+      break;
+  }
+  for (auto &edge : carries) {
+    edge.value = loop.getInitial()[cast<BlockArgument>(edge.value).getArgNumber() - 1];
+    if (failed(append(captures, std::move(edge))))
+      return failure();
+  }
+  return captures;
+}
+
 FailureOr<SmallVector<ac::WireEndpoint>>
 Analyzer::dependencies(ac::WireEndpoint endpoint) {
+  if (auto loop = endpoint.value.getDefiningOp<LoopOp>())
+    return pureLoopDependencies(loop, cast<OpResult>(endpoint.value).getResultNumber(),
+                                std::move(endpoint.path));
   auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
   auto edges = hardware.getDependencies(endpoint.value, endpoint.path, {}, debit);
   auto *regionOp = endpoint.value.getDefiningOp();
@@ -773,22 +1193,56 @@ FailureOr<unsigned> Analyzer::findWire(const StructuredDefinition &definition,
   return site->emitOpError("unresolved field dependency in structured GFIR");
 }
 
-FailureOr<std::optional<unsigned>>
-Analyzer::readyDependency(const StructuredDefinition &definition,
-                           const StructuredFifo &fifo,
-                           std::optional<unsigned> rule) {
+FailureOr<bool>
+Analyzer::isCommittedSnapshot(ac::WireEndpoint endpoint,
+                              const llvm::SmallDenseSet<Operation *, 2> &reads,
+                              RuleOp rule) {
+  SmallVector<ac::WireEndpoint> pending{std::move(endpoint)};
+  llvm::DenseMap<Value, SmallVector<ac::FieldPath>> seen;
+  bool dependsOnState = false;
+  while (!pending.empty()) {
+    auto current = pending.pop_back_val();
+    auto &paths = seen[current.value];
+    if (failed(budget.debit(1 + paths.size() + current.path.size(), rule)))
+      return failure();
+    if (llvm::is_contained(paths, current.path))
+      continue;
+    paths.push_back(current.path);
+    auto *producer = current.value.getDefiningOp();
+    if (reads.contains(producer)) {
+      dependsOnState = true;
+      continue;
+    }
+    if (!producer || producer->getBlock() != &rule.getBody().front() ||
+        !detail::isCombinational(producer))
+      return false;
+    auto inputs = dependencies(std::move(current));
+    if (failed(inputs))
+      return failure();
+    pending.append(inputs->begin(), inputs->end());
+  }
+  return dependsOnState;
+}
+
+LogicalResult Analyzer::appendReadyDependencies(
+    const StructuredDefinition &definition, const StructuredFifo &fifo,
+    std::optional<unsigned> rule, SmallVectorImpl<unsigned> &dependencies) {
   if (!fifo.downstreamPop)
-    return std::optional<unsigned>();
+    return success();
   if (fifo.rawOutput) {
     auto call = fifo.rawOutput;
     auto wire = findWire(definition, {call.getInputs().front(), {}}, call);
     if (failed(wire))
       return failure();
-    return std::optional<unsigned>(*wire);
+    dependencies.push_back(*wire);
+  } else {
+    if (failed(budget.debit(fifo.consumers.size(), fifo.instance)))
+      return failure();
+    for (unsigned consumer : fifo.consumers)
+      if (consumer != rule)
+        dependencies.push_back(definition.wires.size() + consumer);
   }
-  if (fifo.consumer && fifo.consumer != rule)
-    return std::optional<unsigned>(definition.wires.size() + *fifo.consumer);
-  return std::optional<unsigned>();
+  return success();
 }
 
 LogicalResult Analyzer::describeFifoQuery(StructuredDefinition &definition,
@@ -801,13 +1255,360 @@ LogicalResult Analyzer::describeFifoQuery(StructuredDefinition &definition,
   else if (use.access == StructuredFifoAccess::Status && result != 0)
     query = result == 1 ? StructuredFifoQuery::Valid : StructuredFifoQuery::Data;
   if (query == StructuredFifoQuery::Ready) {
-    auto echo = readyDependency(definition, definition.clocked->fifos[use.fifo], {});
-    if (failed(echo))
+    if (failed(appendReadyDependencies(definition, definition.clocked->fifos[use.fifo],
+                                       {}, wire.dependencies)))
       return failure();
-    if (*echo)
-      wire.dependencies.push_back(**echo);
   }
   wire.fifoQuery = std::pair(use.fifo, query);
+  return success();
+}
+
+LogicalResult Analyzer::analyzeOrderedCaptureAvailability(
+    StructuredDefinition &definition, ArrayRef<StructuredAvailability> wireSources) {
+  auto &plan = *definition.clocked;
+  for (auto &consumer : plan.rules) {
+    auto rule = consumer.operation;
+    auto &ordered = rule.getBody().front();
+    for (auto [index, capture] : llvm::enumerate(rule.getCaptures())) {
+      const auto &leaves = definition.valueWires.find(capture)->second;
+      if (ordered.getArgument(index).use_empty())
+        continue;
+      for (unsigned leaf : leaves) {
+        const auto &sources = wireSources[leaf];
+        if (sources.empty())
+          continue;
+        const auto &field = definition.wires[leaf];
+        if (!isa<ac::BitsType>(field.type) ||
+            !isa<ac::BitsType, ac::StructType>(capture.getType()))
+          return rule.emitOpError("available captures require Bits or a Struct of Bits fields");
+        if (failed(budget.debit(sources.size() + field.endpoint.path.size(), rule)))
+          return failure();
+        consumer.guardCaptures.push_back({unsigned(index), sources,
+            {field.endpoint.path.begin(), field.endpoint.path.end()}});
+      }
+    }
+    if (consumer.guardCaptures.empty())
+      continue;
+
+    using Dependencies = SmallVector<unsigned>;
+    struct LeafDependency {
+      SmallVector<StringAttr, 2> fields;
+      unsigned availability;
+      bool operator==(const LeafDependency &) const = default;
+    };
+    using LeafDependencies = SmallVector<LeafDependency>;
+    using ValueDependencies = llvm::DenseMap<Value, LeafDependencies>;
+    using CandidateDependencies = llvm::DenseMap<unsigned, Dependencies>;
+    ValueDependencies required;
+    CandidateDependencies candidateRequired;
+    for (auto [index, capture] : llvm::enumerate(consumer.guardCaptures))
+      required[ordered.getArgument(capture.capture)].push_back(
+          {capture.fields, unsigned(index)});
+    using UseKind = StructuredDataCaptureUse::Kind;
+    unsigned nextAvailability = consumer.guardCaptures.size();
+    SmallVector<Operation *, 2> calls;
+    SmallVector<std::pair<Operation *, uint64_t>, 2> iterations;
+    SmallVector<IfOp> arms;
+    struct IndexedUse {
+      WriteOp write;
+      StructuredDataCaptureUse use;
+      SmallVector<IfOp> arms;
+    };
+    SmallVector<IndexedUse, 0> indexedUses;
+    bool hasRequiredUses = false;
+    auto unique = [](Dependencies &sources) {
+      llvm::sort(sources);
+      sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+    };
+    auto allLeaves = [&](ArrayRef<LeafDependency> leaves) {
+      Dependencies result;
+      for (const auto &leaf : leaves)
+        result.push_back(leaf.availability);
+      unique(result);
+      return result;
+    };
+    auto scalar = [](ArrayRef<unsigned> sources) {
+      LeafDependencies result;
+      for (unsigned id : sources)
+        result.push_back({{}, id});
+      return result;
+    };
+    auto joinSelection = [&](Operation *site, Type type, const Dependencies &predicate,
+                             ArrayRef<LeafDependency> yes, ArrayRef<LeafDependency> no)
+        -> FailureOr<LeafDependencies> {
+      if (llvm::equal(yes, no)) {
+        LeafDependencies joined(yes.begin(), yes.end());
+        llvm::append_range(joined, scalar(predicate));
+        return joined;
+      }
+      auto fields = hardware.getFieldPaths(type, {}, site,
+          [&](uint64_t work, Operation *op) { return budget.debit(work, op); });
+      if (failed(fields))
+        return failure();
+      auto forField = [&](ArrayRef<LeafDependency> dependencies,
+                          ArrayRef<StringAttr> field) {
+        Dependencies result;
+        for (const auto &dependency : dependencies)
+          if (dependency.fields.size() <= field.size() &&
+              std::equal(dependency.fields.begin(), dependency.fields.end(), field.begin()))
+            result.push_back(dependency.availability);
+        unique(result);
+        return result;
+      };
+      LeafDependencies joined;
+      for (const auto &field : *fields) {
+        if (failed(budget.debit(1 + (yes.size() + no.size()) * (1 + field.size()), site)))
+          return failure();
+        auto onTrue = forField(yes, field);
+        auto onFalse = forField(no, field);
+        if (onTrue == onFalse) {
+          onTrue.append(predicate);
+          unique(onTrue);
+          for (unsigned dependency : onTrue)
+            joined.push_back({SmallVector<StringAttr, 2>(field.begin(), field.end()), dependency});
+          continue;
+        }
+        unsigned availability = nextAvailability++;
+        plan.captureSelections[site].push_back(
+            {availability, SmallVector<unsigned, 2>(predicate.begin(), predicate.end()),
+             SmallVector<unsigned, 2>(onTrue.begin(), onTrue.end()),
+             SmallVector<unsigned, 2>(onFalse.begin(), onFalse.end()), calls, iterations});
+        joined.push_back({SmallVector<StringAttr, 2>(field.begin(), field.end()), availability});
+      }
+      return joined;
+    };
+    auto demand = [&](Operation *use, unsigned operand, UseKind kind,
+                      const Dependencies &sources) {
+      if (sources.empty())
+        return;
+      plan.dataCaptureUses[use].push_back(
+          {sources, operand, kind, calls, iterations});
+      for (IfOp arm : arms)
+        plan.checkedBranches.insert(arm);
+      hasRequiredUses = true;
+      consumer.sampled = true;
+    };
+    auto transfer = [&](auto &&self, Block &block, ValueDependencies &values,
+                        CandidateDependencies &candidates)
+        -> FailureOr<SmallVector<LeafDependencies>> {
+      for (Operation &op : block) {
+        if (failed(budget.debit(1, &op)))
+          return failure();
+        auto projected = [&](Value operand) { return values.lookup(operand); };
+        auto deps = [&](Value operand) { return allLeaves(projected(operand)); };
+        if (auto yield = dyn_cast<YieldOp>(op)) {
+          SmallVector<LeafDependencies> outputs;
+          for (auto [ordinal, value] : llvm::enumerate(yield.getValues())) {
+            outputs.push_back(projected(value));
+            if (!isa<IfOp>(block.getParentOp()))
+              demand(yield, ordinal, UseKind::Return, allLeaves(outputs.back()));
+          }
+          return outputs;
+        }
+        if (auto step = dyn_cast<StepOp>(op)) {
+          SmallVector<LeafDependencies> outputs;
+          for (Value value : step.getValues())
+            outputs.push_back(projected(value));
+          return outputs;
+        }
+        if (auto read = dyn_cast<ReadOp>(op)) {
+          values[read.getValue()] =
+              scalar(candidates.lookup(plan.stateAccesses.lookup(read)));
+          continue;
+        }
+        if (auto get = dyn_cast<ac::StructGetOp>(op)) {
+          auto dependencies = projected(get.getValue());
+          auto &result = values[get.getResult()];
+          for (auto &leaf : dependencies) {
+            if (!leaf.fields.empty()) {
+              if (leaf.fields.front() != get.getFieldAttr())
+                continue;
+              leaf.fields.erase(leaf.fields.begin());
+            }
+            result.push_back(std::move(leaf));
+          }
+          continue;
+        }
+        if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
+          auto shape = hardware.lookupStruct(cast<ac::StructType>(create.getResult().getType()));
+          if (!shape)
+            return create.emitOpError("availability requires a declared Struct");
+          auto &result = values[create.getResult()];
+          for (auto [field, value] : llvm::zip_equal(shape.getFields(), create.getValues()))
+            for (auto &leaf : projected(value)) {
+              leaf.fields.insert(leaf.fields.begin(),
+                                 cast<DictionaryAttr>(field).getAs<StringAttr>("name"));
+              result.push_back(std::move(leaf));
+            }
+          continue;
+        }
+        if (auto branch = dyn_cast<IfOp>(op)) {
+          Dependencies selector = deps(branch.getPredicate());
+          if (!selector.empty())
+            plan.checkedBranches.insert(branch);
+          demand(branch, 0, UseKind::Branch, selector);
+          arms.push_back(branch);
+          CandidateDependencies yes = candidates, no = candidates;
+          auto onTrue = self(self, branch.getThenBody().front(), values, yes);
+          auto onFalse = self(self, branch.getElseBody().front(), values, no);
+          arms.pop_back();
+          if (failed(onTrue) || failed(onFalse))
+            return failure();
+          for (auto [result, truth, alternative] :
+               llvm::zip_equal(branch.getResults(), *onTrue, *onFalse)) {
+            auto availability = joinSelection(branch, result.getType(), selector, truth, alternative);
+            if (failed(availability))
+              return failure();
+            values[result] = std::move(*availability);
+          }
+          for (const auto &entry : no)
+            yes[entry.first].append(entry.second);
+          for (auto &entry : yes)
+            unique(entry.second);
+          candidates = std::move(yes);
+          continue;
+        }
+        if (auto call = dyn_cast<CallOp>(op)) {
+          if (plan.childMethodCalls.contains(call) ||
+              plan.transactionMemoryCalls.contains(call)) {
+            for (auto [ordinal, argument] : llvm::enumerate(call.getInputs()))
+              demand(call, ordinal, UseKind::CallArgument, deps(argument));
+            // Admitting the actuals covers the resulting Method effects or
+            // Memory access. A synchronous result has its own live check.
+            continue;
+          }
+          auto local = plan.methodCalls.find(call);
+          if (local == plan.methodCalls.end())
+            return call.emitOpError("available captures through a bound call are not supported");
+          auto method = plan.methods[local->second];
+          auto &body = method.getBody().front();
+          ValueDependencies arguments;
+          for (auto [formal, actual] : llvm::zip_equal(body.getArguments(), call.getInputs()))
+            arguments[formal] = projected(actual);
+          calls.push_back(call);
+          auto results = self(self, body, arguments, candidates);
+          calls.pop_back();
+          if (failed(results))
+            return failure();
+          for (auto [value, sources] : llvm::zip_equal(call.getOutputs(), *results))
+            values[value] = std::move(sources);
+          continue;
+        }
+        if (auto loop = dyn_cast<LoopOp>(op)) {
+          auto &body = loop.getBody().front();
+          auto step = cast<StepOp>(body.getTerminator());
+          SmallVector<LeafDependencies> carried;
+          for (Value initial : loop.getInitial())
+            carried.push_back(projected(initial));
+          uint64_t count = loop.getTripCountAttr().getInt();
+          if (count && step.getBreakIf())
+            return loop.emitOpError(
+                "capture availability through early loop exits is unsupported");
+          for (uint64_t ordinal = 0; ordinal < count; ++ordinal) {
+            if (failed(budget.debit(values.size() + carried.size(), loop)))
+              return failure();
+            ValueDependencies nested = values;
+            for (auto [argument, deps] :
+                 llvm::zip_equal(body.getArguments().drop_front(), carried))
+              nested[argument] = deps;
+            iterations.emplace_back(loop.getOperation(), ordinal);
+            auto next = self(self, body, nested, candidates);
+            iterations.pop_back();
+            if (failed(next))
+              return failure();
+            carried = std::move(*next);
+          }
+          for (auto [result, deps] :
+               llvm::zip_equal(loop.getResults().drop_back(), carried))
+            values[result] = std::move(deps);
+          continue;
+        }
+        if (auto write = dyn_cast<WriteOp>(op)) {
+          auto sources = deps(write.getValue());
+          if (!sources.empty() && plan.writePaths.contains(write))
+            return write.emitOpError("available writes to fields require an explicit write path proof");
+          demand(write, 1, UseKind::StateWrite, sources);
+          auto &prior = candidates[plan.stateAccesses.lookup(write)];
+          if (Value index = write.getIndex()) {
+            auto indexSources = deps(index);
+            hasRequiredUses |= !indexSources.empty();
+            prior.append(sources);
+            prior.append(indexSources);
+            unique(prior);
+            if (failed(budget.debit(1 + indexSources.size() + calls.size() +
+                                    iterations.size() + arms.size(), write)))
+              return failure();
+            indexedUses.push_back({write,
+                {std::move(indexSources), 2, UseKind::StateWrite, calls, iterations},
+                arms});
+          } else {
+            prior = std::move(sources);
+          }
+          continue;
+        }
+        if (auto effect = dyn_cast<EffectOp>(op)) {
+          UseKind kind = effect.getKind() == "assert" ? UseKind::Assertion
+                                                      : UseKind::Observation;
+          for (auto [ordinal, value] : llvm::enumerate(effect.getValues()))
+            demand(effect, ordinal, kind, deps(value));
+          continue;
+        }
+        if (auto guard = dyn_cast<GuardOp>(op)) {
+          auto ids = deps(guard.getPredicate());
+          if (ids.empty())
+            continue;
+          auto argument = dyn_cast<BlockArgument>(guard.getPredicate());
+          if (!argument || argument.getOwner() != &ordered || &block != &ordered)
+            return guard.emitOpError("an available guard requires a direct Rule input");
+          plan.guardedCaptureUses.try_emplace(guard, ids.front());
+          hasRequiredUses = true;
+          consumer.sampled = true;
+          continue;
+        }
+        if (auto select = dyn_cast<ac::BitsSelectOp>(op)) {
+          auto result = select.getResult();
+          auto availability = joinSelection(select, result.getType(), deps(select.getCondition()),
+                                            projected(select.getTrueValue()),
+                                            projected(select.getFalseValue()));
+          if (failed(availability))
+            return failure();
+          values[result] = std::move(*availability);
+          continue;
+        }
+        Dependencies inputs;
+        for (Value operand : op.getOperands()) {
+          auto sources = deps(operand);
+          if (failed(budget.debit(inputs.size() + sources.size(), &op)))
+            return failure();
+          inputs.append(sources);
+        }
+        if (inputs.empty())
+          continue;
+        if (!ac::detail::isStrictBitsOperation(&op))
+          return op.emitOpError("capture availability requires a strict computation or ordered use");
+        unique(inputs);
+        for (Value value : op.getResults())
+          values[value] = scalar(inputs);
+      }
+      return block.getParentOp()->emitOpError("availability analysis requires an ordered terminator");
+    };
+    if (failed(transfer(transfer, ordered, required, candidateRequired)))
+      return failure();
+    // Once a Rule needs sampled availability, the final verifier expects
+    // one ordered witness for each indexed write, including always-available
+    // addresses. Keep total-availability Rules on their existing path.
+    if (hasRequiredUses && !indexedUses.empty()) {
+      consumer.sampled = true;
+      for (auto &indexed : indexedUses) {
+        for (IfOp arm : indexed.arms) {
+          plan.indexedWriteBranches.insert(arm);
+          if (!indexed.use.captures.empty())
+            plan.checkedBranches.insert(arm);
+        }
+        plan.dataCaptureUses[indexed.write].push_back(std::move(indexed.use));
+      }
+    }
+  }
   return success();
 }
 
@@ -901,6 +1702,10 @@ LogicalResult Analyzer::analyzeAvailability(
       continue;
     }
     auto *site = wire.endpoint.value.getDefiningOp();
+    // FIFO outputs are native values. The downstream readiness edge still
+    // participates in scheduling; admission is consumed at the raw pins.
+    if (wire.fifoQuery)
+      continue;
     if (auto select = dyn_cast_or_null<ac::BitsSelectOp>(site)) {
       auto condition = findWire(definition, {select.getCondition(), {}}, select);
       auto yes = findWire(definition, {select.getTrueValue(), {}}, select);
@@ -973,11 +1778,19 @@ LogicalResult Analyzer::analyzeAvailability(
     }
     return success();
   };
-  for (auto reg : body.getOps<RegisterOp>())
-    if (failed(checkInputs(reg, reg.getInputs())))
+  for (Operation &op : body)
+    if (isa<RegisterOp, ExplicitMemoryOp>(op) &&
+        failed(checkInputs(&op, op.getOperands())))
       return failure();
   for (auto call : body.getOps<CallOp>()) {
     if (call.getInterfaceAttr()) {
+      if (clocked) {
+        auto fifoUse = clocked->fifoCalls.find(call);
+        if (fifoUse != clocked->fifoCalls.end() &&
+            (fifoUse->second.access == StructuredFifoAccess::RawIn ||
+             fifoUse->second.access == StructuredFifoAccess::RawOut))
+          continue;
+      }
       if (failed(checkInputs(call, call.getInputs())))
         return failure();
       continue;
@@ -1005,86 +1818,8 @@ LogicalResult Analyzer::analyzeAvailability(
       inputDemandsChanged |= inputDemands[callee].insert(port).second;
     }
   }
-  if (clocked) for (auto &consumer : clocked->rules) {
-    auto rule = consumer.operation;
-    auto &ordered = rule.getBody().front();
-    for (auto [index, capture] : llvm::enumerate(rule.getCaptures())) {
-      const auto &leaves = definition.valueWires.find(capture)->second;
-      if (llvm::none_of(leaves, [&](unsigned wire) { return !wireSources[wire].empty(); }))
-        continue;
-      if (leaves.size() != 1 || !isa<ac::BitsType>(capture.getType()))
-        return rule.emitOpError("available capture currently requires scalar Bits");
-      auto argument = ordered.getArgument(index);
-      if (argument.use_empty())
-        return rule.emitOpError("gated capture requires a direct guard use");
-      for (Operation *user : argument.getUsers()) {
-        if (failed(budget.debit(1, user)))
-          return failure();
-        if (isa<GuardOp>(user) && user->getParentOp() == rule &&
-            definition.wires[leaves.front()].width == 1) {
-          clocked->guardedCaptureUses.try_emplace(user, index);
-        } else if (auto write = dyn_cast<WriteOp>(user);
-                   write && write.getValue() == argument && !write.getIndex() &&
-                   write->getParentOp() == rule && !clocked->writePaths.contains(write)) {
-          // Demand is registered at the consuming statement below.
-        } else if (auto yield = dyn_cast<YieldOp>(user); yield && yield->getParentOp() == rule) {
-          // A pure computation before this return does not demand the value.
-        } else if (auto effect = dyn_cast<EffectOp>(user);
-                   effect && effect->getParentOp() == rule && effect.getKind() != "assert") {
-          // Observation payloads are demanded only at this reached statement.
-        } else if (ac::detail::isStrictBitsOperation(user) && user->getParentOp() == rule) {
-        } else {
-          return user->emitOpError("available capture requires a direct guard, state write or return");
-        }
-      }
-      const auto &sources = wireSources[leaves.front()];
-      if (failed(budget.debit(sources.size(), rule)))
-        return failure();
-      consumer.guardCaptures.push_back({unsigned(index), sources});
-    }
-    llvm::DenseMap<Value, SmallVector<unsigned>> required;
-    llvm::DenseMap<unsigned, SmallVector<unsigned>> candidateRequired;
-    for (const auto &capture : consumer.guardCaptures)
-      required[ordered.getArgument(capture.capture)].push_back(capture.capture);
-    for (Operation &op : ordered) {
-      if (auto read = dyn_cast<ReadOp>(op)) {
-        required[read.getValue()] = candidateRequired.lookup(clocked->stateAccesses.lookup(read));
-        continue;
-      }
-      SmallVector<unsigned> inputs;
-      for (Value operand : op.getOperands()) {
-        const auto &sources = required[operand];
-        if (failed(budget.debit(inputs.size() + sources.size(), &op))) return failure();
-        inputs.append(sources);
-      }
-      llvm::sort(inputs);
-      inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
-      if (ac::detail::isStrictBitsOperation(&op)) {
-        for (Value value : op.getResults()) required[value] = inputs;
-      } else if (auto write = dyn_cast<WriteOp>(op)) {
-        if (!inputs.empty() && (write.getIndex() || clocked->writePaths.contains(write)))
-          return write.emitOpError("available writes currently require a whole scalar state");
-        candidateRequired[clocked->stateAccesses.lookup(write)] = inputs;
-        if (!inputs.empty())
-          clocked->dataCaptureUses[write].push_back({inputs, 1, StructuredDataCaptureUse::Kind::StateWrite});
-      } else if (auto yield = dyn_cast<YieldOp>(op)) {
-        for (auto [ordinal, value] : llvm::enumerate(yield.getValues()))
-          if (!required[value].empty())
-            clocked->dataCaptureUses[yield].push_back({required[value], unsigned(ordinal), StructuredDataCaptureUse::Kind::Return});
-      } else if (auto effect = dyn_cast<EffectOp>(op); effect && effect.getKind() != "assert") {
-        for (auto [ordinal, value] : llvm::enumerate(effect.getValues()))
-          if (!required[value].empty())
-            clocked->dataCaptureUses[effect].push_back(
-                {required[value], unsigned(ordinal), StructuredDataCaptureUse::Kind::Observation});
-      } else if (!inputs.empty() && !clocked->guardedCaptureUses.contains(&op)) {
-        return op.emitOpError("available local values require a strict computation, whole state write or return");
-      }
-    }
-    if (!consumer.guardCaptures.empty())
-      for (Operation &op : ordered)
-        if (isa<CallOp, IfOp, LoopOp>(op))
-          return op.emitOpError("gated guard consumer requires a direct ordered body");
-  }
+  if (clocked && failed(analyzeOrderedCaptureAvailability(definition, wireSources)))
+    return failure();
 
   SmallVector<StructuredAvailability> ports(module.getFunctionType().getNumResults());
   SmallVector<std::optional<unsigned>> firstLeaves(ports.size());
@@ -1150,6 +1885,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   definition.explicitDomains = !explicitInputs.empty() && module.getSymName() == result.root.getCalleeAttr().getValue();
   auto &body = module.getBody().front();
   llvm::StringMap<unsigned> rules;
+  SmallVector<llvm::SmallDenseSet<Operation *, 2>> committedReads;
   if (clockedModules.contains(module)) {
     auto plan = detail::analyzeClocked(module, hardware, budget,
         [&](StructuredClocked &analysis) -> FailureOr<ArrayRef<StructuredChildState>> {
@@ -1160,19 +1896,11 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     if (failed(plan))
       return failure();
     definition.clocked = std::move(*plan);
-    for (const auto &rule : definition.clocked->rules) {
-      if (!rule.assertions.empty() &&
-          (module.getSymName() != result.root.getCalleeAttr().getValue() ||
-           !detail::hasGeneratedDomain(result.root)))
-        return rule.operation->emitOpError("assertions require the selected generated-default-domain root");
-      if (!rule.observations.empty() &&
-          (module.getSymName() != result.root.getCalleeAttr().getValue() ||
-           result.root.getKind() != "system"))
-        return rule.operation->emitOpError("observations require the selected closed System root");
-    }
+    committedReads.resize(definition.clocked->rules.size());
     for (auto [index, rule] : llvm::enumerate(definition.clocked->rules))
       rules.try_emplace(rule.operation.getSymName(), index);
-    for (auto &rule : definition.clocked->rules) {
+    auto demands = inputDemands.find(module);
+    for (auto [index, rule] : llvm::enumerate(definition.clocked->rules)) {
       if (rule.resultUses.empty() || rule.writes.empty() || rule.sampled ||
           !rule.requirements.empty())
         continue;
@@ -1180,6 +1908,23 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       // freeze the yield operands before evaluating later proposals.
       auto &ordered = rule.operation.getBody().front();
       auto yield = cast<YieldOp>(ordered.getTerminator());
+      // Availability may promote a Rule to sampled. A committed snapshot may
+      // bypass Work only when every capture is independently available.
+      if (llvm::all_of(rule.operation.getCaptures(), [&](Value capture) {
+            auto input = dyn_cast<BlockArgument>(capture);
+            return input && input.getOwner() == &body &&
+                   (demands == inputDemands.end() ||
+                    !demands->second.contains(input.getArgNumber()));
+          })) {
+        for (Operation &op : ordered.without_terminator()) {
+          if (failed(budget.debit(1, &op)))
+            return failure();
+          if (isa<ReadOp>(op))
+            committedReads[index].insert(&op);
+          else if (!detail::isCombinational(&op))
+            break;
+        }
+      }
       llvm::SmallDenseSet<Operation *> producers;
       for (Value result : yield.getValues())
         if (auto *producer = result.getDefiningOp())
@@ -1235,9 +1980,23 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         call, definition.firstClockedCallNode() + definition.clockedCalls.size() - 1);
     if (definition.explicitDomains) {
       auto name = receiver->getAttrOfType<DictionaryAttr>("domains").getAs<StringAttr>("default");
-      auto [clock, reset] = explicitInputs.lookup(name.getValue());
-      auto clockWire = findWire(definition, {body.getArgument(clock), {}}, call);
-      auto resetWire = findWire(definition, {body.getArgument(reset), {}}, call);
+      StringRef resetDomain = name.getValue();
+      llvm::SmallDenseSet<Operation *> visited;
+      Value clock;
+      while (auto derived = derivedInputs.lookup(resetDomain)) {
+        if (failed(budget.debit(1, derived)))
+          return failure();
+        if (!visited.insert(derived).second)
+          return derived.emitOpError("cyclic clock domains lack an external reset");
+        if (!clock)
+          clock = derived.getResult();
+        resetDomain = derived.getSourceDomain();
+      }
+      auto [clockIndex, resetIndex] = explicitInputs.lookup(resetDomain);
+      if (!clock)
+        clock = body.getArgument(clockIndex);
+      auto clockWire = findWire(definition, {clock, {}}, call);
+      auto resetWire = findWire(definition, {body.getArgument(resetIndex), {}}, call);
       if (failed(clockWire) || failed(resetWire))
         return failure();
       prepare.domainInputs = std::pair<unsigned, unsigned>{*clockWire, *resetWire};
@@ -1300,10 +2059,33 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     } else if (auto read = dyn_cast_or_null<ReadOp>(op)) {
       wire.state = definition.clocked->stateAccesses.lookup(read);
     } else if (auto output = dyn_cast_or_null<ResultOp>(op)) {
-      unsigned rule = rules.lookup(output.getRuleAttr().getValue());
-      wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
-      wire.dependencies.push_back(definition.wires.size() + rule);
-    } else if (op && !isa<RegisterOp>(op)) {
+      unsigned ruleIndex = rules.lookup(output.getRuleAttr().getValue());
+      unsigned ordinal = output.getOrdinalAttr().getInt();
+      wire.ruleResult = std::pair(ruleIndex, ordinal);
+      bool committed = false;
+      if (!committedReads[ruleIndex].empty()) {
+        RuleOp rule = definition.clocked->rules[ruleIndex].operation;
+        auto yield = cast<YieldOp>(rule.getBody().front().getTerminator());
+        // The result can be wrapped after a candidate write and still
+        // depend only on a read of the state committed before the Rule.
+        auto snapshot = isCommittedSnapshot(
+            {yield.getValues()[ordinal], endpoint.path}, committedReads[ruleIndex], rule);
+        if (failed(snapshot))
+          return failure();
+        committed = *snapshot;
+      }
+      if (!committed)
+        wire.dependencies.push_back(definition.wires.size() + ruleIndex);
+    } else if (auto memory = dyn_cast_or_null<ExplicitMemoryOp>(op)) {
+      unsigned result = cast<OpResult>(endpoint.value).getResultNumber();
+      for (const ac::OutputDependency &dependency :
+           explicitMemoryDependencies.find(op)->second)
+        if (dependency.output.port == result && dependency.output.path == endpoint.path)
+          for (const ac::PortEndpoint &input : dependency.inputs)
+            edges.push_back({memory.getInputs()[input.port], input.path});
+    } else if (auto clock = dyn_cast_or_null<ClockSourceOp>(op)) {
+      edges.push_back({clock.getInput(), {}});
+    } else if (op && !isa<RegisterOp, AsyncRegOp, AsyncFifoOp>(op)) {
       auto computed = dependencies(endpoint);
       if (failed(computed))
         return failure();
@@ -1331,14 +2113,10 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         rule.dependencies.append(fields->second.begin(), fields->second.end());
       }
       for (const auto &requirement : rule.requirements) {
-        if (!requirement.requiresReady || requirement.ownPop)
-          continue;
-        auto dependency = readyDependency(
-            definition, definition.clocked->fifos[requirement.fifo], unsigned(index));
-        if (failed(dependency))
+        if (requirement.requiresReady &&
+            failed(appendReadyDependencies(definition, definition.clocked->fifos[requirement.fifo],
+                                           unsigned(index), rule.dependencies)))
           return failure();
-        if (*dependency)
-          rule.dependencies.push_back(**dependency);
       }
       llvm::sort(rule.dependencies);
       rule.dependencies.erase(std::unique(rule.dependencies.begin(),
@@ -1395,11 +2173,14 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   if (failed(analyzeAvailability(definition, clockedCallNodes)))
     return failure();
   if (definition.clocked) {
-    if (failed(detail::buildClockedChecks(module, *definition.clocked, budget)))
+    if (failed(detail::buildClockedChecks(module, *definition.clocked, result.definitions, budget)))
       return failure();
-    for (const auto &rule : definition.clocked->rules)
+    for (const auto &rule : definition.clocked->rules) {
+      if (!rule.assertions.empty() && !detail::hasGeneratedDomain(result.root))
+        return rule.operation->emitOpError("assertions require a generated-default-domain root");
       definition.sourceCheckCount = ac::detail::SourceCheckBudget::add(
           definition.sourceCheckCount, rule.checks.size());
+    }
   }
   if (failed(budget.debit(definition.sourceCheckCount, module)))
     return failure();
@@ -1448,8 +2229,12 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
 FailureOr<StructuredProgram> Analyzer::run() {
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
-                                        "gfir.execution_model", "ac.source_units"})))
+                                        "gfir.execution_model", "gfir.execution_selection",
+                                        "ac.source_units", "ac.source_sites"})))
     return failure();
+  if (Attribute sites = package->getAttr("ac.source_sites");
+      sites && !isa<ArrayAttr>(sites))
+    return package.emitOpError("ac.source_sites must be an array");
   if (Attribute raw = package->getAttr("gfir.profile")) {
     auto profile = dyn_cast<StringAttr>(raw);
     if (!profile || profile.getValue() != "pycircuit-v1")
@@ -1482,14 +2267,27 @@ FailureOr<StructuredProgram> Analyzer::run() {
       hardware.lookupDefinition(result.root.getCalleeAttr().getValue()));
   if (!top)
     return result.root.emitOpError("root must select a defined structured module");
+  auto rootType = top.getFunctionType();
+  bool generatedDomain = detail::hasGeneratedDomain(result.root);
   if (result.root.getKind() == "system" &&
-      (top.getFunctionType().getNumInputs() || top.getFunctionType().getNumResults()))
+      (rootType.getNumResults() || (generatedDomain && rootType.getNumInputs())))
     return result.root.emitOpError("System requires a closed module interface");
   result.samples = ArrayAttr::get(package.getContext(), {});
   if (auto metadata = result.root.getSystemSamplesAttr()) {
     auto samples = ac::getSystemSampleRows(metadata, top);
     if (failed(samples))
       return failure();
+    if (!generatedDomain) {
+      auto inputs = metadata.getAs<ArrayAttr>("inputs");
+      if (!inputs || inputs.size() != rootType.getNumInputs())
+        return result.root.emitOpError(
+            "explicit System samples must cover its closed logical input boundary");
+      for (Type input : rootType.getInputs()) {
+        auto width = hardware.getPackedWidth(input, {}, result.root);
+        if (!isa<ac::BitsType>(input) || failed(width) || *width != 1)
+          return result.root.emitOpError("System sample controls require one-bit logical inputs");
+      }
+    }
     result.samples = *samples;
   }
   if (auto domains = result.root->getAttrOfType<ArrayAttr>("domains");
@@ -1539,8 +2337,8 @@ FailureOr<StructuredProgram> Analyzer::run() {
       if (failed(hardware.verifyResolvedOperation(&op, {})))
         return failure();
     } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
-      if (!ac::detail::isExplicitRegisterImport(imported))
-        return imported.emitOpError("only explicit DFF/DFFE declarations are allowed");
+      if (!ac::detail::isExplicitStorageImport(imported))
+        return imported.emitOpError("only explicit storage declarations are allowed");
       if (failed(hardware.verifyImport(imported)))
         return failure();
     } else if (auto primitive = dyn_cast<PrimitiveOp>(op)) {
@@ -1560,6 +2358,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
     clockedModules.erase(top);
   if (clockedModules.contains(top) != detail::hasGeneratedDomain(result.root))
     return result.root.emitOpError("generated domain must match the selected Module's domains");
+  result.namedClockDomains = !explicitInputs.empty();
   for (auto module : modules)
     if (failed(verifyDefinition(module, clockedModules.contains(module))))
       return failure();
@@ -1580,6 +2379,10 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  auto selection = package->getAttrOfType<StringAttr>("gfir.execution_selection");
+  if (package->hasAttr("gfir.execution_selection") &&
+      (!selection || (selection.getValue() != "timing" && selection.getValue() != "functional")))
+    return result.root.emitOpError("execution selection must be timing or functional");
   if (Attribute raw = package->getAttr("gfir.execution_model")) {
     auto model = dyn_cast<DictionaryAttr>(raw);
     auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
@@ -1587,23 +2390,34 @@ FailureOr<StructuredProgram> Analyzer::run() {
                              : IntegerAttr();
     auto signature = top.getFunctionType();
     const auto &rootDefinition = result.definitions[result.rootIndex];
-    if (!model || model.size() != 2 || !profile ||
-        profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
-        !stateOutput.getType().isSignlessInteger(64) ||
-        stateOutput.getInt() < 0 || stateOutput.getInt() >= 2 ||
-        result.root.getKind() != "module" ||
-        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked ||
-        signature.getNumInputs() != 1 || signature.getNumResults() != 2)
-      return result.root.emitOpError(
-          "inconsistent clocked fixed-point execution model");
-    const auto &states = rootDefinition.clocked->variables;
-    auto *yield = top.getBody().front().getTerminator();
-    auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
-    if (states.size() != 1 || !read ||
-        read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
-      return top.emitOpError("fixed-point state output must read the sole whole state cell");
+    if (!model || model.size() != 2 || !profile || result.root.getKind() != "module" ||
+        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked)
+      return result.root.emitOpError("invalid Structured execution model");
+    if (profile.getValue() == "request_response_v1") {
+      bool timing = !selection || selection.getValue() == "timing";
+      if (failed(verifyRequestInterface(top, *rootDefinition.clocked,
+              model.getAs<StringAttr>("publication_field"), hardware, timing)) ||
+          (!timing && failed(verifyFunctionalRequestClosure(result, hardware, budget))))
+        return failure();
+    } else {
+      if (profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
+          !stateOutput.getType().isSignlessInteger(64) || stateOutput.getInt() < 0 ||
+          stateOutput.getInt() >= 2 || signature.getNumInputs() != 1 ||
+          signature.getNumResults() != 2)
+        return result.root.emitOpError("inconsistent clocked fixed-point execution model");
+      const auto &states = rootDefinition.clocked->variables;
+      auto *yield = top.getBody().front().getTerminator();
+      auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
+      if (states.size() != 1 || !read ||
+          read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
+        return top.emitOpError("fixed-point state output must read the sole whole state cell");
+      if (failed(verifyFixedPointExecution(result, hardware, budget)))
+        return failure();
+    }
     result.executionModel = model;
   }
+  if (selection && !result.executionModel)
+    return result.root.emitOpError("execution selection requires a checked model");
   if (result.root.getFunctionalStepAttr()) {
     auto plan = analyzeAtomicStep(result.root, result.definitions[result.rootIndex], hardware);
     if (failed(plan))

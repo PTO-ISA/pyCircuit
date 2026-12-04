@@ -41,6 +41,7 @@ public:
   bool isSystem();
   bool managesChecks();
   bool isPhysical() const { return physical_; }
+  bool usesNamedDomains() const { return namedDomains_; }
   bool batchesPhysicalEvents() const;
   const ac::HardwareClockSourcePlan *causalClocks() const {
     return clockSources_ ? &*clockSources_ : nullptr;
@@ -119,6 +120,7 @@ public:
 private:
   mlir::LogicalResult prepareImpl(bool allowSourceChecks);
   bool physical_ = false;
+  bool namedDomains_ = false;
   std::optional<ac::HardwarePhysicalProjection> physicalProjection_;
   std::optional<ac::HardwareSourceCheckPlan> sourceChecks_;
   std::optional<ac::HardwareClockSourcePlan> clockSources_;
@@ -145,6 +147,9 @@ struct ObservationEmissionOccurrence {
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> path;
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> logicalOwnerPath;
 };
+mlir::FailureOr<std::string>
+observationInstance(const ObservationEmissionOccurrence &occurrence);
+
 struct ObservationEmissionPlan {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<ObservationEmissionSite>>
       definitions;

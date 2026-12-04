@@ -16,6 +16,27 @@
 #include <vector>
 using namespace mlir;
 namespace acir::ac {
+bool usesNamedHardwareDomains(mlir::ModuleOp package) {
+  auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
+  if (contract && contract.getInt() == 7)
+    return true;
+  auto stage = package->getAttrOfType<StringAttr>("ac.stage");
+  if (!stage || stage.getValue() != "final")
+    return false;
+  auto modules = package.getOps<ModuleOp>();
+  if (llvm::any_of(modules, [](ModuleOp module) {
+        return module->hasAttr("ac.domain_clock_inputs");
+      }))
+    return true;
+  return llvm::any_of(modules, [](ModuleOp module) {
+    if (module.getBody().empty())
+      return false;
+    auto &body = module.getBody().front();
+    return !body.getOps<CDCRefinementOp>().empty() ||
+           !body.getOps<ClockSourceOp>().empty();
+  });
+}
+
 FailureOr<bool> isKnownInRangeTableSelection(
     Value table, Value index, const HardwareAnalysis &analysis,
     const HardwareBindings &bindings, Operation *site) {
@@ -866,9 +887,7 @@ public:
     budget.setPhase("logical domain resolution");
   }
   FailureOr<HardwareDomainPlan> run() {
-    auto contract =
-        analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    if (!contract || contract.getInt() != 7)
+    if (!usesNamedHardwareDomains(analysis.getPackage()))
       return std::move(plan);
     auto bindings = detail::resolveHardwareRootBindings(analysis);
     if (failed(bindings))

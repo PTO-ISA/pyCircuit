@@ -1,5 +1,6 @@
 #include "TableQueryLowering.h"
 #include "PythonImportContext.h"
+#include "Dialect/ACIR/SourceCheckBudget.h"
 #include "mlir/IR/IRMapping.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "llvm/ADT/DenseMap.h"
@@ -10,7 +11,7 @@
 using namespace mlir;
 namespace acir::compiler::detail {
 uint64_t TableQueryBudget::limit(TableQueryResource resource) {
-  constexpr uint64_t limits[] = {128,    4096,    1048576, 65536,
+  constexpr uint64_t limits[] = {128, ac::detail::maxExpansionOccurrences, 1048576, 65536,
                                  262144, 1048576, 1048576};
   return limits[static_cast<unsigned>(resource)];
 }

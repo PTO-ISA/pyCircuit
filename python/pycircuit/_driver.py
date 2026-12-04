@@ -26,11 +26,14 @@ from ._publication import (
     _PublicationError,
     _PublicationFileSystem,
     _PublicationInput,
+    _PublicationLocks,
     _PublicationOutput,
     _PublicationResult,
     _publish_directory,
     _publish_file,
+    _read_journal,
     _require_initialized_control,
+    _validate_control,
 )
 from ._publication_fs import _PublicationFileSystemError
 from ._source_capture import _read_stable_file_bytes
@@ -94,7 +97,7 @@ def compile_command(
     output: str | Path,
     package_prefix: str = "",
     interface_units: Sequence[str | Path] = (),
-    ir: str = "acir",
+    ir: str = "sac",
     replace: bool = False,
 ) -> _SourceCompileResult:
     """``pycircuit compile``: one source into one published source unit."""
@@ -157,7 +160,9 @@ def _program_owner_from_report(report: object) -> dict[str, object]:
     return _publication_owner_program(package=package, path=path, definition=definition)
 
 
-def _validate_published_program(path: Path, owner: Mapping[str, object]) -> None:
+def _validate_published_program(
+    path: Path, owner: Mapping[str, object], *, require_final: bool = False
+) -> None:
     """Publication callback validating one linked program artifact.
 
     The protocol calls this for the existing artifact before ``--replace``, for
@@ -177,19 +182,144 @@ def _validate_published_program(path: Path, owner: Mapping[str, object]) -> None
         raise _PublicationError("published program is not UTF-8 text") from error
     if not text.strip():
         raise _PublicationError("published program is empty")
-    actual = _native_verify.verify_program_owner(path)
+    actual = _native_verify.verify_program_owner(path, require_final=require_final)
     if actual != dict(owner):
         raise _PublicationError("published program owner does not match")
 
 
-def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> None:
-    if not path.is_dir() or path.is_symlink():
-        raise _PublicationError("structured program is not a regular directory")
-    if {entry.name for entry in path.iterdir()} != {"design.gfir.mlir", "gfir.json"}:
+_STRUCTURED_PROGRAM_FILES = ("design.gfir.mlir", "gfir.json")
+_validate_structured_final = functools.partial(
+    _validate_published_program, require_final=True
+)
+
+
+def _check_structured_program_files(path: Path, fs: _PublicationFileSystem) -> None:
+    fs.assert_no_symlink_chain(path)
+    fs.require_kind(path, "directory")
+    if {entry.name for entry in path.iterdir()} != set(_STRUCTURED_PROGRAM_FILES):
         raise _PublicationError("structured program file set is not closed")
+    for name in _STRUCTURED_PROGRAM_FILES:
+        fs.require_kind(path / name, "file")
+
+
+def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> None:
+    _check_structured_program_files(path, _PublicationFileSystem())
     actual = _native_verify.verify_structured_program_owner(path)
     if actual != dict(owner):
         raise _PublicationError("structured program owner does not match")
+
+
+def _publish_structured_final(
+    package: Path,
+    scratch: Path,
+    destination: Path,
+    owner: Mapping[str, object],
+    *,
+    replace: bool,
+    locks: _PublicationLocks,
+) -> _PublicationResult:
+    final = scratch / "final.ac"
+    # Refine the same private file that passed the GFIR manifest check.
+    _native_verify._run(
+        [
+            str(_native_helper("optimizer")),
+            str(package / "design.gfir.mlir"),
+            "--gfir-to-hwir",
+            "--ac-verify-hardware",
+            "-o",
+            str(final),
+        ],
+        "Structured GFIR refinement",
+    )
+    locks.filesystem.require_kind(final, "file")
+
+    def build(stage: Path) -> None:
+        shutil.copyfile(final, stage)
+
+    return _publish_file(
+        destination,
+        owner={**owner, "kind": "program"},
+        build=build,
+        validate=_validate_structured_final,
+        replace=replace,
+        locks=locks,
+    )
+
+
+def _link_from_gfir(
+    package: str | Path,
+    *,
+    output: str | Path | None,
+    replace: bool,
+    filesystem: _PublicationFileSystem | None,
+) -> _PublicationResult:
+    fs = filesystem or _PublicationFileSystem()
+    source = _paths_for(package, fs)
+    owner: dict[str, object] | None = None
+    if fs.kind(source.control) is not None:
+        _require_initialized_control(source, fs)
+        with fs.lock(source.lock, shared=True):
+            _validate_control(source, fs, cleanup_temporary=False)
+            journal = _read_journal(source, fs, cleanup_temporary=False)
+            if journal is not None:
+                owner = journal["owner"]
+                if owner["kind"] != "structured-program":
+                    raise _PublicationError("managed GFIR has a different artifact kind")
+            else:
+                _check_structured_program_files(source.destination, fs)
+                owner = _native_verify.verify_structured_program_owner(source.destination)
+
+    destination = fs.absolute(output) if output is not None else None
+    outputs = []
+    if destination is not None:
+        target = _paths_for(destination, fs)
+        for left in (source.destination, source.control):
+            for right in (target.destination, target.control):
+                if _paths_conflict(left, right):
+                    raise _PublicationError("GFIR input and publication output overlap")
+        if replace and fs.kind(destination) is not None:
+            _require_initialized_control(target, fs)
+        outputs.append(_PublicationOutput(destination, _validate_structured_final))
+
+    def validate_input(path: Path, _owner: Mapping[str, object]) -> None:
+        _check_structured_program_files(path, fs)
+
+    inputs = (
+        [
+            _PublicationInput(
+                source.destination, owner, validate_input, _validate_structured_program
+            )
+        ]
+        if owner is not None
+        else []
+    )
+    with tempfile.TemporaryDirectory(prefix="pycircuit-gfir-link-") as scratch_name:
+        scratch = Path(scratch_name).resolve()
+        snapshot = scratch / "gfir"
+
+        def capture(path: Path) -> None:
+            _check_structured_program_files(path, fs)
+            snapshot.mkdir()
+            for name in _STRUCTURED_PROGRAM_FILES:
+                (snapshot / name).write_bytes(_read_stable_file_bytes(path / name))
+
+        with _publication_lock_set(inputs=inputs, outputs=outputs, filesystem=fs) as locks:
+            if owner is not None:
+                locks.snapshot(source.destination, capture)
+            else:
+                if fs.kind(source.control) is not None:
+                    raise _PublicationError("GFIR controls appeared before portable snapshot")
+                capture(source.destination)
+                if fs.kind(source.control) is not None:
+                    raise _PublicationError("GFIR controls appeared while capturing portable snapshot")
+            actual = _native_verify.verify_structured_program_owner(snapshot)
+            if owner is not None and actual != owner:
+                raise _PublicationError("GFIR owner changed while capturing")
+            if destination is None:
+                return _PublicationResult(committed=False)
+            return _publish_structured_final(
+                snapshot, scratch, destination, actual, replace=replace, locks=locks
+            )
 
 
 def _link_structured(
@@ -197,16 +327,23 @@ def _link_structured(
     *,
     top: str,
     output: str | Path,
+    target: str,
     reset_semantics: str,
+    execution: str | None,
+    parameters: str | Path | None,
     replace: bool,
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
-    """Publish one closed SAC unit set as a native Structured GFIR directory."""
+    """Publish one closed SAC unit set as a GFIR directory or final HWIR file."""
 
     if reset_semantics not in ("strict", "if_one"):
         raise _DriverError("reset semantics must be strict or if_one")
+    parameter_bindings = _read_parameter_bindings(parameters)
     fs = filesystem or _PublicationFileSystem()
     destination = Path(output)
+    validate_output = (
+        _validate_structured_final if target == "final" else _validate_structured_program
+    )
     inputs: list[_PublicationInput] = []
     directories: dict[tuple[str, str], Path] = {}
     owners: dict[tuple[str, str], dict[str, object]] = {}
@@ -237,7 +374,7 @@ def _link_structured(
     try:
         with _publication_lock_set(
             inputs=inputs,
-            outputs=[_PublicationOutput(destination, _validate_structured_program)],
+            outputs=[_PublicationOutput(destination, validate_output)],
             filesystem=fs,
         ) as locks:
             command = [
@@ -247,6 +384,14 @@ def _link_structured(
                 "--reset-semantics",
                 reset_semantics,
             ]
+            if execution is not None:
+                command += ["--execution", execution]
+            if parameter_bindings:
+                parameter_snapshot = scratch / "parameters.json"
+                parameter_snapshot.write_text(
+                    json.dumps(parameter_bindings), encoding="utf-8"
+                )
+                command += ["--parameters", str(parameter_snapshot)]
             for index, key in enumerate(sorted(directories)):
                 view = locks.snapshot(
                     directories[key],
@@ -269,26 +414,22 @@ def _link_structured(
                 raise _DriverError(
                     f"native structured link rejected the unit set: {detail}"
                 )
-            if (
-                not (program / "design.gfir.mlir").is_file()
-                or not (program / "gfir.json").is_file()
-            ):
-                raise _DriverError(
-                    "native structured link produced no complete package"
-                )
+            _check_structured_program_files(program, fs)
             owner = _native_verify.verify_structured_program_owner(program)
+            if target == "final":
+                return _publish_structured_final(
+                    program, scratch, destination, owner, replace=replace, locks=locks
+                )
 
             def build(stage: Path) -> None:
-                shutil.copyfile(
-                    program / "design.gfir.mlir", stage / "design.gfir.mlir"
-                )
-                shutil.copyfile(program / "gfir.json", stage / "gfir.json")
+                for name in _STRUCTURED_PROGRAM_FILES:
+                    shutil.copyfile(program / name, stage / name)
 
             return _publish_directory(
                 destination,
                 owner=owner,
                 build=build,
-                validate=_validate_structured_program,
+                validate=validate_output,
                 replace=replace,
                 filesystem=fs,
                 locks=locks,
@@ -306,8 +447,9 @@ def link_command(
     reset_semantics: str | None = None,
     execution: str | None = None,
     target: str | None = None,
-    ir: str = "acir",
+    ir: str | None = None,
     from_anchor: str | Path | None = None,
+    from_gfir: str | Path | None = None,
     verify_only: bool = False,
     replace: bool = False,
     filesystem: _PublicationFileSystem | None = None,
@@ -318,31 +460,55 @@ def link_command(
     exactly as the private per-source entry already allows.
     """
 
+    if ir is None:
+        ir = "acir" if from_anchor is not None or target == "anchor" else "structured"
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
-    if ir == "structured":
+    if execution not in (None, "timing", "functional"):
+        raise _DriverError("execution requires timing or functional")
+    if from_gfir is not None:
         if (
-            execution is not None
-            or target is not None
-            or parameters is not None
+            ir != "structured"
             or from_anchor is not None
-            or verify_only
+            or units
+            or top is not None
+            or parameters is not None
+            or reset_semantics is not None
+            or execution is not None
         ):
             raise _DriverError(
-                "structured link forbids execution/target/parameters/from-anchor/verify-only"
+                "--from-gfir requires Structured IR and forbids anchors, units and rebinding options"
             )
+        if verify_only:
+            if output is not None or target is not None or replace:
+                raise _DriverError(
+                    "--verify-only forbids output and transformation options"
+                )
+        elif target != "final" or output is None:
+            raise _DriverError("--from-gfir refinement requires --target final and -o")
+        return _link_from_gfir(
+            from_gfir, output=output, replace=replace, filesystem=filesystem
+        )
+    if ir == "structured":
+        if from_anchor is not None or verify_only:
+            raise _DriverError(
+                "structured unit linking forbids anchor inputs and verify-only"
+            )
+        if target not in (None, "gfir", "final"):
+            raise _DriverError("structured link target must be gfir or final")
         if top is None or output is None:
             raise _DriverError("structured link requires --top and -o")
         return _link_structured(
             units,
             top=top,
             output=output,
+            target=target or "final",
             reset_semantics=reset_semantics or "strict",
+            execution=execution,
+            parameters=parameters,
             replace=replace,
             filesystem=filesystem,
         )
-    if execution not in (None, "timing", "functional"):
-        raise _DriverError("execution requires timing or functional")
     if execution is not None and (
         from_anchor is not None or verify_only or target == "anchor"
     ):
@@ -456,7 +622,13 @@ def link_command(
             ],
             filesystem=fs,
         ) as locks:
-            command = [str(harness), "--reset-semantics", reset_semantics]
+            command = [
+                str(harness),
+                "--ir",
+                "acir",
+                "--reset-semantics",
+                reset_semantics,
+            ]
             if execution is not None:
                 command += ["--execution", execution]
             if parameter_bindings:

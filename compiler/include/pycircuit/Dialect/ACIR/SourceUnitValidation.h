@@ -14,6 +14,9 @@ namespace acir::ac {
 /// callers.
 struct SourceUnitStructure {
   mlir::DictionaryAttr owner;
+  mlir::ArrayAttr interfaces;
+  mlir::ArrayAttr exports;
+  mlir::ArrayAttr importBindings;
   llvm::StringMap<mlir::Operation *> declarations;
 };
 
@@ -31,6 +34,9 @@ mlir::FailureOr<llvm::SmallVector<FinalSourceUnitView>> collectFinalSourceUnits(
     mlir::ModuleOp package,
     llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
 mlir::FailureOr<SourceUnitStructure> verifySourceInterfaceStructure(
+    mlir::ModuleOp unit,
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
+mlir::FailureOr<SourceUnitStructure> verifyStructuredSourceInterfaceStructure(
     mlir::ModuleOp unit,
     llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
 

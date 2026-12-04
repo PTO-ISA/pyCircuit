@@ -1,11 +1,13 @@
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
+#include "SampledResetMasks.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include <functional>
 #include <memory>
@@ -22,7 +24,11 @@ public:
                       mlir::ModuleOp package)
       : definition(definition), program(program), plan(*definition.clocked), package(package),
         source(definition.module), builder(package.getContext()),
-        hardware(source->getParentOfType<mlir::ModuleOp>()) {}
+        hardware(source->getParentOfType<mlir::ModuleOp>()),
+        explicitStorage(program.namedClockDomains ||
+                        llvm::any_of(plan.variables, [](gfir::VarOp var) {
+                          return bool(var.getResetValue());
+                        })) {}
   LogicalResult run();
 
 private:
@@ -46,17 +52,21 @@ private:
     SmallVector<Value> arguments;
     Value reachedPrefix = {};
     unsigned pathResult = 0;
+    bool covered = false;
   };
 
   struct EffectSnapshot {
     SmallVector<Value> values;
     Value path;
     DictionaryAttr pathIdentity;
+    ArrayAttr invocation;
   };
 
   struct StateWriteDomain {
     ArrayRef<Attribute> fields;
     Value mask;
+    ArrayRef<Attribute> rowFields = {};
+    bool indexed = false;
   };
 
   struct StateWrite {
@@ -73,7 +83,9 @@ private:
     DictionaryAttr registration;
     ArrayRef<gfir::StructuredCheckSite> plannedChecks;
     SmallVector<Attribute> invocation, controls, checks;
-    SmallVector<Value> predicates, reaches;
+    SmallVector<Operation *, 2> localCalls;
+    SmallVector<std::pair<Operation *, uint64_t>, 2> iterations;
+    SmallVector<Value> predicates, reaches, acceptances;
     SmallVector<Attribute> requirements, resources;
     SmallVector<QueueProposal> queueProposals;
     llvm::DenseMap<unsigned, FifoCapture> fifoOutputs;
@@ -81,7 +93,7 @@ private:
     SmallVector<MemoryProposal> memoryProposals;
     llvm::DenseMap<unsigned, SmallVector<Value>> memoryOutputs;
     llvm::DenseMap<unsigned, Value> guardAvailability;
-    llvm::DenseMap<Operation *, EffectSnapshot> effects;
+    llvm::DenseMap<Operation *, SmallVector<EffectSnapshot, 1>> effects;
     SmallVector<Value> rawAncestors;
     SmallVector<Value> rootGuards;
     SmallVector<StateWrite> stateWrites;
@@ -95,6 +107,17 @@ private:
   ac::StaticExprAttr literal(uint64_t value);
   Type bits(unsigned width);
   DictionaryAttr occurrence(StringRef kind, unsigned ordinal);
+  StringRef storagePrimitive(bool plain = false) const {
+    if (plain)
+      return explicitStorage ? "pycircuit.__builtins__.dff_policy"
+                             : "pycircuit.__builtins__.dff";
+    return explicitStorage ? "pycircuit.__builtins__.dffe_policy"
+                           : "pycircuit.__builtins__.dffe";
+  }
+  StringRef resetKind() const {
+    auto kind = source->getAttrOfType<StringAttr>("reset_kind");
+    return kind ? kind.getValue() : "sync";
+  }
   LogicalResult addPrimitive(StringRef kind);
   Value constant(bool one);
   Value binary(StringRef opcode, Value left, Value right);
@@ -117,7 +140,7 @@ private:
   LogicalResult lowerSampled(unsigned index);
   LogicalResult bindTransactionWiring();
   void bindQueueWiring();
-  FailureOr<Value> zero(Type type);
+  FailureOr<Value> idlePayload(Type type);
   LogicalResult makeModule();
   LogicalResult allocate();
   LogicalResult cloneGraph();
@@ -128,7 +151,25 @@ private:
                                          SmallVector<Value> &intents,
                                          IRMapping &mapping,
                                          std::optional<uint64_t> ordinal = {});
-  FailureOr<Value> indexedWrite(Value previous, Value index, Value replacement);
+  using LowerArm = llvm::function_ref<FailureOr<SmallVector<Value>>(
+      Block &, SmallVector<Value> &, SmallVector<Value> &, IRMapping &)>;
+  LogicalResult lowerBranch(gfir::IfOp branch,
+                            const gfir::StructuredClocked &owner,
+                            ArrayRef<unsigned> writes, SmallVector<Value> &local,
+                            SmallVector<Value> &localIntents,
+                            IRMapping &mapping, LowerArm lowerArm,
+                            bool bound = false);
+  using LowerIteration = llvm::function_ref<FailureOr<SmallVector<Value>>(
+      Block &, SmallVector<Value> &, SmallVector<Value> &, IRMapping &, uint64_t)>;
+  LogicalResult lowerLoop(gfir::LoopOp loop, SmallVector<Value> &local,
+                           SmallVector<Value> &localIntents, IRMapping &mapping,
+                           LowerIteration lowerIteration);
+  LogicalResult lowerOrdinal(gfir::OrdinalBitsOp converted, IRMapping &mapping,
+                             std::optional<uint64_t> ordinal);
+  LogicalResult snapshotEffect(gfir::EffectOp effect, IRMapping &mapping);
+  Value splatTable(Value value, ac::TableType table);
+  FailureOr<SmallVector<Value, 2>> indexedWrite(Value previous, Value index,
+       Value replacement, ArrayAttr rowFields = {}, Value path = {});
   LogicalResult bindStorage();
   LogicalResult bindObservations();
   struct MethodPlace {
@@ -139,9 +180,17 @@ private:
   FailureOr<SmallVector<Value>> lowerChildMethod(
       gfir::CallOp call, const gfir::StructuredChildMethod &invocation, unsigned methodIndex,
       SmallVector<Value> &local, SmallVector<Value> &localIntents, IRMapping &mapping,
-      ArrayRef<std::pair<unsigned, MethodPlace>> forwarded = {});
+      ArrayRef<std::pair<unsigned, MethodPlace>> forwarded = {},
+      bool entry = true);
+  FailureOr<std::pair<ac::ModuleOp, ArrayAttr>>
+  resolveReceiver(ArrayRef<gfir::InstanceOp> route);
   DictionaryAttr localStateID(Operation *storage);
   FailureOr<Value> availability(const gfir::StructuredAvailability &sources);
+  FailureOr<Value> captureAvailability(Operation *use, ArrayRef<unsigned> dependencies);
+  LogicalResult lowerCaptureSelections(Operation *site, Value predicate);
+  FailureOr<Value> admitRawFifoPin(gfir::CallOp call, unsigned input,
+                                  Value control, unsigned fifo);
+  FailureOr<Value> rawFifoOutputReady(unsigned fifo);
   FailureOr<Value> projectField(Value value, ArrayRef<StringAttr> path);
 
   const gfir::StructuredDefinition &definition;
@@ -151,6 +200,7 @@ private:
   gfir::ModuleOp source;
   OpBuilder builder;
   ac::HardwareAnalysis hardware;
+  bool explicitStorage;
   ac::ModuleOp target;
   Type bit;
   Value clock, reset, one, none;
@@ -169,14 +219,14 @@ private:
   IRMapping graph;
   SmallVector<Operation *> fifos, memories, states;
   SmallVector<Value> grants, candidates, intents, fifoData;
-  SmallVector<Value> fifoPopPaths, fifoPushPaths;
-  SmallVector<Value> fifoIncomingPops, fifoPopUnions;
+  SmallVector<Value> fifoIncomingPops, fifoPopPaths, fifoPushPaths;
   SmallVector<unsigned> fifoIncomingOrder;
   SmallVector<Attribute> queueWriters, externalPops;
   llvm::DenseMap<unsigned, Value> selectAvailability;
   llvm::DenseMap<unsigned, Value> inputCompanions;
   llvm::DenseMap<unsigned, Value> fieldInputCompanions;
   llvm::DenseMap<std::pair<Operation *, unsigned>, Value> pureCompanions;
+  llvm::DenseMap<unsigned, Value> admittedRawFifoReady;
   bool sampledQueues = false;
   SmallVector<Value> sampledEnables;
   SmallVector<unsigned> stateWriterCounts;
@@ -184,10 +234,11 @@ private:
   SmallVector<Attribute> transactionWriters;
   SmallVector<Operation *> sampledRules;
   struct MemoryIssue {
+    gfir::StructuredMemoryUse use;
     Value path;
     SmallVector<Value> arguments;
   };
-  llvm::DenseMap<Operation *, MemoryIssue> memoryIssues;
+  SmallVector<SmallVector<MemoryIssue, 0>> memoryIssues;
   SampledContext *sampled = nullptr;
   SmallVector<std::pair<Operation *, Operation *>> graphOperations;
 };
@@ -241,7 +292,11 @@ Type ClockedMaterializer::bits(unsigned width) {
 }
 
 LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
-  std::string name = ("pycircuit.__builtins__." + kind).str();
+  bool plainRegister = kind == "dff";
+  bool isRegister = plainRegister || kind == "dffe";
+  bool useRegisterPolicy = isRegister && explicitStorage;
+  std::string name = isRegister ? storagePrimitive(plainRegister).str()
+                                : ("pycircuit.__builtins__." + kind).str();
   for (Operation &op : *package.getBody()) {
     auto symbol = op.getAttrOfType<StringAttr>("sym_name");
     if (!symbol || symbol.getValue() != name)
@@ -268,6 +323,14 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
   SmallVector<StringRef> outputNames = fifo
       ? SmallVector<StringRef>{"ready", "valid", "data", "local_capacity"}
       : SmallVector<StringRef>{"q"};
+  if (plainRegister) {
+    inputs.erase(inputs.begin() + 2);
+    inputNames.erase(inputNames.begin() + 2);
+  }
+  if (useRegisterPolicy) {
+    inputs.push_back(payload);
+    inputNames.push_back("reset_value");
+  }
   if (memory) {
     // Keep the canonical primitive's address and byte-mask widths symbolic.
     auto provenance = literal(0).getTree();
@@ -348,7 +411,7 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
           builder.getNamedAttr("name", builder.getStringAttr(parameter)),
           builder.getNamedAttr("type", TypeAttr::get(ac::MathIntType::get(builder.getContext())))}));
   }
-  make(ac::ModuleImportOp::getOperationName(), {}, {}, {
+  auto *imported = make(ac::ModuleImportOp::getOperationName(), {}, {}, {
       builder.getNamedAttr("sym_name", builder.getStringAttr(name)),
       builder.getNamedAttr("semantic_kind", builder.getStringAttr("hardware")),
       builder.getNamedAttr("source_owner", builder.getDictionaryAttr({
@@ -361,6 +424,8 @@ LogicalResult ClockedMaterializer::addPrimitive(StringRef kind) {
       builder.getNamedAttr("type_parameters", builder.getStrArrayAttr({"T"})),
       builder.getNamedAttr("primitive_kind", builder.getStringAttr(kind)),
       builder.getNamedAttr("dependency_summary", builder.getArrayAttr(dependencies))});
+  if (useRegisterPolicy)
+    imported->setAttr("ac.register_contract", builder.getI64IntegerAttr(3));
   return success();
 }
 
@@ -405,7 +470,8 @@ FailureOr<Value> ClockedMaterializer::composeState(
         if (domain.fields.empty())
           selected.push_back(domain);
         else if (domain.fields.front() == name)
-          selected.push_back({domain.fields.drop_front(), domain.mask});
+          selected.push_back({domain.fields.drop_front(), domain.mask,
+                              domain.rowFields, domain.indexed});
       }
       Value oldField = project(previous);
       if (selected.empty()) {
@@ -418,9 +484,41 @@ FailureOr<Value> ClockedMaterializer::composeState(
     }
     return make(ac::StructCreateOp::getOperationName(), fields, {type})->getResult(0);
   }
-  if (llvm::any_of(domains, [](const auto &domain) { return !domain.fields.empty(); }) ||
-      (isa<ac::TableType>(type) && domains.size() != 1))
-    return source.emitOpError("cannot compose overlapping Table write domains");
+  if (llvm::any_of(domains, [](const auto &domain) { return !domain.fields.empty(); }))
+    return source.emitOpError("write domain has fields beyond its Struct payload");
+  if (auto table = dyn_cast<ac::TableType>(type);
+      table && (domains.size() != 1 || domains.front().indexed)) {
+    auto size = hardware.getTableSize(table, {}, source);
+    if (failed(size))
+      return failure();
+    SmallVector<Value> inputs{previous, candidate, splatTable(enable, table)};
+    for (const auto &domain : domains)
+      inputs.push_back(domain.indexed ? domain.mask : splatTable(domain.mask, table));
+    OperationState operation(source.getLoc(), ac::TableMapOp::getOperationName());
+    operation.addOperands(inputs);
+    operation.addTypes({type});
+    operation.addAttribute("shape", table.getShape());
+    operation.addAttribute("operandSegmentSizes",
+                           builder.getDenseI32ArrayAttr({static_cast<int32_t>(inputs.size()), 0}));
+    operation.addRegion();
+    auto *map = builder.create(operation);
+    auto *body = new Block;
+    map->getRegion(0).push_back(body);
+    body->addArgument(bits(std::max(1u, llvm::Log2_64_Ceil(*size))), source.getLoc());
+    auto oldRow = body->addArgument(table.getElementType(), source.getLoc());
+    auto newRow = body->addArgument(table.getElementType(), source.getLoc());
+    auto enabled = body->addArgument(bit, source.getLoc());
+    SmallVector<StateWriteDomain> rowDomains;
+    for (const auto &domain : domains)
+      rowDomains.push_back({domain.rowFields, body->addArgument(bit, source.getLoc())});
+    OpBuilder::InsertionGuard insertion(builder);
+    builder.setInsertionPointToEnd(body);
+    auto row = composeState(oldRow, newRow, enabled, rowDomains);
+    if (failed(row))
+      return failure();
+    make(ac::YieldOp::getOperationName(), {*row}, {});
+    return map->getResult(0);
+  }
   Value mask = domains.front().mask;
   for (const auto &domain : domains.drop_front())
     mask = binary("or", mask, domain.mask);
@@ -485,6 +583,7 @@ FailureOr<unsigned> ClockedMaterializer::addControl(StringRef kind, Operation *s
   }
   sampled->predicates.push_back(raw);
   sampled->reaches.push_back(reached);
+  sampled->acceptances.push_back(accepted);
   sampled->prefix = binary("and", sampled->prefix, accepted);
   return ordinal;
 }
@@ -510,7 +609,9 @@ LogicalResult ClockedMaterializer::lowerFifo(
   auto captured = sampled->fifoOutputs.find(use.fifo);
   if (captured == sampled->fifoOutputs.end())
     return call.emitOpError("missing committed FIFO response captures");
-  Value rawPath = rawStatementPath();
+  const bool unconditionalPop = use.access == gfir::StructuredFifoAccess::Out &&
+                                sampled->rawAncestors.empty();
+  Value rawPath = unconditionalPop ? one : rawStatementPath();
   const auto &capture = captured->second;
   bool push = use.access == gfir::StructuredFifoAccess::In;
   Value predicate = push ? capture.capacity : capture.valid;
@@ -536,8 +637,10 @@ LogicalResult ClockedMaterializer::lowerFifo(
       prospective.append("prior_pops", builder.getArrayAttr(priorPops));
     }
   }
-  Value selected = make(ac::BitsSelectOp::getOperationName(),
-                       {rawPath, predicate, one}, {bit})->getResult(0);
+  Value selected = predicate;
+  if (!unconditionalPop)
+    selected = make(ac::BitsSelectOp::getOperationName(),
+                    {rawPath, predicate, one}, {bit})->getResult(0);
   auto control = addControl("resource_available", call, selected);
   if (failed(control))
     return failure();
@@ -560,6 +663,41 @@ LogicalResult ClockedMaterializer::lowerFifo(
     if (use.access == gfir::StructuredFifoAccess::Out)
       sampled->queueProposals.push_back({use.fifo, *control, rawPath});
     mapping.map(call.getOutputs().front(), capture.data);
+  }
+  return success();
+}
+
+FailureOr<Value> ClockedMaterializer::captureAvailability(
+    Operation *use, ArrayRef<unsigned> dependencies) {
+  Value result = one;
+  for (unsigned dependency : dependencies) {
+    Value next = sampled->guardAvailability.lookup(dependency);
+    if (!next)
+      return use->emitOpError("missing required data-use availability");
+    result = result == one ? next : binary("and", result, next);
+  }
+  return result;
+}
+
+LogicalResult ClockedMaterializer::lowerCaptureSelections(Operation *site, Value predicate) {
+  if (!sampled)
+    return success();
+  auto found = plan.captureSelections.find(site);
+  if (found == plan.captureSelections.end())
+    return success();
+  for (const auto &selection : found->second) {
+    if (selection.calls != sampled->localCalls ||
+        selection.iterations != sampled->iterations)
+      continue;
+    auto condition = captureAvailability(site, selection.predicate);
+    auto onTrue = captureAvailability(site, selection.onTrue);
+    auto onFalse = captureAvailability(site, selection.onFalse);
+    if (failed(condition) || failed(onTrue) || failed(onFalse))
+      return failure();
+    Value chosen = make(ac::BitsSelectOp::getOperationName(),
+                        {predicate, *onTrue, *onFalse}, {bit})->getResult(0);
+    sampled->guardAvailability.try_emplace(
+        selection.result, *condition == one ? chosen : binary("and", *condition, chosen));
   }
   return success();
 }
@@ -602,11 +740,23 @@ LogicalResult ClockedMaterializer::lowerMemory(
     if (control >= sampled->plannedChecks.size())
       return call.emitOpError("missing verified Memory argument obligation");
     const auto &check = sampled->plannedChecks[control];
-    // Primitive responses and the admitted ordinary captures have total
-    // availability. A synchronous response's live prerequisite was admitted at
-    // its result call. Payload X/Z remains intact for native enabled-pin checks.
+    Value availability = one;
+    if (auto uses = plan.dataCaptureUses.find(call);
+        uses != plan.dataCaptureUses.end()) {
+      auto use = llvm::find_if(uses->second, [&](const auto &candidate) {
+        return candidate.operand == ordinal &&
+               candidate.calls == sampled->localCalls &&
+               candidate.iterations == sampled->iterations;
+      });
+      if (use != uses->second.end()) {
+        auto available = captureAvailability(call, use->captures);
+        if (failed(available))
+          return failure();
+        availability = *available;
+      }
+    }
     Value available = make(ac::ValueRequireOp::getOperationName(),
-        {payload, one, rawPath}, {bit}, {
+        {payload, availability, rawPath}, {bit}, {
         builder.getNamedAttr("occurrence", check.id.get("check")),
         builder.getNamedAttr("source_location", check.location)})->getResult(0);
     if (failed(addControl("value_available", call, available)))
@@ -623,6 +773,41 @@ LogicalResult ClockedMaterializer::lowerMemory(
     // The asynchronous address belongs to this reached point, before loaded
     // data can influence a later guard or final atomic write admission.
     proposal.reachedPrefix = sampled->prefix;
+    auto executionPath = [&](unsigned control) {
+      return cast<DictionaryAttr>(sampled->controls[control])
+          .getAs<DictionaryAttr>("path");
+    };
+    auto walkArms = [&](DictionaryAttr path, auto callback) {
+      while (auto selection = path.getAs<IntegerAttr>("selection")) {
+        unsigned branch = selection.getInt();
+        callback(branch, path.getAs<BoolAttr>("when_true").getValue());
+        path = executionPath(branch);
+      }
+    };
+    llvm::SmallDenseMap<unsigned, bool, 4> readArms;
+    walkArms(sampled->pathIdentity, [&](unsigned branch, bool whenTrue) {
+      readArms.try_emplace(branch, whenTrue);
+    });
+    if (!readArms.empty()) {
+      SmallVector<Value> retained;
+      for (auto [index, accepted] : llvm::enumerate(sampled->acceptances)) {
+        bool opposite = false;
+        walkArms(executionPath(index), [&](unsigned branch, bool whenTrue) {
+          auto arm = readArms.find(branch);
+          opposite |= arm != readArms.end() && arm->second != whenTrue;
+        });
+        if (!opposite)
+          retained.push_back(accepted);
+      }
+      if (retained.size() != sampled->acceptances.size()) {
+        // An opposite arm cannot inhibit this address. Its diagnostic
+        // remains on its own reached path, and the common selector's
+        // knownness check stays in the prefix.
+        proposal.reachedPrefix = one;
+        for (Value accepted : retained)
+          proposal.reachedPrefix = binary("and", proposal.reachedPrefix, accepted);
+      }
+    }
     auto outputs = sampled->memoryOutputs.find(use.memory);
     if (outputs == sampled->memoryOutputs.end())
       return call.emitOpError("missing canonical asynchronous Memory data capture");
@@ -632,19 +817,29 @@ LogicalResult ClockedMaterializer::lowerMemory(
   return success();
 }
 
-FailureOr<Value> ClockedMaterializer::zero(Type type) {
-  if (isa<ac::BitsType>(type)) {
-    auto width = hardware.getPackedWidth(type, {}, source);
-    if (failed(width))
+FailureOr<Value> ClockedMaterializer::idlePayload(Type type) {
+  if (isa<ac::BitsType>(type))
+    return make(ac::BitsConstantOp::getOperationName(), {}, {type}, {
+        builder.getNamedAttr("value", literal(0))})->getResult(0);
+  if (auto enumeration = dyn_cast<ac::EnumType>(type)) {
+    auto definition = hardware.resolveEnum(enumeration, source);
+    if (failed(definition))
       return failure();
-    return make(ac::BitsConstant4Op::getOperationName(), {}, {type}, {
-        builder.getNamedAttr("pattern", builder.getStringAttr(std::string(*width, '0')))})->getResult(0);
+    return make(ac::EnumCreateOp::getOperationName(), {}, {type}, {
+        builder.getNamedAttr("member", definition->members.front().name)})->getResult(0);
+  }
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    auto element = idlePayload(table.getElementType());
+    if (failed(element))
+      return failure();
+    return make(ac::TableSplatOp::getOperationName(), {*element}, {type}, {
+        builder.getNamedAttr("shape", table.getShape())})->getResult(0);
   }
   auto structure = hardware.lookupStruct(cast<ac::StructType>(type));
   SmallVector<Value> fields;
   for (Attribute raw : structure.getFields()) {
     auto field = cast<DictionaryAttr>(raw);
-    auto value = zero(field.getAs<TypeAttr>("type").getValue());
+    auto value = idlePayload(field.getAs<TypeAttr>("type").getValue());
     if (failed(value))
       return failure();
     fields.push_back(*value);
@@ -714,8 +909,8 @@ LogicalResult ClockedMaterializer::makeModule() {
   // Keep incoming demand order identical to the actual sampled Rule/resource
   // inventory. These root-default-zero ports follow the existing state suffix.
   fifoIncomingPops.resize(plan.fifos.size());
-  fifoPopUnions.resize(plan.fifos.size());
   SmallVector<std::pair<unsigned, unsigned>> fifoInputs;
+  llvm::SmallDenseSet<unsigned> fifoInputSet;
   for (unsigned node : definition.order) {
     if (node < definition.wires.size() || node >= definition.firstClockedCallNode())
       continue;
@@ -727,6 +922,8 @@ LogicalResult ClockedMaterializer::makeModule() {
           !plan.fifos[use->second.fifo].localPopCredit)
         return;
       unsigned fifo = use->second.fifo;
+      if (!fifoInputSet.insert(fifo).second)
+        return;
       fifoIncomingOrder.push_back(fifo);
       fifoInputs.emplace_back(fifo, inputs.size());
       inputs.push_back(bit);
@@ -763,6 +960,10 @@ LogicalResult ClockedMaterializer::makeModule() {
   state.addAttribute("ac.domain_inputs", builder.getDictionaryAttr({
       builder.getNamedAttr("clock", builder.getI64IntegerAttr(sourceInputs - 2)),
       builder.getNamedAttr("reset", builder.getI64IntegerAttr(sourceInputs - 1))}));
+  if (program.namedClockDomains) {
+    state.addAttribute("ac.domain_params", builder.getStrArrayAttr({"default"}));
+    state.addAttribute("ac.default_domain", builder.getStringAttr("default"));
+  }
   state.addRegion();
   target = cast<ac::ModuleOp>(builder.create(state));
   auto *body = new Block;
@@ -824,6 +1025,7 @@ LogicalResult ClockedMaterializer::allocate() {
             literal(memory.addressWidth), literal(memory.depth)})),
         builder.getNamedAttr("type_arguments", builder.getArrayAttr({TypeAttr::get(memory.element)}))}));
   }
+  memoryIssues.resize(plan.memories.size());
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
     Type type = var.getInitial().getType();
@@ -831,12 +1033,18 @@ LogicalResult ClockedMaterializer::allocate() {
     SmallVector<NamedAttribute> attrs{
         builder.getNamedAttr("instance_name", var.getSymNameAttr()),
         builder.getNamedAttr("occurrence", occurrence("state", index)),
-        builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), "pycircuit.__builtins__.dffe")),
+        builder.getNamedAttr("callee", FlatSymbolRefAttr::get(builder.getContext(), storagePrimitive())),
         builder.getNamedAttr("parameters", builder.getArrayAttr({})),
         builder.getNamedAttr("type_arguments", builder.getArrayAttr({
             TypeAttr::get(table ? table.getElementType() : type)}))};
     if (table)
       attrs.push_back(builder.getNamedAttr("shape", table.getShape()));
+    if (explicitStorage)
+      attrs.append({
+          builder.getNamedAttr("edge", builder.getStringAttr("posedge")),
+          builder.getNamedAttr("reset_kind", builder.getStringAttr(resetKind())),
+          builder.getNamedAttr("reset_polarity", builder.getStringAttr("high")),
+          builder.getNamedAttr("init_kind", builder.getStringAttr("explicit"))});
     states.push_back(make(table ? ac::CollectionOp::getOperationName()
                                  : ac::InstanceOp::getOperationName(), {}, {type}, attrs));
     candidates.push_back(states.back()->getResult(0));
@@ -893,6 +1101,9 @@ LogicalResult ClockedMaterializer::cloneGraph() {
       state.addAttribute("type_arguments", builder.getArrayAttr({}));
       state.addAttribute("occurrence", occurrence("child", graphOperations.size()));
       planned = plannedCalls.lookup(&op);
+      if (planned && program.namedClockDomains)
+        state.addAttribute("ac.domain_bindings", builder.getDictionaryAttr({
+            builder.getNamedAttr("default", builder.getStringAttr("default"))}));
       if (!planned) {
         for (const auto &child : program.definitions) {
           auto module = child.module;
@@ -923,11 +1134,11 @@ LogicalResult ClockedMaterializer::cloneGraph() {
         }
     } else {
       state.addAttributes(op.getAttrs());
-      if (isa<gfir::RegisterOp>(op)) {
+      if (isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(op))
         state.name = OperationName(ac::InstanceOp::getOperationName(),
                                    builder.getContext());
+      if (isa<gfir::RegisterOp>(op))
         state.addAttribute("parameters", builder.getArrayAttr({}));
-      }
     }
     for (unsigned index = 0; index < op.getNumRegions(); ++index)
       state.addRegion();
@@ -1097,18 +1308,31 @@ LogicalResult ClockedMaterializer::bindGraph() {
   return success();
 }
 
-FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
-                                                   Value replacement) {
+Value ClockedMaterializer::splatTable(Value value, ac::TableType table) {
+  auto type = ac::TableType::get(builder.getContext(), table.getShape(), value.getType());
+  return make(ac::TableSplatOp::getOperationName(), {value}, {type}, {
+      builder.getNamedAttr("shape", table.getShape())})->getResult(0);
+}
+
+FailureOr<SmallVector<Value, 2>> ClockedMaterializer::indexedWrite(
+    Value previous, Value index, Value replacement, ArrayAttr rowFields, Value path) {
   auto table = cast<ac::TableType>(previous.getType());
   auto size = hardware.getTableSize(table, {}, source);
   auto indexWidth = hardware.getPackedWidth(index.getType(), {}, source);
   if (failed(size) || failed(indexWidth))
     return failure();
   OperationState state(source.getLoc(), ac::TableMapOp::getOperationName());
-  state.addOperands({previous, index, replacement});
   state.addTypes({table});
   state.addAttribute("shape", table.getShape());
-  state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
+  if (path) {
+    state.addOperands({previous, splatTable(index, table),
+                       splatTable(replacement, table), splatTable(path, table)});
+    state.addTypes({ac::TableType::get(builder.getContext(), table.getShape(), bit)});
+    state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({4, 0}));
+  } else {
+    state.addOperands({previous, index, replacement});
+    state.addAttribute("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 2}));
+  }
   state.addRegion();
   auto *mapped = builder.create(state);
   auto *body = new Block;
@@ -1119,6 +1343,9 @@ FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
   Value old = body->addArgument(table.getElementType(), source.getLoc());
   Value actual = body->addArgument(index.getType(), source.getLoc());
   Value value = body->addArgument(replacement.getType(), source.getLoc());
+  Value rowPath;
+  if (path)
+    rowPath = body->addArgument(bit, source.getLoc());
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPointToEnd(body);
   Type comparedType = *indexWidth > ordinalWidth ? index.getType() : ordinalType;
@@ -1135,17 +1362,55 @@ FailureOr<Value> ClockedMaterializer::indexedWrite(Value previous, Value index,
   actual = widen(actual);
   Value equal = make(ac::BitsCompareOp::getOperationName(), {ordinal, actual}, {bit}, {
       builder.getNamedAttr("predicate", builder.getStringAttr("eq"))})->getResult(0);
-  Value next = merge(old, equal, value);
-  make(ac::YieldOp::getOperationName(), {next}, {});
-  return mapped->getResult(0);
+  if (!rowFields)
+    rowFields = builder.getArrayAttr({});
+  Value next = make(ac::ValueMergeOp::getOperationName(), {old, equal, value},
+      {old.getType(), bit}, {
+          builder.getNamedAttr("paths", builder.getArrayAttr({rowFields})),
+          builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})
+      ->getResult(0);
+  SmallVector<Value, 2> yielded{next};
+  if (rowPath)
+    yielded.push_back(binary("and", rowPath, equal));
+  make(ac::YieldOp::getOperationName(), yielded, {});
+  return SmallVector<Value, 2>(mapped->getResults().begin(),
+                               mapped->getResults().end());
 }
 
 FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
     gfir::CallOp call, const gfir::StructuredChildMethod &invocation, unsigned methodIndex,
     SmallVector<Value> &local, SmallVector<Value> &localIntents, IRMapping &mapping,
-    ArrayRef<std::pair<unsigned, MethodPlace>> forwarded) {
-  const auto &child = *program.definitions[invocation.definition].clocked;
+    ArrayRef<std::pair<unsigned, MethodPlace>> forwarded, bool entry) {
+  const auto &child = invocation.path.empty()
+      ? plan : *program.definitions[invocation.definition].clocked;
   auto method = child.methods[methodIndex];
+  if (sampled) {
+    unsigned check = sampled->controls.size();
+    if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
+      return call.emitOpError("bound Method has no verified call occurrence");
+    DictionaryAttr receiver;
+    if (!entry) {
+      // Source check frames resolve their path from the Rule's physical root.
+      // A call on self inherits the receiver already resolved by its caller.
+      receiver = cast<DictionaryAttr>(sampled->invocation.back())
+                     .getAs<DictionaryAttr>("receiver");
+    } else {
+      auto path = resolveReceiver(invocation.path);
+      if (failed(path))
+        return failure();
+      receiver = builder.getDictionaryAttr({
+          builder.getNamedAttr("instance_path", path->second)});
+    }
+    sampled->invocation.push_back(builder.getDictionaryAttr({
+        builder.getNamedAttr("call", sampled->plannedChecks[check].callSite),
+        builder.getNamedAttr("receiver", receiver)}));
+  }
+  auto popFrame = llvm::scope_exit([&] {
+    if (sampled)
+      sampled->invocation.pop_back();
+  });
+  if (sampled && failed(addControl("callable_guard", method, one)))
+    return failure();
   auto boundPlace = [&](unsigned ordinal) -> std::optional<MethodPlace> {
     if (!call.getBindingsAttr())
       return std::nullopt;
@@ -1165,17 +1430,36 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
     }
     return std::nullopt;
   };
+  auto receiverPlace = [&](unsigned state) -> std::optional<MethodPlace> {
+    if (invocation.path.empty())
+      return MethodPlace{state, nullptr, {}};
+    for (auto [ordinal, receiver] : invocation.states)
+      if (ordinal == state)
+        return MethodPlace{childSlots.lookup(receiver), nullptr, {}};
+    return std::nullopt;
+  };
   auto statePlace = [&](Operation *op) -> std::optional<MethodPlace> {
     auto formal = child.formalAccesses.find(op);
     if (formal != child.formalAccesses.end())
       return boundPlace(formal->second);
-    if (invocation.path.empty())
-      return MethodPlace{child.stateAccesses.lookup(op), nullptr, {}};
-    for (auto [ordinal, receiver] : invocation.states)
-      if (ordinal == child.stateAccesses.lookup(op))
-        return MethodPlace{childSlots.lookup(receiver), nullptr, {}};
-    return std::nullopt;
+    return receiverPlace(child.stateAccesses.lookup(op));
   };
+  SmallVector<unsigned> writes;
+  const auto &effects = child.directMethodEffects.find(methodIndex)->second;
+  for (unsigned state : effects.writes) {
+    auto place = receiverPlace(state);
+    if (!place)
+      return call.emitOpError("missing verified child state slot");
+    writes.push_back(place->slot);
+  }
+  for (unsigned formal : effects.formalWrites) {
+    auto place = boundPlace(formal);
+    if (!place)
+      return call.emitOpError("missing verified writable formal slot");
+    writes.push_back(place->slot);
+  }
+  llvm::sort(writes);
+  writes.erase(std::unique(writes.begin(), writes.end()), writes.end());
   auto project = [&](Value value, const gfir::StructuredWritePath *path) {
     if (path)
       for (auto [field, type] : llvm::zip(path->fields, path->types))
@@ -1183,8 +1467,8 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
             builder.getNamedAttr("field", field)})->getResult(0);
     return value;
   };
-  auto readPlace = [&](const MethodPlace &place) {
-    Value value = project(local[place.slot], place.projection);
+  auto readPlace = [&](const MethodPlace &place, ArrayRef<Value> candidates) {
+    Value value = project(candidates[place.slot], place.projection);
     if (place.index)
       value = make(ac::TableGetOp::getOperationName(), {value, place.index},
                    {cast<ac::TableType>(value.getType()).getElementType(), bit})->getResult(0);
@@ -1194,65 +1478,100 @@ FailureOr<SmallVector<Value>> ClockedMaterializer::lowerChildMethod(
   unsigned supplied = 0;
   for (BlockArgument argument : method.getBody().front().getArguments()) {
     auto place = boundPlace(argument.getArgNumber());
-    nested.map(argument, place ? readPlace(*place) : mapping.lookup(call.getInputs()[supplied++]));
+    nested.map(argument, place ? readPlace(*place, local)
+                               : mapping.lookup(call.getInputs()[supplied++]));
   }
-  for (Operation &op : method.getBody().front()) {
-    if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-      SmallVector<Value> results;
-      for (Value value : yield.getValues())
-        results.push_back(nested.lookup(value));
-      return results;
-    }
-    if (auto read = dyn_cast<gfir::ReadOp>(op)) {
-      auto place = statePlace(read);
-      if (!place)
-        return read.emitOpError("missing verified child state slot");
-      nested.map(read.getValue(), readPlace(*place));
-    } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
-      auto place = statePlace(write);
-      if (!place)
-        return write.emitOpError("missing verified child state slot");
-      if (auto path = child.writePaths.find(write); path != child.writePaths.end())
-        place->projection = &path->second;
-      if (write.getIndex())
-        place->index = nested.lookup(write.getIndex());
-      auto &current = local[place->slot];
-      Value value = nested.lookup(write.getValue());
-      if (place->index) {
-        auto next = indexedWrite(project(current, place->projection), place->index, value);
-        if (failed(next))
+  auto lowerRegion = [&](auto &&self, Block &body, SmallVector<Value> &local,
+                         SmallVector<Value> &localIntents, IRMapping &nested,
+                         std::optional<uint64_t> ordinal = {})
+      -> FailureOr<SmallVector<Value>> {
+    auto recurse = [&](Block &arm, SmallVector<Value> &state,
+                       SmallVector<Value> &intents, IRMapping &mapping) {
+      return self(self, arm, state, intents, mapping);
+    };
+    for (Operation &op : body) {
+      if (isa<gfir::YieldOp, gfir::StepOp>(op)) {
+        SmallVector<Value> results;
+        ValueRange returned = isa<gfir::StepOp>(op)
+            ? ValueRange(cast<gfir::StepOp>(op).getValues()) : ValueRange(op.getOperands());
+        for (Value value : returned)
+          results.push_back(nested.lookup(value));
+        return results;
+      }
+      if (auto converted = dyn_cast<gfir::OrdinalBitsOp>(op)) {
+        if (failed(lowerOrdinal(converted, nested, ordinal)))
           return failure();
-        value = *next;
-      }
-      if (place->projection)
-        value = make(ac::ValueMergeOp::getOperationName(), {current, one, value},
-            {current.getType(), bit}, {
-            builder.getNamedAttr("paths", builder.getArrayAttr({place->projection->fields})),
-            builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
-      current = value;
-      localIntents[place->slot] = one;
-    } else if (auto invoke = dyn_cast<gfir::CallOp>(op)) {
-      SmallVector<std::pair<unsigned, MethodPlace>> nextBindings;
-      if (auto forwarding = child.forwardedFormals.find(invoke);
-          forwarding != child.forwardedFormals.end()) {
-        for (auto [formal, actual] : forwarding->second) {
-          auto place = boundPlace(actual);
-          if (!place)
-            return invoke.emitOpError("missing verified forwarded formal slot");
-          nextBindings.emplace_back(formal, *place);
+      } else if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
+        auto lowerIteration = [&](Block &body, SmallVector<Value> &state,
+                                  SmallVector<Value> &intents, IRMapping &mapping,
+                                  uint64_t index) {
+          return self(self, body, state, intents, mapping, index);
+        };
+        if (failed(lowerLoop(loop, local, localIntents, nested, lowerIteration)))
+          return failure();
+      } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
+        auto place = statePlace(read);
+        if (!place)
+          return read.emitOpError("missing verified child state slot");
+        nested.map(read.getValue(), readPlace(*place, local));
+      } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
+        auto place = statePlace(write);
+        if (!place)
+          return write.emitOpError("missing verified child state slot");
+        if (auto path = child.writePaths.find(write); path != child.writePaths.end())
+          place->projection = &path->second;
+        if (write.getIndex())
+          place->index = nested.lookup(write.getIndex());
+        auto &current = local[place->slot];
+        Value value = nested.lookup(write.getValue());
+        if (place->index) {
+          auto next = indexedWrite(project(current, place->projection), place->index,
+                                   value, write.getRowFieldsAttr());
+          if (failed(next))
+            return failure();
+          value = next->front();
         }
+        if (place->projection)
+          value = make(ac::ValueMergeOp::getOperationName(), {current, one, value},
+              {current.getType(), bit}, {
+              builder.getNamedAttr("paths", builder.getArrayAttr({place->projection->fields})),
+              builder.getNamedAttr("operandSegmentSizes", builder.getDenseI32ArrayAttr({1, 1, 1}))})->getResult(0);
+        current = value;
+        localIntents[place->slot] = one;
+      } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+        if (failed(snapshotEffect(effect, nested)))
+          return failure();
+      } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+        if (failed(addControl("ordered_guard", guard, nested.lookup(guard.getPredicate()))))
+          return failure();
+      } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
+        if (failed(lowerBranch(branch, child, writes, local, localIntents, nested,
+                               recurse, /*bound=*/true)))
+          return failure();
+      } else if (auto invoke = dyn_cast<gfir::CallOp>(op)) {
+        SmallVector<std::pair<unsigned, MethodPlace>> nextBindings;
+        if (auto forwarding = child.forwardedFormals.find(invoke);
+            forwarding != child.forwardedFormals.end()) {
+          for (auto [formal, actual] : forwarding->second) {
+            auto place = boundPlace(actual);
+            if (!place)
+              return invoke.emitOpError("missing verified forwarded formal slot");
+            nextBindings.emplace_back(formal, *place);
+          }
+        }
+        auto results = lowerChildMethod(invoke, invocation, child.methodCalls.lookup(invoke),
+                                        local, localIntents, nested, nextBindings, /*entry=*/false);
+        if (failed(results))
+          return failure();
+        for (auto [result, value] : llvm::zip(invoke.getOutputs(), *results))
+          nested.map(result, value);
+      } else {
+        builder.clone(op, nested);
       }
-      auto results = lowerChildMethod(invoke, invocation, child.methodCalls.lookup(invoke),
-                                      local, localIntents, nested, nextBindings);
-      if (failed(results))
-        return failure();
-      for (auto [result, value] : llvm::zip(invoke.getOutputs(), *results))
-        nested.map(result, value);
-    } else {
-      builder.clone(op, nested);
     }
-  }
-  return method.emitOpError("verified child Method has no yield");
+    return method.emitOpError("verified child Method has no yield");
+  };
+  return lowerRegion(lowerRegion, method.getBody().front(), local, localIntents, nested);
 }
 
 DictionaryAttr ClockedMaterializer::localStateID(Operation *storage) {
@@ -1270,22 +1589,31 @@ std::optional<unsigned> ClockedMaterializer::incomingLocal(unsigned state) const
   return {};
 }
 
-FailureOr<DictionaryAttr>
-ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
+FailureOr<std::pair<ac::ModuleOp, ArrayAttr>>
+ClockedMaterializer::resolveReceiver(ArrayRef<gfir::InstanceOp> route) {
   ac::ModuleOp owner = target;
   SmallVector<Attribute> path;
-  for (auto original : route.path) {
+  for (auto original : route) {
     ac::InstanceOp selected;
     for (auto instance : owner.getBody().front().getOps<ac::InstanceOp>())
       if (instance.getInstanceName() == original.getSymName()) selected = instance;
     if (!selected)
-      return original.emitOpError("state route requires an allocated instance");
+      return original.emitOpError("receiver route requires an allocated instance");
     path.push_back(selected->getAttr("occurrence"));
     owner = dyn_cast_or_null<ac::ModuleOp>(
         SymbolTable::lookupSymbolIn(package, selected.getCalleeAttr()));
     if (!owner)
-      return original.emitOpError("state route requires a lowered Module");
+      return original.emitOpError("receiver route requires a lowered Module");
   }
+  return std::pair{owner, builder.getArrayAttr(path)};
+}
+
+FailureOr<DictionaryAttr>
+ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
+  auto receiver = resolveReceiver(route.path);
+  if (failed(receiver))
+    return failure();
+  auto [owner, path] = *receiver;
   auto variable = program.definitions[route.definition].clocked->variables[route.state];
   Operation *storage = nullptr;
   for (auto &allocation : owner.getBody().front())
@@ -1295,7 +1623,7 @@ ClockedMaterializer::routeStateID(const gfir::StructuredStateRoute &route) {
   if (!storage)
     return variable.emitOpError("state route requires allocated storage");
   NamedAttrList id(localStateID(storage));
-  id.set("owner", builder.getDictionaryAttr({builder.getNamedAttr("instance_path", builder.getArrayAttr(path))}));
+  id.set("owner", builder.getDictionaryAttr({builder.getNamedAttr("instance_path", path)}));
   return id.getDictionary(builder.getContext());
 }
 
@@ -1345,6 +1673,61 @@ FailureOr<Value> ClockedMaterializer::availability(
   return result ? result : one;
 }
 
+FailureOr<Value> ClockedMaterializer::admitRawFifoPin(
+    gfir::CallOp call, unsigned input, Value control, unsigned fifo) {
+  if (definition.wireAvailability.empty())
+    return control;
+  Value authored = call.getInputs()[input];
+  auto wires = definition.valueWires.find(authored);
+  if (wires == definition.valueWires.end())
+    return call.emitOpError("missing verified raw FIFO pin dependency");
+  gfir::StructuredAvailability sources;
+  for (unsigned wire : wires->second)
+    llvm::append_range(sources, definition.wireAvailability[wire]);
+  if (sources.empty())
+    return control;
+  llvm::sort(sources);
+  sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+  auto available = availability(sources);
+  if (failed(available))
+    return failure();
+
+  auto loc = dyn_cast<FileLineColLoc>(call.getLoc());
+  auto path = source.getSourceOwner().getAs<StringAttr>("path");
+  // Parsed anchors may point at the generated GFIR text. Such coordinates
+  // are not source positions for an internal availability witness.
+  const bool sourcePosition = loc && loc.getFilename() == path;
+  auto line = builder.getI64IntegerAttr(sourcePosition ? loc.getLine() : 1);
+  auto column = builder.getI64IntegerAttr(sourcePosition ? loc.getColumn() : 1);
+  auto span = builder.getDictionaryAttr({
+      builder.getNamedAttr("path", path), builder.getNamedAttr("line", line),
+      builder.getNamedAttr("column", column), builder.getNamedAttr("end_line", line),
+      builder.getNamedAttr("end_column", column)});
+  StringRef kind = "fifo_ready";
+  if (input == 1)
+    kind = "fifo_payload";
+  else if (call.getInterfaceAttr().getValue() == "raw_in")
+    kind = "fifo_valid";
+  Value required = make(ac::ValueRequireOp::getOperationName(),
+      {graph.lookup(authored), *available, one}, {bit}, {
+      builder.getNamedAttr("occurrence", occurrence(kind, fifo)),
+      builder.getNamedAttr("source_location", span)})->getResult(0);
+  // Availability controls whether a transfer is attempted. The authored
+  // four-state control and payload are unchanged on the available path.
+  return make(ac::BitsSelectOp::getOperationName(), {required, control, none},
+              {bit})->getResult(0);
+}
+
+FailureOr<Value> ClockedMaterializer::rawFifoOutputReady(unsigned fifo) {
+  if (auto existing = admittedRawFifoReady.lookup(fifo))
+    return existing;
+  auto raw = plan.fifos[fifo].rawOutput;
+  auto ready = admitRawFifoPin(raw, 0, graph.lookup(raw.getInputs().front()), fifo);
+  if (succeeded(ready))
+    admittedRawFifoReady.try_emplace(fifo, *ready);
+  return ready;
+}
+
 FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringAttr> path) {
   for (auto name : path) {
     auto declaration = hardware.lookupStruct(cast<ac::StructType>(value.getType()));
@@ -1358,6 +1741,190 @@ FailureOr<Value> ClockedMaterializer::projectField(Value value, ArrayRef<StringA
         builder.getNamedAttr("field", name)})->getResult(0);
   }
   return value;
+}
+
+LogicalResult ClockedMaterializer::lowerBranch(
+    gfir::IfOp branch, const gfir::StructuredClocked &owner,
+    ArrayRef<unsigned> writes, SmallVector<Value> &local,
+    SmallVector<Value> &localIntents, IRMapping &mapping, LowerArm lowerArm,
+    bool bound) {
+  Value predicate = mapping.lookup(branch.getPredicate());
+  Value parentPath;
+  DictionaryAttr parentPathIdentity;
+  std::optional<unsigned> selection;
+  if (sampled && owner.checkedBranches.contains(branch)) {
+    parentPath = sampled->path;
+    parentPathIdentity = sampled->pathIdentity;
+    auto control = addControl("branch_select", branch, predicate);
+    if (failed(control))
+      return failure();
+    selection = *control;
+    sampled->path = known(predicate, true);
+    if (parentPath)
+      sampled->path = binary("and", parentPath, sampled->path);
+    sampled->pathIdentity = builder.getDictionaryAttr({
+        builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+        builder.getNamedAttr("when_true", builder.getBoolAttr(true))});
+  }
+  bool trackRawPath = selection || (sampled && (sampled->sharedWriterBody ||
+                                               owner.indexedWriteBranches.contains(branch)));
+  if (trackRawPath)
+    sampled->rawAncestors.push_back(predicate);
+  SmallVector<Value> thenState(local), thenIntents(localIntents);
+  auto thenValues = lowerArm(branch.getThenBody().front(), thenState,
+                             thenIntents, mapping);
+  if (failed(thenValues))
+    return failure();
+  if (trackRawPath)
+    sampled->rawAncestors.back() = make(ac::BitsUnaryOp::getOperationName(),
+        {predicate}, {bit}, {
+        builder.getNamedAttr("opcode", builder.getStringAttr("not"))})->getResult(0);
+  if (selection) {
+    sampled->path = known(predicate, false);
+    if (parentPath)
+      sampled->path = binary("and", parentPath, sampled->path);
+    sampled->pathIdentity = builder.getDictionaryAttr({
+        builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+        builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
+  }
+  SmallVector<Value> elseState(local), elseIntents(localIntents);
+  auto elseValues = lowerArm(branch.getElseBody().front(), elseState,
+                             elseIntents, mapping);
+  if (failed(elseValues))
+    return failure();
+  if (trackRawPath)
+    sampled->rawAncestors.pop_back();
+  if (selection) {
+    sampled->path = parentPath;
+    sampled->pathIdentity = parentPathIdentity;
+  }
+  auto mergeState = [&](unsigned state, bool changedOnly) {
+    if (changedOnly && thenState[state] == local[state] &&
+        elseState[state] == local[state] &&
+        thenIntents[state] == localIntents[state] &&
+        elseIntents[state] == localIntents[state])
+      return;
+    local[state] = merge(elseState[state], predicate, thenState[state]);
+    localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
+        {predicate, thenIntents[state], elseIntents[state]}, {bit})->getResult(0);
+  };
+  for (unsigned state : writes)
+    mergeState(state, bound);
+  // A Rule's bound calls can update remote slots beyond the local state
+  // inventory. Preserve only the candidates and intents from the chosen arm.
+  if (!bound)
+    for (unsigned state = states.size(); state < local.size(); ++state)
+      mergeState(state, true);
+  for (auto [result, yes, no] : llvm::zip(branch.getResults(), *thenValues, *elseValues))
+    mapping.map(result, merge(no, predicate, yes));
+  return success();
+}
+
+LogicalResult ClockedMaterializer::lowerOrdinal(
+    gfir::OrdinalBitsOp converted, IRMapping &mapping,
+    std::optional<uint64_t> ordinal) {
+  if (!ordinal)
+    return converted.emitOpError("missing verified loop ordinal in hardware refinement");
+  Value value = make(ac::BitsConstantOp::getOperationName(), {},
+      {converted.getValue().getType()}, {
+      builder.getNamedAttr("value", literal(*ordinal))})->getResult(0);
+  mapping.map(converted.getValue(), value);
+  return success();
+}
+
+LogicalResult ClockedMaterializer::lowerLoop(
+    gfir::LoopOp loop, SmallVector<Value> &local, SmallVector<Value> &localIntents,
+    IRMapping &mapping, LowerIteration lowerIteration) {
+  SmallVector<Value> carried;
+  for (Value initial : loop.getInitial())
+    carried.push_back(mapping.lookup(initial));
+  auto &body = loop.getBody().front();
+  auto step = cast<gfir::StepOp>(body.getTerminator());
+  uint64_t count = loop.getTripCountAttr().getInt();
+  Value continuation = one;
+  Value parentPath;
+  DictionaryAttr parentPathIdentity;
+  if (step.getBreakIf() && count) {
+    if (!sampled)
+      return loop.emitOpError("break_if requires sampled Rule refinement");
+    parentPath = sampled->path;
+    parentPathIdentity = sampled->pathIdentity;
+  }
+  for (uint64_t iteration = 0; iteration < count; ++iteration) {
+    // Every iteration starts with the enclosing immutable SSA bindings.
+    // Candidates and write intent belong to the same transaction and flow
+    // through the complete sequence of iterations.
+    IRMapping nested(mapping);
+    for (auto [argument, value] :
+         llvm::zip(body.getArguments().drop_front(), carried))
+      nested.map(argument, value);
+    SmallVector<Value> previous, previousIntents;
+    if (step.getBreakIf() && iteration) {
+      previous.assign(local.begin(), local.end());
+      previousIntents.assign(localIntents.begin(), localIntents.end());
+      sampled->rawAncestors.push_back(continuation);
+    }
+    if (sampled)
+      sampled->iterations.emplace_back(loop.getOperation(), iteration);
+    auto next = lowerIteration(body, local, localIntents, nested, iteration);
+    if (sampled)
+      sampled->iterations.pop_back();
+    if (step.getBreakIf() && iteration)
+      sampled->rawAncestors.pop_back();
+    if (failed(next))
+      return failure();
+    if (step.getBreakIf()) {
+      // Later unrolled bodies still have immutable SSA definitions, but
+      // only reached iterations may update candidates, carried values
+      // and the write intents of conditional stores.
+      if (iteration) {
+        for (unsigned state = 0; state < local.size(); ++state) {
+          if (local[state] && local[state] != previous[state])
+            local[state] = merge(previous[state], continuation, local[state]);
+          if (localIntents[state] != previousIntents[state])
+            localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
+                {continuation, localIntents[state], previousIntents[state]},
+                {bit})->getResult(0);
+        }
+        for (auto [value, old] : llvm::zip(*next, carried))
+          value = merge(old, continuation, value);
+      }
+      Value stop = nested.lookup(step.getBreakIf());
+      auto selection = addControl("branch_select", step, stop);
+      if (failed(selection))
+        return failure();
+      Value keepGoing = known(stop, false);
+      continuation = binary("and", continuation, keepGoing);
+      sampled->path = sampled->path
+          ? binary("and", sampled->path, keepGoing) : keepGoing;
+      sampled->pathIdentity = builder.getDictionaryAttr({
+          builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
+          builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
+    }
+    carried = std::move(*next);
+  }
+  if (step.getBreakIf() && count) {
+    sampled->path = parentPath;
+    sampled->pathIdentity = parentPathIdentity;
+  }
+  for (auto [result, value] :
+       llvm::zip(loop.getResults().drop_back(), carried))
+    mapping.map(result, value);
+  mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
+  return success();
+}
+
+LogicalResult ClockedMaterializer::snapshotEffect(gfir::EffectOp effect,
+                                                     IRMapping &mapping) {
+  if (!sampled)
+    return effect.emitOpError("effect requires a sampled transaction");
+  auto &snapshot = sampled->effects[effect].emplace_back();
+  snapshot.path = sampled->path;
+  snapshot.pathIdentity = sampled->pathIdentity;
+  snapshot.invocation = builder.getArrayAttr(sampled->invocation);
+  for (Value value : effect.getValues())
+    snapshot.values.push_back(mapping.lookup(value));
+  return success();
 }
 
 FailureOr<SmallVector<Value>>
@@ -1415,33 +1982,51 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         failed(flushFields()))
       return failure();
 
+    Value indexWitnessPath;
     if (sampled) {
-      if (auto uses = plan.dataCaptureUses.find(&op); uses != plan.dataCaptureUses.end()) {
+      if (auto uses = plan.dataCaptureUses.find(&op);
+          uses != plan.dataCaptureUses.end() &&
+          !plan.transactionMemoryCalls.contains(&op)) {
         for (const auto &use : uses->second) {
+          if (use.calls != sampled->localCalls ||
+              use.iterations != sampled->iterations)
+            continue;
           unsigned control = sampled->controls.size();
           if (control >= sampled->plannedChecks.size())
             return op.emitOpError("missing required data-use obligation");
           const auto &check = sampled->plannedChecks[control];
-          Value payload = isa<gfir::WriteOp>(op)
-              ? cast<gfir::WriteOp>(op).getValue() : op.getOperand(use.operand);
-          Value available;
-          for (unsigned capture : use.captures) {
-            Value next = sampled->guardAvailability.lookup(capture);
-            if (!next) return op.emitOpError("missing required data-use availability");
-            available = available ? binary("and", available, next) : next;
+          Value payload, usePath = sampled->path ? sampled->path : one;
+          if (write && use.operand == 2) {
+            payload = write.getIndex();
+            indexWitnessPath = rawStatementPath();
+            for (Value guard : sampled->rootGuards)
+              indexWitnessPath = binary("and", indexWitnessPath, guard);
+            usePath = indexWitnessPath;
+          } else {
+            payload = write ? write.getValue() : op.getOperand(use.operand);
           }
-          if (!available)
-            return op.emitOpError("missing required data-use availability");
+          auto available = captureAvailability(&op, use.captures);
+          if (failed(available))
+            return failure();
           Value required = make(ac::ValueRequireOp::getOperationName(),
-              {mapping.lookup(payload), available, sampled->path ? sampled->path : one}, {bit}, {
+              {mapping.lookup(payload), *available, usePath}, {bit}, {
               builder.getNamedAttr("occurrence", check.id.get("check")),
               builder.getNamedAttr("source_location", check.location)})->getResult(0);
           if (failed(addControl("value_available", &op, required)))
             return failure();
+          using Kind = gfir::StructuredDataCaptureUse::Kind;
+          StringRef kind = "state_write";
+          switch (use.kind) {
+          case Kind::StateWrite: break;
+          case Kind::Return: kind = "return"; break;
+          case Kind::Observation: kind = "log"; break;
+          case Kind::Assertion: kind = "assert"; break;
+          case Kind::Branch: kind = "branch"; break;
+          case Kind::CallArgument: kind = "call_argument"; break;
+          }
           sampled->requirements.push_back(builder.getDictionaryAttr({
               builder.getNamedAttr("control", builder.getI64IntegerAttr(control)),
-              builder.getNamedAttr("kind", builder.getStringAttr(use.kind == gfir::StructuredDataCaptureUse::Kind::Return ? "return" :
-                  use.kind == gfir::StructuredDataCaptureUse::Kind::Observation ? "log" : "state_write")),
+              builder.getNamedAttr("kind", builder.getStringAttr(kind)),
               builder.getNamedAttr("operand", builder.getI64IntegerAttr(use.operand)),
               builder.getNamedAttr("occurrence", check.id.get("check")),
               builder.getNamedAttr("location", check.location)}));
@@ -1457,90 +2042,29 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       return values;
     }
     if (auto converted = dyn_cast<gfir::OrdinalBitsOp>(op)) {
-      if (!ordinal)
-        return converted.emitOpError("missing verified loop ordinal in hardware refinement");
-      Value value = make(ac::BitsConstantOp::getOperationName(), {},
-          {converted.getValue().getType()}, {
-          builder.getNamedAttr("value", literal(*ordinal))})->getResult(0);
-      mapping.map(converted.getValue(), value);
+      if (failed(lowerOrdinal(converted, mapping, ordinal)))
+        return failure();
     } else if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
-      SmallVector<Value> carried;
-      for (Value initial : loop.getInitial())
-        carried.push_back(mapping.lookup(initial));
-      auto &body = loop.getBody().front();
-      auto step = cast<gfir::StepOp>(body.getTerminator());
-      uint64_t count = loop.getTripCountAttr().getInt();
-      Value continuation = one;
-      Value parentPath;
-      DictionaryAttr parentPathIdentity;
-      if (step.getBreakIf() && count) {
-        if (!sampled)
-          return loop.emitOpError("break_if requires sampled Rule refinement");
-        parentPath = sampled->path;
-        parentPathIdentity = sampled->pathIdentity;
-      }
-      for (uint64_t iteration = 0; iteration < count; ++iteration) {
-        // Every iteration starts with the enclosing immutable SSA bindings.
-        // Candidates and write intent belong to the same transaction and flow
-        // through the complete sequence of iterations.
-        IRMapping nested(mapping);
-        for (auto [argument, value] :
-             llvm::zip(body.getArguments().drop_front(), carried))
-          nested.map(argument, value);
-        SmallVector<Value> previous;
-        if (step.getBreakIf() && iteration)
-          previous.assign(local.begin(), local.end());
-        auto next = lowerBody(body, {}, local, localIntents, nested, iteration);
-        if (failed(next))
-          return failure();
-        if (step.getBreakIf()) {
-          // Later unrolled bodies still have immutable SSA definitions, but
-          // only iterations reached before a stop may replace candidates or
-          // carried values. Every body write is direct in this bounded profile,
-          // so its intent is already present after the first reached iteration.
-          if (iteration) {
-            for (unsigned state = 0; state < local.size(); ++state)
-              if (local[state] && local[state] != previous[state])
-                local[state] = merge(previous[state], continuation, local[state]);
-            for (auto [value, old] : llvm::zip(*next, carried))
-              value = merge(old, continuation, value);
-          }
-          Value stop = nested.lookup(step.getBreakIf());
-          auto selection = addControl("branch_select", step, stop);
-          if (failed(selection))
-            return failure();
-          Value keepGoing = known(stop, false);
-          continuation = binary("and", continuation, keepGoing);
-          sampled->path = sampled->path
-              ? binary("and", sampled->path, keepGoing) : keepGoing;
-          sampled->pathIdentity = builder.getDictionaryAttr({
-              builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-              builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
-        }
-        carried = std::move(*next);
-      }
-      if (step.getBreakIf() && count) {
-        sampled->path = parentPath;
-        sampled->pathIdentity = parentPathIdentity;
-      }
-      for (auto [result, value] :
-           llvm::zip(loop.getResults().drop_back(), carried))
-        mapping.map(result, value);
-      mapping.map(loop.getResults().back(), step.getBreakIf() ? continuation : one);
+      auto lowerIteration = [&](Block &body, SmallVector<Value> &state,
+                                SmallVector<Value> &intents, IRMapping &nested,
+                                uint64_t index) {
+        return lowerBody(body, {}, state, intents, nested, index);
+      };
+      if (failed(lowerLoop(loop, local, localIntents, mapping, lowerIteration)))
+        return failure();
     } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
       mapping.map(read.getValue(), local[plan.stateAccesses.lookup(read)]);
     } else if (write) {
       unsigned target = writeTarget;
       Value value = mapping.lookup(write.getValue());
       localIntents[target] = one;
-      if (sampled && target < stateWriterCounts.size() && stateWriterCounts[target] > 1) {
-        if (write.getIndex())
-          return write.emitOpError("shared state requires a whole or field write domain");
-        ArrayRef<Attribute> selectedFields;
-        if (path != plan.writePaths.end())
-          selectedFields = path->second.fields.getValue();
+      bool shared = sampled && target < stateWriterCounts.size() &&
+                    stateWriterCounts[target] > 1;
+      ArrayRef<Attribute> selectedFields;
+      if (path != plan.writePaths.end())
+        selectedFields = path->second.fields.getValue();
+      if (shared && !write.getIndex())
         sampled->stateWrites.push_back({target, {selectedFields, rawStatementPath()}});
-      }
       if (groupedWrite) {
         fieldTarget = target;
         fields.push_back(path->second.fields);
@@ -1553,10 +2077,24 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
           for (auto [field, type] : llvm::zip(path->second.fields, path->second.types))
             previous = make(ac::StructGetOp::getOperationName(), {previous}, {type}, {
                 builder.getNamedAttr("field", field)})->getResult(0);
-        auto next = indexedWrite(previous, mapping.lookup(write.getIndex()), value);
+        auto rowFields = write.getRowFieldsAttr();
+        // The address witness and the selected-write mask expose the same
+        // authored path to the final hardware verifier.
+        Value rawPath = indexWitnessPath;
+        if (!rawPath && shared) {
+          rawPath = rawStatementPath();
+          for (Value guard : sampled->rootGuards)
+            rawPath = binary("and", rawPath, guard);
+        }
+        auto next = indexedWrite(previous, mapping.lookup(write.getIndex()),
+                                 value, rowFields, rawPath);
         if (failed(next))
           return failure();
-        value = *next;
+        value = next->front();
+        if (rawPath)
+          sampled->stateWrites.push_back({target, {
+              selectedFields, next->back(),
+              rowFields ? rowFields.getValue() : ArrayRef<Attribute>{}, true}});
       }
       if (path != plan.writePaths.end())
         value = make(ac::ValueMergeOp::getOperationName(), {local[target], one, value},
@@ -1566,11 +2104,8 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
                     ->getResult(0);
       local[target] = value;
     } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-      auto &snapshot = sampled->effects[effect];
-      snapshot.path = sampled->path;
-      snapshot.pathIdentity = sampled->pathIdentity;
-      for (Value value : effect.getValues())
-        snapshot.values.push_back(mapping.lookup(value));
+      if (failed(snapshotEffect(effect, mapping)))
+        return failure();
     } else if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
       if (auto captured = plan.guardedCaptureUses.find(guard);
           captured != plan.guardedCaptureUses.end()) {
@@ -1599,62 +2134,14 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
       if (sampled->sharedWriterBody == &body)
         sampled->rootGuards.push_back(mapping.lookup(guard.getPredicate()));
     } else if (auto branch = dyn_cast<gfir::IfOp>(op)) {
-      Value predicate = mapping.lookup(branch.getPredicate());
-      Value parentPath;
-      DictionaryAttr parentPathIdentity;
-      std::optional<unsigned> selection;
-      if (sampled && plan.checkedBranches.contains(branch)) {
-        parentPath = sampled->path;
-        parentPathIdentity = sampled->pathIdentity;
-        auto control = addControl("branch_select", branch, predicate);
-        if (failed(control))
-          return failure();
-        selection = *control;
-        sampled->path = known(predicate, true);
-        if (parentPath)
-          sampled->path = binary("and", parentPath, sampled->path);
-        sampled->pathIdentity = builder.getDictionaryAttr({
-            builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-            builder.getNamedAttr("when_true", builder.getBoolAttr(true))});
-      }
-      bool trackRawPath = selection || (sampled && sampled->sharedWriterBody);
-      if (trackRawPath)
-        sampled->rawAncestors.push_back(predicate);
-      SmallVector<Value> thenState(local), thenIntents(localIntents);
-      auto thenValues = lowerBody(branch.getThenBody().front(), {}, thenState,
-                                  thenIntents, mapping);
-      if (failed(thenValues))
+      auto lowerArm = [&](Block &arm, SmallVector<Value> &state,
+                          SmallVector<Value> &intents, IRMapping &scope) {
+        return lowerBody(arm, {}, state, intents, scope);
+      };
+      if (failed(lowerBranch(branch, plan, plan.branchWrites.find(branch)->second,
+                             local, localIntents, mapping, lowerArm)) ||
+          failed(lowerCaptureSelections(branch, mapping.lookup(branch.getPredicate()))))
         return failure();
-      if (trackRawPath)
-        sampled->rawAncestors.back() = make(ac::BitsUnaryOp::getOperationName(),
-            {predicate}, {bit}, {
-            builder.getNamedAttr("opcode", builder.getStringAttr("not"))})->getResult(0);
-      if (selection) {
-        sampled->path = known(predicate, false);
-        if (parentPath)
-          sampled->path = binary("and", parentPath, sampled->path);
-        sampled->pathIdentity = builder.getDictionaryAttr({
-            builder.getNamedAttr("selection", builder.getI64IntegerAttr(*selection)),
-            builder.getNamedAttr("when_true", builder.getBoolAttr(false))});
-      }
-      SmallVector<Value> elseState(local), elseIntents(localIntents);
-      auto elseValues = lowerBody(branch.getElseBody().front(), {}, elseState,
-                                  elseIntents, mapping);
-      if (failed(elseValues))
-        return failure();
-      if (trackRawPath)
-        sampled->rawAncestors.pop_back();
-      if (selection) {
-        sampled->path = parentPath;
-        sampled->pathIdentity = parentPathIdentity;
-      }
-      for (unsigned state : plan.branchWrites.find(branch)->second) {
-        local[state] = merge(elseState[state], predicate, thenState[state]);
-        localIntents[state] = make(ac::BitsSelectOp::getOperationName(),
-            {predicate, thenIntents[state], elseIntents[state]}, {bit})->getResult(0);
-      }
-      for (auto [result, yes, no] : llvm::zip(branch.getResults(), *thenValues, *elseValues))
-        mapping.map(result, merge(no, predicate, yes));
     } else if (auto call = dyn_cast<gfir::CallOp>(op)) {
       if (auto child = plan.childMethodCalls.find(call); child != plan.childMethodCalls.end()) {
         auto results = lowerChildMethod(call, child->second, child->second.method,
@@ -1678,8 +2165,12 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         IRMapping nested;
         auto method = plan.methods[plan.methodCalls.lookup(call)];
         if (sampled) {
+          unsigned check = sampled->controls.size();
+          if (check >= sampled->plannedChecks.size() || !sampled->plannedChecks[check].callSite)
+            return call.emitOpError("Method has no verified call occurrence");
+          sampled->localCalls.push_back(call);
           sampled->invocation.push_back(builder.getDictionaryAttr({
-              builder.getNamedAttr("call", plan.orderedOccurrences.lookup(call)),
+              builder.getNamedAttr("call", sampled->plannedChecks[check].callSite),
               builder.getNamedAttr("receiver", builder.getDictionaryAttr({
                   builder.getNamedAttr("instance_path", builder.getArrayAttr({}))}))}));
           if (failed(addControl("callable_guard", method, one)))
@@ -1687,8 +2178,10 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         }
         auto values = lowerBody(method.getBody().front(),
                                  arguments, local, localIntents, nested);
-        if (sampled)
+        if (sampled) {
+          sampled->localCalls.pop_back();
           sampled->invocation.pop_back();
+        }
         if (failed(values))
           return failure();
         results = std::move(*values);
@@ -1708,6 +2201,9 @@ ClockedMaterializer::lowerBody(Block &body, ValueRange inputs,
         mapping.map(from, to);
     } else {
       builder.clone(op, mapping);
+      if (auto select = dyn_cast<ac::BitsSelectOp>(op);
+          select && failed(lowerCaptureSelections(select, mapping.lookup(select.getCondition()))))
+        return failure();
     }
   }
   return body.getParentOp()->emitOpError("ordered GFIR body has no yield");
@@ -1730,10 +2226,11 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     captures.push_back(q);
   }
   SmallVector<std::pair<unsigned, unsigned>> guardCaptures;
-  for (const auto &capture : plan.rules[index].guardCaptures) {
+  for (auto [availabilityIndex, capture] :
+       llvm::enumerate(plan.rules[index].guardCaptures)) {
     auto available = availability(capture.sources);
     if (failed(available)) return failure();
-    guardCaptures.emplace_back(capture.capture, captures.size());
+    guardCaptures.emplace_back(availabilityIndex, captures.size());
     captures.push_back(*available);
   }
   SmallVector<std::pair<unsigned, unsigned>> memoryCaptures;
@@ -1779,23 +2276,19 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     auto raw = plan.fifos[fifo].rawOutput;
     Value external;
     if (plan.fifos[fifo].localPopCredit) {
-      if (!fifoIncomingPops[fifo]) {
-        rule.emitOpError("missing verified local FIFO pop-credit dependency");
-        return WalkResult::interrupt();
-      }
-      external = fifoIncomingPops[fifo];
-      if (plan.fifos[fifo].consumer != index) {
-        // A distinct consumer is ordered first by readyDependency. Own prior
-        // pops are instead raw proposal paths inside this Rule's readiness.
-        if (!fifoPopPaths[fifo]) {
+      // Consumers of the current FIFO have been scheduled first. The current
+      // Rule's previous pops enter readiness separately as raw paths.
+      external = fifoPopPaths[fifo] ? fifoPopPaths[fifo] : fifoIncomingPops[fifo];
+      for (unsigned consumer : plan.fifos[fifo].consumers)
+        if (consumer != index && !sampledRules[consumer]) {
           rule.emitOpError("missing verified distinct FIFO pop path");
           return WalkResult::interrupt();
         }
-        fifoPopUnions[fifo] = binary("or", external, fifoPopPaths[fifo]);
-        external = fifoPopUnions[fifo];
-      }
     } else if (raw) {
-      external = graph.lookup(raw.getInputs().front());
+      auto ready = rawFifoOutputReady(fifo);
+      if (failed(ready))
+        return WalkResult::interrupt();
+      external = *ready;
     }
     if (!external) {
       rule.emitOpError("downstream FIFO in requires authored raw output");
@@ -1911,20 +2404,33 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   }
   unsigned fireResult = yielded.size();
   yielded.push_back(context.prefix);
+  llvm::DenseMap<Operation *, unsigned> consumedEffects;
+  auto effectSnapshot = [&](Operation *effect) -> const EffectSnapshot * {
+    auto found = context.effects.find(effect);
+    unsigned ordinal = consumedEffects[effect]++;
+    return found != context.effects.end() && ordinal < found->second.size()
+               ? &found->second[ordinal] : nullptr;
+  };
   SmallVector<Attribute> observations;
   for (const auto &observation : plan.rules[index].observations) {
     auto effect = observation.operation;
-    auto found = context.effects.find(effect);
-    if (found == context.effects.end())
+    const auto *snapshot = effectSnapshot(effect);
+    if (!snapshot)
       return effect.emitOpError("missing ordered observation snapshot");
-    const auto &snapshot = found->second;
+    // Physical allocation supplies the receiver occurrence. Reuse the
+    // captured invocation for the sampled boundary and its observation terminal.
+    NamedAttrList identity(observation.id);
+    identity.set("invocation", snapshot->invocation);
+    if (!snapshot->invocation.empty())
+      identity.set("owner", cast<DictionaryAttr>(snapshot->invocation.getValue().back())
+                                .getAs<DictionaryAttr>("receiver"));
     observations.push_back(builder.getDictionaryAttr({
-        builder.getNamedAttr("id", observation.id),
-        builder.getNamedAttr("path", snapshot.pathIdentity),
-        builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot.values.size()))}));
-    yielded.push_back(snapshot.path ? binary("and", context.prefix, snapshot.path)
-                                   : context.prefix);
-    yielded.append(snapshot.values);
+        builder.getNamedAttr("id", identity.getDictionary(builder.getContext())),
+        builder.getNamedAttr("path", snapshot->pathIdentity),
+        builder.getNamedAttr("value_count", builder.getI64IntegerAttr(snapshot->values.size()))}));
+    yielded.push_back(snapshot->path ? binary("and", context.prefix, snapshot->path)
+                                    : context.prefix);
+    yielded.append(snapshot->values);
   }
   unsigned checkBase = yielded.size();
   if (!context.resources.empty()) {
@@ -1975,20 +2481,19 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   for (auto assertion : assertions) {
     unsigned ordinal = context.checks.size();
     const auto &check = context.plannedChecks[ordinal];
-    auto found = context.effects.find(assertion);
-    if (found == context.effects.end())
+    const auto *snapshot = effectSnapshot(assertion);
+    if (!snapshot)
       return assertion.emitOpError("missing ordered assertion condition");
-    const auto &snapshot = found->second;
     context.checks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
         builder.getNamedAttr("kind", builder.getStringAttr("assert")),
         builder.getNamedAttr("location", check.location)}));
     bodyChecks.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("id", check.id),
-        builder.getNamedAttr("invocation", builder.getArrayAttr({})),
-        builder.getNamedAttr("path", snapshot.pathIdentity)}));
-    yielded.append({snapshot.values.front(), snapshot.path
-        ? binary("and", context.prefix, snapshot.path) : context.prefix});
+        builder.getNamedAttr("invocation", snapshot->invocation),
+        builder.getNamedAttr("path", snapshot->pathIdentity)}));
+    yielded.append({snapshot->values.front(), snapshot->path
+        ? binary("and", context.prefix, snapshot->path) : context.prefix});
   }
   SmallVector<Attribute> queueProposals, queueWriterProposals;
   for (auto &proposal : context.queueProposals) {
@@ -2021,12 +2526,89 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
     queueWriterProposals.push_back(writer.getDictionary(builder.getContext()));
   }
   SmallVector<Attribute> memoryProposals;
+  auto normalizeReadOperand = [&](Value value) {
+    for (;;) {
+      if (auto argument = dyn_cast<BlockArgument>(value);
+          argument && argument.getOwner() == body) {
+        value = captures[argument.getArgNumber()];
+        continue;
+      }
+      auto extract = value.getDefiningOp<ac::BitsExtractOp>();
+      if (!extract || !ac::areEquivalentHardwareTypes(extract.getInput().getType(),
+                                                       value.getType()))
+        return value;
+      auto low = ac::directBitsConstantInteger(extract.getLow());
+      if (!low || !llvm::APSInt(low.getCanonicalValue()).isZero())
+        return value;
+      value = extract.getInput();
+    }
+  };
+  auto knownLiteral = [&](Value value) -> std::optional<llvm::APSInt> {
+    if (auto constant = value.getDefiningOp<ac::BitsConstantOp>()) {
+      auto evaluated = hardware.evaluateStatic(constant.getValue(), {}, constant);
+      if (succeeded(evaluated))
+        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+          return llvm::APSInt(integer.getCanonicalValue());
+    }
+    return std::nullopt;
+  };
+  struct ReadDemand {
+    llvm::DenseMap<Value, unsigned> factors;
+    bool inactive = false;
+  };
+  auto readDemand = [&](Value path) {
+    ReadDemand demand;
+    llvm::DenseSet<Value> seen;
+    SmallVector<Value> pending{path};
+    while (!pending.empty()) {
+      Value value = normalizeReadOperand(pending.pop_back_val());
+      if (!seen.insert(value).second)
+        continue;
+      if (auto constant = knownLiteral(value)) {
+        demand.inactive |= constant->isZero();
+      } else if (auto andOp = value.getDefiningOp<ac::BitsBinaryOp>();
+                 andOp && andOp.getOpcode() == "and") {
+        pending.append({andOp.getLhs(), andOp.getRhs()});
+      } else if (auto notOp = value.getDefiningOp<ac::BitsUnaryOp>();
+                 notOp && notOp.getOpcode() == "not") {
+        demand.factors[normalizeReadOperand(notOp.getInput())] |= 2;
+      } else {
+        demand.factors[value] |= 1;
+      }
+    }
+    return demand;
+  };
+  struct ReadContribution {
+    Value address;
+    std::optional<llvm::APSInt> literal;
+    ReadDemand demand;
+  };
+  llvm::DenseMap<unsigned, SmallVector<ReadContribution, 0>> earlierReads;
   for (auto &proposal : context.memoryProposals) {
     unsigned rawResult = yielded.size();
     yielded.push_back(proposal.rawPath);
     proposal.pathResult = yielded.size();
     Value prefix = proposal.reachedPrefix ? proposal.reachedPrefix : context.prefix;
-    yielded.push_back(binary("and", prefix, proposal.rawPath));
+    Value path = binary("and", prefix, proposal.rawPath);
+    yielded.push_back(path);
+    if (proposal.use.access == gfir::StructuredMemoryAccess::Read) {
+      // A dominating equal-address read already drives the address. Driving
+      // it again could feed the loaded data back into its own address select.
+      Value address = normalizeReadOperand(proposal.arguments.front());
+      auto literal = knownLiteral(address);
+      auto demand = readDemand(path);
+      auto &earlier = earlierReads[proposal.use.memory];
+      proposal.covered = llvm::any_of(earlier, [&](const ReadContribution &read) {
+        bool equalAddress = read.address == address ||
+            (read.literal && literal && llvm::APSInt::compareValues(*read.literal, *literal) == 0);
+        return equalAddress && (demand.inactive ||
+            (!read.demand.inactive && llvm::all_of(read.demand.factors, [&](const auto &factor) {
+              return (demand.factors.lookup(factor.first) & factor.second) == factor.second;
+            })));
+      });
+      if (!proposal.covered)
+        earlier.push_back({address, std::move(literal), std::move(demand)});
+    }
     SmallVector<Attribute> arguments;
     for (Value argument : proposal.arguments) {
       arguments.push_back(builder.getI64IntegerAttr(yielded.size()));
@@ -2067,6 +2649,12 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       for (Attribute field : write.domain.fields)
         selectors.push_back(builder.getDictionaryAttr({
             builder.getNamedAttr("field", field)}));
+      if (write.domain.indexed)
+        selectors.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("index", builder.getI64IntegerAttr(0))}));
+      for (Attribute field : write.domain.rowFields)
+        selectors.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("field", field)}));
       writeDomains.push_back(builder.getDictionaryAttr({
           builder.getNamedAttr("candidate", builder.getI64IntegerAttr(candidate->second)),
           builder.getNamedAttr("selectors", builder.getArrayAttr(selectors)),
@@ -2074,8 +2662,9 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       Value mask = write.domain.mask;
       // A top-level guard is a prerequisite of the final fire even when it
       // follows this write. Expose these constraints to the disjointness proof.
-      for (Value guard : context.rootGuards)
-        mask = binary("and", mask, guard);
+      if (!write.domain.indexed)
+        for (Value guard : context.rootGuards)
+          mask = binary("and", mask, guard);
       yielded.push_back(mask);
     }
   }
@@ -2093,11 +2682,20 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   operation.addAttribute("ac.required_checks", builder.getArrayAttr(context.checks));
   NamedAttrList admission({
       builder.getNamedAttr("clock_capture", builder.getI64IntegerAttr(clockCapture)),
-      builder.getNamedAttr("reset_capture", builder.getI64IntegerAttr(clockCapture + 1)),
       builder.getNamedAttr("fire_result", builder.getI64IntegerAttr(fireResult)),
       builder.getNamedAttr("controls", builder.getArrayAttr(context.controls)),
       builder.getNamedAttr("body_checks", builder.getArrayAttr(bodyChecks)),
       builder.getNamedAttr("observations", builder.getArrayAttr(observations))});
+  if (program.namedClockDomains) {
+    auto reset = builder.getDictionaryAttr({
+        builder.getNamedAttr("capture", builder.getI64IntegerAttr(clockCapture + 1)),
+        builder.getNamedAttr("kind", builder.getStringAttr(resetKind())),
+        builder.getNamedAttr("polarity", builder.getStringAttr("high"))});
+    admission.append("edge", builder.getStringAttr("posedge"));
+    admission.append("resets", builder.getArrayAttr({reset}));
+  } else {
+    admission.append("reset_capture", builder.getI64IntegerAttr(clockCapture + 1));
+  }
   if (!context.requirements.empty())
     admission.append("requirements", builder.getArrayAttr(context.requirements));
   if (!context.resources.empty())
@@ -2113,28 +2711,38 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
   auto *lowered = builder.create(operation);
   sampledRules[index] = lowered;
   for (const auto &proposal : context.queueProposals) {
-    Value &path = proposal.data ? fifoPushPaths[proposal.fifo] : fifoPopPaths[proposal.fifo];
-    if (path)
-      return rule.emitOpError("multiple sampled proposals for one FIFO direction");
-    path = lowered->getResult(proposal.pathResult);
-    if (proposal.data)
-      fifoData[proposal.fifo] = lowered->getResult(proposal.pathResult + 1);
-    else {
-      const auto &fifo = plan.fifos[proposal.fifo];
-      if (fifo.localPopCredit && fifo.producer == index && fifo.consumer == index)
-        fifoPopUnions[proposal.fifo] = binary("or", fifoIncomingPops[proposal.fifo], path);
+    Value selected = lowered->getResult(proposal.pathResult);
+    if (!proposal.data) {
+      // Extend the same path consumed by later Rules and by the physical FIFO.
+      // This proposal is appended after its own Rule's readiness was computed.
+      Value &path = fifoPopPaths[proposal.fifo];
+      Value prior = path ? path : fifoIncomingPops[proposal.fifo];
+      path = prior ? binary("or", prior, selected) : selected;
+      continue;
     }
+    Value &path = fifoPushPaths[proposal.fifo];
+    Value &data = fifoData[proposal.fifo];
+    Value next = lowered->getResult(proposal.pathResult + 1);
+    if (!path)
+      data = next;
+    else if (isa<ac::BitsType>(next.getType()))
+      data = make(ac::BitsSelectOp::getOperationName(), {selected, next, data},
+                  {next.getType()})->getResult(0);
+    else
+      data = merge(data, selected, next);
+    path = path ? binary("or", path, selected) : selected;
   }
   if (!queueWriterProposals.empty())
     queueWriters.push_back(builder.getDictionaryAttr({
         builder.getNamedAttr("registration", context.registration),
         builder.getNamedAttr("proposals", builder.getArrayAttr(queueWriterProposals))}));
   for (auto &proposal : context.memoryProposals) {
-    MemoryIssue issue;
-    issue.path = lowered->getResult(proposal.pathResult);
+    if (proposal.covered)
+      continue;
+    MemoryIssue issue{proposal.use, lowered->getResult(proposal.pathResult), {}};
     for (unsigned argument = 0; argument < proposal.arguments.size(); ++argument)
       issue.arguments.push_back(lowered->getResult(proposal.pathResult + 1 + argument));
-    memoryIssues.try_emplace(proposal.operation, std::move(issue));
+    memoryIssues[proposal.use.memory].push_back(std::move(issue));
   }
   for (auto result : resultUses)
     graph.map(result.getValue(), lowered->getResult(result.getOrdinalAttr().getInt()));
@@ -2148,9 +2756,13 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
       sampledEnables[state] = enable;
     }
   }
-  for (auto [ordinal, write] : llvm::enumerate(context.stateWrites))
-    stateContributions[write.state].back().domains.push_back(
-        {write.domain.fields, lowered->getResult(firstDomainMask + ordinal)});
+  for (auto [ordinal, write] : llvm::enumerate(context.stateWrites)) {
+    if (stateWriterCounts[write.state] <= 1)
+      continue;
+    auto exported = write.domain;
+    exported.mask = lowered->getResult(firstDomainMask + ordinal);
+    stateContributions[write.state].back().domains.push_back(exported);
+  }
   for (auto [receiver, candidate] : childCandidates) {
     childRoutes[receiver].data = lowered->getResult(candidate);
     childRoutes[receiver].enable = lowered->getResult(candidate + 1);
@@ -2188,7 +2800,7 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
 
 LogicalResult ClockedMaterializer::bindTransactionWiring() {
   if (transactionWriters.empty() && definition.fieldOutputs.empty() &&
-      llvm::none_of(definition.incomingStates, [](const auto &entry) { return entry.writable; }))
+      definition.incomingStates.empty())
     return success();
   SmallVector<Attribute> declarations;
   for (auto [index, state] : llvm::enumerate(states))
@@ -2260,7 +2872,7 @@ LogicalResult ClockedMaterializer::lowerRules() {
       const auto &definition = plan.fifos[required.fifo];
       Value available = fifo->getResult(required.requiresReady ? 0 : 1);
       if (required.requiresReady && definition.downstreamPop &&
-          definition.consumer == index) {
+          llvm::is_contained(definition.consumers, index)) {
         available = fifo->getResult(3);
         if (required.ownPop)
           available = binary("or", available, fifo->getResult(1));
@@ -2314,8 +2926,10 @@ LogicalResult ClockedMaterializer::bindObservations() {
       return source.emitOpError("observation requires its materialized sampled Rule");
     auto admission = lowered->getAttrOfType<DictionaryAttr>("ac.sampled_admission");
     unsigned slot = admission.getAs<IntegerAttr>("fire_result").getInt() + 1;
-    for (const auto &observation : rule.observations) {
+    auto emitted = admission.getAs<ArrayAttr>("observations");
+    for (auto [observation, record] : llvm::zip_equal(rule.observations, emitted)) {
       auto effect = observation.operation;
+      auto id = cast<DictionaryAttr>(record).getAs<DictionaryAttr>("id");
       SmallVector<Value> values;
       values.push_back(lowered->getResult(slot++));
       for (unsigned value = 0; value < effect.getValues().size(); ++value)
@@ -2324,7 +2938,7 @@ LogicalResult ClockedMaterializer::bindObservations() {
           builder.getNamedAttr("kind", effect.getKindAttr()),
           builder.getNamedAttr("spec", effect.getSpecAttr()),
           builder.getNamedAttr("ac.location", observation.location),
-          builder.getNamedAttr("ac.observation_id", observation.id)});
+          builder.getNamedAttr("ac.observation_id", id)});
       terminal->setLoc(effect.getLoc());
     }
   }
@@ -2345,37 +2959,40 @@ LogicalResult ClockedMaterializer::bindStorage() {
       };
       Value pinZero = pinLiteral(bit, 0), pinOne = pinLiteral(bit, 1);
       Value addressZero = pinLiteral(bits(memory.addressWidth), 0);
-      Value dataZero = pinLiteral(memory.element, 0);
+      auto dataIdle = idlePayload(memory.element);
+      if (failed(dataIdle))
+        return failure();
       Value maskZero = pinLiteral(bits(memory.maskWidth), 0);
-      auto select = [&](Value path, Value payload, Value idle) {
+      auto select = [&](Value path, Value payload, Value idle) -> Value {
+        if (!isa<ac::BitsType>(payload.getType()))
+          return merge(idle, path, payload);
         return make(ac::BitsSelectOp::getOperationName(), {path, payload, idle},
                     {payload.getType()})->getResult(0);
       };
-      if (memory.asynchronous()) {
-        auto read = memoryIssues.find(memory.reader);
-        inputs.push_back(read == memoryIssues.end() ? addressZero :
-            select(read->second.path, read->second.arguments[0], addressZero));
-      } else {
-        for (unsigned port = 0; port < memory.readPorts(); ++port) {
-          auto issue = memoryIssues.find(memory.requests[port]);
-          if (issue == memoryIssues.end()) {
-            inputs.append({pinZero, addressZero});
-          } else {
-            inputs.append({select(issue->second.path, pinOne, pinZero),
-                           select(issue->second.path, issue->second.arguments[0], addressZero)});
-          }
+      SmallVector<Value> pins;
+      if (memory.asynchronous())
+        pins.push_back(addressZero);
+      else
+        for (unsigned port = 0; port < memory.readPorts(); ++port)
+          pins.append({pinZero, addressZero});
+      pins.append({pinZero, addressZero, *dataIdle, maskZero});
+      // Keep each actual port's contributors in source order. The common
+      // HWIR verifier proves that active requests or writes are exclusive.
+      for (const auto &issue : memoryIssues[index]) {
+        auto setPin = [&](unsigned pin, Value data) {
+          pins[pin] = select(issue.path, data, pins[pin]);
+        };
+        if (issue.use.access == gfir::StructuredMemoryAccess::Read) {
+          setPin(0, issue.arguments.front());
+        } else {
+          unsigned enable = issue.use.access == gfir::StructuredMemoryAccess::Write
+                                ? memory.writeOffset() : 2 * issue.use.port;
+          setPin(enable, pinOne);
+          for (auto [ordinal, argument] : llvm::enumerate(issue.arguments))
+            setPin(enable + 1 + ordinal, argument);
         }
       }
-      auto writer = memoryIssues.find(memory.writer);
-      if (writer == memoryIssues.end()) {
-        inputs.append({pinZero, addressZero, dataZero, maskZero});
-      } else {
-        const auto &issue = writer->second;
-        inputs.append({select(issue.path, pinOne, pinZero),
-                       select(issue.path, issue.arguments[0], addressZero),
-                       select(issue.path, issue.arguments[1], dataZero),
-                       select(issue.path, issue.arguments[2], maskZero)});
-      }
+      llvm::append_range(inputs, pins);
     }
     memories[index]->setOperands(inputs);
   }
@@ -2384,37 +3001,45 @@ LogicalResult ClockedMaterializer::bindStorage() {
     fifoIdle = make(ac::BitsConstantOp::getOperationName(), {}, {bit}, {
         builder.getNamedAttr("value", literal(0))})->getResult(0);
   for (auto [index, fifo] : llvm::enumerate(plan.fifos)) {
-    Value inputValid = fifo.producer ? grants[*fifo.producer] : none;
+    Value inputValid = fifo.producers.empty() ? none : grants[fifo.producers.front()];
     Value inputData = fifoData[index];
-    Value outputReady = fifo.consumer ? grants[*fifo.consumer] : none;
+    Value outputReady = fifo.consumers.empty() ? none : grants[fifo.consumers.front()];
     if (sampledQueues) {
       inputValid = fifoPushPaths[index] ? fifoPushPaths[index] : fifoIdle;
-      outputReady = fifoPopPaths[index] ? fifoPopPaths[index] : fifoIdle;
-      if ((fifo.producer && !fifoPushPaths[index]) ||
-          (fifo.consumer && !fifoPopPaths[index]))
+      outputReady = fifoPopPaths[index] ? fifoPopPaths[index] : fifoIncomingPops[index];
+      if ((!fifo.producers.empty() && !fifoPushPaths[index]) ||
+          (!fifo.consumers.empty() && !fifoPopPaths[index]))
         return source.emitOpError("FIFO wiring requires sampled transactional writers");
-      if (fifo.localPopCredit) {
-        if (!fifoPopUnions[index])
-          return source.emitOpError("missing verified local FIFO pop-credit route");
-        outputReady = fifoPopUnions[index];
-      }
+      if (!outputReady)
+        outputReady = fifoIdle;
     }
     auto rawInput = fifo.rawInput;
     auto rawOutput = fifo.rawOutput;
     if (rawInput) {
-      inputValid = graph.lookup(rawInput.getInputs()[0]);
+      auto valid = admitRawFifoPin(rawInput, 0, graph.lookup(rawInput.getInputs()[0]), index);
+      if (failed(valid))
+        return failure();
+      auto withPayload = admitRawFifoPin(rawInput, 1, *valid, index);
+      if (failed(withPayload))
+        return failure();
+      inputValid = *withPayload;
       inputData = graph.lookup(rawInput.getInputs()[1]);
     }
-    if (rawOutput)
-      outputReady = graph.lookup(rawOutput.getInputs()[0]);
+    if (rawOutput) {
+      auto ready = rawFifoOutputReady(index);
+      if (failed(ready))
+        return failure();
+      outputReady = *ready;
+    }
     if (!inputData) {
-      auto value = zero(fifo.element);
+      auto value = idlePayload(fifo.element);
       if (failed(value))
         return failure();
       inputData = *value;
     }
     fifos[index]->setOperands({clock, reset, inputValid, inputData, outputReady});
   }
+  bool plainImported = false, enabledImported = false;
   for (auto [index, declaration] : llvm::enumerate(plan.variables)) {
     auto var = declaration;
     Value enable = none;
@@ -2460,8 +3085,29 @@ LogicalResult ClockedMaterializer::bindStorage() {
       if (failed(closed)) return failure();
       data = *closed;
     }
-    SmallVector<Value> inputs{clock, reset, enable, data,
-                              graph.lookup(var.getInitial())};
+    auto instance = dyn_cast<ac::InstanceOp>(states[index]);
+    // Only discard the actual enable pin proved constant by SSA identity.
+    // Keep sampled Rule enables and incoming or composed updates intact. Global
+    // phase and commit permission still gate the DFF in each backend.
+    const bool plain = instance && enable == one && stateWriterCounts[index] == 1 &&
+                       !sampledEnables[index] && !incomingLocal(index);
+    bool &imported = plain ? plainImported : enabledImported;
+    if (!imported) {
+      if (failed(addPrimitive(plain ? "dff" : "dffe")))
+        return failure();
+      imported = true;
+    }
+    SmallVector<Value> inputs{clock, reset};
+    if (plain) {
+      instance.setCalleeAttr(
+          FlatSymbolRefAttr::get(builder.getContext(), storagePrimitive(true)));
+    } else {
+      inputs.push_back(enable);
+    }
+    inputs.append({data, graph.lookup(var.getInitial())});
+    if (explicitStorage)
+      inputs.push_back(graph.lookup(var.getResetValue() ? var.getResetValue()
+                                                        : var.getInitial()));
     if (auto table = dyn_cast<ac::TableType>(var.getInitial().getType()))
       for (unsigned control = 0; control < 3; ++control)
         inputs[control] = make(ac::TableSplatOp::getOperationName(), {inputs[control]},
@@ -2502,8 +3148,6 @@ LogicalResult ClockedMaterializer::run() {
   sampledQueues = llvm::any_of(plan.rules, [](const auto &rule) {
     return rule.sampled && !rule.requirements.empty();
   });
-  if (!plan.variables.empty() && failed(addPrimitive("dffe")))
-    return failure();
   for (const auto &fifo : plan.fifos)
     if (failed(addPrimitive(fifo.downstreamPop ? "fifo_downstream_pop" : "fifo_local")))
       return failure();
@@ -2514,6 +3158,9 @@ LogicalResult ClockedMaterializer::run() {
       failed(lowerRules()) || failed(bindGraph()) || failed(bindStorage()) ||
       failed(bindObservations()) || failed(bindTransactionWiring()))
     return failure();
+  if (program.namedClockDomains)
+    for (auto rule : target.getBody().front().getOps<ac::RuleOp>())
+      addSampledResetMask(rule);
   bindQueueWiring();
   return success();
 }

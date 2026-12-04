@@ -129,6 +129,8 @@ if(PYC_BUILD_COMPILER_DEV)
 endif()
 
 if(PYC_PACKAGE_BUNDLE_RUNTIME_DEPS AND PYC_BUILD_COMPILER_DEV)
+  set(PYC_PACKAGE_RUNTIME_DEPENDENCY_DIRS "" CACHE STRING
+    "Additional native library directories for SDK bundling")
   configure_file(cmake/install_runtime_deps.cmake.in install_runtime_deps.cmake @ONLY)
   install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install_runtime_deps.cmake")
 endif()

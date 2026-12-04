@@ -213,6 +213,10 @@ LogicalResult Importer::preflightValueHelper(const AstNode &node,
 LogicalResult Importer::declareValueHelper(const AstNode &node,
                                            FlatSymbolRefAttr lexicalOwner,
                                            const llvm::StringMap<Value> &values) {
+  if (auto parameters = node.array("type_params");
+      parameters && !parameters.empty())
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "pure value helpers do not support Python type parameters";
   std::string key = lexicalOwner ? (Twine(lexicalOwner.getValue()) + "." + node.string("name")).str()
                                 : qualify(node.string("name"));
   if (valueHelpers.contains(key))
@@ -233,7 +237,8 @@ LogicalResult Importer::declareValueHelper(const AstNode &node,
     Value value = found->second;
     Value root = originalCaptures.lookup(value);
     if (root) value = root;
-    if (name == "pyc_clk" || name == "pyc_rst" || helperOwnerBindings.contains(name))
+    if (name == "pyc_clk" || name == "pyc_rst" || helperOwnerBindings.contains(name) ||
+        isa<ac::StateType, ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
       return mlir::emitError(node.location(b.getContext(), source.path))
              << "pure helper cannot implicitly capture a state or instance owner";
     helper->captures.push_back({name.str(), value});
@@ -597,7 +602,7 @@ Value Importer::helperCapture(Value original, Block *block, Location location) {
   // Source branches are transparent lexical regions. Their arms may use an
   // ordinary instance output captured by the enclosing Method/Rule block;
   // no new branch argument or synthetic source binding is required.
-  if (isa<ac::SourceBranchOp>(ownerOp))
+  if (isa<ac::SourceBranchOp, sac::IfOp, sac::LoopOp>(ownerOp))
     return helperCapture(original, ownerOp->getBlock(), location);
   if (isa<ac::RuleOp>(ownerOp)) {
     auto *parentBlock = ownerOp->getBlock();

@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "HardwareSourceCheckPreflight.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/APSInt.h"
@@ -1064,10 +1065,12 @@ LogicalResult verifySourceExpectOperation(const HardwareAnalysis &analysis,
   if (expect->hasAttr("ac.message") &&
       !expect->getAttrOfType<StringAttr>("ac.message"))
     return error() << "source check message must be a static string";
-  auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  bool events = contract && contract.getInt() == 7;
-  if (events ? (expect.getKind() == "guard_known" ? expect.getSampling().empty() : !expect.getSampling().empty()) :
-      expect.getSampling().size() != (expect.getKind() == "guard_known" ? 2u : 0u))
+  auto sampling = expect.getSampling();
+  bool validSampling = expect.getKind() == "guard_known"
+      ? sampling.size() == 2 ||
+            (!sampling.empty() && usesNamedHardwareDomains(analysis.getPackage()))
+      : sampling.empty();
+  if (!validSampling)
     return error() << "guard_known requires clock/reset sampling operands; "
                       "assert/range require no sampling operands";
   for (Value pin : expect.getSampling())

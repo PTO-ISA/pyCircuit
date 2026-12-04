@@ -22,6 +22,7 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "source-unit": ("pycircuit-source-unit", "PYCIRCUIT_SOURCE_COMPILER"),
     "design": ("pycircuit-link", "PYCIRCUIT_LINKER"),
     "emit": ("pycircuit-emit", "PYCIRCUIT_EMITTER"),
+    "optimizer": ("pycircuit-opt", "PYCIRCUIT_OPT"),
 }
 # Private pycircuit-link status; not exposed as a pycircuit CLI exit code.
 _SOURCE_UNIT_OWNER_MISMATCH_EXIT = 3
@@ -100,24 +101,26 @@ def _run(
         raise _PublicationError(f"{what} failed native verification: {detail}")
 
 
-def verify_program_owner(path: Path) -> dict[str, object]:
+def verify_program_owner(
+    path: Path, *, require_final: bool = False
+) -> dict[str, object]:
     """Return the publication owner of a natively verified program artifact."""
 
     helper = native_helper("design")
     scratch = Path(tempfile.mkdtemp(prefix="pycircuit-verify-")).resolve()
     try:
         report = scratch / "entry-owner.json"
-        _run(
-            [
-                str(helper),
-                "--design",
-                str(path),
-                "--verify-only",
-                "--entry-owner-out",
-                str(report),
-            ],
-            "published program",
-        )
+        command = [
+            str(helper),
+            "--design",
+            str(path),
+            "--verify-only",
+            "--entry-owner-out",
+            str(report),
+        ]
+        if require_final:
+            command.append("--require-final")
+        _run(command, "published program")
         if not report.is_file():
             raise _PublicationError(
                 "published program verification produced no owner report"

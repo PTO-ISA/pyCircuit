@@ -791,7 +791,8 @@ LogicalResult Importer::emitSourceTransactions(ModuleDecl &decl) {
     module->setAttr("ac.reference_parameters", decl.references);
   if (decl.executionModel)
     module->setAttr("ac.execution_model", decl.executionModel);
-  if (failed(validateExecutionModelDeclaration(module))) return failure();
+  if (failed(validateExecutionModelDeclaration(module, decl.executionModel)))
+    return failure();
   if (decl.system)
     module->setAttr("ac.root_kind", b.getStringAttr("system"));
   if (decl.systemSamples)
@@ -1269,29 +1270,8 @@ LogicalResult Importer::emitSourceTransactions(ModuleDecl &decl) {
               return statementError(node) << "typed for range exceeds signed index representation";
             return number.isUnsigned() ? static_cast<int64_t>(number.getZExtValue()) : number.getSExtValue();
           };
-          // Nested For retains its existing finite profile. Keep While
-          // placement in a For else outside this admission change.
-          auto hasElseWhile = [&](auto &&self, const AstNode &node) -> bool {
-            if (node.kind() == "FunctionDef" || node.kind() == "Lambda")
-              return false;
-            if (node.kind() == "While")
-              return true;
-            for (NamedAttribute field : node.fields()) {
-              if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
-                if (child.getAs<StringAttr>("kind") &&
-                    self(self, node.child(field.getName().getValue())))
-                  return true;
-              } else if (auto children = dyn_cast<ArrayAttr>(field.getValue()))
-                for (size_t k = 0; k < children.size(); ++k)
-                  if (auto child = dyn_cast<DictionaryAttr>(children[k]);
-                      child && child.getAs<StringAttr>("kind") &&
-                      self(self, node.item(field.getName().getValue(), k)))
-                    return true;
-            }
-            return false;
-          };
           for (size_t k = 0; k < statement.array("orelse").size(); ++k)
-            if (hasElseWhile(hasElseWhile, statement.item("orelse", k)))
+            if (containsSourceWhile(statement.item("orelse", k)))
               return statementError(statement) << "source while in for else is unsupported";
           size_t arity = range.array("args").size();
           if (arity != 1)

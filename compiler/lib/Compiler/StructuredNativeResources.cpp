@@ -70,21 +70,19 @@ FailureOr<StringRef> memoryInterface(sac::CallOp call, sac::MemoryOp memory) {
   auto port = call.getPortAttr();
   auto kind = memory.getKind();
   if (kind == "byte_mem") {
-    if (name == "write")
-      return StringRef("write");
-    return call.emitOpError("byte Memory needs an explicit combinational read address");
+    if (name == "read" || name == "write")
+      return name;
+    return call.emitOpError("byte Memory requires read or write");
   }
-  if (name == "request")
-    return StringRef("request0");
   if (name == "write")
     return StringRef("write");
-  if (name == "result") {
+  if (name == "request" || name == "result") {
     int64_t index = port ? port.getInt() : 0;
     if (index == 0)
-      return StringRef("result0");
+      return name == "request" ? StringRef("request0") : StringRef("result0");
     if (index == 1 && kind == "sync_mem_dp")
-      return StringRef("result1");
-    return call.emitOpError("Memory result references an undeclared read port");
+      return name == "request" ? StringRef("request1") : StringRef("result1");
+    return call.emitOpError("Memory access references an undeclared read port");
   }
   return call.emitOpError() << "unsupported Memory interface " << name;
 }
@@ -102,6 +100,72 @@ std::string nativeName(ModuleOp package, sac::ModuleOp module, StringAttr local)
 }
 
 } // namespace
+
+FailureOr<OwningOpRef<sac::ModuleOp>>
+captureStructuredQueueStatus(sac::ModuleOp source) {
+  auto orderedStatus = [](sac::CallOp call) {
+    return call.getReceiver() && isa<ac::QueueType>(call.getReceiver().getType()) &&
+           call.getInterfaceAttr() && call.getInterfaceAttr().getValue() == "status" &&
+           !isa<sac::ModuleOp>(call->getParentOp());
+  };
+  if (!source.walk([&](sac::CallOp call) {
+        return orderedStatus(call) ? WalkResult::interrupt() : WalkResult::advance();
+      }).wasInterrupted())
+    return OwningOpRef<sac::ModuleOp>{};
+
+  OwningOpRef<sac::ModuleOp> module(cast<sac::ModuleOp>(source->clone()));
+  SmallVector<sac::CallOp> inspections;
+  module->walk([&](sac::CallOp call) {
+    if (orderedStatus(call))
+      inspections.push_back(call);
+  });
+  DenseMap<Value, Operation *> statusCalls;
+  DenseMap<std::pair<Operation *, Value>, unsigned> captures;
+  for (auto call : inspections) {
+    auto rule = call->getParentOfType<sac::RuleOp>();
+    auto method = call->getParentOfType<sac::MethodOp>();
+    Operation *owner = rule ? rule.getOperation() : method.getOperation();
+    auto receiver = dyn_cast<BlockArgument>(call.getReceiver());
+    if (!owner || !receiver || receiver.getOwner()->getParentOp() != owner)
+      return call.emitOpError("Queue status must name a captured local allocation");
+    unsigned explicitInputs = method ? method.getFunctionType().getNumInputs() : 0;
+    if (receiver.getArgNumber() < explicitInputs ||
+        receiver.getArgNumber() - explicitInputs >= owner->getNumOperands())
+      return call.emitOpError("Queue status requires a static receiver");
+    Value queue = owner->getOperand(receiver.getArgNumber() - explicitInputs);
+    if (!queue.getDefiningOp<sac::QueueOp>() || queue.getParentBlock() != &module->getBody().front())
+      return call.emitOpError("Queue status requires a local allocation");
+    auto [entry, inserted] = statusCalls.try_emplace(queue);
+    if (inserted) {
+      OpBuilder builder(queue.getDefiningOp());
+      builder.setInsertionPointAfter(queue.getDefiningOp());
+      auto *status = call->cloneWithoutRegions();
+      status->setOperand(0, queue);
+      builder.insert(status);
+      entry->second = status;
+    }
+    Region *region = call->getParentRegion();
+    while (region->getParentOp() != owner)
+      region = region->getParentOp()->getParentRegion();
+    for (auto [local, graph] : llvm::zip_equal(call.getOutputs(), entry->second->getResults())) {
+      if (local.use_empty())
+        continue;
+      auto [captured, added] = captures.try_emplace(
+          {owner, graph}, explicitInputs + owner->getNumOperands());
+      if (added) {
+        owner->insertOperands(owner->getNumOperands(), graph);
+        for (Region &body : owner->getRegions())
+          body.front().addArgument(graph.getType(), local.getLoc());
+      }
+      local.replaceAllUsesWith(region->front().getArgument(captured->second));
+    }
+    if (rule)
+      rule.setFunctionType(FunctionType::get(rule.getContext(), rule.getCaptures().getTypes(),
+                                             rule.getFunctionType().getResults()));
+    call.erase();
+  }
+  return module;
+}
 
 FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     Operation &source, ModuleOp package) {
@@ -126,8 +190,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     primitive.addAttribute("latency", queue.getLatencyAttr());
     primitive.addAttribute("ready_policy", queue.getPolicyAttr());
   } else {
-    if (!isa<ac::BitsType>(memory.getElement()))
-      return memory.emitOpError("transaction Memory requires Bits storage");
+    if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(memory.getElement()))
+      return memory.emitOpError("transaction Memory requires Bits, Struct or Enum storage");
     primitive.addAttribute("kind", memory.getKindAttr());
     primitive.addAttribute("access", builder.getStringAttr("transaction"));
   }
@@ -164,7 +228,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
   SmallVector<Value> inputs(call.getInputs().begin(), call.getInputs().end());
   SmallVector<Operation *> result;
 
-  if (memory && (*interface == "request0" || *interface == "write")) {
+  if (memory && (interface->starts_with("request") || *interface == "read" ||
+                 *interface == "write")) {
     // Transaction closure can leave the SAC resource in a detached module.
     // The selected nominal declarations already live in the GFIR package.
     ac::HardwareAnalysis hardware(package);

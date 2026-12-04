@@ -16,6 +16,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   SourceEntryBoundary.cpp
   SourceLink.cpp
   StructuredLink.cpp
+  StructuredExecutionProjection.cpp
   StructuredHelperInlining.cpp
   StructuredNativeResources.cpp
   StructuredTransactionClosure.cpp

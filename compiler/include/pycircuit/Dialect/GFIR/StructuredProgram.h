@@ -4,7 +4,6 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseSet.h"
-#include <array>
 #include <compare>
 #include <optional>
 
@@ -32,9 +31,9 @@ struct StructuredFifo {
   bool downstreamPop;
   CallOp rawInput;
   CallOp rawOutput;
-  std::optional<unsigned> producer;
-  std::optional<unsigned> consumer;
-  /// Ordered producer receives the admitted pop of a distinct local Rule.
+  llvm::SmallVector<unsigned, 1> producers;
+  llvm::SmallVector<unsigned, 1> consumers;
+  /// Ordered producers share the incoming and admitted local pop routes.
   bool localPopCredit = false;
 };
 
@@ -56,9 +55,6 @@ struct StructuredMemory {
   unsigned maskWidth;
   CallOp raw;
   bool transactional = false;
-  std::array<CallOp, 2> requests{};
-  CallOp writer;
-  CallOp reader;
 
   bool asynchronous() const { return kind == "byte_mem"; }
   unsigned readPorts() const { return kind == "sync_mem_dp" ? 2 : 1; }
@@ -75,6 +71,7 @@ struct StructuredCheckSite {
   mlir::DictionaryAttr id;
   mlir::DictionaryAttr location;
   mlir::Operation *operation = nullptr;
+  mlir::DictionaryAttr callSite;
 };
 
 struct StructuredWritePath {
@@ -120,6 +117,7 @@ struct StructuredChildMethod {
   llvm::SmallVector<InstanceOp, 2> path;
   unsigned definition;
   unsigned method;
+  bool requiresSampling;
   /// Callee state ordinal and transaction slot in the calling definition.
   llvm::SmallVector<std::pair<unsigned, unsigned>> states;
   llvm::SmallVector<StructuredFormalBinding> formals;
@@ -134,7 +132,9 @@ struct StructuredObservation {
 
 struct StructuredMethodEffects {
   uint64_t expandedWork;
+  uint64_t boundChecks;
   unsigned depth;
+  bool requiresSampling;
   llvm::SmallVector<unsigned> states;
   llvm::SmallVector<unsigned> writes;
   llvm::SmallVector<unsigned> formalWrites;
@@ -169,12 +169,24 @@ struct StructuredInputAvailability {
 struct StructuredGuardCapture {
   unsigned capture;
   StructuredAvailability sources;
+  llvm::SmallVector<mlir::StringAttr, 2> fields;
 };
 
 struct StructuredDataCaptureUse {
   llvm::SmallVector<unsigned> captures;
   unsigned operand;
-  enum class Kind { StateWrite, Return, Observation } kind;
+  enum class Kind { StateWrite, Return, Observation, Assertion, Branch, CallArgument } kind;
+  /// Local Method call sites from the consuming Rule to this operation.
+  llvm::SmallVector<mlir::Operation *, 2> calls;
+  llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>, 2> iterations;
+};
+
+/// Companion value for a selected field, at one ordered occurrence.
+struct StructuredCaptureSelection {
+  unsigned result;
+  llvm::SmallVector<unsigned, 2> predicate, onTrue, onFalse;
+  llvm::SmallVector<mlir::Operation *, 2> calls;
+  llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>, 2> iterations;
 };
 
 struct StructuredRule {
@@ -188,7 +200,6 @@ struct StructuredRule {
   llvm::SmallVector<EffectOp> assertions;
   llvm::SmallVector<StructuredObservation> observations;
   bool sampled = false;
-  bool readsByteMemory = false;
   llvm::SmallVector<unsigned> childStates;
   llvm::SmallVector<StructuredCheckSite> checks;
   mlir::Operation *afterSnapshot = nullptr;
@@ -219,9 +230,13 @@ struct StructuredClocked {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<unsigned>> branchWrites;
   llvm::DenseSet<unsigned> conditionalWrites;
   llvm::DenseSet<mlir::Operation *> checkedBranches;
+  /// Branches that supply an authored path to an indexed write witness.
+  llvm::DenseSet<mlir::Operation *> indexedWriteBranches;
   /// Relative ordinal of a check or callee entry in its callable's inventory.
   llvm::DenseMap<mlir::Operation *, uint64_t> checkOffsets;
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredDataCaptureUse>> dataCaptureUses;
+  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredCaptureSelection, 1>>
+      captureSelections;
   llvm::DenseMap<mlir::Operation *, unsigned> guardedCaptureUses;
   llvm::DenseMap<mlir::Operation *, mlir::DictionaryAttr> orderedOccurrences;
 };
@@ -327,6 +342,7 @@ struct StructuredProgram {
   mlir::ArrayAttr samples;
   mlir::DictionaryAttr executionModel;
   unsigned rootIndex;
+  bool namedClockDomains = false;
   std::optional<StructuredAtomicStep> atomicStep;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
 };

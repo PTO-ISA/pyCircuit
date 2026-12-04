@@ -108,6 +108,174 @@ LogicalResult Importer::structuredIfStatement(
   return success();
 }
 
+LogicalResult Importer::structuredForStatement(
+    const AstNode &statement, OpBuilder &at, FlatSymbolRefAttr symbol,
+    BranchEnvironment &environment) {
+  auto diagnostic = [&] {
+    return mlir::emitError(statement.location(b.getContext(), source.path));
+  };
+  auto range = readLiteralForSyntax(statement, diagnostic, /*allowElse=*/true);
+  if (failed(range))
+    return failure();
+  auto function = statement.child("iter").child("func");
+  if (lexicallyShadowed(function, "range") || names.contains("range") ||
+      structs.contains("range") || behavioralRules.contains("range"))
+    return diagnostic() << "bounded for range builtin is shadowed";
+  uint64_t trips = 0;
+  if (range->spelling.getAsInteger(10, trips) ||
+      trips >= TableQueryBudget::limit(TableQueryResource::Occurrences))
+    return diagnostic() << "bounded for occurrences budget exhausted by stop literal";
+  auto suite = [&](StringRef field, OpBuilder &builder,
+                   BranchEnvironment &scope) -> LogicalResult {
+    AstNode returned;
+    if (failed(structuredStatements(statement, field, builder, symbol, scope, returned)))
+      return failure();
+    if (returned)
+      return diagnostic() << "pure loop cannot contain a return";
+    return success();
+  };
+  if (!trips) {
+    LoopAdmissionSummary capabilities;
+    if (failed(preflightForCapabilities(statement, capabilities)))
+      return failure();
+    return suite("orelse", at, environment);
+  }
+
+  llvm::StringSet<> assigned;
+  auto target = [&](auto &&self, const AstNode &target) -> void {
+    if (target.kind() == "Tuple") {
+      for (size_t i = 0; i < target.array("elts").size(); ++i)
+        self(self, target.item("elts", i));
+    } else if (auto name = assignmentRoot(target); !name.empty()) {
+      assigned.insert(name);
+    }
+  };
+  auto scan = [&](auto &&self, const AstNode &node) -> LogicalResult {
+    if (failed(chargeLoopDescriptorWork(node, "structured pure loop binding")))
+      return failure();
+    StringRef kind = node.kind();
+    if (kind == "Assign") {
+      for (size_t i = 0; i < node.array("targets").size(); ++i)
+        target(target, node.item("targets", i));
+    } else if (kind == "AnnAssign" || kind == "For") {
+      target(target, node.child("target"));
+    }
+    for (StringRef field : {"body", "orelse", "cases"})
+      if (auto children = node.array(field))
+        for (size_t i = 0; i < children.size(); ++i)
+          if (failed(self(self, node.item(field, i))))
+            return failure();
+    return success();
+  };
+  if (failed(scan(scan, statement)))
+    return failure();
+
+  StringRef binder = range->target.string("id");
+  SmallVector<StringRef> carries;
+  for (auto &name : assigned)
+    if (environment.values.contains(name.getKey()))
+      carries.push_back(name.getKey());
+  llvm::sort(carries);
+  Location loc = statement.location(b.getContext(), source.path);
+  auto tripCount = at.getNamedAttr("trip_count", at.getI64IntegerAttr(trips));
+  Type natural = bits(1, statement, symbol);
+  SmallVector<Value> initial;
+  for (StringRef name : carries)
+    initial.push_back(environment.values.lookup(name));
+  Operation *draft = createOp(at, loc, "sac.loop", initial, {natural}, {tripCount}, 1);
+  auto &block = draft->getRegion(0).emplaceBlock();
+  auto ordinal = block.addArgument(b.getI64Type(), loc);
+  BranchEnvironment scope = environment;
+  for (auto [name, value] : llvm::zip_equal(carries, initial)) {
+    auto arg = block.addArgument(value.getType(), value.getLoc());
+    scope.values[name] = arg;
+    // A loop header admits both the initializer and all backedge values.
+    remember(arg, valueInfo(value).sourceKind);
+    if (fixedValues.contains(value))
+      fixedValues.insert(arg);
+  }
+  auto inside = OpBuilder::atBlockEnd(&block);
+  Type indexType = bits(std::max(1u, llvm::Log2_64_Ceil(trips)), range->target, symbol);
+  Value index = createOp(inside, loc, "sac.ordinal", {ordinal}, {indexType}, {})->getResult(0);
+  remember(index, ac::detail::ValueKind::Integer,
+           IntegerInterval{llvm::APSInt::getUnsigned(0),
+                           llvm::APSInt::getUnsigned(trips)});
+  auto oldBinder = scope.boundaries.find(binder);
+  if (oldBinder != scope.boundaries.end()) {
+    auto converted = applyBindingBoundary(index, oldBinder->second,
+                                          range->target, inside, symbol);
+    if (failed(converted))
+      return failure();
+    index = *converted;
+  } else {
+    scope.boundaries[binder] = inferredBoundary(binder, index, range->target);
+  }
+  scope.values[binder] = index;
+  {
+    structuredInductions.emplace_back(binder, index);
+    auto leave = llvm::scope_exit([&] { structuredInductions.pop_back(); });
+    if (failed(suite("body", inside, scope)))
+      return failure();
+  }
+
+  SmallVector<StringRef> newBindings;
+  for (auto &entry : scope.values)
+    if (!environment.values.contains(entry.getKey()))
+      newBindings.push_back(entry.getKey());
+  llvm::sort(newBindings);
+  for (StringRef name : newBindings) {
+    Value result = scope.values.lookup(name);
+    // This slot is never read in the first iteration: its first value is
+    // assigned in the body. Zero merely supplies the uniform carry shape.
+    if (!isa<ac::BitsType>(result.getType()))
+      return diagnostic() << "first definition inside a pure loop requires a Bits value: "
+                          << name;
+    auto seed = constant(result.getType(), 0, statement, at, symbol);
+    if (failed(seed))
+      return failure();
+    block.addArgument(result.getType(), result.getLoc());
+    initial.push_back(*seed);
+    carries.push_back(name);
+  }
+  SmallVector<Value> next;
+  SmallVector<Type> types;
+  for (auto [name, before] : llvm::zip_equal(carries, initial)) {
+    Value value = scope.values.lookup(name);
+    if (!ac::areEquivalentHardwareTypes(value.getType(), before.getType()))
+      return diagnostic() << "pure loop carried binding changes hardware type: " << name;
+    if (value.getType() != before.getType()) {
+      if (!isa<ac::BitsType>(value.getType()))
+        return diagnostic() << "pure loop carried aggregate requires one canonical type: "
+                            << name;
+      value = boundaryBitsIdentity(value, before.getType(), statement, inside, symbol);
+    }
+    next.push_back(value);
+    types.push_back(before.getType());
+  }
+  createOp(inside, loc, "sac.step", next, {},
+           {inside.getNamedAttr("operandSegmentSizes", b.getDenseI32ArrayAttr(
+               {static_cast<int32_t>(next.size()), 0}))});
+  types.push_back(natural);
+  OperationState state(loc, "sac.loop");
+  state.addOperands(initial);
+  state.addTypes(types);
+  state.addAttributes({tripCount});
+  state.addRegion()->takeBody(draft->getRegion(0));
+  auto *loop = at.create(state);
+  draft->erase();
+  for (auto [position, name] : llvm::enumerate(carries)) {
+    Value value = loop->getResult(position);
+    Value yielded = next[position];
+    remember(value, valueInfo(yielded).sourceKind);
+    if (fixedValues.contains(yielded))
+      fixedValues.insert(value);
+    if (auto boundary = scope.boundaries.find(name); boundary != scope.boundaries.end())
+      environment.boundaries[name] = boundary->second;
+    environment.values[name] = value;
+  }
+  return suite("orelse", at, environment);
+}
+
 LogicalResult Importer::structuredStatements(
     const AstNode &parent, StringRef field, OpBuilder &at,
     FlatSymbolRefAttr symbol, BranchEnvironment &environment,
@@ -132,8 +300,17 @@ LogicalResult Importer::structuredStatements(
         return failure();
       continue;
     }
-    if (statement.kind() == "For" || statement.kind() == "While" ||
-        statement.kind() == "Match")
+    if (statement.kind() == "For") {
+      if (failed(structuredForStatement(statement, at, symbol, environment)))
+        return failure();
+      continue;
+    }
+    if (statement.kind() == "Match") {
+      if (failed(matchStatement(statement, at, symbol, environment, noOwners)))
+        return failure();
+      continue;
+    }
+    if (statement.kind() == "While")
       return error() << "structured pure helper does not yet support '"
                      << statement.kind() << "'";
     if (statement.kind() == "Expr") {

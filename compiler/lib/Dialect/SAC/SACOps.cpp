@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/SAC/SACOps.h"
+#include "IR/LoopStepAssembly.h"
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
@@ -175,6 +176,17 @@ void printCaptureBinding(OpAsmPrinter &printer, BlockArgument argument,
 
 } // namespace
 
+static ParseResult parseModuleAttributes(OpAsmParser &parser,
+                                         NamedAttrList &attributes) {
+  if (parser.parseOptionalAttrDictWithKeyword(attributes))
+    return failure();
+  // Check before generated property conversion turns a bad optional value
+  // into an absent role.
+  if (auto role = attributes.get("root_kind"); role && !isa<StringAttr>(role))
+    return parser.emitError(parser.getNameLoc(), "root_kind must be a string");
+  return success();
+}
+
 ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments;
@@ -183,7 +195,7 @@ ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
       parser.parseArgumentList(arguments, OpAsmParser::Delimiter::Paren,
                                /*allowType=*/true) ||
       parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+      parseModuleAttributes(parser, result.attributes))
     return failure();
   for (auto [qualified, local] : {std::pair{"ac.system_samples", "system_samples"}}) {
     if (Attribute mapped = result.attributes.erase(qualified)) {
@@ -227,6 +239,51 @@ void ModuleOp::print(OpAsmPrinter &printer) {
                       /*printBlockTerminators=*/true);
 }
 
+static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
+                                       ArrayAttr names, TypeRange types,
+                                       StringRef attribute = "result_kinds",
+                                       StringRef subject = "result") {
+  if (!kinds)
+    return success();
+  unsigned matched = 0;
+  for (auto [name, type] : llvm::zip_equal(names, types)) {
+    Attribute raw = kinds.get(cast<StringAttr>(name).getValue());
+    if (!raw)
+      continue;
+    ++matched;
+    auto bits = dyn_cast<ac::BitsType>(type);
+    auto kind = dyn_cast<StringAttr>(raw);
+    if (!bits || !kind || (kind.getValue() != "fixed_bits" &&
+                           kind.getValue() != "boolean" &&
+                           kind.getValue() != "integer"))
+      return op->emitOpError() << attribute << " must name a Bits " << subject
+                               << " and its source kind";
+    if (kind.getValue() == "boolean") {
+      auto width = bits.getLiteralWidth();
+      if (!width || width.getCanonicalValue() != "1")
+        return op->emitOpError() << "boolean source " << subject << "s require Bits1";
+    }
+  }
+  if (matched != kinds.size())
+    return op->emitOpError() << attribute << " must refer to distinct declared "
+                             << subject << "s";
+  return success();
+}
+
+static LogicalResult verifyMethodResultKinds(Operation *op, Attribute raw,
+                                             TypeRange results) {
+  if (!raw)
+    return success();
+  auto kinds = dyn_cast<DictionaryAttr>(raw);
+  if (!kinds)
+    return op->emitOpError("Method result_kinds must be a dictionary");
+  Builder builder(op->getContext());
+  SmallVector<Attribute> ordinals;
+  for (size_t ordinal = 0; ordinal < results.size(); ++ordinal)
+    ordinals.push_back(builder.getStringAttr(std::to_string(ordinal)));
+  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), results);
+}
+
 LogicalResult ModuleOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
@@ -238,6 +295,11 @@ LogicalResult ModuleOp::verify() {
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
+  if (failed(verifyResultKinds(*this, getArgumentKindsAttr(), getInputNames(),
+                               signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+                               signature.getResults())))
+    return failure();
   llvm::StringSet<> names;
   for (ArrayAttr list : {getInputNames(), getOutputNames()})
     for (Attribute raw : list) {
@@ -289,7 +351,7 @@ ParseResult ModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
       (parser.parseTypeList(inputTypes) || parser.parseRParen()))
     return failure();
   if (parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+      parseModuleAttributes(parser, result.attributes))
     return failure();
   result.addAttribute("function_type",
                       TypeAttr::get(parser.getBuilder().getFunctionType(
@@ -318,9 +380,35 @@ LogicalResult ModuleImportOp::verify() {
   if (getKind() != "pure" && getKind() != "clocked")
     return emitOpError("kind must be pure or clocked");
   FunctionType signature = getFunctionType();
+  if (auto rootKind = getRootKindAttr()) {
+    if (rootKind.getValue() != "system")
+      return emitOpError("interface root_kind must be system when present");
+    if (signature.getNumInputs() || signature.getNumResults() ||
+        (getParametersAttr() && !getParametersAttr().empty()))
+      return emitOpError("a System declaration takes no inputs, outputs or parameters");
+  }
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
+  if (failed(verifyResultKinds(*this, getArgumentKindsAttr(), getInputNames(),
+                               signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+                               signature.getResults())))
+    return failure();
+  if (auto parameters = getParametersAttr()) {
+    llvm::StringSet<> names;
+    for (Attribute raw : parameters) {
+      auto parameter = dyn_cast<DictionaryAttr>(raw);
+      auto name = parameter ? parameter.getAs<StringAttr>("name") : StringAttr();
+      auto type = parameter ? parameter.getAs<TypeAttr>("type") : TypeAttr();
+      if (!name || name.getValue().empty() || !names.insert(name.getValue()).second ||
+          !type || !isa<ac::MathIntType>(type.getValue()))
+        return emitOpError("parameters must declare unique named Integers");
+      if (auto value = parameter.get("default");
+          value && !isa<ac::StaticExprAttr>(value))
+        return emitOpError("Integer parameter defaults must be static expressions");
+    }
+  }
   for (Attribute raw : getMethods()) {
     auto method = dyn_cast<DictionaryAttr>(raw);
     if (!method)
@@ -333,9 +421,12 @@ LogicalResult ModuleImportOp::verify() {
         !isa<FunctionType>(type.getValue()) || !argumentNames || !guard)
       return emitOpError("methods entries need name, function type, "
                          "argument_names and guard");
-    if (cast<FunctionType>(type.getValue()).getNumInputs() !=
-        argumentNames.size())
+    auto methodType = cast<FunctionType>(type.getValue());
+    if (methodType.getNumInputs() != argumentNames.size())
       return emitOpError("method argument_names must match the method type");
+    if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
+                                      methodType.getResults())))
+      return failure();
   }
   return success();
 }
@@ -392,11 +483,9 @@ ParseResult QueueOp::parse(OpAsmParser &parser, OperationState &result) {
       parser.parseKeyword("element") ||
       parser.parseAttribute(element, "element", result.attributes) ||
       parser.parseKeyword("depth") ||
-      parser.parseAttribute(depth, builder.getI64Type(), "depth",
-                            result.attributes) ||
+      parser.parseAttribute(depth, "depth", result.attributes) ||
       parser.parseKeyword("latency") ||
-      parser.parseAttribute(latency, builder.getI64Type(), "latency",
-                            result.attributes) ||
+      parser.parseAttribute(latency, "latency", result.attributes) ||
       parser.parseKeyword("policy") ||
       parser.parseAttribute(policy, "policy", result.attributes) ||
       parser.parseOptionalAttrDict(result.attributes))
@@ -429,10 +518,17 @@ void QueueOp::print(OpAsmPrinter &printer) {
   printer.printSymbolName(getSymName());
   printer << " element ";
   printer.printAttributeWithoutType(getElementAttr());
+  auto printSize = [&](Attribute size) {
+    auto type = cast<IntegerType>(cast<IntegerAttr>(size).getType());
+    if (type.isUnsigned())
+      printer.printAttribute(size);
+    else
+      printer.printAttributeWithoutType(size);
+  };
   printer << " depth ";
-  printer.printAttributeWithoutType(getDepthAttr());
+  printSize(getDepthAttr());
   printer << " latency ";
-  printer.printAttributeWithoutType(getLatencyAttr());
+  printSize(getLatencyAttr());
   printer << " policy ";
   printer.printAttributeWithoutType(getPolicyAttr());
   printer.printOptionalAttrDict(
@@ -463,8 +559,10 @@ void QueueOp::print(OpAsmPrinter &printer) {
 LogicalResult QueueOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
-  if (getDepthAttr().getInt() < 1)
-    return emitOpError("depth must be at least 1");
+  if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getDepthAttr())))
+    return emitOpError("depth must be positive and fit u64");
+  if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getLatencyAttr())))
+    return emitOpError("latency must be positive and fit u64");
   StringRef policy = getPolicy();
   if (policy != "local_occupancy" && policy != "downstream_pop")
     return emitOpError("policy must be local_occupancy or downstream_pop");
@@ -572,6 +670,15 @@ LogicalResult InstanceOp::verify() {
         return !isa<ac::ModuleRefType>(param.getType());
       }))
     return emitOpError("instance parameters must be module_ref handles");
+  if (auto integerActuals = getIntegerActualsAttr()) {
+    if (llvm::any_of(integerActuals, [](Attribute actual) {
+          return !isa<ac::StaticExprAttr>(actual);
+        }))
+      return emitOpError("integer_actuals must contain static expressions");
+    if (failed(ac::detail::verifyHardwareAttributeScope(integerActuals,
+                                                       (*this)->getParentOp())))
+      return failure();
+  }
   if (getHandle().getType() != ac::ModuleRefType::get(getContext(), getCalleeAttr()))
     return emitOpError("handle type must be !ac.module_ref<@callee>");
   return verifyUniqueDeclaration(getOperation());
@@ -631,6 +738,14 @@ void CallOp::print(OpAsmPrinter &printer) {
                               getFunctionType().getResults());
 }
 
+LogicalResult ExplicitMemoryOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
 LogicalResult RegisterOp::verify() {
   if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
       getInstanceName().empty())
@@ -665,12 +780,11 @@ LogicalResult CallOp::verify() {
   ArrayRef<Type> payloadInputs = type.getInputs().drop_front(payloadOffset);
   auto payload = [&](unsigned i) { return payloadInputs[i]; };
   if (getPortAttr()) {
-    bool memoryResult = hasReceiver &&
-                        isa<ac::PrimitiveType>(getReceiver().getType());
-    if (!memoryResult || !interface || interface.getValue() != "result" ||
+    bool memory = hasReceiver && isa<ac::PrimitiveType>(getReceiver().getType());
+    if (!memory || !interface ||
+        (interface.getValue() != "request" && interface.getValue() != "result") ||
         getPortAttr().getInt() < 0)
-      return emitOpError(
-          "port requires a nonnegative memory result access");
+      return emitOpError("port requires a nonnegative synchronous Memory read-port index");
   }
   if (self) {
     if (!isOrderedOwner((*this)->getParentOp()))
@@ -727,9 +841,8 @@ LogicalResult CallOp::verify() {
       return emitOpError("memory access requires an interface");
     StringRef name = interface.getValue();
     Type element = memory.getPayload();
-    bool mutating = name == "request" || name == "write";
-    if (mutating && !isOrderedOwner((*this)->getParentOp()))
-      return emitOpError("state-changing memory access requires an ordered body");
+    if (!isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("Memory access requires an ordered body");
     if (name == "request") {
       if (payloadInputs.size() != 1 ||
           !isa<ac::BitsType>(payload(0)) || type.getNumResults() != 0)
@@ -739,7 +852,7 @@ LogicalResult CallOp::verify() {
                  isa<ac::BitsType>(payload(0)) && payload(1) == element;
       bool three = payloadInputs.size() == 3 &&
                    isa<ac::BitsType>(payload(0)) && payload(1) == element &&
-                   payload(2) == element;
+                   isa<ac::BitsType>(payload(2));
       if (type.getNumResults() != 0 || (!two && !three))
         return emitOpError("write requires (address, data) -> () or "
                            "(address, data, mask) -> ()");
@@ -747,6 +860,10 @@ LogicalResult CallOp::verify() {
       if (payloadInputs.size() != 0 || type.getNumResults() != 1 ||
           type.getResult(0) != element)
         return emitOpError("result requires () -> (element)");
+    } else if (name == "read") {
+      if (payloadInputs.size() != 1 || !isa<ac::BitsType>(payload(0)) ||
+          type.getNumResults() != 1 || type.getResult(0) != element)
+        return emitOpError("read requires (address) -> (element)");
     } else {
       return emitOpError() << "unknown memory interface " << name;
     }
@@ -888,6 +1005,12 @@ LogicalResult StoreOp::verify() {
     return emitOpError("requires an ordered Rule, Method, If, Match or Loop body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("state stores are forbidden in guards");
+  if (auto fields = getRowFieldsAttr())
+    if (getIndices().size() != 1 || fields.empty() ||
+        llvm::any_of(fields, [](Attribute field) {
+          return cast<StringAttr>(field).getValue().empty();
+        }))
+      return emitOpError("row fields require one index and nonempty names");
   if (auto fields = getFieldsAttr())
     if (fields.empty() || llvm::any_of(fields, [](Attribute field) {
           return cast<StringAttr>(field).getValue().empty();
@@ -1012,8 +1135,15 @@ LogicalResult TableSetOp::verify() {
   auto tableType = getTable().getType();
   if (getIndices().size() != tableType.getShape().size())
     return emitOpError("index count must equal the table rank");
-  if (getValue().getType() != tableType.getElementType())
+  if (auto fields = getRowFieldsAttr()) {
+    if (getIndices().size() != 1 || !isa<ac::StructType>(tableType.getElementType()) ||
+        fields.empty() || llvm::any_of(fields, [](Attribute field) {
+          return cast<StringAttr>(field).getValue().empty();
+        }))
+      return emitOpError("row fields require a rank-one Struct table and nonempty names");
+  } else if (getValue().getType() != tableType.getElementType()) {
     return emitOpError("value type must equal the table element type");
+  }
   if (getResult().getType() != tableType)
     return emitOpError("result type must equal the table type");
   return success();
@@ -1198,8 +1328,9 @@ void LoopOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult LoopOp::verify() {
-  if (!isa<RuleOp, MethodOp, IfOp, MatchOp, LoopOp>((*this)->getParentOp()))
-    return emitOpError("requires an ordered body");
+  if (!isValueOwner((*this)->getParentOp()) &&
+      !isa<func::FuncOp>((*this)->getParentOp()))
+    return emitOpError("requires a value or ordered body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("loops are forbidden in guards");
   if (getTripCountAttr().getInt() < 0)
@@ -1228,54 +1359,11 @@ LogicalResult LoopOp::verifyRegions() {
 }
 
 ParseResult StepOp::parse(OpAsmParser &parser, OperationState &result) {
-  SmallVector<OpAsmParser::UnresolvedOperand, 4> values;
-  SmallVector<Type, 1> valueTypes;
-  if (parser.parseLParen())
-    return failure();
-  SMLoc valuesLoc = parser.getCurrentLocation();
-  if (parser.parseOperandList(values) || parser.parseRParen() ||
-      parser.parseOptionalAttrDict(result.attributes) || parser.parseColon() ||
-      parser.parseLParen())
-    return failure();
-  // A loop without carried values prints the empty type list `()`, which the
-  // declarative type-list parser cannot read back; accept it explicitly.
-  if (failed(parser.parseOptionalRParen()) &&
-      (parser.parseTypeList(valueTypes) || parser.parseRParen()))
-    return failure();
-  SmallVector<OpAsmParser::UnresolvedOperand, 1> breakIf;
-  SmallVector<Type, 1> breakIfTypes;
-  SMLoc breakIfLoc = parser.getCurrentLocation();
-  if (succeeded(parser.parseOptionalKeyword("break_if"))) {
-    OpAsmParser::UnresolvedOperand predicate;
-    Type type;
-    breakIfLoc = parser.getCurrentLocation();
-    if (parser.parseOperand(predicate) || parser.parseColon() ||
-        parser.parseType(type))
-      return failure();
-    breakIf.push_back(predicate);
-    breakIfTypes.push_back(type);
-  }
-  result.addAttribute("operandSegmentSizes",
-                      parser.getBuilder().getDenseI32ArrayAttr(
-                          {int32_t(values.size()), int32_t(breakIf.size())}));
-  if (parser.resolveOperands(values, valueTypes, valuesLoc, result.operands) ||
-      parser.resolveOperands(breakIf, breakIfTypes, breakIfLoc,
-                             result.operands))
-    return failure();
-  return success();
+  return acir::detail::parseLoopStep(parser, result);
 }
 
 void StepOp::print(OpAsmPrinter &printer) {
-  printer << '(' << getValues() << ')';
-  printer.printOptionalAttrDict((*this)->getAttrs(), {"operandSegmentSizes"});
-  printer << " : (";
-  llvm::interleaveComma(getValues().getTypes(), printer,
-                        [&](Type type) { printer.printType(type); });
-  printer << ')';
-  if (Value breakIf = getBreakIf()) {
-    printer << " break_if " << breakIf << " : ";
-    printer.printType(breakIf.getType());
-  }
+  acir::detail::printLoopStep(printer, getOperation(), getValues(), getBreakIf());
 }
 
 LogicalResult StepOp::verify() {
@@ -1356,6 +1444,8 @@ LogicalResult EffectOp::verify() {
     return emitOpError("effect requires a Rule or Method body");
   if (isInGuardRegion(getOperation()))
     return emitOpError("effects are forbidden in guards");
+  if ((*this)->hasAttr("logical_owner"))
+    return emitOpError("logical owner is assigned by transaction closure");
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())
@@ -1624,6 +1714,10 @@ LogicalResult MethodOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct sac.module placement");
   FunctionType signature = getFunctionType();
+  if (failed(verifyMethodResultKinds(getOperation(),
+                                    (*this)->getAttr("result_kinds"),
+                                    signature.getResults())))
+    return failure();
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");
   auto blockArguments = getBody().front().getArguments();

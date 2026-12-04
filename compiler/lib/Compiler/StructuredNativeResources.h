@@ -7,9 +7,15 @@
 
 namespace acir::sac {
 class CallOp;
+class ModuleOp;
 } // namespace acir::sac
 
 namespace acir::compiler {
+
+/// Capture ordered Queue status from the graph without adding an admission
+/// demand. An empty result means the original module requires no rewrite.
+mlir::FailureOr<mlir::OwningOpRef<sac::ModuleOp>>
+captureStructuredQueueStatus(sac::ModuleOp source);
 
 /// Create an executable native primitive declaration in the package, then
 /// return detached operations for the instance and any bound graph interfaces.

@@ -437,6 +437,7 @@ LogicalResult verifyModuleObservationIdentities(Operation *rawDefinition) {
       return failure();
     auto identity = observe->getAttrOfType<DictionaryAttr>("ac.observation_id");
     ObservationLocalKey key{identity, identity.getAs<DictionaryAttr>("owner"),
+                            identity.getAs<ArrayAttr>("flattened_owner"),
                             observe.getKind() == "report"
                                 ? observe.getSpec().getAs<StringAttr>("name")
                                 : StringAttr()};
@@ -444,7 +445,7 @@ LogicalResult verifyModuleObservationIdentities(Operation *rawDefinition) {
       if (prior.identity == key.identity)
         return observe.emitOpError() << "duplicate full ObservationID";
       if (key.reportName && prior.reportName == key.reportName &&
-          prior.owner == key.owner)
+          prior.owner == key.owner && prior.flattenedPath == key.flattenedPath)
         return observe.emitOpError()
                << "report name must be unique within logical owner: "
                << key.reportName.getValue();

@@ -2,6 +2,7 @@
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/EntryBoundary.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "FinalCppNames.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -10,6 +11,7 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -109,15 +111,66 @@ bool safeRelativePath(StringRef path) {
 }
 
 FailureOr<SmallVector<OriginRow>>
-collectOrigins(ArrayRef<Operation *> definitions,
+collectOrigins(const ac::FinalSourceUnitView &unit,
+               std::pair<ArrayAttr, DictionaryAttr> sites,
                ac::detail::EmitError emitError) {
   SmallVector<OriginRow> rows;
+  auto *context = unit.owner.getContext();
+  llvm::DenseSet<std::pair<Attribute, StringAttr>> placements, rules;
+  auto append = [&](StringRef operation, DictionaryAttr occurrence,
+                    Location location) {
+    auto origin = printAndVerifyOccurrence(occurrence, context, emitError);
+    auto where = printAndVerifyLocation(location, context, emitError);
+    if (failed(origin) || failed(where))
+      return failure();
+    rows.push_back({operation.str(), std::move(*origin), std::move(*where)});
+    return success();
+  };
+  if (sites.first &&
+      failed(ac::detail::readAuthoredSites(
+          unit.owner, sites.first,
+          [&](ac::detail::AuthoredSite site) -> LogicalResult {
+            auto operation = site.operation.getValue();
+            if (!llvm::is_contained(
+                    ArrayRef<StringRef>{"ac.module", "ac.struct", "ac.enum",
+                                        "ac.rule", "ac.instance", "ac.expect",
+                                        "ac.observe"},
+                    operation))
+              return emitError() << "unrecognized source provenance operation";
+            if (site.anchor) {
+              auto definition = site.occurrence
+                                    .getAs<DictionaryAttr>("site")
+                                    .getAs<FlatSymbolRefAttr>("definition");
+              auto &anchors = operation == "ac.instance" ? placements : rules;
+              if (!anchors.insert({definition, site.anchor}).second)
+                return emitError() << "duplicate authored source identity";
+            }
+            return append(operation, site.occurrence, site.location);
+          },
+          emitError)))
+    return failure();
+
   LogicalResult result = success();
-  for (Operation *definition : definitions)
+  for (Operation *definition : unit.declarations)
     definition->walk([&](Operation *operation) {
       if (failed(result))
         return;
       Attribute rawOccurrence = operation->getAttr("ac.origin");
+      // Structured lowering gives instances and Rules verifier identities.
+      // Publish their authored site when the source table records the anchor.
+      if (!rawOccurrence && sites.first &&
+          isa<ac::InstanceOp, ac::RuleOp>(operation)) {
+        auto symbol = SymbolTable::getSymbolName(definition);
+        auto authored = sites.second.getAs<FlatSymbolRefAttr>(symbol);
+        if (!authored)
+          authored = FlatSymbolRefAttr::get(symbol);
+        if (auto instance = dyn_cast<ac::InstanceOp>(operation);
+            instance && placements.contains({authored, instance.getInstanceNameAttr()}))
+          return;
+        if (auto rule = dyn_cast<ac::RuleOp>(operation);
+            rule && rules.contains({authored, rule.getNameAttr()}))
+          return;
+      }
       if (!rawOccurrence)
         rawOccurrence = operation->getAttr("occurrence");
       if (!rawOccurrence)
@@ -157,17 +210,8 @@ collectOrigins(ArrayRef<Operation *> definitions,
           rawOccurrence = attributeSource(occurrence);
         }
       }
-      auto origin =
-          printAndVerifyOccurrence(dyn_cast<DictionaryAttr>(rawOccurrence),
-                                   operation->getContext(), emitError);
-      auto location = printAndVerifyLocation(
-          operation->getLoc(), operation->getContext(), emitError);
-      if (failed(origin) || failed(location)) {
-        result = failure();
-        return;
-      }
-      rows.push_back({operation->getName().getStringRef().str(),
-                      std::move(*origin), std::move(*location)});
+      result = append(operation->getName().getStringRef(),
+                      dyn_cast<DictionaryAttr>(rawOccurrence), operation->getLoc());
     });
   if (failed(result))
     return failure();
@@ -357,6 +401,23 @@ emitFinalSourceMaps(ModuleOp package,
   for (auto [index, unit] : llvm::enumerate(*units))
     unitIndices.try_emplace(unit.owner, index);
 
+  llvm::DenseMap<Attribute, std::pair<ArrayAttr, DictionaryAttr>> sitesByOwner;
+  if (Attribute raw = package->getAttr(ac::detail::sourceSitesAttr)) {
+    auto records = dyn_cast<ArrayAttr>(raw);
+    if (!records)
+      return emitError() << "final source provenance requires an array";
+    for (Attribute record : records) {
+      auto fields = dyn_cast<ArrayAttr>(record);
+      if (!fields || fields.size() != 3 || !unitIndices.contains(fields[0]))
+        return emitError() << "final source provenance has an unknown owner";
+      auto table = dyn_cast<ArrayAttr>(fields[1]);
+      auto aliases = dyn_cast<DictionaryAttr>(fields[2]);
+      if (!table || !aliases || !sitesByOwner.try_emplace(
+                                   fields[0], std::make_pair(table, aliases)).second)
+        return emitError() << "invalid or duplicate final source provenance table";
+    }
+  }
+
   llvm::DenseMap<Attribute, SmallVector<std::string>> filesByOwner;
   for (const FinalSourceMembership &group : membership) {
     if (!group.sourceOwner || !unitIndices.contains(group.sourceOwner) ||
@@ -382,7 +443,7 @@ emitFinalSourceMaps(ModuleOp package,
   std::set<std::string> paths;
   for (const ac::FinalSourceUnitView &unit : *units) {
     DictionaryAttr owner = unit.owner;
-    auto origins = collectOrigins(unit.declarations, emitError);
+    auto origins = collectOrigins(unit, sitesByOwner.lookup(owner), emitError);
     auto path = sourceMapPath(owner, emitError);
     if (failed(origins) || failed(path))
       return failure();

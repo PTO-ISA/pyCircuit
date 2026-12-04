@@ -6,7 +6,8 @@
 
 namespace acir::compiler {
 
-mlir::LogicalResult validateExecutionModelDeclaration(mlir::Operation *owner);
+mlir::LogicalResult validateExecutionModelDeclaration(mlir::Operation *owner,
+                                                      mlir::Attribute model);
 
 // Operates only on the authenticated linked clone. The source-unit body and
 // header remain unchanged. No output may be published on failed admission.

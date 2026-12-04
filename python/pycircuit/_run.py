@@ -47,7 +47,7 @@ def run_command(
     *,
     source: str,
     target: str,
-    ir: str = "acir",
+    ir: str = "structured",
     build_dir: str | None,
     toolchain: str | None,
     cycles: int | None,
@@ -63,14 +63,6 @@ def run_command(
         raise _DriverError("execution must be functional or timing")
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
-    if (
-        ir == "structured"
-        and execution is not None
-        and (execution != "timing" or memory is None)
-    ):
-        raise _DriverError(
-            "structured execution models require --execution timing, --model and --memory"
-        )
     if memory is not None and (
         inputs is not None
         or model is None
@@ -166,6 +158,7 @@ def run_command(
                 if line.startswith(key + ":")
             ]
             if key == "PYC_EXAMPLE_IR" and not found:
+                # Earlier runs without a recorded selection used Source ACIR.
                 found = ["acir"]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(
@@ -197,6 +190,7 @@ def run_command(
         "PYCIRCUIT_SOURCE_COMPILER",
         "PYCIRCUIT_LINKER",
         "PYCIRCUIT_EMITTER",
+        "PYCIRCUIT_OPT",
         "PYCIRCUIT_NATIVE_BUILD",
     ):
         env.pop(name, None)

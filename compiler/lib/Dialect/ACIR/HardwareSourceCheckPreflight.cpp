@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "pycircuit/Dialect/ACIR/HardwareCDC.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "pycircuit/Analysis/LogicalStateValidation.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseSet.h"
@@ -42,9 +43,9 @@ struct BoundDefinition {
 };
 class Builder {
 public:
-  Builder(const HardwareAnalysis &analysis, HardwareSourceCheckLimits limits,
+  Builder(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
           const PackageStagePolicy &policy)
-      : analysis(analysis), policy(policy), budget(limits), validation(analysis, budget) {}
+      : analysis(analysis), policy(policy), budget(budget), validation(analysis, budget) {}
   FailureOr<HardwareSourceCheckPlan> build() {
     auto package = analysis.getPackage();
     budget.setPhase("raw preflight");
@@ -143,11 +144,10 @@ public:
     // Executable sampling needs the complete commit tree even without assertions.
     for (auto system : package.getOps<SystemOp>())
       plan.managedSampling |= system->hasAttr("ac.managed_sampling");
-    // Contract 7 final plans also describe all storage endpoints for port
-    // metadata and physical event batches.
-    auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    bool finalEvents = policy.stageValue == "final" && contract &&
-                       contract.getInt() == 7;
+    // Named domains need storage endpoints even without source checks so
+    // physical event batches and public port metadata share one inventory.
+    bool finalEvents = policy.stageValue == "final" &&
+                       usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
     if (!plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))
@@ -1878,7 +1878,7 @@ private:
   }
   const HardwareAnalysis &analysis;
   PackageStagePolicy policy;
-  SourceCheckBudget budget;
+  SourceCheckBudget &budget;
   SampledAdmissionValidation validation;
   HardwareSourceCheckPlan plan;
   llvm::DenseMap<Operation *, SmallVector<uint64_t>> localIndices;
@@ -1896,6 +1896,12 @@ FailureOr<HardwareSourceCheckPlan>
 buildSourceCheckPlan(const HardwareAnalysis &analysis,
                      HardwareSourceCheckLimits limits,
                      const PackageStagePolicy &policy) {
-  return Builder(analysis, limits, policy).build();
+  SourceCheckBudget budget(limits);
+  return buildSourceCheckPlan(analysis, budget, policy);
+}
+FailureOr<HardwareSourceCheckPlan>
+buildSourceCheckPlan(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
+                     const PackageStagePolicy &policy) {
+  return Builder(analysis, budget, policy).build();
 }
 } // namespace acir::ac::detail

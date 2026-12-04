@@ -3,6 +3,8 @@
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
+#include "Dialect/ACIR/HardwareSourceCheckPreflight.h"
+#include "Dialect/ACIR/SourceCheckBudget.h"
 
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
@@ -29,6 +31,52 @@ using namespace mlir;
 namespace acir {
 namespace {
 
+Value pureLoopConstant(OpBuilder &builder, Location loc, Type type, uint64_t value) {
+  OperationState literal(loc, ac::BitsConstantOp::getOperationName());
+  literal.addTypes(type);
+  literal.addAttribute("value", ac::MathIntAttr::get(
+      builder.getContext(), llvm::APSInt::getUnsigned(value)));
+  return builder.create(literal)->getResult(0);
+}
+
+uint64_t pureLoopOccurrences(gfir::LoopOp loop) {
+  using Budget = ac::detail::SourceCheckBudget;
+  uint64_t occurrences = 1;
+  for (auto child : loop.getBody().front().getOps<gfir::LoopOp>())
+    occurrences = Budget::add(occurrences, pureLoopOccurrences(child));
+  return Budget::multiply(occurrences, loop.getTripCountAttr().getInt());
+}
+
+void materializePureLoop(gfir::LoopOp loop, OpBuilder &builder, IRMapping &mapping) {
+  auto &body = loop.getBody().front();
+  auto step = cast<gfir::StepOp>(body.getTerminator());
+  SmallVector<Value> carries;
+  for (Value initial : loop.getInitial())
+    carries.push_back(mapping.lookupOrDefault(initial));
+  uint64_t count = loop.getTripCountAttr().getInt();
+  for (uint64_t iteration = 0; iteration < count; ++iteration) {
+    IRMapping local(mapping);
+    local.map(body.getArguments().drop_front(), carries);
+    for (Operation &operation : body.without_terminator()) {
+      if (auto index = dyn_cast<gfir::OrdinalBitsOp>(operation)) {
+        local.map(index.getValue(), pureLoopConstant(builder, index.getLoc(),
+                                                    index.getValue().getType(), iteration));
+      } else if (auto nested = dyn_cast<gfir::LoopOp>(operation)) {
+        materializePureLoop(nested, builder, local);
+      } else {
+        builder.clone(operation, local);
+      }
+    }
+    carries.clear();
+    for (Value value : step.getValues())
+      carries.push_back(local.lookupOrDefault(value));
+  }
+  mapping.map(loop.getResults().drop_back(), carries);
+  auto natural = loop.getResults().back();
+  if (!natural.use_empty())
+    mapping.map(natural, pureLoopConstant(builder, loop.getLoc(), natural.getType(), 1));
+}
+
 bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
   const auto &root = program.definitions[program.rootIndex];
   auto entry = program.root;
@@ -41,13 +89,16 @@ bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
     return false;
   if (llvm::any_of(program.definitions, [](const gfir::StructuredDefinition &def) {
         auto module = def.module;
-        return !module.getBody().front().getOps<gfir::RegisterOp>().empty();
+        return llvm::any_of(module.getBody().front(), [](Operation &op) {
+          return isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(op);
+        });
       }))
     return false;
   // One raw FIFO owns the only state update. Its native edge checks can
   // reject before commit without coordinating another storage endpoint.
   const auto &fifo = plan.fifos.front();
-  return fifo.rawInput && fifo.rawOutput && !fifo.producer && !fifo.consumer &&
+  return fifo.rawInput && fifo.rawOutput && fifo.producers.empty() &&
+         fifo.consumers.empty() &&
          !fifo.localPopCredit;
 }
 
@@ -215,6 +266,33 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
   ac::HardwareAnalysis inputAnalysis(package);
   if (failed(inputLayout.mapInputs(*block, builder, inputAnalysis, mapping)))
     return failure();
+  if (facts.explicitDomains) {
+    auto domains = program.root->getAttrOfType<ArrayAttr>("domains");
+    SmallVector<Attribute> names;
+    SmallVector<NamedAttribute> clocks;
+    for (Attribute raw : domains) {
+      auto domain = cast<DictionaryAttr>(raw);
+      auto name = domain.getAs<StringAttr>("name");
+      auto ordinal = domain.getAs<DictionaryAttr>("clock")
+                         .getAs<IntegerAttr>("input").getInt();
+      auto input = source.getBody().front().getArgument(ordinal);
+      auto clock = dyn_cast_if_present<BlockArgument>(mapping.lookupOrNull(input));
+      if (!clock)
+        return source.emitOpError("CDC clocks must lower to scalar inputs");
+      names.push_back(name);
+      clocks.push_back(builder.getNamedAttr(
+          name, builder.getI32IntegerAttr(clock.getArgNumber())));
+    }
+    for (auto clock : source.getBody().front().getOps<gfir::ClockSourceOp>())
+      names.push_back(clock.getDomainAttr());
+    module->setAttr("ac.domain_params", builder.getArrayAttr(names));
+    module->setAttr("ac.default_domain", names.front());
+    module->setAttr("ac.domain_clock_inputs", builder.getDictionaryAttr(clocks));
+    if (Attribute ports = source->getAttr("ac.port_domains"))
+      module->setAttr("ac.port_domains", ports);
+  } else if (program.namedClockDomains) {
+    module->setAttr("ac.domain_params", builder.getArrayAttr({}));
+  }
   llvm::DenseMap<unsigned, Value> inputCompanions;
   llvm::DenseMap<unsigned, Value> fieldInputCompanions;
   for (auto [ordinal, input] : llvm::enumerate(facts.inputAvailability)) {
@@ -250,8 +328,10 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     StringRef name = operation.getName().getStringRef();
     if (isa<gfir::CallOp>(operation))
       name = ac::InstanceOp::getOperationName();
-    else if (isa<gfir::RegisterOp>(operation))
+    else if (isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(operation))
       name = ac::InstanceOp::getOperationName();
+    else if (isa<gfir::ClockSourceOp>(operation))
+      name = ac::ClockSourceOp::getOperationName();
     else if (isa<gfir::YieldOp>(operation))
       name = ac::YieldOp::getOperationName();
     OperationState state(operation.getLoc(), name);
@@ -281,12 +361,16 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addAttribute("occurrence",
                          instanceOccurrence(source, instance,
                                             found->second.ordinal, builder));
+      if (program.namedClockDomains && child->clocked)
+        state.addAttribute("ac.domain_bindings", instance->getAttr("domains"));
     } else {
       state.addTypes(operation.getResultTypes());
       if (!isa<gfir::YieldOp>(operation))
         state.addAttributes(operation.getAttrs());
       if (isa<gfir::RegisterOp>(operation))
         state.addAttribute("parameters", builder.getArrayAttr({}));
+      else if (isa<gfir::ClockSourceOp>(operation))
+        state.addAttribute("contract", builder.getI64IntegerAttr(1));
     }
     for (unsigned index = 0; index < operation.getNumRegions(); ++index)
       state.addRegion();
@@ -471,10 +555,42 @@ public:
 
 namespace detail {
 FailureOr<OwningOpRef<mlir::ModuleOp>>
-materializeStructuredHardware(mlir::ModuleOp package) {
+materializeStructuredHardware(mlir::ModuleOp package,
+                              ac::detail::SourceCheckBudget *linkBudget) {
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
+  bool requiresExpansion = false;
+  for (auto module : package.getOps<gfir::ModuleOp>()) {
+    uint64_t remaining = ac::detail::maxExpansionOccurrences;
+    for (auto loop : module.getBody().front().getOps<gfir::LoopOp>()) {
+      requiresExpansion = true;
+      uint64_t occurrences = pureLoopOccurrences(loop);
+      if (occurrences > remaining)
+        return loop.emitOpError("pure loop expansion exceeds the hardware occurrences budget");
+      remaining -= occurrences;
+    }
+  }
+  OwningOpRef<mlir::ModuleOp> expanded;
+  if (requiresExpansion) {
+    expanded = cast<mlir::ModuleOp>(package->clone());
+    for (auto module : expanded->getOps<gfir::ModuleOp>())
+      for (auto loop : llvm::make_early_inc_range(module.getBody().front().getOps<gfir::LoopOp>())) {
+        OpBuilder builder(loop);
+        IRMapping mapping;
+        materializePureLoop(loop, builder, mapping);
+        for (Value result : loop.getResults())
+          if (!result.use_empty())
+            result.replaceAllUsesWith(mapping.lookup(result));
+        loop.erase();
+      }
+    if (failed(verify(*expanded)))
+      return failure();
+    package = *expanded;
+    program = gfir::analyzeStructured(package);
+    if (failed(program))
+      return failure();
+  }
   auto reduced = pruneUnusedAggregates(package, *program);
   if (reduced) {
     if (failed(verify(*reduced)))
@@ -490,6 +606,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   candidate->getOperation()->setAttr("ac.stage", builder.getStringAttr("final"));
   if (Attribute inventory = package->getAttr("ac.source_units"))
     candidate->getOperation()->setAttr("ac.source_units", inventory);
+  if (Attribute sites = package->getAttr("ac.source_sites"))
+    candidate->getOperation()->setAttr("ac.source_sites", sites);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
     if (isa<ac::StructOp, ac::EnumOp, ac::ModuleImportOp>(operation)) {
@@ -504,10 +622,16 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       return failure();
   if (auto model = program->executionModel) {
     auto *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
-    root->setAttr("ac.execution_model", model);
     candidate->getOperation()->setAttr("ac.execution_protocol", model.get("profile"));
-    candidate->getOperation()->setAttr("ac.execution_selection", builder.getStringAttr("timing"));
-    candidate->getOperation()->setAttr("ac.execution_state_output", model.get("state_output"));
+    auto selection = package->getAttrOfType<StringAttr>("gfir.execution_selection");
+    candidate->getOperation()->setAttr("ac.execution_selection",
+                                       selection ? selection : builder.getStringAttr("timing"));
+    if (auto state = model.get("state_output")) {
+      root->setAttr("ac.execution_model", model);
+      candidate->getOperation()->setAttr("ac.execution_state_output", state);
+    }
+    if (auto field = model.get("publication_field"))
+      candidate->getOperation()->setAttr("ac.execution_publication_field", field);
   }
   if (program->root.getKind() == "system") {
     Operation *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
@@ -529,7 +653,11 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
-  if (failed(verify(*candidate)) || failed(ac::verifyHardwarePackage(*candidate)))
+  if (failed(materializeStructuredCDC(*candidate)) || failed(verify(*candidate)))
+    return failure();
+  if (linkBudget ? failed(ac::detail::buildSourceCheckPlan(
+                       ac::HardwareAnalysis(*candidate), *linkBudget))
+                 : failed(ac::verifyHardwarePackage(*candidate)))
     return failure();
   return std::move(candidate);
 }

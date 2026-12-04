@@ -29,11 +29,8 @@ Importer::queueTargets(const AstNode &assignment) const {
     if (element.kind() != "Name")
       return diagnostic() << "queue targets must be ordinary Names";
     StringRef name = element.string("id");
-    if (name.empty() ||
-        llvm::is_contained(ArrayRef<StringRef>{"pyc_clk", "pyc_rst", "module",
-                                               "rule", "system", "queue", "log",
-                                               "report", "bool", "int", "range",
-                                               "Annotated"}, name) ||
+    if (name.empty() || name == "queue" ||
+        llvm::is_contained(sourceGrammarBindings, name) ||
         names.contains(name) || structs.contains(name) || behavioralRules.contains(name))
       return diagnostic() << "queue target shadows a reserved/source binding: '" << name << "'";
     if (llvm::is_contained(result, name))

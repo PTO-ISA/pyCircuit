@@ -1,4 +1,5 @@
 #include "StructuredHelperInlining.h"
+#include "StructuredValueUpdates.h"
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
@@ -12,7 +13,6 @@
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <limits>
 
@@ -41,8 +41,6 @@ private:
                         IRMapping &mapping);
   FailureOr<SmallVector<Value>> lowerArm(Block &block, OpBuilder &builder,
                                          IRMapping mapping);
-  FailureOr<Value> choose(Operation &site, OpBuilder &builder, Value condition,
-                          Value yes, Value no, Type type);
   Operation *make(OpBuilder &builder, Operation &site, StringRef name,
                   ValueRange operands, TypeRange results,
                   ArrayRef<NamedAttribute> attrs = {});
@@ -51,6 +49,7 @@ private:
   ac::HardwareAnalysis hardware;
   ac::detail::SourceCheckBudget budget{ac::HardwareSourceCheckLimits{}};
   llvm::SmallPtrSet<Operation *, 8> active;
+  uint64_t remainingOccurrences = 0;
 };
 
 Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
@@ -62,77 +61,6 @@ Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
   state.addTypes(results);
   state.addAttributes(attrs);
   return builder.create(state);
-}
-
-FailureOr<Value> HelperInliner::choose(Operation &site, OpBuilder &builder,
-                                       Value condition, Value yes, Value no,
-                                       Type type) {
-  if (failed(budget.debit(8, &site)))
-    return failure();
-  if (!ac::areEquivalentHardwareTypes(yes.getType(), type) ||
-      !ac::areEquivalentHardwareTypes(no.getType(), type))
-    return site.emitOpError("conditional helper result type mismatch");
-  if (yes == no)
-    return yes;
-  if (isa<ac::BitsType>(type))
-    return make(builder, site, ac::BitsSelectOp::getOperationName(),
-                {condition, yes, no}, {type})->getResult(0);
-  if (auto structure = dyn_cast<ac::StructType>(type)) {
-    auto declaration = hardware.lookupStruct(structure);
-    if (!declaration)
-      return site.emitOpError("missing helper result Struct declaration");
-    SmallVector<Value> fields;
-    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
-      auto field = cast<DictionaryAttr>(raw);
-      auto name = field.getAs<StringAttr>("name");
-      Type fieldType = field.getAs<TypeAttr>("type").getValue();
-      auto getField = [&](Value record) -> Value {
-        if (auto constructed = record.getDefiningOp<ac::StructCreateOp>())
-          return constructed->getOperand(ordinal);
-        return make(builder, site, ac::StructGetOp::getOperationName(),
-                    {record}, {fieldType},
-                    {builder.getNamedAttr("field", name)})->getResult(0);
-      };
-      Value onTrue = getField(yes);
-      Value onFalse = getField(no);
-      auto selected = choose(site, builder, condition, onTrue, onFalse, fieldType);
-      if (failed(selected))
-        return failure();
-      fields.push_back(*selected);
-    }
-    return make(builder, site, ac::StructCreateOp::getOperationName(), fields,
-                {type})->getResult(0);
-  }
-  if (auto table = dyn_cast<ac::TableType>(type)) {
-    auto element = dyn_cast<ac::BitsType>(table.getElementType());
-    auto shape = hardware.getTableShape(table, {}, &site);
-    if (failed(shape))
-      return failure();
-    if (!element || shape->size() != 1 || !shape->front())
-      return site.emitOpError("conditional helper requires rank-one Bits Table results");
-    unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(shape->front()));
-    auto *ctx = builder.getContext();
-    auto ordinalType = ac::BitsType::get(
-        ctx, ac::MathIntAttr::get(ctx, llvm::APSInt::getUnsigned(ordinalWidth)));
-    OperationState state(site.getLoc(), ac::TableMapOp::getOperationName());
-    state.addOperands({yes, no, condition});
-    state.addTypes(type);
-    state.addAttribute("shape", table.getShape());
-    state.addAttribute("operandSegmentSizes",
-                       builder.getDenseI32ArrayAttr({2, 1}));
-    auto *block = &state.addRegion()->emplaceBlock();
-    block->addArgument(ordinalType, site.getLoc());
-    Value onTrue = block->addArgument(element, site.getLoc());
-    Value onFalse = block->addArgument(element, site.getLoc());
-    Value predicate = block->addArgument(condition.getType(), site.getLoc());
-    OpBuilder row(ctx);
-    row.setInsertionPointToEnd(block);
-    Value selected = make(row, site, ac::BitsSelectOp::getOperationName(),
-                          {predicate, onTrue, onFalse}, {element})->getResult(0);
-    make(row, site, ac::YieldOp::getOperationName(), {selected}, {});
-    return builder.create(state)->getResult(0);
-  }
-  return site.emitOpError("unsupported conditional helper result type ") << type;
 }
 
 FailureOr<SmallVector<Value>>
@@ -170,7 +98,9 @@ LogicalResult HelperInliner::lowerIf(Operation &branch, OpBuilder &builder,
   Value condition = mapping.lookup(branch.getOperand(0));
   for (auto [result, onTrue, onFalse] :
        llvm::zip_equal(branch.getResults(), *yes, *no)) {
-    auto value = choose(branch, builder, condition, onTrue, onFalse, result.getType());
+    auto value = selectStructuredValue(
+        hardware, branch, builder, condition, onTrue, onFalse, result.getType(),
+        [&] { return budget.debit(8, &branch); });
     if (failed(value))
       return failure();
     mapping.map(result, *value);
@@ -311,10 +241,33 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
   if (operation.getName().getDialectNamespace() == "scf")
     return operation.emitOpError("helper control flow must be normalized to SAC");
   if (!ac::detail::isCombinationalHardwareOperation(&operation) &&
-      !isa<ac::YieldOp, gfir::YieldOp, sac::YieldOp,
-           sac::StructSetOp, sac::TableSetOp>(operation))
+      !isa<ac::YieldOp, gfir::YieldOp, sac::YieldOp, sac::StructSetOp,
+           sac::TableSetOp, gfir::LoopOp, gfir::StepOp, gfir::OrdinalBitsOp,
+           sac::LoopOp, sac::StepOp, sac::OrdinalOp>(operation))
     return operation.emitOpError("operation is not a pure structured helper value");
-  auto *copy = builder.cloneWithoutRegions(operation, mapping);
+  StringRef target;
+  if (isa<sac::LoopOp>(operation))
+    target = gfir::LoopOp::getOperationName();
+  else if (isa<sac::StepOp>(operation))
+    target = gfir::StepOp::getOperationName();
+  else if (isa<sac::OrdinalOp>(operation))
+    target = gfir::OrdinalBitsOp::getOperationName();
+  Operation *copy;
+  if (target.empty()) {
+    copy = builder.cloneWithoutRegions(operation, mapping);
+  } else {
+    SmallVector<Value> operands;
+    for (Value operand : operation.getOperands())
+      operands.push_back(mapping.lookup(operand));
+    OperationState state(operation.getLoc(), target);
+    state.addOperands(operands);
+    state.addTypes(operation.getResultTypes());
+    state.addAttributes(operation.getAttrs());
+    for (unsigned i = 0; i < operation.getNumRegions(); ++i)
+      state.addRegion();
+    copy = builder.create(state);
+    mapping.map(operation.getResults(), copy->getResults());
+  }
   for (auto [oldRegion, newRegion] :
        llvm::zip_equal(operation.getRegions(), copy->getRegions())) {
     if (!oldRegion.hasOneBlock())
@@ -336,6 +289,11 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
 
 FailureOr<SmallVector<Value>>
 HelperInliner::call(func::CallOp site, ValueRange operands, OpBuilder &builder) {
+  if (active.empty())
+    remainingOccurrences = ac::detail::maxExpansionOccurrences;
+  if (!remainingOccurrences)
+    return site.emitOpError("structured helper expansion exceeds the occurrences budget");
+  --remainingOccurrences;
   auto helper = symbols.lookup<func::FuncOp>(site.getCallee());
   if (!helper || !helper.getBody().hasOneBlock() || helper.getBody().front().empty())
     return site.emitOpError("expected a defined single-block structured helper");
@@ -389,10 +347,17 @@ LogicalResult inlineStructuredHelpers(mlir::ModuleOp package) {
   for (auto match : matches)
     if (failed(inliner.lowerMatch(match)))
       return failure();
+  SmallVector<Operation *> graphBranches;
   for (auto module : package.getOps<gfir::ModuleOp>())
-    for (auto &operation : llvm::make_early_inc_range(module.getBody().front()))
-      if (isa<gfir::IfOp, sac::IfOp>(operation) && failed(inliner.graphIf(operation)))
-        return failure();
+    module.walk<WalkOrder::PostOrder>([&](Operation *operation) {
+      if (isa<gfir::IfOp, sac::IfOp>(operation) &&
+          !operation->getParentOfType<gfir::RuleOp>() &&
+          !operation->getParentOfType<gfir::MethodOp>())
+        graphBranches.push_back(operation);
+    });
+  for (Operation *operation : graphBranches)
+    if (failed(inliner.graphIf(*operation)))
+      return failure();
   return success();
 }
 

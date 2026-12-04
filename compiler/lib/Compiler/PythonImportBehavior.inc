@@ -64,12 +64,11 @@ FailureOr<Value> Importer::materializeMatchKey(const MatchPatternKey &key,
   return value;
 }
 
-LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
-                                       FlatSymbolRefAttr ownerSymbol,
-                                       BranchEnvironment &environment,
-                                       llvm::StringSet<> &owners,
-    llvm::function_ref<LogicalResult(const AstNode &, OpBuilder &, BranchEnvironment &)> emitArm,
-    llvm::StringMap<Instance *> *sourceInstances) {
+FailureOr<Importer::PreparedMatch>
+Importer::prepareMatch(const AstNode &statement, OpBuilder &at,
+                       FlatSymbolRefAttr ownerSymbol,
+                       llvm::StringMap<Value> &values,
+                       llvm::StringMap<Instance *> &instances) {
   using ac::detail::ValueKind;
   auto syntax = readMatchSyntax(statement, [&](const AstNode &site) {
     return mlir::emitError(site.location(b.getContext(), source.path));
@@ -95,22 +94,8 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     }
     keys.push_back(std::move(alternatives));
   }
-  BranchEnvironment incoming = environment;
-  llvm::StringMap<Instance *> noInstances;
-  auto &instances = sourceInstances          ? *sourceInstances
-                    : activeModuleStatements ? activeModuleStatements->instances
-                    : activeRule && activeRule->instances
-                        ? *activeRule->instances
-                        : noInstances;
   auto subjectSite = statement.child("subject");
-  auto subject = [&]() {
-    bool saved = activeSourceEffects && activeSourceEffects->pureExpression;
-    if (activeSourceEffects) activeSourceEffects->pureExpression = true;
-    auto restore = llvm::scope_exit([&] {
-      if (activeSourceEffects) activeSourceEffects->pureExpression = saved;
-    });
-    return expression(subjectSite, at, ownerSymbol, incoming.values, instances);
-  }();
+  auto subject = pureTest(subjectSite, at, ownerSymbol, values, instances);
   if (failed(subject))
     return failure();
   auto diagnostic = [&] {
@@ -264,6 +249,28 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     }
     predicates.push_back(predicate);
   }
+  return PreparedMatch{std::move(*syntax), std::move(predicates)};
+}
+
+LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
+                                       FlatSymbolRefAttr ownerSymbol,
+                                       BranchEnvironment &environment,
+                                       llvm::StringSet<> &owners,
+    llvm::function_ref<LogicalResult(const AstNode &, OpBuilder &, BranchEnvironment &)> emitArm,
+    llvm::StringMap<Instance *> *sourceInstances) {
+  BranchEnvironment incoming = environment;
+  llvm::StringMap<Instance *> noInstances;
+  auto &instances = sourceInstances          ? *sourceInstances
+                    : activeModuleStatements ? activeModuleStatements->instances
+                    : activeRule && activeRule->instances
+                        ? *activeRule->instances
+                        : noInstances;
+  auto prepared = prepareMatch(statement, at, ownerSymbol, incoming.values, instances);
+  if (failed(prepared))
+    return failure();
+  auto *syntax = &prepared->arms;
+  auto &predicates = prepared->predicates;
+  auto subjectSite = statement.child("subject");
   if (emitArm) {
     std::function<LogicalResult(size_t, OpBuilder &, BranchEnvironment &)> lower;
     lower = [&](size_t index, OpBuilder &at, BranchEnvironment &environment) -> LogicalResult {
@@ -403,6 +410,8 @@ Importer::preflightForCapabilities(const AstNode &statement,
     StringRef kind = node.kind();
     if (kind == "Pass" || kind == "Name")
       return success();
+    if (kind == "Expr" && node.child("value").kind() == "Call")
+      return child("value");
     if (kind == "Assign" || kind == "AnnAssign") {
       if (kind == "Assign" && node.array("targets").size() != 1)
         return diagnostic() << "bounded for assignment requires one target";
@@ -2549,7 +2558,10 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
       }
     }
     if (stmt.kind() == "For") {
-      if (failed(lowerLiteralFor(stmt, at, symbol, environment, owners)))
+      auto lowered = structuredSource
+                         ? structuredForStatement(stmt, at, symbol, environment)
+                         : lowerLiteralFor(stmt, at, symbol, environment, owners);
+      if (failed(lowered))
         return failure();
       continue;
     }

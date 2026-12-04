@@ -23,7 +23,8 @@ bool payload(Type type) {
 }
 
 bool structuredPureOperation(Operation &operation) {
-  return isa<sac::IfOp, sac::StructSetOp, sac::TableSetOp>(operation);
+  return isa<sac::IfOp, sac::LoopOp, sac::StepOp, sac::OrdinalOp,
+             sac::StructSetOp, sac::TableSetOp>(operation);
 }
 
 bool helperTerminator(Operation &operation) {
@@ -81,7 +82,7 @@ LogicalResult preflightBody(func::FuncOp helper, SourceHelperLookup lookup,
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp, sac::IfOp>(operation))
+          !isa<TableMapOp, TableMatchOp, sac::IfOp, sac::LoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       if (isa<func::CallOp>(operation)) {
         auto callee = operation.getAttrOfType<FlatSymbolRefAttr>("callee");
@@ -242,12 +243,14 @@ LogicalResult verifyBody(func::FuncOp helper, SourceHelperLookup lookup,
           return operation.emitOpError() << "value helper region yield is invalid";
         continue;
       }
+      if (auto step = dyn_cast<sac::StepOp>(operation); step && step.getBreakIf())
+        return step.emitOpError("pure value helper loop requires a fixed trip count");
       bool hardware = detail::isCombinationalHardwareOperation(&operation);
       if (!hardware && !structuredPureOperation(operation))
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp, sac::IfOp>(operation))
+          !isa<TableMapOp, TableMatchOp, sac::IfOp, sac::LoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       for (Type type : operation.getOperandTypes())
         if (failed(detail::verifyHardwareTypeScope(type, helper)))

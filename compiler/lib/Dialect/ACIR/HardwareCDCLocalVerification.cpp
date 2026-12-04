@@ -17,11 +17,16 @@ LogicalResult resource(Operation *op, ArrayRef<StringRef> domains,
   auto contract =
       package ? package->getAttrOfType<IntegerAttr>("ac.routed_contract")
               : IntegerAttr();
-  if (!owner || !stage ||
-      (stage.getValue() != "routed" && stage.getValue() != "final") ||
-      !contract || contract.getInt() != 7)
-    return op->emitOpError(
-        "CDC witness requires a contract-7 routed or final module graph");
+  bool fromRouted = stage && contract && contract.getInt() == 7 &&
+                    (stage.getValue() == "routed" || stage.getValue() == "final");
+  auto kind = op->getAttrOfType<StringAttr>("logical_kind");
+  bool fromStructured = stage && stage.getValue() == "final" && kind &&
+                        (kind.getValue() == "async_reg" ||
+                         kind.getValue() == "async_fifo") &&
+                        !package->hasAttr("ac.routed_contract");
+  if (!owner || (!fromRouted && !fromStructured))
+    return op->emitOpError("CDC witness requires a contract-7 routed or final "
+                           "graph, or a final Structured CDC component");
   auto version = op->getAttrOfType<IntegerAttr>("resource_contract");
   if (!version || !version.getType().isSignlessInteger(64) ||
       version.getInt() != (independent ? 2 : 1))

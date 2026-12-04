@@ -1,4 +1,5 @@
 #include "ExecutionProjection.h"
+#include "Dialect/ACIR/HardwareValueProofs.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -13,8 +14,7 @@ using namespace mlir;
 
 namespace acir::compiler {
 
-LogicalResult validateExecutionModelDeclaration(Operation *owner) {
-  auto raw = owner->getAttr("ac.execution_model");
+LogicalResult validateExecutionModelDeclaration(Operation *owner, Attribute raw) {
   if (!raw)
     return success();
   if (auto dictionary = dyn_cast<DictionaryAttr>(raw)) {
@@ -56,6 +56,9 @@ LogicalResult validateExecutionModelDeclaration(Operation *owner) {
 
 namespace {
 
+using ac::detail::literalIs;
+using ac::detail::nonzero;
+
 Operation *make(OpBuilder &builder, Location location, StringRef name,
                 ValueRange operands, TypeRange results,
                 ArrayRef<NamedAttribute> attributes = {},
@@ -84,78 +87,6 @@ bool callOn(ac::SourceMethodCallOp call, StringRef instance, StringRef method) {
   auto path = call.getInstancePath();
   return path.size() == 1 && cast<StringAttr>(path[0]).getValue() == instance &&
          call.getCallee().getLeafReference().getValue() == method;
-}
-
-bool literalIs(Value value, uint64_t expected, ac::HardwareAnalysis &analysis,
-               Operation *site, unsigned depth = 0) {
-  if (depth > 128)
-    return false;
-  if (auto extract = value.getDefiningOp<ac::BitsExtractOp>()) {
-    auto low = analysis.evaluateStatic(extract.getLow(), {}, site);
-    auto integer =
-        succeeded(low) ? dyn_cast<ac::MathIntAttr>(*low) : ac::MathIntAttr();
-    if ((expected == 0 ||
-         (expected == 1 && integer && integer.getCanonicalValue() == "0")) &&
-        literalIs(extract.getInput(), expected, analysis, site, depth + 1))
-      return true;
-  }
-  if (auto resize = value.getDefiningOp<ac::BitsResizeOp>()) {
-    auto width = analysis.getPackedWidth(resize.getInput().getType(), {}, site);
-    if ((expected == 0 ||
-         (expected == 1 &&
-          (resize.getMode() != "sext" || (succeeded(width) && *width > 1)))) &&
-        literalIs(resize.getInput(), expected, analysis, site, depth + 1))
-      return true;
-  }
-  auto constant = value.getDefiningOp<ac::BitsConstantOp>();
-  if (!constant)
-    return false;
-  auto evaluated = analysis.evaluateStatic(constant.getValue(), {}, site);
-  auto integer = succeeded(evaluated) ? dyn_cast<ac::MathIntAttr>(*evaluated)
-                                      : ac::MathIntAttr();
-  uint64_t actual = 0;
-  return integer && !integer.getValue().getValue().getAsInteger(10, actual) &&
-         actual == expected;
-}
-
-bool nonzero(Value value, ac::HardwareAnalysis &analysis, Operation *site,
-             unsigned depth = 0) {
-  if (depth > 128)
-    return false;
-  if (literalIs(value, 1, analysis, site))
-    return true;
-  if (auto constant = value.getDefiningOp<ac::BitsConstantOp>()) {
-    auto evaluated = analysis.evaluateStatic(constant.getValue(), {}, site);
-    auto integer = succeeded(evaluated) ? dyn_cast<ac::MathIntAttr>(*evaluated)
-                                        : ac::MathIntAttr();
-    return integer && integer.getValue().getValue() != "0";
-  }
-  if (auto resize = value.getDefiningOp<ac::BitsResizeOp>()) {
-    auto before =
-        analysis.getPackedWidth(resize->getOperand(0).getType(), {}, site);
-    auto after = analysis.getPackedWidth(value.getType(), {}, site);
-    return succeeded(before) && succeeded(after) && *after >= *before &&
-           nonzero(resize->getOperand(0), analysis, site, depth + 1);
-  }
-  if (auto binary = value.getDefiningOp<ac::BitsBinaryOp>())
-    if (binary.getOpcode() == "or" &&
-        (nonzero(binary.getLhs(), analysis, site, depth + 1) ||
-         nonzero(binary.getRhs(), analysis, site, depth + 1)))
-      return true;
-  auto select = value.getDefiningOp<ac::BitsSelectOp>();
-  if (!select)
-    return false;
-  bool left = nonzero(select.getTrueValue(), analysis, site, depth + 1);
-  bool right = nonzero(select.getFalseValue(), analysis, site, depth + 1);
-  if (left && right)
-    return true;
-  auto compare = select.getCondition().getDefiningOp<ac::BitsCompareOp>();
-  if (!compare || !literalIs(compare.getRhs(), 0, analysis, site))
-    return false;
-  return (compare.getPredicate() == "eq" && left &&
-          select.getFalseValue() == compare.getLhs()) ||
-         (compare.getPredicate() == "ne" && right &&
-          select.getTrueValue() == compare.getLhs());
 }
 
 // Known-preserving scalar operations and state are the complete worker slice.
@@ -429,7 +360,7 @@ FailureOr<ModelPlan> planModel(mlir::ModuleOp package, ac::ModuleOp root) {
   if (!plan.contract)
     return root.emitOpError(
         "execution selection requires an explicit model contract");
-  if (failed(validateExecutionModelDeclaration(root)))
+  if (failed(validateExecutionModelDeclaration(root, plan.contract)))
     return failure();
   for (StringRef key :
        {"worker", "ingress", "egress", "process", "snapshot", "submit", "take",
@@ -1016,7 +947,7 @@ bool knownAggregate(Value value, ac::HardwareAnalysis &analysis,
 
 LogicalResult validateFixedPoint(mlir::ModuleOp package, ac::ModuleOp root) {
   auto declaration = root->getAttrOfType<DictionaryAttr>("ac.execution_model");
-  if (failed(validateExecutionModelDeclaration(root)))
+  if (failed(validateExecutionModelDeclaration(root, root->getAttr("ac.execution_model"))))
     return failure();
   unsigned output = declaration.getAs<IntegerAttr>("state_output").getInt();
   auto type = root.getFunctionType();

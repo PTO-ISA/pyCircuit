@@ -10,10 +10,12 @@ namespace acir::gfir::detail {
 mlir::LogicalResult verifyAttributes(mlir::Operation *op,
                                      llvm::ArrayRef<llvm::StringRef> allowed);
 bool isCombinational(mlir::Operation *op);
+mlir::Value resolveRuleCapture(mlir::BlockArgument argument);
+std::optional<uint64_t> loopOrdinalLimit(mlir::Value value);
 mlir::LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
                                          mlir::Operation *op,
                                          llvm::StringRef scope);
-bool isStructuredLeaf(mlir::Type type);
+bool isStructuredLeaf(mlir::Type type, unsigned maxTableRank = 1);
 mlir::FailureOr<StructuredWritePath>
 describeStateFields(const ac::HardwareAnalysis &hardware,
                     ac::detail::SourceCheckBudget &budget, mlir::Type type,
@@ -31,6 +33,7 @@ analyzeClocked(ModuleOp module, const ac::HardwareAnalysis &hardware,
                ac::detail::SourceCheckBudget &budget,
                ClockedCallBinder bindCalls);
 mlir::LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
+                                      llvm::ArrayRef<StructuredDefinition> definitions,
                                       ac::detail::SourceCheckBudget &budget);
 
 } // namespace acir::gfir::detail

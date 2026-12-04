@@ -1,4 +1,5 @@
 #include "AnchorArtifact.h"
+#include "ArtifactDigest.h"
 #include "Dialect/ACIR/SourceCheckBudget.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "pycircuit/Conversion/GFIRToHWIR.h"
@@ -16,7 +17,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cerrno>
@@ -709,12 +709,7 @@ LogicalResult writePrivate(StringRef directory, const Files &files, ac::detail::
 } // namespace
 
 std::string anchorSha256(StringRef bytes) {
-  llvm::SHA256 hash; hash.update(bytes);
-  auto digest = hash.final();
-  static constexpr char digits[] = "0123456789abcdef";
-  std::string result;
-  for (uint8_t byte : digest) { result += digits[byte >> 4]; result += digits[byte & 15]; }
-  return result;
+  return artifactSha256(bytes);
 }
 
 LogicalResult writeAnchorArtifacts(

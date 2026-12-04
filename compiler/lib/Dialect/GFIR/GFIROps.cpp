@@ -4,12 +4,14 @@
 #include "pycircuit/Interfaces/ModuleChildInterfaces.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
 #include "IR/StateDeclarationContracts.h"
+#include "IR/LoopStepAssembly.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 
@@ -183,12 +185,88 @@ LogicalResult InstanceOp::verify() {
   return success();
 }
 
+LogicalResult ExplicitMemoryOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
 LogicalResult RegisterOp::verify() {
   if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
       getInstanceName().empty())
     return emitOpError("requires a named allocation in the module graph");
   return ac::detail::verifyOccurrence(getOccurrence(),
                                      [&] { return emitOpError(); });
+}
+
+LogicalResult AsyncRegOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  if (getSourceDomain().empty() || getTargetDomain().empty() ||
+      getSourceDomain() == getTargetDomain() ||
+      getSourceClock() == getTargetClock())
+    return emitOpError("requires distinct source and target clock domains");
+  if (getTargetEdge() != "posedge" && getTargetEdge() != "negedge")
+    return emitOpError("requires an explicit target clock edge");
+  if (getResetPolarity() != "high" && getResetPolarity() != "low")
+    return emitOpError("requires an explicit reset polarity");
+  for (Value pin : {getSourceClock(), getTargetClock(), getReset(), getInput(),
+                    getOutput()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
+      return failure();
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
+LogicalResult AsyncFifoOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  if (getWriteDomain().empty() || getReadDomain().empty() ||
+      getWriteDomain() == getReadDomain() || getWriteClock() == getReadClock())
+    return emitOpError("requires distinct write and read clock domains");
+  if (getWriteReset() == getReadReset() &&
+      getWriteResetPolarity() != getReadResetPolarity())
+    return emitOpError("shared reset requires the same polarity on both endpoints");
+  for (StringRef edge : {getWriteEdge(), getReadEdge()})
+    if (edge != "posedge" && edge != "negedge")
+      return emitOpError("requires explicit write and read edges");
+  for (StringRef polarity : {getWriteResetPolarity(), getReadResetPolarity()})
+    if (polarity != "high" && polarity != "low")
+      return emitOpError("requires explicit write and read reset polarities");
+  auto depth = getDepthAttr().getInt();
+  if (depth < 2 || !llvm::isPowerOf2_64(depth))
+    return emitOpError("depth must be a power of two at least two");
+  for (Value pin : {getWriteClock(), getReadClock(), getWriteReset(),
+                    getReadReset(), getPush(), getPop(), getWriteAvailable(),
+                    getReadAvailable()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "CDC pin")))
+      return failure();
+  if (!ac::areEquivalentHardwareTypes(getHead().getType(), getInput().getType()))
+    return emitOpError("head and input must have the same payload type");
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
+LogicalResult ClockSourceOp::verify() {
+  auto owner = dyn_cast_or_null<ModuleOp>((*this)->getParentOp());
+  if (!owner || getDomain().empty() || getSourceDomain().empty() ||
+      getDomain() == getSourceDomain())
+    return emitOpError("requires a Module and distinct nonempty domain names");
+  for (Value pin : {getInput(), getResult()})
+    if (failed(ac::verifyLiteralControlWidth(getOperation(), pin, "clock source pin")))
+      return failure();
+  if (!ac::areEquivalentHardwareTypes(getInput().getType(), getResult().getType()))
+    return emitOpError("requires an identity one-bit payload");
+  auto error = [&] { return emitOpError(); };
+  if (failed(ac::detail::verifyOccurrence(getOccurrence(), error)))
+    return failure();
+  return ac::detail::verifyOriginDefinition(
+      getOccurrence(), FlatSymbolRefAttr::get(owner.getSymNameAttr()),
+      "clock source", error);
 }
 
 LogicalResult CallOp::verify() {
@@ -420,6 +498,10 @@ LogicalResult PrimitiveOp::verify() {
 LogicalResult VarOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct gfir.module placement");
+  if (Value reset = getResetValue();
+      reset && !ac::areEquivalentHardwareTypes(getInitial().getType(),
+                                                reset.getType()))
+    return emitOpError("reset value requires the same type as the initializer");
   return success();
 }
 
@@ -498,6 +580,11 @@ LogicalResult WriteOp::verify() {
     return emitOpError("requires an ordered Rule or Method body");
   if (getIndex() && !isa<ac::BitsType>(getIndex().getType()))
     return emitOpError("dynamic table index must have a Bits type");
+  if (auto fields = getRowFieldsAttr())
+    if (!getIndex() || fields.empty() || llvm::any_of(fields, [](Attribute field) {
+          return cast<StringAttr>(field).getValue().empty();
+        }))
+      return emitOpError("row fields require one index and nonempty names");
   if (auto fields = getFieldsAttr())
     if (fields.empty() || llvm::any_of(fields, [](Attribute field) {
           return cast<StringAttr>(field).getValue().empty();
@@ -650,8 +737,8 @@ void LoopOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult LoopOp::verify() {
-  if (!isa<RuleOp, MethodOp, IfOp>((*this)->getParentOp()))
-    return emitOpError("requires an ordered body without enclosing loop");
+  if (!isValueOwner((*this)->getParentOp()))
+    return emitOpError("requires a value or ordered body");
   if (getTripCountAttr().getInt() < 0)
     return emitOpError("range requires a nonnegative i64 trip count");
   if (getNumResults() != getInitial().size() + 1 ||
@@ -675,6 +762,14 @@ LogicalResult LoopOp::verifyRegions() {
   if (body.empty() || !isa<StepOp>(body.back()))
     return emitOpError("body must end with gfir.step");
   return success();
+}
+
+ParseResult StepOp::parse(OpAsmParser &parser, OperationState &result) {
+  return acir::detail::parseLoopStep(parser, result);
+}
+
+void StepOp::print(OpAsmPrinter &printer) {
+  acir::detail::printLoopStep(printer, getOperation(), getValues(), getBreakIf());
 }
 
 LogicalResult StepOp::verify() {
@@ -737,10 +832,17 @@ void EffectOp::print(OpAsmPrinter &printer) {
 
 LogicalResult EffectOp::verify() {
   Operation *owner = (*this)->getParentOp();
-  while (isa_and_nonnull<IfOp>(owner))
+  while (isa_and_nonnull<IfOp, LoopOp>(owner))
     owner = owner->getParentOp();
-  if (!isa_and_nonnull<RuleOp>(owner))
-    return emitOpError("effect requires a Rule body or selected arm");
+  if (!isa_and_nonnull<RuleOp, MethodOp>(owner))
+    return emitOpError("effect requires an ordered Rule or Method body");
+  if (auto logicalOwner = getLogicalOwnerAttr()) {
+    if (getKind() == "assert")
+      return emitOpError("only an observation can carry a flattened owner path");
+    if (failed(ac::detail::verifyFlattenedObservationPath(
+            logicalOwner, [&] { return emitOpError(); })))
+      return failure();
+  }
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())

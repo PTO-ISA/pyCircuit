@@ -30,17 +30,20 @@ Operation *make(OpBuilder &builder, Location loc, StringRef name,
   return builder.create(state);
 }
 
-ac::BitsType bits(MLIRContext *context, unsigned width) {
+ac::BitsType bits(MLIRContext *context, uint64_t width) {
   return ac::BitsType::get(
       context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(width)));
 }
 
 FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
                               OpBuilder &builder, Value record, Value value,
-                              ArrayRef<Attribute> path) {
+                              ArrayRef<Attribute> path, Value condition = {}) {
   if (path.empty()) {
     if (!ac::areEquivalentHardwareTypes(record.getType(), value.getType()))
       return site->emitOpError("structured field replacement type mismatch");
+    if (condition)
+      return selectStructuredValue(hardware, *site, builder, condition, value,
+                                   record, record.getType());
     return value;
   }
   auto type = dyn_cast<ac::StructType>(record.getType());
@@ -56,7 +59,7 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
     auto field = cast<DictionaryAttr>(raw);
     auto name = field.getAs<StringAttr>("name");
     Type fieldType = field.getAs<TypeAttr>("type").getValue();
-    if (name == path.front() && path.size() == 1) {
+    if (name == path.front() && path.size() == 1 && !condition) {
       if (!ac::areEquivalentHardwareTypes(fieldType, value.getType()))
         return site->emitOpError("structured field replacement type mismatch");
       fields.push_back(value);
@@ -70,7 +73,7 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
                       {builder.getNamedAttr("field", name)})->getResult(0);
     if (name == path.front()) {
       auto nested = replaceField(hardware, site, builder, previous, value,
-                                 path.drop_front());
+                                 path.drop_front(), condition);
       if (failed(nested))
         return failure();
       previous = *nested;
@@ -94,10 +97,13 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
     return failure();
   if (shape->size() != 1 || update.getIndices().size() != 1)
     return update.emitOpError("expected a rank-one structured table update");
-  auto element = dyn_cast<ac::BitsType>(type.getElementType());
+  Type element = type.getElementType();
   Value replacement = update.getValue();
-  if (!element || !ac::areEquivalentHardwareTypes(element, replacement.getType()))
-    return update.emitOpError("structured table replacement requires matching Bits rows");
+  auto rowFields = update.getRowFieldsAttr();
+  bool updatesWholeRow = !rowFields || rowFields.empty();
+  if (updatesWholeRow &&
+      !ac::areEquivalentHardwareTypes(element, replacement.getType()))
+    return update.emitOpError("structured table replacement requires matching row types");
   if (!ac::areEquivalentHardwareTypes(type, table.getType()))
     return update.emitOpError("structured table result type differs from its input");
 
@@ -141,13 +147,117 @@ FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
                     {ordinal, selected}, {bits(context, 1)},
                     {row.getNamedAttr("predicate", row.getStringAttr("eq"))})
                    ->getResult(0);
-  auto value = make(row, loc, ac::BitsSelectOp::getOperationName(),
-                    {equal, next, previous}, {element})->getResult(0);
-  make(row, loc, ac::YieldOp::getOperationName(), {value}, {});
+  // A partial assignment reads the untouched fields from this physical row.
+  // With an unknown index, only the assigned subtree merges its old and new
+  // values. An authored whole-row replacement still selects the whole row.
+  auto value = updatesWholeRow
+                   ? selectStructuredValue(hardware, *update, row, equal, next,
+                                           previous, element)
+                   : replaceField(hardware, update, row, previous, next,
+                                  rowFields.getValue(), equal);
+  if (failed(value))
+    return failure();
+  make(row, loc, ac::YieldOp::getOperationName(), {*value}, {});
   return builder.create(state)->getResult(0);
 }
 
 } // namespace
+
+FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
+                                       Operation &site, OpBuilder &builder,
+                                       Value condition, Value yes, Value no,
+                                       Type type,
+                                       llvm::function_ref<LogicalResult()> charge) {
+  if (charge && failed(charge()))
+    return failure();
+  if (!ac::areEquivalentHardwareTypes(yes.getType(), type) ||
+      !ac::areEquivalentHardwareTypes(no.getType(), type))
+    return site.emitOpError("conditional value result type mismatch");
+  if (yes == no)
+    return yes;
+  if (isa<ac::BitsType>(type))
+    return make(builder, site.getLoc(), ac::BitsSelectOp::getOperationName(),
+                {condition, yes, no}, {type})->getResult(0);
+  if (auto enumeration = dyn_cast<ac::EnumType>(type)) {
+    auto definition = hardware.resolveEnum(enumeration, &site);
+    if (failed(definition))
+      return failure();
+    auto *context = builder.getContext();
+    auto carrier = bits(context, definition->width);
+    auto loc = site.getLoc();
+    auto toBits = [&](Value value) {
+      return make(builder, loc, ac::EnumToBitsOp::getOperationName(), {value},
+                  {carrier})->getResult(0);
+    };
+    Value trueBits = toBits(yes);
+    Value falseBits = toBits(no);
+    Value selected =
+        make(builder, loc, ac::BitsSelectOp::getOperationName(),
+             {condition, trueBits, falseBits}, {carrier})->getResult(0);
+    // Recover the nominal value without imposing membership on its carrier.
+    return make(builder, loc, ac::EnumFromBitsOp::getOperationName(), {selected},
+                {type, bits(context, 1)})->getResult(0);
+  }
+  if (auto structure = dyn_cast<ac::StructType>(type)) {
+    auto declaration = hardware.lookupStruct(structure);
+    if (!declaration)
+      return site.emitOpError("missing helper result Struct declaration");
+    SmallVector<Value> fields;
+    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
+      auto field = cast<DictionaryAttr>(raw);
+      auto name = field.getAs<StringAttr>("name");
+      Type fieldType = field.getAs<TypeAttr>("type").getValue();
+      auto getField = [&](Value record) -> Value {
+        if (auto constructed = record.getDefiningOp<ac::StructCreateOp>())
+          return constructed->getOperand(ordinal);
+        return make(builder, site.getLoc(), ac::StructGetOp::getOperationName(),
+                    {record}, {fieldType},
+                    {builder.getNamedAttr("field", name)})->getResult(0);
+      };
+      Value onTrue = getField(yes);
+      Value onFalse = getField(no);
+      auto selected = selectStructuredValue(hardware, site, builder, condition,
+                                            onTrue, onFalse, fieldType, charge);
+      if (failed(selected))
+        return failure();
+      fields.push_back(*selected);
+    }
+    return make(builder, site.getLoc(), ac::StructCreateOp::getOperationName(), fields,
+                {type})->getResult(0);
+  }
+  if (auto table = dyn_cast<ac::TableType>(type)) {
+    Type element = table.getElementType();
+    auto shape = hardware.getTableShape(table, {}, &site);
+    if (failed(shape))
+      return failure();
+    if (shape->size() != 1 || !shape->front())
+      return site.emitOpError("conditional value requires rank-one Table results");
+    unsigned ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(shape->front()));
+    auto *ctx = builder.getContext();
+    auto ordinalType = ac::BitsType::get(
+        ctx, ac::MathIntAttr::get(ctx, llvm::APSInt::getUnsigned(ordinalWidth)));
+    OperationState state(site.getLoc(), ac::TableMapOp::getOperationName());
+    state.addOperands({yes, no, condition});
+    state.addTypes(type);
+    state.addAttribute("shape", table.getShape());
+    state.addAttribute("operandSegmentSizes",
+                       builder.getDenseI32ArrayAttr({2, 1}));
+    auto *block = &state.addRegion()->emplaceBlock();
+    block->addArgument(ordinalType, site.getLoc());
+    Value onTrue = block->addArgument(element, site.getLoc());
+    Value onFalse = block->addArgument(element, site.getLoc());
+    Value predicate = block->addArgument(condition.getType(), site.getLoc());
+    OpBuilder row(ctx);
+    row.setInsertionPointToEnd(block);
+    auto selected = selectStructuredValue(hardware, site, row, predicate,
+                                          onTrue, onFalse, element, charge);
+    if (failed(selected))
+      return failure();
+    make(row, site.getLoc(), ac::YieldOp::getOperationName(), {*selected}, {});
+    return builder.create(state)->getResult(0);
+  }
+  return site.emitOpError("unsupported conditional value result type ") << type;
+}
 
 LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
   ac::HardwareAnalysis hardware(package);
@@ -224,14 +334,50 @@ void eraseUnusedStructuredGraphValues(Block &graph) {
 }
 
 LogicalResult pruneRuleCaptures(Block &graph, Builder &builder) {
+  DenseMap<std::pair<Value, StringAttr>, Value> graphProjections;
+  for (auto projection : graph.getOps<ac::StructGetOp>())
+    graphProjections.try_emplace({projection.getValue(), projection.getFieldAttr()},
+                                 projection.getResult());
   for (auto rule : graph.getOps<gfir::RuleOp>()) {
     if (!rule.getBody().hasOneBlock()) {
       return rule.emitOpError("expected a single Rule body when pruning captures");
     }
     Block &body = rule.getBody().front();
-    auto captures = rule.getCaptures();
+    SmallVector<Value> captures(rule.getCaptures());
     if (captures.size() != body.getNumArguments()) {
       return rule.emitOpError("Rule capture count differs from its body arguments");
+    }
+    llvm::SmallDenseMap<Value, unsigned> arguments;
+    for (auto [index, captured] : llvm::enumerate(captures))
+      arguments.try_emplace(captured, index);
+    OpBuilder at(rule);
+    // Field-only captures can use the same logical endpoints as other graph
+    // consumers. Moving the projections preserves conditional demand in the
+    // body and lets each used field carry its own availability into HWIR.
+    for (unsigned index = 0; index < captures.size(); ++index) {
+      auto argument = body.getArgument(index);
+      if (!isa<ac::StructType>(argument.getType()) || argument.use_empty() ||
+          !llvm::all_of(argument.getUsers(), [](Operation *op) {
+            return isa<ac::StructGetOp>(op);
+          }))
+        continue;
+      while (!argument.use_empty()) {
+        auto get = cast<ac::StructGetOp>(*argument.getUsers().begin());
+        auto key = std::make_pair(captures[index], get.getFieldAttr());
+        auto [projection, inserted] = graphProjections.try_emplace(key, Value{});
+        if (inserted)
+          projection->second = make(at, get.getLoc(), ac::StructGetOp::getOperationName(),
+              {key.first}, {get.getResult().getType()},
+              {at.getNamedAttr("field", key.second)})->getResult(0);
+        Value captured = projection->second;
+        auto [binding, added] = arguments.try_emplace(captured, captures.size());
+        if (added) {
+          captures.push_back(captured);
+          body.addArgument(captured.getType(), get.getLoc());
+        }
+        get.getResult().replaceAllUsesWith(body.getArgument(binding->second));
+        get.erase();
+      }
     }
     llvm::BitVector unused(captures.size());
     for (auto [ordinal, argument] : llvm::enumerate(body.getArguments()))

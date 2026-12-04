@@ -34,5 +34,9 @@ buildSourceCheckPlan(const HardwareAnalysis &analysis,
                      HardwareSourceCheckLimits limits,
                      const PackageStagePolicy &policy =
                          PackageStagePolicy::hardware());
+mlir::FailureOr<HardwareSourceCheckPlan>
+buildSourceCheckPlan(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
+                     const PackageStagePolicy &policy =
+                         PackageStagePolicy::hardware());
 } // namespace acir::ac::detail
 #endif
