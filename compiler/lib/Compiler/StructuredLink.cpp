@@ -324,6 +324,7 @@ public:
     SmallVector<Type> results(source.getResultTypes());
     if (auto module = dyn_cast<sac::ModuleOp>(source)) {
       attrs.erase("parameters");
+      attrs.erase("argument_kinds");
       attrs.erase("result_kinds");
       attrs.erase("root_kind");
       attrs.erase("execution_model");

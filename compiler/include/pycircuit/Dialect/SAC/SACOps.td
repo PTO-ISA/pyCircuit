@@ -35,6 +35,7 @@ def SAC_ModuleOp : SAC_Op<"module", [
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<DictionaryAttr>:$argument_kinds,
       OptionalAttr<DictionaryAttr>:$result_kinds,
       OptionalAttr<StrArrayAttr>:$domains,
       OptionalAttr<ArrayAttr>:$parameters,
@@ -59,6 +60,7 @@ def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type,
       StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<DictionaryAttr>:$argument_kinds,
       OptionalAttr<DictionaryAttr>:$result_kinds,
       StrAttr:$kind, ArrayAttr:$methods, OptionalAttr<ArrayAttr>:$parameters,
       OptionalAttr<StrAttr>:$root_kind);

@@ -298,7 +298,9 @@ LogicalResult ModuleOp::verify() {
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
-  if (failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+  if (failed(verifyResultKinds(*this, getArgumentKindsAttr(), getInputNames(),
+                               signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
                                signature.getResults())))
     return failure();
   llvm::StringSet<> names;
@@ -410,7 +412,9 @@ LogicalResult ModuleImportOp::verify() {
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
-  if (failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
+  if (failed(verifyResultKinds(*this, getArgumentKindsAttr(), getInputNames(),
+                               signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyResultKinds(*this, getResultKindsAttr(), getOutputNames(),
                                signature.getResults())))
     return failure();
   if (auto parameters = getParametersAttr()) {

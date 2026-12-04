@@ -63,6 +63,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                      b.getArrayAttr({b.getStringAttr("default")})),
       b.getNamedAttr("root_kind",
                      b.getStringAttr(decl.system ? "system" : "module"))};
+  using ac::detail::ValueKind;
+  SmallVector<NamedAttribute> argumentKinds;
+  for (const Port &input : mergedInputs) {
+    if (input.sourceKind == ValueKind::Boolean)
+      argumentKinds.push_back(b.getNamedAttr(input.name, b.getStringAttr("boolean")));
+    else if (input.sourceKind == ValueKind::Integer)
+      argumentKinds.push_back(b.getNamedAttr(input.name, b.getStringAttr("integer")));
+  }
+  if (!argumentKinds.empty())
+    moduleAttrs.push_back(b.getNamedAttr("argument_kinds", b.getDictionaryAttr(argumentKinds)));
   SmallVector<NamedAttribute> resultKinds;
   for (const Port &output : decl.outputs) {
     StringRef kind;
@@ -450,8 +460,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<Value> references;
     SmallVector<Value> inputs;
   };
+  using ModuleInputKinds = llvm::SmallDenseMap<unsigned, ValueKind, 4>;
   auto lowerModuleCallInputs = [&](ArrayRef<AstNode> actuals,
                                    FunctionType signature,
+                                   const ModuleInputKinds &logicalInputs,
                                    llvm::StringMap<Value> &values,
                                    llvm::StringMap<Instance *> &registers)
       -> FailureOr<ModuleCallInputs> {
@@ -474,6 +486,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (failed(value))
         return failure();
       auto converted = [&]() -> FailureOr<Value> {
+        if (auto kind = logicalInputs.find(index); kind != logicalInputs.end())
+          return bindMethodActual(*value, Port{"", target, node, kind->second}, node, at);
         if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target) &&
             !ac::areEquivalentHardwareTypes((*value).getType(), target)) {
           // A callee's wider unsigned input boundary zero-extends a narrower
@@ -544,6 +558,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     Operation *instance;
     Operation *evaluation;
     FunctionType signature;
+    ModuleInputKinds logicalInputs;
     SmallVector<AstNode> actuals;
     GraphBindings bindings;
   };
@@ -658,6 +673,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<StringRef> formals;
     ArrayAttr parameterFormals;
     const ModuleDecl *provider = nullptr;
+    ModuleInputKinds logicalInputs;
     if (auto found = local.find(function.string("id"));
         found != local.end()) {
       provider = &modules[found->second];
@@ -692,8 +708,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         if (providerIndex >= provider->inputs.size())
           return error() << "callee input mismatch with its declaration";
-        formals.push_back(provider->inputs[providerIndex].name);
-        providerInputTypes.push_back(provider->inputs[providerIndex].type);
+        const Port &input = provider->inputs[providerIndex];
+        if (input.sourceKind == ValueKind::Boolean || input.sourceKind == ValueKind::Integer)
+          logicalInputs.try_emplace(formals.size(), *input.sourceKind);
+        formals.push_back(input.name);
+        providerInputTypes.push_back(input.type);
         ++providerIndex;
       }
       signature = FunctionType::get(b.getContext(), providerInputTypes,
@@ -712,6 +731,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           formals.push_back(cast<StringAttr>(raw).getValue());
       parameterFormals =
           binding->declaration->getAttrOfType<ArrayAttr>("parameters");
+      if (auto kinds = binding->declaration->getAttrOfType<DictionaryAttr>("argument_kinds"))
+        for (auto [index, name] : llvm::enumerate(formals))
+          if (auto kind = kinds.getAs<StringAttr>(name)) {
+            if (kind.getValue() == "boolean")
+              logicalInputs.try_emplace(index, ValueKind::Boolean);
+            else if (kind.getValue() == "integer")
+              logicalInputs.try_emplace(index, ValueKind::Integer);
+          }
     }
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
@@ -760,7 +787,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return failure();
     ModuleCallInputs pins;
     if (!explicitPins && bindings->forwardNames.empty()) {
-      auto lowered = lowerModuleCallInputs(*actuals, signature, values, instances);
+      auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, instances);
       if (failed(lowered))
         return failure();
       pins = std::move(*lowered);
@@ -818,7 +845,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }
     if (explicitPins || !bindings->forwardNames.empty())
       pendingModuleInputs.push_back(
-          {instance, evaluation, signature, std::move(*actuals), std::move(*bindings)});
+          {instance, evaluation, signature, std::move(logicalInputs),
+           std::move(*actuals), std::move(*bindings)});
     // The source kind of a scalar result is separate from its packed type.
     // For imported modules, the header carries the same facts as the body.
     if (provider) {
@@ -3775,7 +3803,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(bindForwardResults(pending.evaluation, pending.bindings)))
       return failure();
     auto pins = lowerModuleCallInputs(pending.actuals, pending.signature,
-                                      pending.bindings.values,
+                                      pending.logicalInputs, pending.bindings.values,
                                       pending.bindings.registers);
     if (failed(pins))
       return failure();
