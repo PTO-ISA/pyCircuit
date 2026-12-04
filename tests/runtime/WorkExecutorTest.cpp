@@ -7,9 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 using namespace std::chrono_literals;
@@ -38,31 +40,6 @@ TEST(WorkExecutorTest, PositiveWorkerCountAndExactOnceBorrowedTasks) {
     for (const auto &count : counts)
       EXPECT_EQ(count.load(), 2u);
   }
-}
-
-TEST(WorkExecutorTest, TwoCallbacksActuallyOverlapAndJoinBeforeReturning) {
-  struct Gate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    unsigned entered = 0, finished = 0;
-    bool timeout = false;
-    static void work(void *p) {
-      auto &gate = *static_cast<Gate *>(p);
-      std::unique_lock lock(gate.mutex);
-      ++gate.entered;
-      gate.changed.notify_all();
-      if (!gate.changed.wait_for(lock, 5s, [&] { return gate.entered == 2; }))
-        gate.timeout = true;
-      ++gate.finished;
-    }
-  } gate;
-  gfsim::WorkExecutor executor(2);
-  const std::array tasks{gfsim::WorkItem{&gate, &Gate::work},
-                         gfsim::WorkItem{&gate, &Gate::work}};
-  executor.run(tasks);
-  EXPECT_FALSE(gate.timeout);
-  EXPECT_EQ(gate.entered, 2u);
-  EXPECT_EQ(gate.finished, 2u);
 }
 
 TEST(WorkExecutorTest, EveryTaskFinishesAndEarliestIndexFailureWins) {
@@ -117,36 +94,74 @@ TEST(WorkExecutorTest, EveryTaskFinishesAndEarliestIndexFailureWins) {
       } catch (const std::runtime_error &error) {
         EXPECT_STREQ(error.what(), "0");
       }
+      EXPECT_FALSE(executor.isWorkerThread());
       for (const auto &count : counts)
         EXPECT_EQ(count.load(), run + 1);
     }
   }
 }
 
-TEST(WorkExecutorTest, SamePoolNestedRunCannotDeadlock) {
+TEST(WorkExecutorTest, FailedBatchReleasesCallbackExceptions) {
+  struct Failure {
+    std::shared_ptr<int> payload;
+  };
+  auto first = std::make_shared<int>(1);
+  auto second = std::make_shared<int>(2);
+  std::weak_ptr<int> firstLifetime = first, secondLifetime = second;
+  auto work = [](void *ptr) {
+    throw Failure{std::move(*static_cast<std::shared_ptr<int> *>(ptr))};
+  };
+  const std::array tasks{gfsim::WorkItem{&first, work},
+                         gfsim::WorkItem{&second, work}};
+  gfsim::WorkExecutor executor(2);
+  EXPECT_THROW(executor.run(tasks), Failure);
+  EXPECT_TRUE(firstLifetime.expired());
+  EXPECT_TRUE(secondLifetime.expired());
+}
+
+TEST(WorkExecutorTest, CallerAndWorkerRunNestedTasksOnTheirOwnThreads) {
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned entered = 0;
+  };
   struct Parent {
     gfsim::WorkExecutor &executor;
-    std::array<std::atomic<unsigned>, 2> children{};
+    Gate &gate;
+    std::thread::id thread{};
+    std::array<std::thread::id, 2> children{};
     static void work(void *p) {
       auto &self = *static_cast<Parent *>(p);
+      self.thread = std::this_thread::get_id();
+      if (self.executor.workers() == 2) {
+        std::unique_lock lock(self.gate.mutex);
+        ++self.gate.entered;
+        self.gate.changed.notify_all();
+        if (!self.gate.changed.wait_for(lock, 5s, [&] { return self.gate.entered == 2; }))
+          throw std::runtime_error("two parent callbacks did not overlap");
+      }
       std::array<gfsim::WorkItem, 2> inner{};
       for (unsigned i = 0; i < inner.size(); ++i)
         inner[i] = {&self.children[i], [](void *q) {
-                      ++*static_cast<std::atomic<unsigned> *>(q);
+                      *static_cast<std::thread::id *>(q) = std::this_thread::get_id();
                     }};
       self.executor.run(inner);
     }
   };
   for (unsigned workers : {1u, 2u}) {
     gfsim::WorkExecutor executor(workers);
-    Parent first{executor}, second{executor};
+    Gate gate;
+    Parent first{executor, gate}, second{executor, gate};
     const std::array tasks{gfsim::WorkItem{&first, &Parent::work},
                            gfsim::WorkItem{&second, &Parent::work}};
     executor.run(tasks);
-    for (const auto &count : first.children)
-      EXPECT_EQ(count.load(), 1u);
-    for (const auto &count : second.children)
-      EXPECT_EQ(count.load(), 1u);
+    EXPECT_FALSE(executor.isWorkerThread());
+    const auto caller = std::this_thread::get_id();
+    EXPECT_TRUE(first.thread == caller || second.thread == caller);
+    EXPECT_EQ(first.thread == second.thread, workers == 1);
+    for (const auto &parent : {&first, &second})
+      for (const auto &child : parent->children)
+        EXPECT_EQ(child, parent->thread);
   }
 }
 

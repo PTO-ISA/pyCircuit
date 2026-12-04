@@ -91,6 +91,19 @@ pycircuit-emit final.mlir --target cpp > final-cpp.json
 pycircuit-emit final.mlir --target verilog > rtl.json
 ```
 
+Use `pyc_dut(workers)` or a generated System's `--workers` option to let a
+behavioral model dispatch eligible sibling module preparations through the
+built-in `gfsim::WorkExecutor`. The compiler follows the existing field
+dependencies and groups sibling calls that use frozen arguments and disjoint
+instance storage.
+The model freezes required inputs from committed state and local-occupancy
+FIFOs before dispatch. It joins all tasks before the existing checks and
+commit sequence.
+An output with availability that can be read before its instance prepares
+keeps that instance in serial evaluation, preserving retry order after a
+failed sample.
+With one worker or insufficient work, preparation runs on the calling thread.
+
 Behavioral C++ generation can recover an indexed `gfir.write` from a whole
 Struct assignment when SSA and verified module bindings prove that the Table
 field performs one indexed update on the same committed Table. The rewrite

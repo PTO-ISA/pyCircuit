@@ -138,6 +138,10 @@ bool needsDomain(const gfir::StructuredClocked &clocked) {
       [](const gfir::StructuredRule &rule) { return rule.sampled; });
 }
 
+constexpr StringLiteral activeSample =
+    "pyc_sample.rising && !pyc_sample.resetActive && "
+    "pyc_sample.fault == gfsim::SampledClockFault::None";
+
 constexpr StringLiteral levelName = "pyc_behavior::level";
 constexpr StringLiteral noCheck = "std::numeric_limits<unsigned>::max()";
 constexpr unsigned minScalarOperations = 8;
@@ -362,6 +366,35 @@ struct BoundOutputGroup {
 struct CaptureGraphStep {
   unsigned wire;
   std::optional<BoundOutputGroup> group;
+};
+
+struct BitRegionRun {
+  Block::iterator next;
+  SmallVector<Operation *, 16> operations;
+  bool wide = false;
+};
+
+struct BitRegionData {
+  SmallVector<Operation *, 16> operations;
+  SmallVector<Value> inputs, outputs;
+};
+
+struct PreparationWork {
+  unsigned always = 0;
+  unsigned edge = 0;
+  unsigned edgeDomains = 0;
+  bool localEdge = false;
+};
+
+struct PreparationBatch {
+  SmallVector<unsigned> calls;
+  unsigned coordinatorWords = 0;
+  uint64_t edgeDomains = 0;
+};
+
+struct PreparationSchedule {
+  SmallVector<unsigned> order;
+  SmallVector<PreparationBatch> batches;
 };
 
 struct GroupKnownness {
@@ -700,7 +733,8 @@ private:
                           ArrayRef<unsigned> outputs, StringRef instancePrefix = {},
                           bool groupSelects = false,
                           SmallVectorImpl<CaptureGraphStep> *schedule = nullptr,
-                          bool emitAvailability = true);
+                          bool emitAvailability = true,
+                          std::optional<unsigned> preparingModule = std::nullopt);
   FailureOr<std::optional<unsigned>> internOutputGroup(
       unsigned definition, ArrayRef<unsigned> outputs, bool reuseKnownness);
   FailureOr<bool> emitOutputGroup(raw_ostream &out,
@@ -723,7 +757,7 @@ private:
   std::optional<KnownRecordPlan> planKnownRecord(
       const gfir::StructuredDefinition &definition, const gfir::StructuredRule &rule) const;
   const KnownRecordPlan *knownRecord(const gfir::StructuredDefinition &definition) const;
-  void declareKnownRecord(raw_ostream &out, const KnownRecordPlan &plan);
+  void declareKnownRecord(raw_ostream &out, const KnownRecordPlan &plan, bool deferMirror);
   LogicalResult planNativeOutputInlining();
   LogicalResult emitOutputGroupBody(unsigned index, unsigned ordinal);
   LogicalResult emitOutputCallables();
@@ -739,7 +773,8 @@ private:
       const gfir::StructuredDefinition &definition, const gfir::StructuredWire &wire,
       StringRef instancePrefix) const;
   void declareRecordState(raw_ostream &out, const RecordStateLayout &layout,
-                          StringRef payload, unsigned state, const KnownRecordPlan *known);
+                          StringRef payload, unsigned state, const KnownRecordPlan *known,
+                          bool deferMirror);
   void emitRecordWrite(raw_ostream &out, const RecordStateLayout &layout,
                        gfir::WriteOp write, const gfir::StructuredWritePath &path,
                        StringRef frame, const llvm::DenseMap<Value, std::string> &values);
@@ -765,8 +800,14 @@ private:
   bool isNativeScalar(Operation &op, bool allowShifts = false);
   FailureOr<std::string> nativeScalarExpression(Operation &op, unsigned width,
                                                 ArrayRef<std::string> args);
-  FailureOr<bool> emitScalarRegion(raw_ostream &out, ArrayRef<Operation *> operations,
-                                   llvm::DenseMap<Value, std::string> &values);
+  FailureOr<std::string> nativeBitsExpression(Operation &op, unsigned width,
+                                              ArrayRef<std::string> args);
+  BitRegionRun collectBitRegion(Block::iterator start, Block::iterator end,
+                                const gfir::StructuredClocked &clocked,
+                                Operation *snapshotBoundary);
+  LogicalResult planBitRegionMemos();
+  FailureOr<bool> emitBitRegion(raw_ostream &out, ArrayRef<Operation *> operations,
+                                llvm::DenseMap<Value, std::string> &values, bool wide);
   FailureOr<bool> emitKnownRuleSuffix(raw_ostream &out, Operation &first,
                                      const gfir::StructuredClocked &clocked,
                                      const llvm::DenseMap<Value, std::string> &prefix);
@@ -809,6 +850,19 @@ private:
   LogicalResult emitClockedCall(raw_ostream &out,
                                 const gfir::StructuredDefinition &definition,
                                 unsigned index, StringRef instancePrefix);
+  FailureOr<SmallVector<std::string>>
+  clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
+                   StringRef instancePrefix);
+  void planPrivatePreparation();
+  PreparationWork estimatePreparationWork(unsigned module, const llvm::BitVector &needed);
+  LogicalResult declareEdgeWork(raw_ostream &out, unsigned module);
+  bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
+                                unsigned index) const;
+  PreparationSchedule planPreparationBatches(unsigned module, const llvm::BitVector &needed);
+  LogicalResult emitPreparationBatch(raw_ostream &out,
+                                     const gfir::StructuredDefinition &definition,
+                                     const PreparationBatch &batch, unsigned ordinal);
+  LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
@@ -831,6 +885,14 @@ private:
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
   llvm::BitVector memoizedRules;
+  llvm::DenseMap<Operation *, unsigned> bitRegionMemos;
+  llvm::DenseMap<Operation *, SmallVector<std::string>> bitRegionMemoFields;
+  llvm::BitVector privatePreparation;
+  SmallVector<llvm::BitVector> totalGetterWires;
+  SmallVector<PreparationWork> preparationWork;
+  llvm::BitVector queriesEdgeWork;
+  SmallVector<SmallVector<PreparationBatch>> preparationBatches;
+  llvm::BitVector configuresBatches;
   SmallVector<uint64_t> groupWorkRemaining;
   llvm::DenseMap<Operation *, RecordStateLayout> recordLayouts;
   llvm::DenseMap<Value, RecordCaptureLayout> recordCaptures;
@@ -840,6 +902,7 @@ private:
 #include "BehavioralRecordState.inc"
 #include "BehavioralKnownRecord.inc"
 
+#include "BehavioralBatches.inc"
 #include "BehavioralGraph.inc"
 
 LogicalResult BehavioralEmitter::planWholeOutputs() {
@@ -1083,6 +1146,18 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     out << ";\n  void reset() noexcept;\n  void discard() noexcept;\n"
            "  void commit() noexcept;\n";
   }
+  if (configuresBatches.test(index))
+    out << "  void configure_batches(gfsim::WorkExecutor *executor);\n";
+  if (!preparationBatches[index].empty()) {
+    out << "  gfsim::WorkExecutor *pyc_executor = nullptr;\n";
+    for (auto [ordinal, batch] : llvm::enumerate(preparationBatches[index])) {
+      out << "  bool pyc_dispatch_" << ordinal << " = false;\n";
+      if (batch.edgeDomains)
+        out << "  bool pyc_dispatch_edge_" << ordinal << " = false;\n";
+    }
+  }
+  if (queriesEdgeWork.test(index) && failed(declareEdgeWork(out, index)))
+    return failure();
   if (definition.hasChecks())
     out << "  void configure_checks(std::string instance);\n"
            "  bool validate_sampling(gfsim::SimFailureInfo &failure) const noexcept;\n"
@@ -1229,6 +1304,8 @@ LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
     prepare << "}\n";
     if (failed(emitLifecycle(out, definition, moduleName(index),
                              memoizedRules.test(index), header)))
+      return failure();
+    if (failed(emitBatchConfiguration(out, index)))
       return failure();
   }
   if (definition.hasChecks()) {
@@ -1562,12 +1639,13 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   if (failed(planWholeOutputs()) || failed(planRecordStates()))
     return failure();
   planEvaluationMemoization();
-  if (failed(planWholeInputs()))
+  if (failed(planWholeInputs()) || failed(planBitRegionMemos()))
     return failure();
   outputGroups.resize(program.definitions.size());
   for (const auto &definition : program.definitions)
     usedOutputs.emplace_back(definition.outputs.size());
   groupWorkRemaining.resize(program.definitions.size());
+  planPrivatePreparation();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
       uint64_t work = wireClosure(definition, {output.wire}).count();
@@ -1622,9 +1700,23 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     return failure();
   if (failed(planNativeOutputInlining()) || failed(emitOutputCallables()))
     return failure();
+  if (configuresBatches.any())
+    support << preparationBatchSupport;
+  // The prepare bodies identify which instances need an edge predicate.
+  // Propagate that demand to the contributing descendants before declarations.
+  for (unsigned index = program.definitions.size(); index-- > 0;)
+    if (queriesEdgeWork.test(index))
+      for (const auto &call : program.definitions[index].clockedCalls)
+        if (preparationWork[call.definition].edge)
+          queriesEdgeWork.set(call.definition);
+  std::string moduleDeclarations;
+  llvm::raw_string_ostream modules(moduleDeclarations);
   for (unsigned index = 0; index < program.definitions.size(); ++index)
-    if (failed(declareModule(support, index)))
+    if (failed(declareModule(modules, index)))
       return failure();
+  if (!bitRegionMemos.empty())
+    support << behavioralBitRegionMemoSupport;
+  support << moduleDeclarations;
   return std::move(parts);
 }
 
