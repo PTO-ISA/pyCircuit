@@ -1974,8 +1974,6 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     for (const auto &rule : definition.clocked->rules) {
       if (!rule.assertions.empty() && !detail::hasGeneratedDomain(result.root))
         return rule.operation->emitOpError("assertions require a generated-default-domain root");
-      if (!rule.observations.empty() && result.root.getKind() != "system")
-        return rule.operation->emitOpError("observations require a closed System");
       definition.sourceCheckCount = ac::detail::SourceCheckBudget::add(
           definition.sourceCheckCount, rule.checks.size());
     }
