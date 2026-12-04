@@ -84,7 +84,9 @@ target_link_libraries(ACIRExactIntegerLoweringTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRFixedUnsignedDivRemLoweringTests FixedUnsignedDivRemLoweringTest.cpp)
 target_link_libraries(ACIRFixedUnsignedDivRemLoweringTests PRIVATE ACIRSourceCompiler)
 add_acir_api_test(ACIRSourceContractsTests TableQuerySourceTest.cpp
-  SourceHelperAuthorityTest.cpp SourceBindingPlanTest.cpp)
+  SourceHelperAuthorityTest.cpp SourceBindingPlanTest.cpp
+  SourceContractsTest.cpp SourceStaticMatchingTest.cpp
+  SourceTypeContractsTest.cpp SourceTypesTest.cpp)
 target_link_libraries(ACIRSourceContractsTests PRIVATE ACIRSourceCompiler)
 target_compile_definitions(ACIRSourceContractsTests PRIVATE
   PYCIRCUIT_TEST_PYTHON="${Python3_EXECUTABLE}"
