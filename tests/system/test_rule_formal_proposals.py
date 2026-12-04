@@ -269,17 +269,58 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
         if '"ac.table.map"(' in line and "array<i32: 5, 0>" in line
         and _native_operands(line)[0] == committed
     )
+    selector = 'selectors = [{index = 0 : i64}, {field = "a"}]'
+    domains = next(
+        line for line in lines if "write_domains = [" in line and selector in line
+    )
+    grant = next(
+        line
+        for line in lines
+        if '"ac.bits.compare"(' in line and 'predicate = "ne"' in line
+    )
     for name, operation, changed, diagnostic in (
-        ("rhs-as-address", extract, _replace_native_operand(extract, 0, payload),
-         "selected-write equality changes its full address operand"),
-        ("address-as-rhs", merge, _replace_native_operand(merge, 2, address),
-         "selected-write data/mask does not share the exact address and selected field"),
-        ("case-equality", equality, equality.replace('predicate = "eq"', 'predicate = "case_eq"'),
-         "selected-write address requires ordinary four-state equality"),
-        ("initial-instead-of-table-q", composition, _replace_native_operand(composition, 0, initial),
-         "write-domain unordered old-Q origin differs"),
-        ("stale-candidate", next_write, _replace_native_operand(next_write, 0, before_first_write),
-         "indexed write candidate drops a selected Table predecessor"),
+        (
+            "different-field",
+            domains,
+            domains.replace(selector, selector.replace('"a"', '"b"'), 1),
+            "selected field",
+        ),
+        (
+            "inverted-address-grant",
+            grant,
+            grant.replace('predicate = "ne"', 'predicate = "eq"'),
+            "unordered writers have a possible field/address collision",
+        ),
+        (
+            "rhs-as-address",
+            extract,
+            _replace_native_operand(extract, 0, payload),
+            "selected-write equality changes its full address operand",
+        ),
+        (
+            "address-as-rhs",
+            merge,
+            _replace_native_operand(merge, 2, address),
+            "selected-write data/mask does not share the exact address and selected field",
+        ),
+        (
+            "case-equality",
+            equality,
+            equality.replace('predicate = "eq"', 'predicate = "case_eq"'),
+            "selected-write address requires ordinary four-state equality",
+        ),
+        (
+            "initial-instead-of-table-q",
+            composition,
+            _replace_native_operand(composition, 0, initial),
+            "write-domain unordered old-Q origin differs",
+        ),
+        (
+            "stale-candidate",
+            next_write,
+            _replace_native_operand(next_write, 0, before_first_write),
+            "indexed write candidate drops a selected Table predecessor",
+        ),
     ):
         _reject_forged_final(tmp_path, actual, name, operation, changed, diagnostic)
 

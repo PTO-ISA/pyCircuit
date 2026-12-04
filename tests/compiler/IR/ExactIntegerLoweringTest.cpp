@@ -243,6 +243,72 @@ TEST_F(ExactIntegerLoweringTest,
   verifyOperations();
 }
 
+TEST_F(ExactIntegerLoweringTest, FiniteIntervalsRetainTheirExactArithmetic) {
+  struct Domain {
+    unsigned width;
+    int lower, upper;
+  };
+  for (Domain domain : {Domain{3, -4, 4}, Domain{3, 0, 7}, Domain{3, 0, 8},
+                        Domain{1, -1, 1}, Domain{1, 0, 2}}) {
+    SCOPED_TRACE(domain.lower);
+    SCOPED_TRACE(domain.upper);
+    auto value = input(domain.width, std::to_string(domain.lower),
+                       std::to_string(domain.upper));
+    auto one = constant(1, "1");
+    auto sum = lowerExactIntegerBinary(builder, site(), ValueOpcode::Add,
+                                       value, one);
+    auto difference = lowerExactIntegerBinary(builder, site(), ValueOpcode::Sub,
+                                              value, one);
+    ASSERT_TRUE(mlir::succeeded(sum) && mlir::succeeded(difference));
+    for (int sample = domain.lower; sample != domain.upper; ++sample) {
+      SCOPED_TRACE(sample);
+      llvm::DenseMap<mlir::Value, llvm::APInt> values{
+          {value.value, llvm::APInt(domain.width, static_cast<uint64_t>(sample),
+                                    /*isSigned=*/true)}};
+      expectValue(*sum, values, std::to_string(sample + 1));
+      expectValue(*difference, values, std::to_string(sample - 1));
+    }
+  }
+  verifyOperations();
+}
+
+TEST_F(ExactIntegerLoweringTest, ExplicitMasksPreserveLowBitsOfExactArithmetic) {
+  auto value = input(4, "0", "16");
+  auto one = constant(1, "1");
+  for (auto opcode : {ValueOpcode::Add, ValueOpcode::Sub}) {
+    auto arithmetic = lowerExactIntegerBinary(builder, site(), opcode, value, one);
+    ASSERT_TRUE(mlir::succeeded(arithmetic));
+    for (unsigned width : {1u, 4u, 8u}) {
+      unsigned mask = (1u << width) - 1;
+      auto masked = lowerExactIntegerBinary(
+          builder, site(), ValueOpcode::AndBits, *arithmetic,
+          constant(width, std::to_string(mask)));
+      ASSERT_TRUE(mlir::succeeded(masked));
+      for (unsigned sample = 0; sample != 16; ++sample) {
+        unsigned expected = opcode == ValueOpcode::Add ? sample + 1 : sample - 1;
+        expectValue(*masked, {{value.value, llvm::APInt(4, sample)}},
+                    std::to_string(expected & mask));
+      }
+    }
+  }
+
+  auto huge = constant(132, "1361129467683753853853498429727072845825");
+  auto mask64 = constant(64, "18446744073709551615");
+  auto sum = lowerExactIntegerBinary(builder, site(), ValueOpcode::Add, value, huge);
+  auto difference =
+      lowerExactIntegerBinary(builder, site(), ValueOpcode::Sub, value, huge);
+  ASSERT_TRUE(mlir::succeeded(sum) && mlir::succeeded(difference));
+  auto sumLow = lowerExactIntegerBinary(builder, site(), ValueOpcode::AndBits,
+                                       *sum, mask64);
+  auto differenceLow = lowerExactIntegerBinary(
+      builder, site(), ValueOpcode::AndBits, *difference, mask64);
+  ASSERT_TRUE(mlir::succeeded(sumLow) && mlir::succeeded(differenceLow));
+  expectValue(*sumLow, {{value.value, llvm::APInt(4, 0)}}, "1");
+  expectValue(*differenceLow, {{value.value, llvm::APInt(4, 0)}},
+              "18446744073709551615");
+  verifyOperations();
+}
+
 TEST_F(ExactIntegerLoweringTest, SwappedNonFullAndZeroMasksKeepSharedWideSSA) {
   auto a = input(8, "0", "256"), b = input(8, "0", "256");
   auto sum = lowerExactIntegerBinary(builder, site(), ValueOpcode::Add, a, b);

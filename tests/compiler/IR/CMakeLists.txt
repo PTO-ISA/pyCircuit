@@ -134,7 +134,8 @@ add_test(NAME ACIRHardwareSourceChecksExecution
 set_tests_properties(ACIRHardwareSourceChecksExecution PROPERTIES
   LABELS "api;nightly" TIMEOUT 930)
 
-add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp)
+add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp
+  TableHardwareAnalysisTest.cpp)
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
