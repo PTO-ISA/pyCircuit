@@ -2017,6 +2017,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (!*targets)
               return error() << "fixed-result producer requires its Tuple of Names";
             for (StringRef name : **targets) {
+              if (ruleStates.contains(name))
+                return mlir::emitError(statement.location(b.getContext(), source.path))
+                       << fixedResultCall(statement.child("value"))
+                       << " target cannot write persistent owner formal '" << name << "'";
               if (failed(verifyLocalName(name, statement)))
                 return failure();
               if (values.contains(name) && !locals.contains(name))
