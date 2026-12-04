@@ -199,6 +199,7 @@ struct StructuredRule {
   llvm::SmallVector<StructuredGuardCapture> guardCaptures;
   llvm::SmallVector<EffectOp> assertions;
   llvm::SmallVector<StructuredObservation> observations;
+  bool readsByteMemory = false;
   bool sampled = false;
   llvm::SmallVector<unsigned> childStates;
   llvm::SmallVector<StructuredCheckSite> checks;

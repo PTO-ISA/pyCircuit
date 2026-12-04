@@ -311,6 +311,8 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
         !bits(2, memory.maskWidth))
       return call.emitOpError("Memory write requires (address, element, mask) -> ()");
   }
+  if (access == StructuredMemoryAccess::Read)
+    plan.rules[rule].readsByteMemory = true;
   plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port, rule});
   return success();
 }
