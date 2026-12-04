@@ -6,7 +6,6 @@
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "Compiler/SourceRuleWrites.h"
-#include "Compiler/SourceMemoryBindings.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -23,7 +22,6 @@ int main(int argc, char **argv) {
   acir::registerHWIRValidationPasses();
   acir::registerGFIRToHWIRPasses();
   acir::compiler::detail::registerSourceCompilerPasses();
-  acir::compiler::detail::registerSourceBindingsPass();
   mlir::registerCanonicalizerPass();
   mlir::registerCSEPass();
   return mlir::asMainReturnCode(

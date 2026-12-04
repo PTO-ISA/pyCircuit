@@ -8,6 +8,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -58,6 +59,10 @@ RETIRED_TEXT = (
             r"(?:QueueGraphGenerator|QueueGraphPlan|QueueGraphPyc|QueueGraphGenerator\.cpp)"
         ),
         "retired QueueGraph engine",
+    ),
+    (
+        re.compile(r"\b(?:ac-infer-source-bindings|registerSourceBindingsPass)\b"),
+        "retired standalone Source ACIR binding inference",
     ),
 )
 RETIRED_INSTALL_NAMES = {
@@ -324,6 +329,30 @@ def scan_install(root: Path) -> list[str]:
     installed_tools = {path.name.removesuffix(".exe") for path in bindir.glob("*")}
     for name in sorted(REQUIRED_TOOLS - installed_tools):
         failures.append(f"required source compiler tool is missing from bin/: {name}")
+    optimizer = next(
+        (
+            bindir / name
+            for name in ("pycircuit-opt", "pycircuit-opt.exe")
+            if (bindir / name).is_file()
+        ),
+        None,
+    )
+    if optimizer:
+        try:
+            help_result = subprocess.run(
+                [str(optimizer), "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"cannot inspect installed optimizer: {error}")
+        else:
+            if help_result.returncode:
+                failures.append("installed optimizer failed to report its command surface")
+            if "--ac-infer-source-bindings" in help_result.stdout:
+                failures.append("installed optimizer exposes retired source binding inference")
     package_configs = list(root.rglob("pycircuitConfig.cmake"))
     if not package_configs:
         failures.append("installed CMake package config is missing")

@@ -57,6 +57,5 @@ private:
 };
 std::unique_ptr<mlir::Pass> createInferSourceBindingsPass(
     mlir::DictionaryAttr owner, const SourceHeaderRegistry &headers);
-void registerSourceBindingsPass();
 } // namespace acir::compiler::detail
 #endif
