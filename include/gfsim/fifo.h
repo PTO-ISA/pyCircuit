@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
-#include "gfsim/wire.h"
+#include "gfsim/sampled_clock.h"
 
 #include <algorithm>
 #include <array>
@@ -214,7 +214,7 @@ struct fifo_kernel {
         throw FourStateViolation("fifo clock must be known");
       pending.clock = inputs.clk.value().toBool();
       pending.valid = true;
-      if (current.clock || !pending.clock)
+      if (!sampledRisingEdge(current.clock, pending.clock))
         return;
       if (!inputs.rst.isFullyKnown())
         throw FourStateViolation("fifo reset must be known at posedge");

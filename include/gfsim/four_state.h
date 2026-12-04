@@ -68,6 +68,53 @@ void assignPackedSlice(unsigned low, Apply apply) noexcept {
 
 } // namespace detail
 
+#if defined(PYC_GFSIM_TWO_STATE)
+// The experimental binary build keeps the typed value API. It resolves
+// unspecified bits to zero at construction and stores only the value plane.
+// Translation units exchanging these types must use the same build mode.
+template <unsigned Width> class FourState final {
+public:
+  using Mask = Bits<Width>;
+
+  static constexpr FourState known(Mask value) noexcept {
+    return FourState(value);
+  }
+  static constexpr FourState unknown(Mask = {}) noexcept {
+    return known({});
+  }
+  static constexpr FourState highImpedance(Mask = {}) noexcept {
+    return known({});
+  }
+  static FourState fromMasks(Mask value, Mask knownMask, Mask zMask) {
+    if ((knownMask & zMask) != Mask{})
+      throw std::invalid_argument("four-state masks require (known & z) == 0");
+    return known(value & knownMask);
+  }
+
+  constexpr const Mask &value() const noexcept { return value_; }
+  constexpr const Mask &knownMask() const noexcept { return allKnown_; }
+  constexpr const Mask &zMask() const noexcept { return noZ_; }
+  constexpr bool isFullyKnown() const noexcept { return true; }
+  constexpr bool invariantHolds() const noexcept { return true; }
+
+  template <unsigned N>
+  void assignSlice(unsigned low, const FourState<N> &source) noexcept {
+    detail::assignPackedSlice<Width, N>(
+        low, [&](const auto &update) { update(value_, source.value()); });
+  }
+
+  bool parityEquivalent(const FourState &other) const {
+    return value_ == other.value_;
+  }
+
+private:
+  explicit constexpr FourState(Mask value) noexcept : value_(value) {}
+
+  static constexpr Mask allKnown_ = Mask::ones();
+  static constexpr Mask noZ_{};
+  Mask value_{};
+};
+#else
 template <unsigned Width> class FourState final {
 public:
   using Mask = Bits<Width>;
@@ -129,41 +176,58 @@ private:
   Mask knownMask_{};
   Mask zMask_{};
 };
+#endif
 
 // Finite hardware operators. They preserve knownness/Z where Verilog does,
 // and never use unchecked host shifts, arithmetic conversions or division.
 // Arithmetic widths/truncation are chosen by verified ACIR, not by these
 // helpers.
 template <unsigned W> FourState<W> bit_not(const FourState<W> &value) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(~value.value());
+#else
   return FourState<W>::fromMasks(~value.value(), value.knownMask(), Bits<W>{0});
+#endif
 }
 
 template <unsigned W>
 FourState<W> bit_and(const FourState<W> &lhs,
                      const FourState<W> &rhs) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(lhs.value() & rhs.value());
+#else
   const auto zero =
       (lhs.knownMask() & ~lhs.value()) | (rhs.knownMask() & ~rhs.value());
   const auto one =
       lhs.knownMask() & lhs.value() & rhs.knownMask() & rhs.value();
   return FourState<W>::fromMasks(lhs.value() & rhs.value(), zero | one,
                                  Bits<W>{0});
+#endif
 }
 
 template <unsigned W>
 FourState<W> bit_or(const FourState<W> &lhs, const FourState<W> &rhs) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(lhs.value() | rhs.value());
+#else
   const auto one =
       (lhs.knownMask() & lhs.value()) | (rhs.knownMask() & rhs.value());
   const auto zero =
       lhs.knownMask() & ~lhs.value() & rhs.knownMask() & ~rhs.value();
   return FourState<W>::fromMasks(lhs.value() | rhs.value(), zero | one,
                                  Bits<W>{0});
+#endif
 }
 
 template <unsigned W>
 FourState<W> bit_xor(const FourState<W> &lhs,
                      const FourState<W> &rhs) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(lhs.value() ^ rhs.value());
+#else
   return FourState<W>::fromMasks(lhs.value() ^ rhs.value(),
                                  lhs.knownMask() & rhs.knownMask(), Bits<W>{0});
+#endif
 }
 
 template <unsigned W>
@@ -222,6 +286,11 @@ FourState<1> compare(const FourState<W> &lhs,
     return FourState<1>::known(Bits<1>{lhs.parityEquivalent(rhs) ? 1u : 0u});
   if constexpr (Predicate == ComparePredicate::EQ ||
                 Predicate == ComparePredicate::NE) {
+#if defined(PYC_GFSIM_TWO_STATE)
+    const bool equal = lhs.value() == rhs.value();
+    return FourState<1>::known(Bits<1>{
+        (Predicate == ComparePredicate::EQ ? equal : !equal) ? 1u : 0u});
+#else
     const auto difference =
         (lhs.value() ^ rhs.value()) & lhs.knownMask() & rhs.knownMask();
     if (difference != Bits<W>{0})
@@ -231,6 +300,7 @@ FourState<1> compare(const FourState<W> &lhs,
       return FourState<1>::unknown();
     return FourState<1>::known(
         Bits<1>{Predicate == ComparePredicate::EQ ? 1u : 0u});
+#endif
   }
   if (!lhs.isFullyKnown() || !rhs.isFullyKnown())
     return FourState<1>::unknown();
@@ -257,6 +327,9 @@ FourState<1> compare(const FourState<W> &lhs,
 template <unsigned W>
 FourState<W> select(const FourState<1> &condition, const FourState<W> &whenTrue,
                     const FourState<W> &whenFalse) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return condition.value().toBool() ? whenTrue : whenFalse;
+#else
   if (condition.isFullyKnown())
     return condition.value().toBool() ? whenTrue : whenFalse;
   const auto commonKnown = whenTrue.knownMask() & whenFalse.knownMask() &
@@ -264,29 +337,42 @@ FourState<W> select(const FourState<1> &condition, const FourState<W> &whenTrue,
   const auto commonZ = whenTrue.zMask() & whenFalse.zMask();
   // Both masks are subsets of the corresponding masks in either arm.
   return FourState<W>(whenTrue.value(), commonKnown, commonZ);
+#endif
 }
 
 template <unsigned Out, unsigned In>
 FourState<Out> zero_extend(const FourState<In> &value) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<Out>::known(zext<Out, In>(value.value()));
+#else
   const auto inputMask = zext<Out, In>(Bits<In>::ones());
   return FourState<Out>::fromMasks(zext<Out, In>(value.value()),
                                    zext<Out, In>(value.knownMask()) |
                                        ~inputMask,
                                    zext<Out, In>(value.zMask()));
+#endif
 }
 
 template <unsigned Out, unsigned In>
 FourState<Out> truncate(const FourState<In> &value) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<Out>::known(trunc<Out, In>(value.value()));
+#else
   return FourState<Out>::fromMasks(trunc<Out, In>(value.value()),
                                    trunc<Out, In>(value.knownMask()),
                                    trunc<Out, In>(value.zMask()));
+#endif
 }
 
 template <unsigned Out, unsigned In>
 FourState<Out> sign_extend(const FourState<In> &value) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<Out>::known(sext<Out, In>(value.value()));
+#else
   return FourState<Out>::fromMasks(sext<Out, In>(value.value()),
                                    sext<Out, In>(value.knownMask()),
                                    sext<Out, In>(value.zMask()));
+#endif
 }
 
 template <unsigned Out, unsigned In>
@@ -295,18 +381,26 @@ FourState<Out> extract(const FourState<In> &value, unsigned low) noexcept {
   // a direct caller: no out-of-range host access or arithmetic wraparound.
   if (Out > In || low > In - Out)
     return FourState<Out>::unknown();
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<Out>::known(extract<Out, In>(value.value(), low));
+#else
   return FourState<Out>(extract<Out, In>(value.value(), low),
                         extract<Out, In>(value.knownMask(), low),
                         extract<Out, In>(value.zMask(), low));
+#endif
 }
 
 template <unsigned High, unsigned Low>
 FourState<High + Low> concat(const FourState<High> &high,
                              const FourState<Low> &low) noexcept {
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<High + Low>::known(concat(high.value(), low.value()));
+#else
   return FourState<High + Low>::fromMasks(
       concat(high.value(), low.value()),
       concat(high.knownMask(), low.knownMask()),
       concat(high.zMask(), low.zMask()));
+#endif
 }
 
 namespace detail {
@@ -338,10 +432,14 @@ FourState<Out> extract_lshr(const FourState<In> &value,
   if (first <= In - Out)
     return extract<Out>(value, first);
   // Bits beyond the original value become known zeros in a logical shift.
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<Out>::known(extract<Out>(value.value(), first));
+#else
   const auto fill = shl(Bits<Out>::ones(), In - first);
   return FourState<Out>::fromMasks(extract<Out>(value.value(), first),
                                    extract<Out>(value.knownMask(), first) | fill,
                                    extract<Out>(value.zMask(), first));
+#endif
 }
 
 template <unsigned W, unsigned AmountWidth>
@@ -350,10 +448,14 @@ FourState<W> shl(const FourState<W> &value,
   if (!amount.isFullyKnown())
     return FourState<W>::unknown();
   const unsigned count = boundedShift<W>(amount);
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(shl<W>(value.value(), count));
+#else
   const auto fill = ~shl<W>(Bits<W>::ones(), count);
   return FourState<W>::fromMasks(shl<W>(value.value(), count),
                                  shl<W>(value.knownMask(), count) | fill,
                                  shl<W>(value.zMask(), count));
+#endif
 }
 
 template <unsigned W, unsigned AmountWidth>
@@ -362,10 +464,14 @@ FourState<W> lshr(const FourState<W> &value,
   if (!amount.isFullyKnown())
     return FourState<W>::unknown();
   const unsigned count = boundedShift<W>(amount);
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(lshr<W>(value.value(), count));
+#else
   const auto fill = ~lshr<W>(Bits<W>::ones(), count);
   return FourState<W>::fromMasks(lshr<W>(value.value(), count),
                                  lshr<W>(value.knownMask(), count) | fill,
                                  lshr<W>(value.zMask(), count));
+#endif
 }
 
 template <unsigned W, unsigned AmountWidth>
@@ -374,9 +480,13 @@ FourState<W> ashr(const FourState<W> &value,
   if (!amount.isFullyKnown())
     return FourState<W>::unknown();
   const unsigned count = boundedShift<W>(amount);
+#if defined(PYC_GFSIM_TWO_STATE)
+  return FourState<W>::known(ashr<W>(value.value(), count));
+#else
   return FourState<W>::fromMasks(ashr<W>(value.value(), count),
                                  ashr<W>(value.knownMask(), count),
                                  ashr<W>(value.zMask(), count));
+#endif
 }
 
 } // namespace gfsim

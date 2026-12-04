@@ -264,18 +264,22 @@ std::string systemSimulationMain(const SystemControls &controls,
 
 void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
                      StringRef clock, StringRef reset) {
-  out << R"cpp(  // Input rows stay immutable during replay. Separate output storage receives
-  // each successful low and high sample in order.
+  out << R"cpp(  // Input rows stay immutable during replay. Output storage receives the
+  // successful samples in order.
   gfsim::SimWindowResult runClockWindow(std::span<const Inputs> cycles,
                                         std::span<Outputs> samples = {},
                                         std::uint64_t maxWindow = 8) {
     if (!maxWindow)
       throw std::invalid_argument("clock window must be positive");
-    if (cycles.size() > std::numeric_limits<std::size_t>::max() / 2)
+    constexpr std::size_t samplesPerCycle = gfsim::singleEdgeSamples ? 1 : 2;
+    if (cycles.size() > std::numeric_limits<std::size_t>::max() / samplesPerCycle)
       throw std::length_error("clock schedule has too many samples");
-    const std::size_t count = 2 * cycles.size();
+    const std::size_t count = samplesPerCycle * cycles.size();
     if (!samples.empty() && samples.size() < count)
-      throw std::invalid_argument("clock schedule needs two output samples per cycle");
+      throw std::invalid_argument("clock schedule needs space for output samples");
+    const bool canPlan = system_.OwnsOnly(*root_);
+    if (gfsim::singleEdgeSamples && !canPlan)
+      throw std::invalid_argument("single-edge replay requires a single root");
     const auto load = [](pyc_root::pyc_window_inputs_type &target, const void *data, std::size_t index) {
       const auto &row = static_cast<const Inputs *>(data)[index];
 )cpp";
@@ -286,12 +290,12 @@ void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
       pyc_root &root;
       ~ClearWindow() { root.pyc_clear_window(); }
     } cleanup{*root_};
-    const bool canPlan = system_.OwnsOnly(*root_);
     std::size_t start = 0, end = 0, previewed = 0;
     auto result = system_.Replay(count, [&](std::size_t index) {
-      const std::size_t cycle = index / 2;
-      const bool high = (index & 1u) != 0;
-      if (!high && canPlan && cycle >= end) {
+      const std::size_t cycle = index / samplesPerCycle;
+      const std::size_t phase = index % samplesPerCycle;
+      const bool high = phase + 1 == samplesPerCycle;
+      if (phase == 0 && canPlan && cycle >= end) {
         root_->pyc_clear_window();
         start = end = cycle;
         const auto limit = root_->pyc_preview_window_limit(
@@ -309,9 +313,10 @@ void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
       drive(cycles[cycle]);
       root_->)cpp" << clock << R"cpp( = gfsim::wire<gfsim::Bits<1>>::known(gfsim::Bits<1>{high});
       if (cycle < end)
-        root_->pyc_use_window(cycle - start, high);
+        root_->pyc_use_window(cycle - start, phase != 0);
     }, [&](std::size_t index) {
-      if ((index & 1u) && index / 2 < end)
+      if (index % samplesPerCycle + 1 == samplesPerCycle &&
+          index / samplesPerCycle < end)
         ++previewed;
       if (!samples.empty())
         samples[index] = sample();
@@ -376,7 +381,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
   out << "#include <gfsim/SimSystem.h>\n#include <stdexcept>\n";
   const bool clockWindow = !windowClock.empty() && !windowReset.empty();
   if (clockWindow)
-    out << "#include <algorithm>\n#include <limits>\n#include <span>\n";
+    out << "#include <gfsim/sampled_clock.h>\n"
+           "#include <algorithm>\n#include <limits>\n#include <span>\n";
   out << "class pyc_dut final {\npublic:\n";
   auto ports = [&](StringRef typeName, ArrayRef<std::string> names) {
     out << "  struct " << typeName << " {\n";
@@ -507,7 +513,11 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
     return failure();
   bool observes = !descriptorTable->empty();
   parts.supportHeader =
-      "#pragma once\n#include <gfsim/wire.h>\n#include <gfsim/dff.h>\n"
+      "#pragma once\n"
+      "#ifdef PYC_GFSIM_SINGLE_EDGE\n"
+      "#error Single-edge replay is only supported by generated GFIR C++\n"
+      "#endif\n"
+      "#include <gfsim/wire.h>\n#include <gfsim/dff.h>\n"
       "#include <gfsim/known_work.h>\n"
       "#include <gfsim/sampled_clock.h>\n"
       "#include <gfsim/sync_mem.h>\n#include <gfsim/byte_mem.h>\n#include "
@@ -521,8 +531,14 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
       "#include <bit>\n#include <type_traits>\n#include <utility>\n"
       "#include <cstddef>\n#include <cstdint>\n";
   parts.supportHeader += cppWorkRuntimeSupport().str();
-  if (isSystemRoot(*root) && context.sourceChecks().managedSampling)
-    parts.supportHeader += cppSystemClockSupport().str();
+  if (isSystemRoot(*root)) {
+    parts.supportHeader +=
+        "#ifdef PYC_GFSIM_TWO_STATE\n"
+        "#error Generated System verification requires four-state GFSIM\n"
+        "#endif\n";
+    if (context.sourceChecks().managedSampling)
+      parts.supportHeader += cppSystemClockSupport().str();
+  }
   if (observes)
     parts.supportHeader += cppObservationSupport().str();
   parts.supportHeader +=

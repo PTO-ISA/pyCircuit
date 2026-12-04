@@ -537,6 +537,22 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   SmallVector<StringRef> components;
   StringRef(*name).drop_front(2).split(components, "::");
   llvm::raw_string_ostream header(group.header);
+  if (system)
+    header << "#ifdef PYC_GFSIM_TWO_STATE\n"
+              "#error Generated System verification requires four-state GFSIM\n"
+              "#endif\n";
+  const bool singleEdgeRoot =
+      isClocked(definition) && !system && !observedReplay &&
+      llvm::none_of(program.definitions, [](const auto &module) {
+        return module.explicitDomains ||
+               llvm::any_of(module.clockedCalls, [](const auto &call) {
+                 return call.domainInputs.has_value();
+               });
+      });
+  if (!singleEdgeRoot)
+    header << "#ifdef PYC_GFSIM_SINGLE_EDGE\n"
+              "#error Single-edge replay requires a closed GFIR Module with a generated positive-edge clock\n"
+              "#endif\n";
   for (auto component : ArrayRef<StringRef>(components).drop_back())
     header << "namespace " << component << " {\n";
   auto className = components.back();
