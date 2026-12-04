@@ -14,6 +14,38 @@ from test_public_emit import _cli, _environment, _native
 
 pytestmark = pytest.mark.system
 
+
+def test_handwritten_sac_control_and_resource_assembly_round_trips(
+    tmp_path: Path,
+) -> None:
+    source = Path(__file__).parent / "fixtures" / "structured_sac_constructs.sac"
+    environment = _environment()
+    canonical = tmp_path / "canonical.sac"
+    repeated = tmp_path / "repeated.sac"
+    for input_file, output in ((source, canonical), (canonical, repeated)):
+        process = subprocess.run(
+            [environment["PYCIRCUIT_OPT"], str(input_file), "-o", str(output)],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert process.returncode == 0, process.stderr
+
+    text = canonical.read_text(encoding="utf-8")
+    for operation in (
+        "sac.queue",
+        "sac.memory",
+        "sac.match",
+        "sac.loop",
+        "sac.struct.set",
+        "sac.table.set",
+        "sac.guard",
+        "sac.effect",
+    ):
+        assert operation in text
+    assert repeated.read_bytes() == canonical.read_bytes()
+
+
 SOURCE = """import pycircuit as ac
 from pycircuit import dff
 
