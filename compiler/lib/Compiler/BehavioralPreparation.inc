@@ -93,6 +93,83 @@ FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
   return args;
 }
 
+void BehavioralEmitter::planRootSampleOutputs(ArrayRef<unsigned> preparation) {
+  const unsigned root = program.rootIndex;
+  const auto &definition = program.definitions[root];
+  // These paths have their own evaluation and publication schedules. In
+  // particular, a native Table preparation can return before the graph.
+  if (preparation.empty() || memoizedRules.test(root) ||
+      nativeTables.contains(definition.module) || hasFifoReplay(definition))
+    return;
+
+  // Prove that pulling publication work into the preparation graph never
+  // pulls an effect or a fault earlier. Nodes without this proof still use
+  // the ordinary getters at their original publication point.
+  SmallVector<llvm::BitVector> stable;
+  stable.reserve(program.definitions.size());
+  for (const auto &module : program.definitions) {
+    auto &wires = stable.emplace_back(module.wires.size());
+    for (unsigned index : module.order) {
+      if (index >= module.wires.size() ||
+          (!module.wireAvailability.empty() && !module.wireAvailability[index].empty()))
+        continue;
+      const auto &wire = module.wires[index];
+      if (!llvm::all_of(module.dependencies(index), [&](unsigned input) {
+            return input < wires.size() && wires.test(input);
+          }))
+        continue;
+      auto *op = wire.endpoint.value.getDefiningOp();
+      bool total = isa<BlockArgument>(wire.endpoint.value) || wire.state ||
+                   isTotalBitOperation(op) ||
+                   isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableGetOp>(op);
+      if (wire.fifoQuery) {
+        auto [fifo, query] = *wire.fifoQuery;
+        total = query != gfir::StructuredFifoQuery::Ready ||
+                !module.clocked->fifos[fifo].downstreamPop;
+      }
+      if (wire.call) {
+        const auto &call = *wire.call;
+        const auto &child = program.definitions[call.definition];
+        const auto &result = child.outputs[call.output];
+        // An ordinary getter may read committed state or FIFO views. A
+        // prepared result has its own scheduling and publication contract.
+        total = call.definition < stable.size() - 1 && !result.requiresPreparation &&
+                !snapshotFields[call.definition].contains(call.output) &&
+                stable[call.definition].test(result.wire);
+      }
+      if (total)
+        wires.set(index);
+    }
+  }
+
+  const auto prepared = wireClosure(definition, preparation);
+  llvm::BitVector shared(definition.wires.size());
+  for (unsigned index : definition.order) {
+    if (index >= definition.wires.size() || !stable[root].test(index))
+      continue;
+    const auto &wire = definition.wires[index];
+    auto *op = wire.endpoint.value.getDefiningOp();
+    const bool work = wire.call || wire.fifoQuery ||
+                      isa_and_nonnull<ac::BitsBinaryOp, ac::BitsUnaryOp, ac::BitsCompareOp,
+                                      ac::BitsSelectOp, ac::BitsConcatOp, ac::TableGetOp>(op);
+    if ((work && prepared.test(index)) ||
+        llvm::any_of(wire.dependencies, [&](unsigned input) { return shared.test(input); }))
+      shared.set(index);
+  }
+
+  const auto &wide = wholeOutputs[root];
+  for (auto [index, output] : llvm::enumerate(definition.outputs)) {
+    const auto &wire = definition.wires[output.wire];
+    if (output.requiresPreparation || wide.contains(output.port.port) ||
+        snapshotFields[root].contains(index) || isa<ac::TableType>(wire.type) ||
+        !shared.test(output.wire))
+      continue;
+    // Keep the preparation signature and the ordinary whole-output paths.
+    if (llvm::all_of(output.inputs, [&](unsigned input) { return prepared.test(input); }))
+      rootSampleOutputs.set(index);
+  }
+}
+
 LogicalResult BehavioralEmitter::emitTemporalWork(
     raw_ostream &out, unsigned module) {
   const auto &definition = program.definitions[module];
@@ -135,6 +212,11 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   }
   for (unsigned index = 0; index < definition.clockedCalls.size(); ++index)
     needed.push_back(definition.firstClockedCallNode() + index);
+  if (module == program.rootIndex) {
+    planRootSampleOutputs(needed);
+    for (unsigned index : rootSampleOutputs.set_bits())
+      needed.push_back(definition.outputs[index].wire);
+  }
   // Split Rules may reuse their entire preparation graph on a cache hit.
   // Charge its evaluation only while the owned memo has no key.
   if (memoizedRules.test(module) && definition.clocked->rules.front().afterSnapshot)
@@ -148,7 +230,7 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   if (definition.clocked && failed(emitPreparation(out, definition, "pyc_clock")))
     return failure();
   for (auto [index, output] : llvm::enumerate(definition.outputs))
-    if (output.requiresPreparation && !wide.contains(output.port.port) &&
+    if (preparesOutput(module, index) && !wide.contains(output.port.port) &&
         !snapshotFields[module].contains(index))
       out << "    " << preparedName(index) << " = " << wireName(output.wire) << ";\n";
   auto operation = definition.module;

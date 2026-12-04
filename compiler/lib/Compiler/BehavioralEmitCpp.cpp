@@ -37,6 +37,7 @@ std::string payloadName(unsigned index) { return "pyc_payload_" + std::to_string
 std::string recipientName(unsigned index) { return "pyc_recipient_" + std::to_string(index); }
 std::string resultName(unsigned index) { return "pyc_result_" + std::to_string(index); }
 std::string preparedName(unsigned index) { return "pyc_prepared_" + std::to_string(index); }
+std::string sampleOutputName(unsigned index) { return "sample_output_" + std::to_string(index); }
 std::string wholeOutputName(unsigned port) { return "output_value_" + std::to_string(port); }
 std::string wholeSnapshotName(unsigned port) { return "pyc_output_value_" + std::to_string(port); }
 std::string availabilityName(unsigned port) { return "pyc_available_" + std::to_string(port); }
@@ -834,6 +835,13 @@ private:
   bool planFifoWindow(const gfir::StructuredDefinition &definition,
                       SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
+  // These extra root leaves use the ordinary sample graph. They do not add
+  // a preparation dependency to the GFIR interface of any module.
+  void planRootSampleOutputs(ArrayRef<unsigned> preparation);
+  bool preparesOutput(unsigned module, unsigned result) const {
+    return program.definitions[module].outputs[result].requiresPreparation ||
+           (module == program.rootIndex && rootSampleOutputs.test(result));
+  }
   LogicalResult emitModule(raw_ostream &out, unsigned index, raw_ostream *header);
   LogicalResult emitRoot(FinalCppSourceGroup &group, bool inlineWork);
   LogicalResult emitKnownPureRoot(raw_ostream &header, raw_ostream &work,
@@ -942,6 +950,7 @@ private:
   unsigned nextLoop = 0;
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
+  llvm::BitVector rootSampleOutputs;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
@@ -1167,6 +1176,13 @@ const WholeInput *BehavioralEmitter::wholeInput(
 LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index) {
   const auto &definition = program.definitions[index];
   out << "struct " << moduleName(index) << " {\n";
+  if (index == program.rootIndex)
+    for (unsigned result : rootSampleOutputs.set_bits()) {
+      const auto &wire = definition.wires[definition.outputs[result].wire];
+      out << "  const " << graphType(wire, tableWireTypes) << " &"
+          << sampleOutputName(result) << "() const noexcept { return "
+          << preparedName(result) << "; }\n";
+    }
   for (unsigned result = 0; result < definition.outputs.size(); ++result) {
     if (!usedOutputs[index].test(result))
       continue;
@@ -1383,7 +1399,7 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
           out << "  bool " << assertionName(ruleIndex,
               definition.clocked->checkOffsets.lookup(assertion)) << " = false;\n";
     for (auto [result, output] : llvm::enumerate(definition.outputs)) {
-      if (!output.requiresPreparation || wide.contains(output.port.port) ||
+      if (!preparesOutput(index, result) || wide.contains(output.port.port) ||
           snapshotFields[index].contains(result))
         continue;
       auto type = graphType(definition.wires[output.wire], tableWireTypes);
@@ -1805,6 +1821,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   planEvaluationMemoization();
   if (failed(planWholeInputs()) || failed(planBitRegionMemos()))
     return failure();
+  rootSampleOutputs.resize(program.definitions[program.rootIndex].outputs.size());
   outputGroups.resize(program.definitions.size());
   for (const auto &definition : program.definitions)
     usedOutputs.emplace_back(definition.outputs.size());
