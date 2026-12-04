@@ -203,6 +203,62 @@ def test_invalid_state_initializer_never_produces_a_source_unit(
 
 
 @pytest.mark.parametrize(
+    ("return_type", "result", "producer"),
+    [
+        ("{}", "value", ""),
+        ("tuple[{}]", "(value,)", ""),
+        (
+            "{}", "leaf(value)",
+            "@ac.module\ndef leaf(value: {0}) -> {0}:\n    return value\n",
+        ),
+    ],
+    ids=["scalar", "singleton-tuple", "child-result"],
+)
+def test_typed_module_return_cannot_reclassify_boolean_as_integer(
+    tmp_path: Path,
+    return_type: str,
+    result: str,
+    producer: str,
+) -> None:
+    source = tmp_path / "result.py"
+    integer = "Annotated[int, range(1 << 1)]"
+
+    def design(actual: str) -> str:
+        return f"""import pycircuit as ac
+from typing import Annotated
+
+{producer.format(actual)}
+@ac.module
+def Top(value: {actual}) -> {return_type.format(integer)}:
+    return {result}
+"""
+
+    unit = tmp_path / "unit"
+    args = (
+        "compile",
+        "-c",
+        str(source),
+        "--source-root",
+        str(tmp_path),
+        "--package-prefix",
+        "checks",
+    )
+    source.write_text(design(integer), encoding="utf-8")
+    public._cli(*args, "-o", str(unit))
+    header = (unit / "result.interface.sac").read_text(encoding="utf-8")
+    assert re.search(r'result_kinds = \{[^{}]+ = "integer"\}', header)
+    before = public._tree(unit)
+
+    source.write_text(design("bool"), encoding="utf-8")
+    fresh = tmp_path / "fresh"
+    for output, flags in ((fresh, ()), (unit, ("--replace",))):
+        reject = public._cli(*args, "-o", str(output), *flags, expected=1)
+        assert "source Boolean and Integer kinds cannot be implicitly converted" in reject.stderr
+    assert not fresh.exists()
+    assert public._tree(unit) == before
+
+
+@pytest.mark.parametrize(
     ("call", "reason"),
     [
         ("AccumulatorProbe()", r"request|arity|required|actual|operand"),
