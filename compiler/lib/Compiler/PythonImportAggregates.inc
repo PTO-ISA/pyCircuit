@@ -185,11 +185,8 @@ ac::StaticExprAttr Importer::literal(ac::MathIntAttr value, const AstNode &node,
 }
 
 Attribute Importer::bitsConstantLiteral(ac::MathIntAttr value,
-                                       const AstNode &node,
-                                       FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return value;
-  return literal(value, node, symbol);
+                                       const AstNode &, FlatSymbolRefAttr) {
+  return value;
 }
 
 Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
@@ -199,29 +196,13 @@ Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
       node, symbol);
 }
 
-Type Importer::bits(uint64_t width, const AstNode &node,
-                    FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return ac::BitsType::get(
-        b.getContext(), ac::MathIntAttr::get(b.getContext(),
-                                            llvm::APSInt::getUnsigned(width)));
-  return ac::BitsType::get(b.getContext(), literal(width, node, symbol));
+Type Importer::bits(uint64_t width, const AstNode &, FlatSymbolRefAttr) {
+  return ac::BitsType::get(
+      b.getContext(), ac::MathIntAttr::get(b.getContext(),
+                                          llvm::APSInt::getUnsigned(width)));
 }
 Type Importer::internalBits(unsigned width, const AstNode &node,
                             FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return bits(width, node, symbol);
-  // Generated control widths share one proof origin per lexical Module. Keep
-  // the operation/value occurrence at its actual source site and leave all
-  // authored boundary types unchanged.
-  if (activeSourceEffects && activeSourceEffects->module &&
-      activeSourceEffects->module->symbol == symbol)
-    return bits(width, activeSourceEffects->module->node, symbol);
-  if (activeBehavioralDecl && activeBehavioralDecl->symbol == symbol)
-    return bits(width, activeBehavioralDecl->node, symbol);
-  for (const ModuleDecl &module : modules)
-    if (module.symbol == symbol)
-      return bits(width, module.node, symbol);
   return bits(width, node, symbol);
 }
 bool Importer::concatCall(const AstNode &node) const {
@@ -1146,7 +1127,7 @@ FailureOr<Value> Importer::tableUpdate(Value table, Value index,
     if (failed(selected))
       return failure();
     value = *selected;
-  } else if (structuredSource) {
+  } else {
     // Mask the selected field against this row's own old field. Rebuilding a
     // whole row read through the index would poison unrelated fields on X/Z.
     SmallVector<std::pair<Value, DictionaryAttr>> parents;
@@ -1175,19 +1156,6 @@ FailureOr<Value> Importer::tableUpdate(Value table, Value index,
         return failure();
       value = *updated;
     }
-  } else {
-    // The index equality masks data only; the source owner enable is separate.
-    // Use each current element as the base so untouched fields never read
-    // through the possibly unknown index.
-    value =
-        createOp(nested, loc, ac::ValueMergeOp::getOperationName(),
-                 {old, equal, next}, TypeRange{old.getType(), equal.getType()},
-                 {nested.getNamedAttr(
-                      "paths",
-                      nested.getArrayAttr({nested.getArrayAttr(fieldPath)})),
-                  nested.getNamedAttr("operandSegmentSizes",
-                                      nested.getDenseI32ArrayAttr({1, 1, 1}))})
-            ->getResult(0);
   }
   SmallVector<Value> yields{value};
   if (domainSlot) {

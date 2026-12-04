@@ -62,12 +62,6 @@ LogicalResult SourceMemoryBindingsAnalysis::initialize(
   valid = succeeded(declarations->prepare());
   return success(valid);
 }
-ArrayRef<MemoryCallPlan> SourceMemoryBindingsAnalysis::memoryCalls() const {
-  return valid ? declarations->memoryCalls() : ArrayRef<MemoryCallPlan>();
-}
-ArrayRef<ModuleDomainPlan> SourceMemoryBindingsAnalysis::moduleDomains() const {
-  return valid ? declarations->moduleDomains() : ArrayRef<ModuleDomainPlan>();
-}
 FailureOr<OwningOpRef<ModuleOp>> SourceMemoryBindingsAnalysis::lower(
     DictionaryAttr owner, const SourceHeaderRegistry &headers) {
   if (!initialized || !valid || consumed || !matchesInputs(owner, headers))

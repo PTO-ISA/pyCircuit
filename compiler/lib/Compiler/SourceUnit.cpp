@@ -414,10 +414,6 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   if (failed(ac::detail::verifySourceOwner(sourceOwner, emitError)))
     return failure();
   OwningOpRef<ModuleOp> body(cast<ModuleOp>(transport->clone()));
-  // SourceMemoryBindingsAnalysis reads this marker when it constructs the same
-  // Importer used by the legacy pipeline.  It is consumed by LowerPythonSource
-  // and never appears in either published SAC artifact.
-  (*body)->setAttr("sac.request", UnitAttr::get(transport.getContext()));
   PassManager lowering(transport.getContext());
   lowering.addPass(detail::createAnalyzeRuleWritesPass());
   lowering.addPass(detail::createInferSourceBindingsPass(sourceOwner, headers));

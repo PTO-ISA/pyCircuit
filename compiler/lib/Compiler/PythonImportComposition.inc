@@ -130,29 +130,12 @@ LogicalResult Importer::inferModuleGraph() {
     if (failed(visit(visit, i)))
       return failure();
   for (auto &decl : modules) {
-    if (decl.needsDomain && !structuredSource) {
-      for (StringRef pin : {StringRef("pyc_clk"), StringRef("pyc_rst")}) {
-        if (llvm::any_of(decl.inputs,
-                         [&](const Port &port) { return port.name == pin; }) ||
-            llvm::any_of(decl.outputs,
-                         [&](const Port &port) { return port.name == pin; }) ||
-            llvm::any_of(decl.parameters, [&](const Parameter &parameter) {
-              return parameter.name == pin;
-            }))
-          return error() << "reserved physical domain port name '" << pin
-                         << "'";
-        decl.inputs.push_back(
-            {pin.str(), bits(1, decl.node, decl.symbol), decl.node, {}, false});
-      }
-    }
     SmallVector<Type> inputs, outputs;
     for (auto &port : decl.inputs)
       inputs.push_back(port.type);
     for (auto &port : decl.outputs)
       outputs.push_back(port.type);
     decl.type = FunctionType::get(b.getContext(), inputs, outputs);
-    if (!structuredSource && failed(serializeSourceCall(decl)))
-      return failure();
   }
   return success();
 }

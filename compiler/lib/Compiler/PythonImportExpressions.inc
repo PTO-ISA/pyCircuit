@@ -226,13 +226,10 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
   // and the field projection applies to that payload struct.
   Value binding = values.lookup(root);
   if (!queryBound(root) && binding && !isa<ac::ModuleRefType>(binding.getType()) &&
-      !(structuredSource &&
-        isa<ac::StateType>(values.lookup(root).getType()))) {
+      !isa<ac::StateType>(binding.getType())) {
     // A structured module graph binds queue names to !ac.queue handles;
     // their ready/valid/data views are one status call per read.
-    if (structuredSource &&
-        isa<ac::QueueType>(values.lookup(root).getType()) &&
-        node.kind() == "Attribute") {
+    if (isa<ac::QueueType>(binding.getType()) && node.kind() == "Attribute") {
       StringRef view = node.string("attr");
       unsigned index = view == "ready" ? 0 : view == "valid" ? 1
                        : view == "data" ? 2 : 3;

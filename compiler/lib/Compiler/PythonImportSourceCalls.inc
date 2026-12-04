@@ -52,58 +52,6 @@ FailureOr<DictionaryAttr> Importer::sourceConstraint(const Port &port) {
     fields.push_back(b.getNamedAttr("domain", domain));
   return b.getDictionaryAttr(fields);
 }
-LogicalResult Importer::serializeSourceCall(ModuleDecl &decl) {
-  bool callable = !decl.system &&
-      (decl.returnShape != ReturnShape::Mapping ||
-       (decl.transactionEffects && decl.outputs.empty()));
-  SmallVector<NamedAttribute> domain;
-  if (decl.needsDomain) {
-    domain.push_back(
-        b.getNamedAttr("clock", b.getI64IntegerAttr(decl.sourceInputCount)));
-    domain.push_back(b.getNamedAttr(
-        "reset", b.getI64IntegerAttr(decl.sourceInputCount + 1)));
-  }
-  SmallVector<Attribute> availability(decl.outputs.size(), b.getStringAttr("compiler"));
-  auto policy = b.getNamedAttr("ac.result_availability", b.getArrayAttr(availability));
-  if (!callable && !decl.needsDomain) {
-    decl.sourceCallAttrs = {policy};
-    return success();
-  }
-  SmallVector<Attribute> parameters;
-  for (size_t i = 0; callable && i < decl.sourceInputCount; ++i) {
-    const auto &port = decl.inputs[i];
-    auto constraint = sourceConstraint(port);
-    if (failed(constraint))
-      return failure();
-    parameters.push_back(b.getDictionaryAttr(
-        {b.getNamedAttr("name", b.getStringAttr(port.name)),
-         b.getNamedAttr("binding", b.getStringAttr("positional_or_keyword")),
-         b.getNamedAttr("constraint", *constraint),
-         b.getNamedAttr("default", absentDefault(b)),
-         b.getNamedAttr("origin", sourceOccurrence(b, decl.symbol, port.node)),
-         b.getNamedAttr("location", sourceSpan(b, source.path, port.node))}));
-  }
-  SmallVector<Attribute> results;
-  if (callable)
-    for (const Port &output : decl.outputs) {
-      auto encoded = sourceConstraint(output);
-      if (failed(encoded))
-        return failure();
-      results.push_back(*encoded);
-    }
-  decl.sourceCallAttrs = {
-      b.getNamedAttr("ac.domain_inputs", b.getDictionaryAttr(domain)), policy};
-  if (callable) {
-    decl.sourceCallAttrs.insert(
-        decl.sourceCallAttrs.begin(),
-        {b.getNamedAttr("ac.return_form", b.getStringAttr(
-             decl.outputs.empty() ? "none" :
-             decl.returnShape == ReturnShape::Tuple ? "tuple" : "single")),
-         b.getNamedAttr("ac.parameters", b.getArrayAttr(parameters)),
-         b.getNamedAttr("ac.result_constraints", b.getArrayAttr(results))});
-  }
-  return success();
-}
 FailureOr<CallableDecl> Importer::callable(const AstNode &function) {
   auto binding = lookupBinding(function);
   if (!binding || binding->category != BindingCategory::Module)
