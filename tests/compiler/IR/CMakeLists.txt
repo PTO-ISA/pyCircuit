@@ -244,6 +244,7 @@ configure_file("${CMAKE_CURRENT_LIST_DIR}/../lit/lit.site.cfg.py.in"
 # Fast verifier/pass tests plus source diagnostics and publication protection.
 string(CONCAT _lit_gate_filter
   "(IR/|Transforms/|Source/(source-interface-extraction(-invalid)?|source-checks|source-observation-behavioral|serial-method-public)\\.test"
+  "|CodeGen/structured-gfir-(window-replay|system-replay-profiles)\\.test"
   "|CodeGen/(output-preservation|two-leaves|constant-field-planes|work-function-outline|bits-case-equality|sampled-admission)\\.test"
   "|CodeGen/structured-gfir-(feedback|table-rule|candidates|digital-filter|clocked-feedback|rob|raw-memory|system|guard|table-map"
   "|availability|recover-row-write|observed-replay|sample-reuse)\\.test"
