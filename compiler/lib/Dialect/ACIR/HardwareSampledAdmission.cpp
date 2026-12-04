@@ -7,6 +7,7 @@
 #include "HardwareGrantProof.h"
 #include "ACIRSourceContracts.h"
 #include "SourceCheckBudget.h"
+#include "SourceProvenance.h"
 #include "HardwareSourceChecks.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/APSInt.h"

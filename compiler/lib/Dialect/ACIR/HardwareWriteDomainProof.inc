@@ -97,6 +97,54 @@
     return result;
   }
 
+  Location writerRegistrationLocation(RuleOp rule) {
+    auto module = rule->getParentOfType<ModuleOp>();
+    auto records = analysis.getPackage()->getAttrOfType<ArrayAttr>(sourceSitesAttr);
+    if (!module || !records)
+      return rule.getLoc();
+    auto owner = module.getSourceOwner();
+    auto symbol = module.getSymNameAttr();
+    for (Attribute raw : records) {
+      if (failed(budget.debit(1, rule)))
+        break;
+      auto record = dyn_cast<ArrayAttr>(raw);
+      if (!record || record.size() != 3 || record[0] != owner)
+        continue;
+      auto groups = dyn_cast<ArrayAttr>(record[1]);
+      auto aliases = dyn_cast<DictionaryAttr>(record[2]);
+      if (!groups || !aliases)
+        break;
+      auto definition = aliases.getAs<FlatSymbolRefAttr>(symbol);
+      if (!definition)
+        definition = FlatSymbolRefAttr::get(symbol);
+      for (Attribute rawGroup : groups) {
+        if (failed(budget.debit(1, rule)))
+          return rule.getLoc();
+        auto group = dyn_cast<ArrayAttr>(rawGroup);
+        if (!group || group.size() != 3 || group[0] != definition)
+          continue;
+        auto rows = dyn_cast<ArrayAttr>(group[2]);
+        if (!rows)
+          break;
+        for (Attribute rawRow : rows) {
+          if (failed(budget.debit(1, rule)))
+            return rule.getLoc();
+          auto row = dyn_cast<ArrayAttr>(rawRow);
+          if (!row || row.size() < 4 || row[3] != rule.getNameAttr())
+            continue;
+          auto operation = dyn_cast<StringAttr>(row[0]);
+          auto path = owner.getAs<StringAttr>("path");
+          if (operation && operation.getValue() == "ac.rule" && path)
+            if (auto location = decodeAuthoredLocation(path, row[2]))
+              return location;
+        }
+        break;
+      }
+      break;
+    }
+    return rule.getLoc();
+  }
+
   LogicalResult proveWriteDomainsDisjoint(size_t stateIndex) {
     auto &state = states[stateIndex];
     if (failed(budget.debit(1, state.storage))) return failure();
@@ -258,7 +306,16 @@
           separated = proof.disjointAtAddress(left.path, right.path, *a, *b);
         } else separated = proof.disjoint(left.path, right.path);
         if (failed(separated)) return state.storage->emitOpError() << "write-domain grant proof failed: " << proof.failureReason();
-        if (!*separated) return state.storage->emitOpError() << "unordered writers have a possible field/address collision";
+        if (!*separated) {
+          auto error = state.storage->emitOpError()
+                       << "unordered writers have a possible field/address collision";
+          for (size_t index : {j, i}) {
+            auto writer = state.candidates[index].rule;
+            error.attachNote(writerRegistrationLocation(writer))
+                << "conflicting Rule " << writer.getNameAttr();
+          }
+          return failure();
+        }
       }
     state.writeDomainsProven = true;
     return success();

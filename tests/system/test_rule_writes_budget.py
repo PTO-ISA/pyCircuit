@@ -160,6 +160,16 @@ def Top(p: ac.u1, q: ac.u1, data: ac.u8) -> Out:
     else:
         assert result.returncode == 1
         assert "unordered writers have a possible field/address collision" in result.stderr
+        for name in ("put0", "put1"):
+            line = next(
+                index
+                for index, text in enumerate(
+                    (tmp_path / "writers.py").read_text(encoding="utf-8").splitlines(),
+                    start=1,
+                )
+                if text.startswith(f"    {name}(")
+            )
+            assert f'writers.py:{line}:5: note: conflicting Rule "{name}"' in result.stderr
         assert not final.exists()
 
 
