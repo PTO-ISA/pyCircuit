@@ -1,3 +1,6 @@
+// Retained as the source of the CDC mutation assertions pending their migration
+// to Structured GFIR and final HWIR. This fixture is not a build input.
+//
 // Only the fixture producer consults the canonical registry. Behavioral
 // expectations remain in the independent test drivers, not in this catalog.
 std::string withNativeCDCImport(std::string text, llvm::StringRef kind) {
