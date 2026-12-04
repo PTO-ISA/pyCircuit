@@ -24,7 +24,7 @@ void expect(const char *port, const Wire &wire, unsigned low, unsigned width,
   }
 }
 
-template <class Root> void checkPublication() {
+template <class Root> void checkPublication(gfsim::WorkExecutor &executor) {
   using Byte = gfsim::Bits<8>;
   struct Record {
     unsigned upper, boundary, row0, row1;
@@ -34,7 +34,7 @@ template <class Root> void checkPublication() {
   const Record initial{0xc3, 0x4b, 0x52, 0x52};
   Record old = initial;
 
-  Root root("record-publication");
+  Root root("record-publication", &executor);
   unsigned preview = 0;
   const auto drive = [&](unsigned a, unsigned b, unsigned row, const auto &chunk) {
     // Drive Gray encodings of the independently chosen binary expectations.
@@ -57,6 +57,9 @@ template <class Root> void checkPublication() {
       expect("rows[1]", root.rows.element(1), 0, 8, old.row1, old.row1Known);
     }
     expect("preview", root.preview, 0, 16, preview);
+    if constexpr (requires { root.second; })
+      expect("second", root.second, 0, 16,
+             ((preview & 0xff) << 8) | (preview >> 8));
     expect("boundary", root.boundary, 0, 8, old.boundary, old.known, old.z);
   };
   const auto step = [&](bool high) {
@@ -138,4 +141,7 @@ template <class Root> void checkPublication() {
   step(false);
 }
 
-int main() { checkPublication<pyc_root>(); }
+int main(int argc, char **argv) {
+  gfsim::WorkExecutor executor(argc > 1 ? std::stoul(argv[1]) : 1);
+  checkPublication<pyc_root>(executor);
+}

@@ -248,7 +248,7 @@ FailureOr<std::string> BehavioralEmitter::nativeScalarExpression(
     return args[0] + " ? " + args[1] + " : " + args[2];
   }
   if (auto concat = dyn_cast<ac::BitsConcatOp>(op)) {
-    std::string result = args.front();
+    std::string result = "std::uint64_t(" + args.front() + ")";
     for (unsigned i = 1; i < args.size(); ++i) {
       auto bits = operandWidth(concat.getOperand(i));
       if (failed(bits))
@@ -602,11 +602,93 @@ FailureOr<bool> BehavioralEmitter::emitBitRegion(
   return true;
 }
 
+namespace {
+
+constexpr unsigned sharedCapture = std::numeric_limits<unsigned>::max() - 1;
+constexpr unsigned unusedCapture = sharedCapture + 1;
+
+struct RuleCaptureSchedule {
+  SmallVector<unsigned> owners;
+  SmallVector<std::optional<unsigned>> guards;
+};
+
+RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &definition,
+                                         ArrayRef<unsigned> outputs,
+                                         const llvm::BitVector &needed) {
+  if (!definition.clocked || !definition.availabilitySelects.empty())
+    return {};
+  const auto &clocked = *definition.clocked;
+  llvm::BitVector eligible(clocked.rules.size());
+  RuleCaptureSchedule plan;
+  plan.guards.resize(clocked.rules.size());
+  for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
+    if (!hasInactiveRuleGate(clocked, rule) || !rule.requirements.empty() ||
+        !rule.guardCaptures.empty())
+      continue;
+    eligible.set(index);
+    auto operation = rule.operation;
+    auto &body = operation.getBody().front();
+    if (!rule.sampled || body.empty())
+      continue;
+    auto guard = dyn_cast<gfir::GuardOp>(body.front());
+    if (!guard)
+      continue;
+    auto argument = dyn_cast<BlockArgument>(guard.getPredicate());
+    if (!argument || argument.getOwner() != &body)
+      continue;
+    auto actual = operation.getCaptures()[argument.getArgNumber()];
+    auto found = definition.valueWires.find(actual);
+    if (found != definition.valueWires.end() && found->second.size() == 1)
+      plan.guards[index] = found->second.front();
+  }
+  if (eligible.none())
+    return {};
+
+  const unsigned wireCount = definition.wires.size();
+  plan.owners.assign(needed.size(), unusedCapture);
+  for (unsigned output : outputs)
+    plan.owners[output] = sharedCapture;
+  for (unsigned index : llvm::reverse(definition.order)) {
+    if (!needed.test(index))
+      continue;
+    unsigned owner = plan.owners[index];
+    if (index < wireCount) {
+      const auto &wire = definition.wires[index];
+      // Only sink total bit computations. Potential failures and resource,
+      // call and availability reads retain their original schedule.
+      if (!isTotalBitOperation(wire.endpoint.value.getDefiningOp()) ||
+          wire.call || wire.ruleResult || wire.fifoQuery || wire.memory || wire.state)
+        owner = plan.owners[index] = sharedCapture;
+    }
+    std::optional<unsigned> guard;
+    if (index >= wireCount && index < definition.firstClockedCallNode() &&
+        eligible.test(index - wireCount)) {
+      owner = index - wireCount;
+      guard = plan.guards[owner];
+    }
+    for (unsigned input : definition.dependencies(index)) {
+      if (!needed.test(input))
+        continue;
+      unsigned consumer = guard == input ? sharedCapture : owner;
+      auto &previous = plan.owners[input];
+      if (previous == unusedCapture)
+        previous = consumer;
+      else if (previous != consumer)
+        previous = sharedCapture;
+    }
+  }
+  return plan;
+}
+
+} // namespace
+
 LogicalResult BehavioralEmitter::emitWires(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> outputs, StringRef instancePrefix, bool groupSelects,
     SmallVectorImpl<CaptureGraphStep> *schedule, bool emitAvailability,
-    std::optional<unsigned> preparingModule) {
+    std::optional<unsigned> preparingModule,
+    const llvm::DenseMap<unsigned, std::string> *windowReads) {
+  const bool useWindow = !windowReads && hasFifoReplay(definition);
   llvm::DenseMap<unsigned, unsigned> packedLookups;
   auto needed = wireClosure(definition, outputs, [&](unsigned index, unsigned input) {
     if (index >= definition.wires.size() || input >= definition.wires.size() ||
@@ -624,6 +706,10 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     return false;
   });
+  auto ruleCaptures = preparingModule && !groupSelects
+                          ? scheduleRuleCaptures(definition, outputs, needed)
+                          : RuleCaptureSchedule{};
+  SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
   SelectSchedule selectSchedule;
   if (groupSelects)
     selectSchedule = planSelects(definition, needed);
@@ -632,11 +718,28 @@ LogicalResult BehavioralEmitter::emitWires(
     if (isa<BlockArgument>(wire.endpoint.value))
       emitted.set(index);
   llvm::DenseMap<Operation *, SmallVector<unsigned>> callMembers;
+  SmallVector<unsigned> actorInputs;
   for (unsigned index : definition.order)
     if (index < definition.wires.size() && needed.test(index))
-      if (const auto &call = definition.wires[index].call)
+      if (const auto &call = definition.wires[index].call) {
         callMembers[call->receiver].push_back(index);
+        if (windowReads)
+          actorInputs.append(definition.wires[index].dependencies);
+      }
   ArrayRef<unsigned> order = definition.order;
+  SmallVector<unsigned> previewOrder;
+  if (windowReads) {
+    // The partition proof excludes dependencies on another actor result.
+    // Bring all closed argument expressions before the grouped actor call.
+    const auto inputs = wireClosure(definition, actorInputs);
+    for (unsigned index : order)
+      if (inputs.test(index))
+        previewOrder.push_back(index);
+    for (unsigned index : order)
+      if (!inputs.test(index))
+        previewOrder.push_back(index);
+    order = previewOrder;
+  }
   PreparationSchedule parallel;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
@@ -683,7 +786,10 @@ LogicalResult BehavioralEmitter::emitWires(
     if (index >= definition.wires.size()) {
       if (schedule)
         schedule->push_back({index, std::nullopt});
-      if (failed(emitGrant(out, definition, index, instancePrefix)))
+      const unsigned rule = index - definition.wires.size();
+      StringRef body = ruleCaptures.owners.empty() ? StringRef{} : deferredBodies[rule];
+      auto guard = body.empty() ? std::nullopt : ruleCaptures.guards[rule];
+      if (failed(emitGrant(out, definition, index, instancePrefix, body, guard)))
         return failure();
       emitted.set(index);
       continue;
@@ -691,11 +797,30 @@ LogicalResult BehavioralEmitter::emitWires(
     const auto &wire = definition.wires[index];
     if (isa<BlockArgument>(wire.endpoint.value))
       continue;
+    if (!ruleCaptures.owners.empty() && ruleCaptures.owners[index] < sharedCapture) {
+      auto value = expression(wire, definition, instancePrefix);
+      if (failed(value))
+        return failure();
+      llvm::raw_string_ostream body(deferredBodies[ruleCaptures.owners[index]]);
+      body << "      const auto " << wireName(index) << " = " << *value << ";\n";
+      emitted.set(index);
+      continue;
+    }
+    if (windowReads) {
+      auto read = windowReads->find(index);
+      if (read != windowReads->end()) {
+        out << "    const auto " << (isa<ac::TableType>(wire.type) ? "&" : "")
+            << wireName(index) << " = " << read->second << ";\n";
+        emitted.set(index);
+        continue;
+      }
+    }
     auto candidates = wire.call ? ArrayRef<unsigned>(callMembers[wire.call->receiver])
                                 : ArrayRef<unsigned>{};
     auto grouped = emitOutputGroup(out, definition, index, candidates, emitted,
-                                   instancePrefix, callMembers.size() > 1 ? &knownness : nullptr,
-                                   schedule);
+                                   instancePrefix,
+                                   callMembers.size() > 1 || windowReads ? &knownness : nullptr,
+                                   schedule, useWindow);
     if (failed(grouped))
       return failure();
     if (*grouped)
@@ -715,7 +840,10 @@ LogicalResult BehavioralEmitter::emitWires(
          isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
              wire.endpoint.value.getDefiningOp()));
     out << "    const auto " << (borrow ? "&" : "") << wireName(index)
-        << " = " << *value << ";\n";
+        << " = ";
+    if (useWindow && wire.call)
+      out << "pyc_active_window ? pyc_active_window->" << wireName(index) << " : ";
+    out << *value << ";\n";
     if (emitAvailability && wire.call) {
       const auto &child = program.definitions[wire.call->definition];
       const auto &output = child.outputs[wire.call->output];
@@ -808,7 +936,7 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     unsigned first, ArrayRef<unsigned> candidates, llvm::BitVector &emitted,
     StringRef instancePrefix, GroupKnownness *knownness,
-    SmallVectorImpl<CaptureGraphStep> *schedule) {
+    SmallVectorImpl<CaptureGraphStep> *schedule, bool useWindow) {
   const auto &initial = definition.wires[first];
   if (!initial.call)
     return false;
@@ -886,8 +1014,19 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     arguments.push_back(join(known, " && "));
     results.push_back(resultKnownName(first));
   }
-  out << "    const auto [" << join(results, ", ") << "] = " << instancePrefix << *member
-      << '.' << outputGroupName(**ordinal) << '(' << join(arguments, ", ") << ");\n";
+  out << "    const auto [" << join(results, ", ") << "] = ";
+  if (useWindow) {
+    out << "pyc_active_window ? " << moduleName(call.definition) << "::"
+        << outputGroupType(**ordinal) << '{';
+    llvm::interleaveComma(outputs, out, [&](unsigned result) {
+      out << "pyc_active_window->" << wireName(bindings.at(result));
+    });
+    if (!strategy.checkedInputs.empty())
+      out << ", false";
+    out << "} : ";
+  }
+  out << instancePrefix << *member << '.' << outputGroupName(**ordinal)
+      << '(' << join(arguments, ", ") << ");\n";
   for (unsigned index : members) {
     unsigned original = bindings.at(definition.wires[index].call->output);
     if (index != original)
@@ -1051,7 +1190,7 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
       std::string inRange = read->second.checkedSize
           ? "(" + key + " < " + std::to_string(read->second.checkedSize) + "ULL)" : "1ULL";
       if (read->second.range) {
-        expressions[index] = inRange;
+        expressions[index] = "std::uint64_t(" + inRange + ")";
       } else {
         auto row = "pyc_row_" + std::to_string(index);
         if (read->second.checkedSize)

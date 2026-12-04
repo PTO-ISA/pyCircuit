@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
@@ -59,6 +60,7 @@ public:
   Counts counts;
   bool hasWork = true;
   bool throwOnBuild = false;
+  bool throwOnWork = false;
   bool checkPasses = true;
   bool writeProposal = true;
   int nextValue = 7;
@@ -83,6 +85,8 @@ private:
                  .e = writeProposal,
                  .checkPasses = checkPasses,
                  .immutable = true};
+    if (throwOnWork)
+      throw std::runtime_error("injected Work failure");
   }
   void Xfer() noexcept override {
     const bool hasCycleSlots = workSlots.immutable;
@@ -189,6 +193,113 @@ TEST(SystemLifecycleTest, SystemOwnsFlatModuleLifecycle) {
   system.ReportStat();
   for (ProbeModule *module : {&root, &left, &right})
     EXPECT_EQ(module->counts.report, 1u);
+}
+
+TEST(SystemLifecycleTest, ReplayStopsAtTheFirstUncommittedSample) {
+  using gfsim::ObservationKind;
+  using gfsim::SimFailurePhase;
+  using gfsim::SimStepResult;
+
+  struct Observer : gfsim::SimModule {
+    Observer(gfsim::SimSystem &system, gfsim::ObservationSlots &slots,
+             const ProbeModule &source)
+        : SimModule("observer"), system(system), slots(slots), source(source) {}
+    void Work() override {
+      const auto value = gfsim::SlotValue::Unsigned(source.observed);
+      EXPECT_TRUE(slots.Stage(0, value, true, true, system.cycle()));
+      EXPECT_TRUE(slots.Stage(1, value, true, true, system.cycle()));
+    }
+    gfsim::SimSystem &system;
+    gfsim::ObservationSlots &slots;
+    const ProbeModule &source;
+  };
+
+  for (auto phase : {SimFailurePhase::Evaluate, SimFailurePhase::Check}) {
+    SCOPED_TRACE(static_cast<int>(phase));
+    gfsim::ObservationSlots slots;
+    ProbeSystem system;
+    ProbeModule first("first", 3), second("second", 11);
+    Observer observer(system, slots, first);
+    const std::array descriptors{
+        gfsim::ObservationDescriptor{1, 1, 1, 1, ObservationKind::Event, 0, 1},
+        gfsim::ObservationDescriptor{2, 1, 1, 2, ObservationKind::Gauge, 0, 1}};
+    ASSERT_TRUE(slots.Configure(descriptors, 1));
+    ASSERT_EQ(slots.Gauges().size(), 1u);
+    ASSERT_TRUE(system.AttachObservations(slots));
+    EXPECT_FALSE(system.OwnsOnly(first));
+    add(system, first);
+    EXPECT_TRUE(system.OwnsOnly(first));
+    EXPECT_FALSE(system.OwnsOnly(second));
+    ASSERT_TRUE(system.AddModule(observer));
+    add(system, second);
+    EXPECT_FALSE(system.OwnsOnly(first));
+
+    std::vector<std::size_t> driven, sampled;
+    auto drive = [&](std::size_t index) {
+      driven.push_back(index);
+      first.nextValue = 7 + static_cast<int>(index);
+      second.nextValue = 17 + static_cast<int>(index);
+      second.checkPasses = index != 2;
+      second.throwOnWork = index == 2 && phase == SimFailurePhase::Evaluate;
+    };
+    const std::array<std::uint64_t, 2> expectedOld{3, 7};
+    auto sample = [&](std::size_t index) {
+      sampled.push_back(index);
+      EXPECT_EQ(system.cycle(), index + 1);
+      ASSERT_LT(index, expectedOld.size());
+      ASSERT_EQ(slots.Events().size(), 1u);
+      EXPECT_EQ(slots.Events()[0].epoch, index + 1);
+      EXPECT_EQ(slots.Events()[0].value.bits, expectedOld[index]);
+      EXPECT_EQ(slots.Gauges()[0].lastUpdate, index + 1);
+      EXPECT_EQ(slots.Gauges()[0].value.bits, expectedOld[index]);
+    };
+    auto replay = [&](std::size_t samples, std::size_t completed, SimStepResult status) {
+      const auto result = system.Replay(samples, drive, sample);
+      EXPECT_EQ(result.status, status);
+      EXPECT_EQ(result.completedSamples, completed);
+    };
+
+    system.Build();
+    replay(0, 0, SimStepResult::InvalidState);
+    system.Reset();
+    replay(0, 0, SimStepResult::Running);
+    EXPECT_TRUE(driven.empty());
+    EXPECT_TRUE(sampled.empty());
+
+    replay(4, 2, SimStepResult::Failed);
+    EXPECT_EQ(system.cycle(), 2u);
+    EXPECT_EQ(system.failureInfo().phase, phase);
+    EXPECT_EQ(system.precommitCalls, phase == SimFailurePhase::Evaluate ? 2u : 3u);
+    EXPECT_EQ(first.value(), 8);
+    EXPECT_EQ(second.value(), 18);
+    EXPECT_FALSE(first.workSlots.immutable);
+    EXPECT_FALSE(second.workSlots.immutable);
+    ASSERT_EQ(slots.Events().size(), 1u);
+    EXPECT_EQ(slots.Events()[0].epoch, 2u);
+    EXPECT_EQ(slots.Events()[0].value.bits, 7u);
+    EXPECT_EQ(slots.Gauges()[0].lastUpdate, 2u);
+    EXPECT_EQ(slots.Gauges()[0].value.bits, 7u);
+    replay(0, 0, SimStepResult::Failed);
+    replay(4, 0, SimStepResult::Failed);
+    EXPECT_EQ(driven, (std::vector<std::size_t>{0, 1, 2}));
+    EXPECT_EQ(sampled, (std::vector<std::size_t>{0, 1}));
+
+    system.Reset();
+    EXPECT_EQ(system.cycle(), 0u);
+    EXPECT_EQ(system.failureInfo().phase, SimFailurePhase::None);
+    EXPECT_EQ(first.value(), 3);
+    EXPECT_EQ(second.value(), 11);
+    EXPECT_TRUE(slots.Events().empty());
+    EXPECT_EQ(slots.Gauges()[0].lastUpdate, 0u);
+    first.hasWork = second.hasWork = false;
+    replay(4, 0, SimStepResult::Quiescent);
+    EXPECT_EQ(system.cycle(), 0u);
+    EXPECT_EQ(driven, (std::vector<std::size_t>{0, 1, 2, 0}));
+    EXPECT_EQ(sampled, (std::vector<std::size_t>{0, 1}));
+    first.hasWork = second.hasWork = true;
+    replay(2, 2, SimStepResult::Running);
+    EXPECT_EQ(system.cycle(), 2u);
+  }
 }
 
 TEST(SystemLifecycleTest, FinalizeBuildRunsOnceAfterEveryModuleBuild) {

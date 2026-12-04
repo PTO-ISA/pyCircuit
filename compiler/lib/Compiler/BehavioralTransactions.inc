@@ -1291,7 +1291,9 @@ FailureOr<std::string> BehavioralEmitter::availabilityExpression(
 
 LogicalResult BehavioralEmitter::emitGrant(raw_ostream &out,
                                             const gfir::StructuredDefinition &definition,
-                                            unsigned grant, StringRef instancePrefix) {
+                                            unsigned grant, StringRef instancePrefix,
+                                            StringRef deferredCaptures,
+                                            std::optional<unsigned> leadingGuard) {
   unsigned index = grant - definition.wires.size();
   const auto &rule = definition.clocked->rules[index];
   bool orderedFifo = rule.sampled && !rule.requirements.empty();
@@ -1350,11 +1352,18 @@ LogicalResult BehavioralEmitter::emitGrant(raw_ostream &out,
   out << "    ";
   if (!orderedFifo) {
     out << "if (";
-    if (needsDomain(*definition.clocked) && rule.resultUses.empty() &&
-        !rule.readsByteMemory && rule.assertions.empty() && rule.observations.empty())
+    if (hasInactiveRuleGate(*definition.clocked, rule))
       out << "pyc_active && ";
+    if (leadingGuard) {
+      const auto guard = wireName(*leadingGuard);
+      // An unknown guard must reach the Rule's existing fault handling.
+      out << "(!" << guard << ".isFullyKnown() || " << guard
+          << ".value().toBool()) && ";
+    }
     out << "pyc_behavior::isOne(" << wireName(grant) << ")) ";
   }
+  if (!deferredCaptures.empty())
+    out << "{\n" << deferredCaptures << "      ";
   out << instancePrefix << ruleName(index) << '(' << frameName(index);
   if (rule.afterSnapshot)
     out << ", pyc_active";
@@ -1364,6 +1373,12 @@ LogicalResult BehavioralEmitter::emitGrant(raw_ostream &out,
   for (const auto &value : *captures)
     out << ", " << value;
   out << ");\n";
+  if (!deferredCaptures.empty()) {
+    out << "    }";
+    if (leadingGuard)
+      out << " else if (pyc_active) " << frameName(index) << ".pyc_running = false;";
+    out << "\n";
+  }
   if (orderedFifo)
     out << "    const auto " << wireName(grant) << " = " << levelName << '('
         << frameName(index) << ".pyc_running);\n";

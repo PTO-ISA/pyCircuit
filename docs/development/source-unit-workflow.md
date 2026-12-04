@@ -116,6 +116,19 @@ and Table evaluation when its inputs are known, with four-state evaluation
 for other inputs. The emitter can reuse the verified indexed-row recovery
 and committed-field projection passes on its working package.
 
+Behavioral replay supports two optional interfaces. For eligible FIFO graphs,
+the generated DUT exposes `runClockWindow` for a sequence of drive rows.
+It previews a validated window of work and still steps each sample through
+System checks and commit. `--cpp-entry observed-replay` exposes
+`pyc_dut::ObservedReplay` for a closed four-state Module without source
+observations. The driver selects output projections and sample indices, and
+failed samples leave their record slots untouched.
+
+The behavioral emitter can invoke the existing Structured GFIR history
+compaction on its working package and uses the native history layout where
+applicable. The explicit `gfir-compact-history-state` and
+`gfir-project-fields` passes provide inspectable GFIR for independent use.
+
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
 example, admitting a Table-valued Struct field requires a matching declaration,

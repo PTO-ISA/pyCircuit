@@ -179,6 +179,13 @@ add_gfsim_test(ACIRCollectionRuntimeTests "${_runtime_tests}/CollectionRuntimeTe
 add_gfsim_test(ACIRFifoRuntimeTests "${_runtime_tests}/FifoRuntimeTest.cpp")
 add_gfsim_test(ACIRSystemLifecycleTests "${_runtime_tests}/SystemLifecycleTest.cpp")
 add_gfsim_test(ACIRWorkExecutorTests "${_runtime_tests}/WorkExecutorTest.cpp")
+
+add_library(PycircuitBorrowedExecutorTestPool SHARED "${_runtime_tests}/BorrowedExecutorTestPool.cpp")
+set_target_properties(PycircuitBorrowedExecutorTestPool PROPERTIES
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(PycircuitBorrowedExecutorTestPool PRIVATE "${PYCIRCUIT_REPO_ROOT}/include")
+target_link_libraries(PycircuitBorrowedExecutorTestPool PRIVATE Threads::Threads)
+target_link_libraries(ACIRWorkExecutorTests PRIVATE PycircuitBorrowedExecutorTestPool)
 add_gfsim_test(ACIRObservationTests "${_runtime_tests}/ObservationTest.cpp")
 add_gfsim_test(ACIRSimExecutorTests "${_runtime_tests}/SimExecutorTest.cpp"
   "${_runtime_tests}/RunnerCallbacksTest.cpp"
@@ -202,7 +209,12 @@ configure_file("${CMAKE_CURRENT_LIST_DIR}/../lit/lit.site.cfg.py.in"
   "${_lit_binary}/lit.site.cfg.py" @ONLY)
 # Complementary filters preserve the complete lit inventory without duplicates.
 # Fast verifier/pass tests plus source diagnostics and publication protection.
-set(_lit_gate_filter "(IR/|Transforms/|Source/(source-checks|source-observation-behavioral)\\.test|CodeGen/(output-preservation|two-leaves|constant-field-planes|work-function-outline|bits-case-equality|sampled-admission)\\.test)")
+string(CONCAT _lit_gate_filter
+  "(IR/|Transforms/|Source/(source-checks|source-observation-behavioral)\\.test"
+  "|CodeGen/(output-preservation|two-leaves|constant-field-planes|work-function-outline|bits-case-equality|sampled-admission)\\.test"
+  "|CodeGen/structured-gfir-(rob|table-map"
+  "|availability|recover-row-write|observed-replay)\\.test"
+  "|CodeGen/structured-gfir-(known-pure|compact-history)\\.mlir)")
 add_test(NAME ACIRLitGateTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv
   --filter "${_lit_gate_filter}" "${_lit_binary}")
 add_test(NAME ACIRLitNightlyTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv

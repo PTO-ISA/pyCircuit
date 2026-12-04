@@ -1,0 +1,6 @@
+# RUN: %pycircuit_opt %inputs/structured-gfir-window-replay.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-window-replay.cpp @%t.cpp/sources.rsp -o %t.exe
+# RUN: %t.exe

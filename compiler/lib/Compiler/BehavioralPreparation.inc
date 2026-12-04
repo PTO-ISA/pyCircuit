@@ -103,8 +103,9 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
         << "    pyc_failed_rule = " << noCheck << ";\n"
         << "    pyc_failed_check = " << noCheck << ";\n"
         << "    pyc_sampling_fault = gfsim::SampledClockFault::None;\n";
-  for (const auto &output : definition.outputs)
-    if (output.requiresPreparation && !wide.contains(output.port.port))
+  for (auto [index, output] : llvm::enumerate(definition.outputs))
+    if (output.requiresPreparation && !wide.contains(output.port.port) &&
+        !snapshotFields[module].contains(index))
       needed.push_back(output.wire);
   if (definition.clocked) {
     const auto &plan = *definition.clocked;
@@ -134,6 +135,11 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   }
   for (unsigned index = 0; index < definition.clockedCalls.size(); ++index)
     needed.push_back(definition.firstClockedCallNode() + index);
+  // Split Rules may reuse their entire preparation graph on a cache hit.
+  // Charge its evaluation only while the owned memo has no key.
+  if (memoizedRules.test(module) && definition.clocked->rules.front().afterSnapshot)
+    preparationWork[module].memoMiss =
+        estimateMemoPreview(definition, definition.clocked->rules.front().dependencies);
   auto emitted = memoizedRules.test(module)
                      ? emitMemoizedRule(out, definition)
                      : emitWires(out, definition, needed, {}, false, nullptr, true, module);
@@ -142,7 +148,8 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   if (definition.clocked && failed(emitPreparation(out, definition, "pyc_clock")))
     return failure();
   for (auto [index, output] : llvm::enumerate(definition.outputs))
-    if (output.requiresPreparation && !wide.contains(output.port.port))
+    if (output.requiresPreparation && !wide.contains(output.port.port) &&
+        !snapshotFields[module].contains(index))
       out << "    " << preparedName(index) << " = " << wireName(output.wire) << ";\n";
   auto operation = definition.module;
   for (unsigned port = 0, count = operation.getFunctionType().getNumResults();

@@ -261,6 +261,67 @@ std::string systemSimulationMain(const SystemControls &controls,
   out.flush();
   return text;
 }
+
+void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
+                     StringRef clock, StringRef reset) {
+  out << R"cpp(  // Input rows stay immutable during replay. Separate output storage receives
+  // each successful low and high sample in order.
+  gfsim::SimWindowResult runClockWindow(std::span<const Inputs> cycles,
+                                        std::span<Outputs> samples = {},
+                                        std::uint64_t maxWindow = 8) {
+    if (!maxWindow)
+      throw std::invalid_argument("clock window must be positive");
+    if (cycles.size() > std::numeric_limits<std::size_t>::max() / 2)
+      throw std::length_error("clock schedule has too many samples");
+    const std::size_t count = 2 * cycles.size();
+    if (!samples.empty() && samples.size() < count)
+      throw std::invalid_argument("clock schedule needs two output samples per cycle");
+    const auto load = [](pyc_root::pyc_window_inputs_type &target, const void *data, std::size_t index) {
+      const auto &row = static_cast<const Inputs *>(data)[index];
+)cpp";
+  for (const auto &name : inputs)
+    out << "      target." << name << " = row." << name << ";\n";
+  out << R"cpp(    };
+    struct ClearWindow {
+      pyc_root &root;
+      ~ClearWindow() { root.pyc_clear_window(); }
+    } cleanup{*root_};
+    const bool canPlan = system_.OwnsOnly(*root_);
+    std::size_t start = 0, end = 0, previewed = 0;
+    auto result = system_.Replay(count, [&](std::size_t index) {
+      const std::size_t cycle = index / 2;
+      const bool high = (index & 1u) != 0;
+      if (!high && canPlan && cycle >= end) {
+        root_->pyc_clear_window();
+        start = end = cycle;
+        const auto limit = root_->pyc_preview_window_limit(
+            std::min<std::uint64_t>(maxWindow, cycles.size() - cycle));
+        std::size_t length = 0;
+        while (length < limit) {
+          const auto &reset = cycles[cycle + length].)cpp" << reset << R"cpp(;
+          if (!reset.isFullyKnown() || reset.value().toBool())
+            break;
+          ++length;
+        }
+        if (length)
+          end += root_->pyc_plan_window(length, cycles.data() + cycle, load, executor_);
+      }
+      drive(cycles[cycle]);
+      root_->)cpp" << clock << R"cpp( = gfsim::wire<gfsim::Bits<1>>::known(gfsim::Bits<1>{high});
+      if (cycle < end)
+        root_->pyc_use_window(cycle - start, high);
+    }, [&](std::size_t index) {
+      if ((index & 1u) && index / 2 < end)
+        ++previewed;
+      if (!samples.empty())
+        samples[index] = sample();
+    });
+    result.previewedCycles = previewed;
+    return result;
+  }
+)cpp";
+}
+
 LogicalResult emitDefinitionOnce(HardwareEmitContext &context,
                                  ac::ModuleOp module, raw_ostream &out,
                                  llvm::DenseSet<Operation *> &done) {
@@ -309,10 +370,14 @@ LogicalResult emitCppRecords(HardwareEmitContext &context, raw_ostream &out) {
 void appendCppDutHeader(FinalCppSourceParts &parts,
                         ArrayRef<std::string> inputs,
                         ArrayRef<std::string> outputs,
-                        StringRef configure, bool hasChecks, bool observes) {
+                        StringRef configure, bool hasChecks, bool observes,
+                        StringRef windowClock, StringRef windowReset) {
   llvm::raw_string_ostream out(parts.systemHeader);
-  out << "#include <gfsim/SimSystem.h>\n#include <stdexcept>\n"
-         "class pyc_dut final {\npublic:\n";
+  out << "#include <gfsim/SimSystem.h>\n#include <stdexcept>\n";
+  const bool clockWindow = !windowClock.empty() && !windowReset.empty();
+  if (clockWindow)
+    out << "#include <algorithm>\n#include <limits>\n#include <span>\n";
+  out << "class pyc_dut final {\npublic:\n";
   auto ports = [&](StringRef typeName, ArrayRef<std::string> names) {
     out << "  struct " << typeName << " {\n";
     for (const auto &name : names)
@@ -355,8 +420,11 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
   });
   out << "};\n  }\n  gfsim::SimSystem &system() { return system_; }\n"
          "  gfsim::ObservationSlots &observations() { return observations_; "
-         "}\n"
-         "private:\n  class System final : public gfsim::SimSystem {\n";
+         "}\n";
+  if (clockWindow)
+    emitClockWindow(out, inputs, windowClock, windowReset);
+  out << parts.dutDeclarations;
+  out << "private:\n  class System final : public gfsim::SimSystem {\n";
   if (hasChecks)
     out << "  public:\n    explicit System(pyc_root &root) noexcept : "
            "root_(root) {}\n"
