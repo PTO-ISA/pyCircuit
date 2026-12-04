@@ -8,14 +8,14 @@ from serial_methods.dynamic_provider import (
 
 
 @module
-def IndependentTop():
+def IndependentTop() -> None:
     left = AutonomousOwner()
     right = AutonomousOwner()
     spectator = AutonomousOwner()
 
 
 @module
-def AtomicTop():
+def AtomicTop() -> None:
     left = ManualOwner()
     right = ManualOwner()
     spectator = AutonomousOwner()
@@ -28,7 +28,7 @@ def AtomicTop():
 
 
 @module
-def EntryTop():
+def EntryTop() -> None:
     left = CandidateEntryOwner()
     right = CandidateEntryOwner()
     spectator = CandidateEntryOwner()

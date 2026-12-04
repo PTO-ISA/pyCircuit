@@ -1,15 +1,13 @@
 # ruff: noqa: N802,F841
-from pycircuit import module, rule
+from typing import Annotated
 
-from .types import Word
+from pycircuit import system, rule
 
 
-@module
+@system
 def HoldTop():
-    held: Word = 7
+    held: Annotated[int, range(256)] = 7
 
     @rule
     def observe_without_write():
-        return
-
-    observe_without_write()
+        assert held == 7

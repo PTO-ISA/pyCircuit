@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
-import test_cpp_source_parts as native
+from test_source_literal_constants import _link_raw, _native_compile
 from test_source_system_execution import (
     _bundle,
     _cli,
@@ -441,12 +441,9 @@ def Top(flag: bool) -> bool:
     return item.flag
 """,
     )
-    return native._compile_source(
-        source / "bench.py",
-        source_root=source,
-        output_dir=directory / "unit",
-        package="checks",
-    )
+    result, unit = _native_compile(source / "bench.py", directory / "unit")
+    _ok(result)
+    return unit
 
 
 @pytest.mark.parametrize(
@@ -474,7 +471,7 @@ def test_boolean_field_descriptor_rejects_malformed_authority(tmp_path: Path, mu
             r'domain = #ac.source_domain<\{kind = "bool"\}>, ', "", constraint
         ),
         "wrong-domain": constraint.replace('kind = "bool"', 'kind = "bits"'),
-        "wrong-width": constraint.replace("#ac.math_int<1>", "#ac.math_int<2>"),
+        "wrong-width": constraint.replace("!ac.bits<1>", "!ac.bits<2>"),
         "wrong-type": constraint[: constraint.index("type = !ac.bits")] + "type = i1}",
         "unsupported-kind": constraint.replace('kind = "hardware"', 'kind = "integer"'),
         "unsupported-source-kind": constraint.replace(
@@ -491,7 +488,7 @@ def test_boolean_field_descriptor_rejects_malformed_authority(tmp_path: Path, mu
         assert constraint in text
         path.write_text(text.replace(constraint, changed))
     final = tmp_path / "malformed.ac"
-    rejected = native._link([unit], final, top="checks.bench.Top", role=None)
+    rejected = _link_raw([unit], final, top="checks.bench.Top")
     assert rejected.returncode != 0, rejected.stdout
     assert re.search(
         r"field|constraint|domain|type", rejected.stderr, re.I
@@ -506,7 +503,7 @@ def test_boolean_field_snapshot_disagreement_preserves_final(
 ):
     unit = _native_unit(tmp_path)
     final = tmp_path / "published.ac"
-    _ok(native._link([unit], final, top="checks.bench.Top", role=None))
+    _ok(_link_raw([unit], final, top="checks.bench.Top"))
     before = final.read_bytes()
     path = getattr(unit, side)
     text = path.read_text()
@@ -520,7 +517,7 @@ def test_boolean_field_snapshot_disagreement_preserves_final(
         )
     assert needle in text
     path.write_text(text.replace(needle, replacement, 1))
-    rejected = native._link([unit], final, top="checks.bench.Top", role=None)
+    rejected = _link_raw([unit], final, top="checks.bench.Top")
     assert rejected.returncode != 0, rejected.stdout
     assert re.search(
         r"field|constraint|interface|declaration|mismatch", rejected.stderr, re.I

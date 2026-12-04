@@ -174,6 +174,8 @@ def timer_design(tmp_path_factory):
     _ok(
         _cli(
             "compile",
+            "--ir",
+            "sac",
             "-c",
             str(source),
             "--source-root",
@@ -184,8 +186,23 @@ def timer_design(tmp_path_factory):
             str(unit),
         )
     )
+    graph = root / "timer-gfir"
+    _ok(
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            "--target",
+            "gfir",
+            str(unit),
+            "--top",
+            "timer.design.Design",
+            "-o",
+            str(graph),
+        )
+    )
     final = root / "timer.ac"
-    _ok(_cli("link", str(unit), "--top", "timer.design.Design", "-o", str(final)))
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     output = root / "rtl"
     _ok(
         _cli(
@@ -388,7 +405,9 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     details = fault_details(transcript)
     assert len(details) == 1
     row = details[0]
-    assert row["instance"].startswith('tb.dut%"scope.')
+    # Icarus can retain a backslash before a quote in its %m spelling.
+    assert row["instance"].replace(r'\"', '"').startswith('tb.dut%"scope.')
+    assert row["logical_instance"] == "root/count"
     assert row["time_s"] == pytest.approx(5e-12, rel=1e-12, abs=1e-24)
     assert (row["kind"], row["reason"]) == ("primitive_control", "enable_unknown")
     assert row["endpoint"]["role"] == "enable"
@@ -397,6 +416,7 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     assert row["source"]["line"] == source_line(
         TIMER_SOURCE, '    count: ac.u10 = ac.four_state("xxxxxxxxxx")'
     )
+    assert row["source"]["column"] == 5
     controls = row["related_controls"]
     assert row["related_controls_truncated"] is False
     comparison = [
@@ -409,7 +429,12 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     assert comparison, controls
     assert any(control["value"] == {"width": 1, "bits": "x"} for control in comparison)
     assert all(control["source"]["path"] == "design.py" for control in comparison)
+    assert all(control["source"]["column"] == 14 for control in comparison)
     assert all(control["rule"]["name"].endswith("update") for control in comparison)
+    assert all(
+        control["rule"]["occurrence"]["site"]["definition"] == "timer.design.Design"
+        for control in comparison
+    )
     assert all(isinstance(control["operation"], str) for control in controls)
 
 

@@ -86,6 +86,29 @@ def occurrence(text):
     )
 
 
+def authored_sites(text, definition, operation):
+    table = attribute(text, "ac.source_sites", "[", "]")
+    sites = {}
+    for match in re.finditer(r'\[@([\w.]+), (\[[^\]]*\]), (\[)', table):
+        if match[1] != definition:
+            continue
+        prefix = tuple(json.loads(match[2]))
+        records = balanced(table, match.start(3), "[", "]")
+        for record in re.finditer(
+            r'\["([^"]+)", (\[[^\]]*\]), array<i64: ([\d, ]+)>'
+            r'(?:, ("[^"]+"))?\]',
+            records,
+        ):
+            if record[1] != operation:
+                continue
+            site = prefix + tuple(json.loads(record[2]))
+            origin = tuple(map(int, record[3].split(", ")))
+            owner = json.loads(record[4]) if record[4] else None
+            assert site not in sites
+            sites[site] = (origin, owner)
+    return sites
+
+
 def ast_paths(node, path=()):
     yield node, path
     for name, value in ast.iter_fields(node):
@@ -196,19 +219,27 @@ def check_source_ir(text, path):
                 registration[0] == re.search(r'sym_name = "([^"]+)"', module["text"])[1]
             )
             assert registration[0].startswith("checks." + path.stem + ".")
+            definition, identity_path = registration
+            assert len(identity_path) == 2 and identity_path[0] == "ordered", (
+                registration
+            )
+            registrations = authored_sites(text, definition, "ac.rule")
             if source_rule in syntax.body:
-                assert any(
-                    isinstance(node, ast.Call)
+                candidates = [
+                    (node, site)
+                    for node, site in nodes
+                    if isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name)
                     and node.func.id == name
-                    and site == registration[1]
-                    for node, site in nodes
-                ), registration
+                ]
             else:
-                assert any(
-                    node is source_rule and site == registration[1]
-                    for node, site in nodes
-                ), registration
+                candidates = [(node, site) for node, site in nodes if node is source_rule]
+            assert candidates
+            assert any(
+                registrations.get(site) == ((node.lineno, node.col_offset + 1), name)
+                for node, site in candidates
+            ), (name, registrations)
+            assertion_sites = authored_sites(text, definition, "ac.expect")
             required = attribute(rule["text"], "ac.required_checks", "[", "]")
             entries, offset = [], 1
             while offset < len(required) - 1:
@@ -258,9 +289,14 @@ def check_source_ir(text, path):
                     "registration",
                 ], identity
                 assert occurrence(attribute(identity, "registration")) == registration
-                assert occurrence(attribute(identity, "check")) == (
-                    registration[0],
-                    site,
+                check_def, check_ref = occurrence(attribute(identity, "check"))
+                assert check_def == definition and check_ref[0] == "ordered"
+                assert check_ref != identity_path
+                assert assertion_sites[site][0] == (
+                    node.lineno,
+                    node.col_offset + 1,
+                    node.end_lineno,
+                    node.end_col_offset + 1,
                 )
                 assert re.search(
                     r"obligation = " + str(ordinal) + r" : i64", identity
@@ -342,25 +378,23 @@ def check_source_ir(text, path):
 
 def check_source_authored_checks(text, path):
     syntax = ast.parse(path.read_text())
-    checks = [node for node in ast.walk(syntax) if isinstance(node, ast.Assert)]
-    expects = [line for line in text.splitlines() if '"ac.expect"(' in line]
-    assert len(expects) == len(checks), (path, len(expects), len(checks))
-    assert all('kind = "assert"' in expect for expect in expects), path
-    actual_messages = sorted(
-        match[1]
-        for expect in expects
-        if (match := re.search(r'ac.message = ("[^"]*")', expect))
-    )
-    expected_messages = sorted(
-        json.dumps(node.msg.value)
-        for node in checks
-        if isinstance(node.msg, ast.Constant) and isinstance(node.msg.value, str)
-    )
-    assert actual_messages == expected_messages, (
-        path,
-        actual_messages,
-        expected_messages,
-    )
+    checks = {
+        site: json.dumps(node.msg.value) if node.msg else None
+        for node, site in ast_paths(syntax)
+        if isinstance(node, ast.Assert)
+    }
+    effects = [
+        line
+        for line in text.splitlines()
+        if '"sac.effect"(' in line and 'kind = "assert"' in line
+    ]
+    assert len(effects) == len(checks), (path, len(effects), len(checks))
+    actual = {}
+    for effect in effects:
+        _, site = occurrence(attribute(effect, "site"))
+        message = re.search(r'\bmessage = ("(?:\\.|[^"\\])*")', effect)
+        actual[site] = message[1] if message else None
+    assert actual == checks, (path, actual, checks)
 
 
 # These one-bit truth operations are independent test oracles for actual SSA
@@ -503,6 +537,8 @@ def main():
     ):
         command = [
             "compile",
+            "--ir",
+            "sac",
             "-c",
             source / name,
             "--source-root",
@@ -540,6 +576,14 @@ def main():
         run([args.optimizer, path, "--mlir-print-op-generic", "-o", destination])
         return destination.read_text()
 
+    def link_saved(units, top, final):
+        graph = final.with_suffix(".gfir")
+        cli(
+            "link", "--ir", "structured", "--target", "gfir", *units, "--top", top,
+            "-o", graph,
+        )
+        cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
+
     lowered = {}
     for name in ("snapshots", "continuation", "matrix", "provider", "unchecked"):
         unit, optimized = units / name, units / (name + "-optimized")
@@ -554,12 +598,8 @@ def main():
         if name != "unchecked":
             check_source_authored_checks(text, source / (name + ".py"))
         final = root / (name + ".ac")
-        cli(
-            "link",
-            unit,
-            "--top",
-            "checks." + name + (".Checked" if name == "provider" else ".Top"),
-            "-o",
+        link_saved(
+            (unit,), "checks." + name + (".Checked" if name == "provider" else ".Top"),
             final,
         )
         if name != "unchecked":
@@ -679,23 +719,21 @@ def main():
     hidden = root / "hidden"
     hidden.mkdir()
     provider_source.rename(hidden / "provider.py")
-    for kind in ("body", "dependencies"):
-        # Depfile key is optional in older receipts; hide the published basename.
-        path = provider_unit / ("provider.ac" if kind == "body" else "provider.d")
-        if path.exists():
-            path.rename(hidden / path.name)
+    provider_body = payload(provider_unit, "body")
+    provider_depfile = payload(provider_unit, "depfile")
+    for path in (provider_body, provider_depfile):
+        path.rename(hidden / path.name)
     parent_unit = units / "parent"
     compile_unit("parent.py", parent_unit, [provider_unit])
-    depfile = (parent_unit / "parent.d").read_text()
-    assert str(provider_unit / "provider.interface.ac") in depfile
-    assert (
-        str(provider_source) not in depfile
-        and str(provider_unit / "provider.ac") not in depfile
-    )
-    for basename in ("provider.ac", "provider.d"):
-        (hidden / basename).rename(provider_unit / basename)
+    depfile = payload(parent_unit, "depfile").read_text()
+    assert str(payload(provider_unit, "interface")) in depfile
+    assert str(provider_source) not in depfile
+    assert str(provider_body) not in depfile
+    assert str(provider_depfile) not in depfile
+    for path in (provider_body, provider_depfile):
+        (hidden / path.name).rename(path)
     final = root / "closure.ac"
-    cli("link", provider_unit, parent_unit, "--top", "checks.parent.Top", "-o", final)
+    link_saved((provider_unit, parent_unit), "checks.parent.Top", final)
     final_text = generic(final, root / "closure.generic.ac")
     assert len(check_source_ir(final_text, hidden / "provider.py")) == 2
     assert (
@@ -757,7 +795,7 @@ def main():
     observe_unit = units / "observe"
     compile_unit("observe.py", observe_unit)
     observe_final = root / "observe.ac"
-    cli("link", observe_unit, "--top", "checks.observe.Top", "-o", observe_final)
+    link_saved((observe_unit,), "checks.observe.Top", observe_final)
     assert '"ac.observe"' in observe_final.read_text()
     # The C++ backend lowers `ac.observe` into a wired descriptor
     # table, so the cpp product must be published carrying its observation
@@ -775,6 +813,18 @@ def main():
     assert "pyc_observation_descriptors" in observe_system
     assert "Configure(pyc_observation_descriptors" in observe_system
     assert "Configure({}, 0)" not in observe_system
+    observe_rtl = root / "observe-verilog"
+    cli(
+        "emit",
+        observe_final,
+        "--target",
+        "verilog",
+        "-o",
+        observe_rtl,
+        code=1,
+        diagnostic="'ac.observe' op hardware instrumentation emission is not implemented",
+    )
+    assert not observe_rtl.exists()
     for target in ("cpp", "verilog"):
         published = root / ("published-" + target)
         before = protected(published)
@@ -809,7 +859,7 @@ def main():
                 "from pycircuit import module, rule",
                 "import pycircuit as ac\nfrom pycircuit import module, rule",
             ),
-            "unsigned boundary hardware type mismatch",
+            "conditional requires authoritative Boolean or bits[1]",
         ),
         "message": (
             baseline.replace('"matrix"', "condition"),
@@ -820,7 +870,7 @@ def main():
                 'assert condition, "matrix"',
                 'nonlocal condition\n            assert condition, "matrix"',
             ),
-            "unsupported Method/Rule statement",
+            "structured Rule if arms support assignments, asserts and call effects",
         ),
     }
     protected_unit = units / "matrix"
@@ -843,7 +893,7 @@ def main():
     checked_divisor = units / "checked-runtime-divisor"
     compile_unit("matrix.py", checked_divisor)
     checked_final = root / "checked-runtime-divisor.ac"
-    cli("link", checked_divisor, "--top", "checks.matrix.Top", "-o", checked_final)
+    link_saved((checked_divisor,), "checks.matrix.Top", checked_final)
     assert '"ac.expect"' in checked_final.read_text()
     assert 'opcode = "udiv"' in checked_final.read_text()
     for target in ("cpp", "verilog"):
@@ -921,75 +971,89 @@ def main():
         output = root / ("invalid-ir-" + name + ".out.ac")
         run([args.optimizer, path, "--ac-verify-hardware", "-o", output], code=1)
         assert not output.exists(), name
-    # Inventories contain paths, not hashes. Semantic violations must still
-    # reject without damaging either a fresh or an existing publication.
+    # Drop one authored assertion while keeping the source table and interface
+    # unchanged. Admission must still enforce the authored obligation.
     body = payload(provider_unit, "body")
     original_body = body.read_bytes()
-    body_lines = original_body.decode().splitlines(keepends=True)
-    expect_index = next(i for i, line in enumerate(body_lines) if '"ac.expect"' in line)
-    del body_lines[expect_index]
-    body.write_text("".join(body_lines))
-    assert body.read_bytes() != original_body
-    assert body.read_bytes().count(b'"ac.expect"') + 1 == original_body.count(
-        b'"ac.expect"'
+    original_text = original_body.decode()
+    body_lines = original_text.splitlines(keepends=True)
+    expect_index = next(
+        i
+        for i, line in enumerate(body_lines)
+        if "sac.effect assert " in line and 'message = "provider"' in line
     )
-    assert b"ac.required_checks" not in body.read_bytes()
-    assert b'kind = "check"' in payload(provider_unit, "interface").read_bytes()
+    dropped = body_lines.pop(expect_index)
+    mutated = "".join(body_lines)
+    assert mutated.count("sac.effect assert ") + 1 == original_text.count(
+        "sac.effect assert "
+    )
+    source_key = occurrence(attribute(dropped, "site"))[1]
+    provider_syntax = ast.parse((hidden / "provider.py").read_text())
+    authored = next(node for node, site in ast_paths(provider_syntax) if site == source_key)
+    assert isinstance(authored, ast.Assert) and authored.msg.value == "provider"
+    before_sites = authored_sites(original_text, "checks.provider.Checked", "ac.expect")
+    assert before_sites[source_key][0] == (
+        authored.lineno,
+        authored.col_offset + 1,
+        authored.end_lineno,
+        authored.end_col_offset + 1,
+    )
+    assert authored_sites(mutated, "checks.provider.Checked", "ac.expect") == before_sites
+    interface = payload(provider_unit, "interface")
+    original_interface = interface.read_bytes()
+    body.write_text(mutated)
+    assert authored.end_lineno == authored.lineno
+    diagnostic = (
+        f'loc("provider.py":{authored.lineno}:{authored.col_offset + 1}'
+        f" to :{authored.end_col_offset + 1}): error: "
+        "authored assertion is missing from its SAC callable body"
+    )
     bad_final = root / "tampered-body.ac"
-    cli(
-        "link",
-        provider_unit,
-        parent_unit,
-        "--top",
-        "checks.parent.Top",
-        "-o",
-        bad_final,
-        code=1,
-        diagnostic="published transaction summary disagrees with provider body",
-    )
-    assert not bad_final.exists()
-    cli(
-        "link",
-        provider_unit,
-        parent_unit,
-        "--top",
-        "checks.parent.Top",
-        "-o",
-        final,
-        "--replace",
-        code=1,
-        diagnostic="published transaction summary disagrees with provider body",
-    )
-    assert protected(final) == before_final
-    body.write_bytes(original_body)
-    header = payload(provider_unit, "interface")
-    original_header = header.read_bytes()
+    try:
+        for output, replace in ((bad_final, ()), (final, ("--replace",))):
+            cli(
+                "link",
+                provider_unit,
+                parent_unit,
+                "--top",
+                "checks.parent.Top",
+                "-o",
+                output,
+                *replace,
+                code=1,
+                diagnostic=diagnostic,
+            )
+        assert not bad_final.exists()
+        assert protected(final) == before_final
+        assert interface.read_bytes() == original_interface
+    finally:
+        body.write_bytes(original_body)
     output_names = 'output_names = ["result"]'
-    assert output_names in original_header.decode()
-    header.write_text(
-        original_header.decode().replace(
+    assert output_names in original_interface.decode()
+    interface.write_text(
+        original_interface.decode().replace(
             output_names, 'output_names = ["result", "missing"]', 1
         )
     )
-    compile_unit(
-        "parent.py",
-        units / "tampered-parent",
-        [provider_unit],
-        code=1,
-        diagnostic="port name counts must match function signature",
-    )
-    assert not (units / "tampered-parent").exists()
+    diagnostic = "port name counts must match the function signature"
+    bad_parent = units / "tampered-parent"
     parent_before = protected(parent_unit)
-    compile_unit(
-        "parent.py",
-        parent_unit,
-        [provider_unit],
-        replace=True,
-        code=1,
-        diagnostic="port name counts must match function signature",
-    )
-    assert protected(parent_unit) == parent_before
-    header.write_bytes(original_header)
+    try:
+        compile_unit(
+            "parent.py", bad_parent, [provider_unit], code=1, diagnostic=diagnostic
+        )
+        assert not bad_parent.exists()
+        compile_unit(
+            "parent.py",
+            parent_unit,
+            [provider_unit],
+            replace=True,
+            code=1,
+            diagnostic=diagnostic,
+        )
+        assert protected(parent_unit) == parent_before
+    finally:
+        interface.write_bytes(original_interface)
 
     # Reuse the existing independent lifecycle caller against the public
     # emitter, rather than the test-only prepared backend entrance.
@@ -1029,19 +1093,13 @@ def main():
     )
     syntax = ast.parse((source / "matrix.py").read_text())
     nodes = list(ast_paths(syntax))
-    check, check_path = next(
-        (node, path) for node, path in nodes if isinstance(node, ast.Assert)
-    )
-    _, registration_path = next(
-        (node, path)
-        for node, path in nodes
-        if isinstance(node, ast.FunctionDef) and node.name == "inspect"
-    )
+    check = next(node for node, _ in nodes if isinstance(node, ast.Assert))
 
-    def source_occurrence(path):
+    def decoded_occurrence(origin):
+        definition, path = occurrence(origin)
         return {
             "site": {
-                "definition": "checks.matrix.Top",
+                "definition": definition,
                 "ast_path": [
                     (
                         {"kind": "index", "value": item}
@@ -1054,11 +1112,14 @@ def main():
             "expansion": [],
         }
 
-    expected_id = {
-        "registration": source_occurrence(registration_path),
-        "check": source_occurrence(check_path),
-        "obligation": int(re.search(r"obligation = (\d+) : i64", id_text)[1]),
-    }
+    def decoded_id(text):
+        return {
+            "registration": decoded_occurrence(attribute(text, "registration")),
+            "check": decoded_occurrence(attribute(text, "check")),
+            "obligation": int(re.search(r"obligation = (\d+) : i64", text)[1]),
+        }
+
+    expected_id = decoded_id(id_text)
     expected_span = {
         "path": "matrix.py",
         "line": check.lineno,
@@ -1066,14 +1127,7 @@ def main():
         "end_line": check.end_lineno,
         "end_column": check.end_col_offset + 1,
     }
-    branch, branch_path = next(
-        (node, path) for node, path in nodes if isinstance(node, ast.If)
-    )
-    expected_guard_id = {
-        "registration": source_occurrence(registration_path),
-        "check": source_occurrence(branch_path),
-        "obligation": 1,
-    }
+    branch = next(node for node, _ in nodes if isinstance(node, ast.If))
     expected_guard_span = {
         "path": "matrix.py",
         "line": branch.test.lineno,
@@ -1081,6 +1135,22 @@ def main():
         "end_line": branch.test.end_lineno,
         "end_column": branch.test.end_col_offset + 1,
     }
+
+    guard_expects = [
+        line
+        for line in matrix_final.splitlines()
+        if '"ac.expect"(' in line
+        and 'kind = "guard_known"' in line
+        and all(
+            re.search(rf"(?<![\w_]){key} = {value} : i64", attribute(line, "location"))
+            for key, value in expected_guard_span.items()
+            if key != "path"
+        )
+    ]
+    assert len(guard_expects) == 1, guard_expects
+    expected_guard_id = decoded_id(attribute(guard_expects[0], "ac.check_id"))
+    assert expected_guard_id["registration"] == expected_id["registration"]
+    assert expected_guard_id["check"] != expected_id["check"]
 
     def decode(token):
         return "" if token == "-" else bytes.fromhex(token).decode()

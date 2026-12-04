@@ -8,6 +8,7 @@ import os
 import shutil
 
 import pytest
+from test_source_rule_queues import _refine_queues
 from test_source_system_execution import (
     FIXTURE,
     _bundle,
@@ -40,6 +41,8 @@ def test_published_allocation_pool_preserves_replay_and_instance_isolation(tmp_p
         ):
             arguments = [
                 "compile",
+                "--ir",
+                "sac",
                 "-c",
                 str(source / f"{name}.py"),
                 "--source-root",
@@ -56,7 +59,7 @@ def test_published_allocation_pool_preserves_replay_and_instance_isolation(tmp_p
             if name in ("contracts", "pool"):
                 receipt = json.loads((units[name] / "unit.json").read_text())
                 body = units[name] / receipt["files"]["body"]
-                hidden = tmp_path / f"{name}-hidden-body.ac"
+                hidden = tmp_path / f"{name}-hidden-body.sac"
                 body.rename(hidden)
                 hidden_bodies.append((body, hidden))
     finally:
@@ -73,18 +76,13 @@ def test_published_allocation_pool_preserves_replay_and_instance_isolation(tmp_p
     ):
         output = tmp_path / name
         output.mkdir()
-        final = output / "system.ac"
-        _ok(
-            _cli(
-                "link",
-                str(units["contracts"]),
-                str(units["pool"]),
-                str(units[name]),
-                "--top",
-                f"allocation_repro.{name}.Exercise",
-                "-o",
-                str(final),
-            )
+        final = _refine_queues(
+            output,
+            "system",
+            f"allocation_repro.{name}.Exercise",
+            units["contracts"],
+            units["pool"],
+            units[name],
         )
         digest = hashlib.sha256(final.read_bytes()).hexdigest()
         for target in ("cpp", "verilog"):
@@ -127,17 +125,12 @@ def test_other_rule_pop_credit_is_four_state_and_discard_atomic(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "queue_external_pop_probe.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "queue_external_pop_probe.py", unit))
-    final = tmp_path / "queue-external-pop.ac"
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.queue_external_pop_probe.ExternalPopProbe",
-            "-o",
-            str(final),
-        )
+    _ok(_compile(source, "queue_external_pop_probe.py", unit, ir="sac"))
+    final = _refine_queues(
+        tmp_path,
+        "queue-external-pop",
+        "checks.queue_external_pop_probe.ExternalPopProbe",
+        unit,
     )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"

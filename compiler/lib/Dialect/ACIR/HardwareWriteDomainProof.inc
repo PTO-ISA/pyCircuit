@@ -4,6 +4,7 @@
     ArrayAttr selectors;
     HardwareIdentityEndpoint mask, path;
     std::optional<HardwareIdentityEndpoint> index;
+    Value indexedData;
   };
   struct DomainUse { ArrayRef<Attribute> path; HardwareIdentityEndpoint mask; };
 
@@ -36,7 +37,7 @@
     auto mask = normal(domain.mask, scope);
     auto exported = normal(rule->getResult(domain.maskResult), scope);
     if (failed(mask) || failed(exported)) return failure();
-    FinalWriteDomain result{domain.selectors, *exported, *mask, {}};
+    FinalWriteDomain result{domain.selectors, *exported, *mask, {}, {}};
     if (!domain.table) return result;
     auto output = dyn_cast<OpResult>(mask->value);
     auto map = output ? dyn_cast<TableMapOp>(output.getOwner()) : TableMapOp();
@@ -93,8 +94,102 @@
         merge.getValues()[0] != body.getArgument(3) || merge.getPaths().size() != 1 ||
         merge.getPaths()[0] != domain.suffix || !merge.getEn().use_empty())
       return map->emitOpError() << "selected-write data/mask does not share the exact address and selected field";
-    result.path = *path; result.index = *index;
+    result.path = *path;
+    result.index = *index;
+    result.indexedData = map->getResult(0);
     return result;
+  }
+
+  // Follow only the carried Table through authenticated selected writes and
+  // branch joins. An address or RHS data dependency cannot stand in for a
+  // previous write to another field. Whole-owner replacements have a distinct
+  // write domain and may legitimately overwrite these intermediate writes.
+  LogicalResult verifyIndexedCandidateHistory(RuleOp rule, unsigned dataIndex,
+                                               ArrayRef<Value> writes) {
+    if (writes.empty())
+      return success();
+    llvm::SmallDenseSet<Value> pendingWrites;
+    for (Value write : writes) {
+      if (failed(charge(budget, rule, 1, sizeof(Value))))
+        return failure();
+      if (!pendingWrites.insert(write).second)
+        return rule.emitOpError("indexed write domains reuse a selected data result");
+    }
+    auto yield = cast<YieldOp>(rule.getBody().front().getTerminator());
+    SmallVector<Value> worklist{yield.getOperand(dataIndex)};
+    llvm::SmallDenseSet<Value> seen;
+    while (!worklist.empty()) {
+      auto current = worklist.pop_back_val();
+      if (failed(charge(budget, rule, 1, sizeof(Value))))
+        return failure();
+      if (!seen.insert(current).second)
+        continue;
+      if (pendingWrites.erase(current)) {
+        if (pendingWrites.empty())
+          return success();
+        worklist.push_back(current.getDefiningOp<TableMapOp>().getTables().front());
+        continue;
+      }
+      auto merge = current.getDefiningOp<ValueMergeOp>();
+      if (!merge || merge.getNext() != current)
+        continue;
+      worklist.push_back(merge.getBase());
+      for (auto [path, data] : llvm::zip_equal(merge.getPaths(), merge.getValues())) {
+        if (failed(budget.debit(1, merge)))
+          return failure();
+        if (cast<ArrayAttr>(path).empty())
+          worklist.push_back(data);
+      }
+    }
+    return rule.emitOpError("indexed write candidate drops a selected Table predecessor");
+  }
+
+  Location writerRegistrationLocation(RuleOp rule) {
+    auto module = rule->getParentOfType<ModuleOp>();
+    auto records = analysis.getPackage()->getAttrOfType<ArrayAttr>(sourceSitesAttr);
+    if (!module || !records)
+      return rule.getLoc();
+    auto owner = module.getSourceOwner();
+    auto symbol = module.getSymNameAttr();
+    for (Attribute raw : records) {
+      if (failed(budget.debit(1, rule)))
+        break;
+      auto record = dyn_cast<ArrayAttr>(raw);
+      if (!record || record.size() != 3 || record[0] != owner)
+        continue;
+      auto groups = dyn_cast<ArrayAttr>(record[1]);
+      auto aliases = dyn_cast<DictionaryAttr>(record[2]);
+      if (!groups || !aliases)
+        break;
+      auto definition = aliases.getAs<FlatSymbolRefAttr>(symbol);
+      if (!definition)
+        definition = FlatSymbolRefAttr::get(symbol);
+      for (Attribute rawGroup : groups) {
+        if (failed(budget.debit(1, rule)))
+          return rule.getLoc();
+        auto group = dyn_cast<ArrayAttr>(rawGroup);
+        if (!group || group.size() != 3 || group[0] != definition)
+          continue;
+        auto rows = dyn_cast<ArrayAttr>(group[2]);
+        if (!rows)
+          break;
+        for (Attribute rawRow : rows) {
+          if (failed(budget.debit(1, rule)))
+            return rule.getLoc();
+          auto row = dyn_cast<ArrayAttr>(rawRow);
+          if (!row || row.size() < 4 || row[3] != rule.getNameAttr())
+            continue;
+          auto operation = dyn_cast<StringAttr>(row[0]);
+          auto path = owner.getAs<StringAttr>("path");
+          if (operation && operation.getValue() == "ac.rule" && path)
+            if (auto location = decodeAuthoredLocation(path, row[2]))
+              return location;
+        }
+        break;
+      }
+      break;
+    }
+    return rule.getLoc();
   }
 
   LogicalResult proveWriteDomainsDisjoint(size_t stateIndex) {
@@ -258,7 +353,16 @@
           separated = proof.disjointAtAddress(left.path, right.path, *a, *b);
         } else separated = proof.disjoint(left.path, right.path);
         if (failed(separated)) return state.storage->emitOpError() << "write-domain grant proof failed: " << proof.failureReason();
-        if (!*separated) return state.storage->emitOpError() << "unordered writers have a possible field/address collision";
+        if (!*separated) {
+          auto error = state.storage->emitOpError()
+                       << "unordered writers have a possible field/address collision";
+          for (size_t index : {j, i}) {
+            auto writer = state.candidates[index].rule;
+            error.attachNote(writerRegistrationLocation(writer))
+                << "conflicting Rule " << writer.getNameAttr();
+          }
+          return failure();
+        }
       }
     state.writeDomainsProven = true;
     return success();

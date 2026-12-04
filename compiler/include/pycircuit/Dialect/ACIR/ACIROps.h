@@ -17,6 +17,9 @@
 
 namespace acir::ac {
 
+/// Recognize native integers and literal integer leaves of legacy expressions.
+MathIntAttr directBitsConstantInteger(mlir::Attribute value);
+
 /// Construct the closed dictionary used by module/import static parameters.
 mlir::DictionaryAttr
 getStaticParameterAttr(mlir::Builder &builder, llvm::StringRef name,

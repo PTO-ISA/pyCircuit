@@ -19,6 +19,8 @@ namespace acir::ac {
 /// Validated raw clock/reset rows on a System Module/ModuleImport declaration.
 /// The empty array means no authored sequence; present sequences are nonempty.
 mlir::FailureOr<mlir::ArrayAttr> getSystemSamples(mlir::Operation *declaration);
+mlir::FailureOr<mlir::ArrayAttr> getSystemSampleRows(mlir::DictionaryAttr samples,
+                                                   mlir::Operation *declaration);
 /// Explicit logical input ordinals for a multi-control System sample row.
 /// Empty means the existing clock/reset pair convention.
 mlir::FailureOr<llvm::SmallVector<unsigned>>
@@ -187,6 +189,7 @@ struct HardwareSourceCheckPlan {
   llvm::SmallVector<HardwareCheckCommitEndpoint> commits;
   llvm::SmallVector<HardwareCheckSamplingBinding> samplingBindings;
   llvm::SmallVector<HardwareCheckSamplingOccurrence> samplingOccurrences;
+  bool managedSampling = false;
   bool hasChecks() const { return !checks.empty(); }
 };
 /// Read-only physical-edge admission over the authenticated check inventory.
@@ -269,6 +272,9 @@ public:
   mlir::FailureOr<mlir::Attribute>
   evaluateStatic(StaticExprAttr expression, const HardwareBindings &bindings,
                  mlir::Operation *site) const override;
+  mlir::FailureOr<mlir::Attribute>
+  evaluateStatic(mlir::Attribute value, const HardwareBindings &bindings,
+                 mlir::Operation *site) const;
   /// Substitute static actuals without changing immutable source provenance.
   mlir::Attribute substituteAttribute(mlir::Attribute attribute,
                                       const HardwareBindings &bindings) const;
@@ -317,7 +323,9 @@ public:
   /// Discharge retained source Table index obligations using bound layout and
   /// original SSA. Raw TableGet membership semantics do not use this query.
   mlir::LogicalResult verifySourceIndex(mlir::Value index, TableType table,
-      const HardwareBindings &bindings, mlir::Operation *site) const;
+      const HardwareBindings &bindings, mlir::Operation *site,
+      llvm::function_ref<mlir::Value(mlir::BlockArgument)> additionalCapture = {},
+      llvm::function_ref<std::optional<uint64_t>(mlir::Value)> ordinalLimit = {}) const;
   mlir::LogicalResult
   verifyResolvedOperation(mlir::Operation *operation,
                           const HardwareBindings &bindings) const;
@@ -338,7 +346,11 @@ public:
   mlir::LogicalResult
   verifyCollectionOperation(mlir::Operation *operation,
                             const HardwareBindings &bindings,
-                            bool requireResolved = false) const;
+                            bool requireResolved = false,
+                            llvm::function_ref<mlir::Value(mlir::BlockArgument)>
+                                additionalCapture = {},
+                            llvm::function_ref<std::optional<uint64_t>(mlir::Value)>
+                                ordinalLimit = {}) const;
   mlir::LogicalResult
   verifyStructOperation(mlir::Operation *operation,
                         const HardwareBindings &bindings,
@@ -349,16 +361,6 @@ public:
   verifyModuleDeclaration(mlir::Operation *operation,
                           const HardwareBindings &bindings,
                           bool requireResolved = false) const;
-  /// Verify the staged transaction-surface bound checks: state
-  /// selector/payload resolution, Method contract constraints and formal
-  /// proposals, Method call resolution with bound-signature agreement,
-  /// transaction/branch control predicates and the guard-yield predicate.
-  /// The moved bodies keep the lexical owner-scope call shape of the native
-  /// verifiers they moved from.
-  mlir::LogicalResult
-  verifyTransactionSurfaceOperation(mlir::Operation *operation,
-                                    const HardwareBindings &bindings,
-                                    bool requireResolved = false) const;
   /// Normalize the complete writer tuples together before building merge IR.
   mlir::LogicalResult normalizeMergeOperands(
       mlir::Type baseType, llvm::SmallVectorImpl<mlir::ArrayAttr> &paths,

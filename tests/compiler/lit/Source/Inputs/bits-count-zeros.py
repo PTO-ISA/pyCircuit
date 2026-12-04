@@ -12,6 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import (
+    field_dependencies, forge_fixed_input_kind, module_header, parameter_kinds, runtime_archive,
+    verify_packed_width_limit,
+)
+
 parser = argparse.ArgumentParser()
 for name in (
     "repo",
@@ -19,6 +24,7 @@ for name in (
     "linker",
     "emitter",
     "optimizer",
+    "dependency-checker",
     "cxx",
     "verilator",
     "iverilog",
@@ -37,6 +43,7 @@ env = dict(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.optimizer,
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -311,7 +318,7 @@ cases = {
     ),
     "unresolved-width": (
         scalar("ac.count_leading_zeros(value)", base="ac.bits[MISSING]"),
-        "hardware static reference must name an integer formal",
+        "requires a positive resolved width",
     ),
     "width-over-u64": (
         scalar("ac.count_leading_zeros(value)", base="ac.bits[1 << 64]"),
@@ -396,36 +403,7 @@ def dictionary(text):
     return dict(part.split(" = ", 1) for part in split_fields(text))
 
 
-def module_header(header, symbol):
-    return next(
-        line for line in header.splitlines() if f'sym_name = "{symbol}"' in line
-    )
 
-
-def parameter_kinds(header, symbol):
-    return {
-        json.loads(fields["name"]): dictionary(fields["constraint"][1:-1])[
-            "source_kind"
-        ]
-        for item in split_fields(
-            attribute(module_header(header, symbol), "ac.parameters")
-        )
-        for fields in [dictionary(item[1:-1])]
-    }
-
-
-def dependency_ports(header, symbol):
-    return {
-        json.loads(dictionary(output[1:-1])["path"])[0]: {
-            int(dictionary(item[1:-1])["port"].split()[0])
-            for item in split_fields(inputs[1:-1])
-        }
-        for entry in split_fields(
-            attribute(module_header(header, symbol), "dependency_summary")
-        )
-        for fields in [dictionary(entry[1:-1])]
-        for inputs, output in [(fields["inputs"], fields["output"])]
-    }
 
 
 with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporary:
@@ -470,16 +448,9 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         "value": '"fixed_bits"'
     }
     fixed_line = module_header(provider_header, "count_zero_probe.provider.Fixed")
-    result_constraint = dictionary(
-        split_fields(attribute(fixed_line, "ac.result_constraints"))[0][1:-1]
-    )
-    assert result_constraint["source_kind"] == '"nominal"'
-    assert (
-        result_constraint["type"]
-        == '!ac.struct<"count_zero_probe.provider.FixedResult">'
-    )
+    assert '-> (!ac.struct<"count_zero_probe.provider.FixedResult">)' in fixed_line
     logical_line = module_header(provider_header, "count_zero_probe.provider.Logical")
-    assert "ac.result_constraints = " not in logical_line
+    assert 'result_kinds = {boolean = "boolean", integer = "integer"}' in logical_line
     (source / "provider.py").unlink()
     (source / "design.py").write_text(DESIGN)
     (scratch / "design.py").write_text(DESIGN)
@@ -558,12 +529,12 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                 line
                 for line in control_body.splitlines()
                 if '"ac.bits.resize"' in line
-                and re.findall(r"#ac.math_int<([0-9]+)>", line.rsplit("->", 1)[1])[-1]
+                and re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.rsplit("->", 1)[1])[-1]
                 == "13"
             )
             assert 'mode = "zext"' in resize
             assert (
-                re.findall(r"#ac.math_int<([0-9]+)>", resize.split("->", 1)[0])[-1]
+                re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", resize.split("->", 1)[0])[-1]
                 == "7"
             )
         if name.endswith("evaluate-once"):
@@ -572,7 +543,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                 for line in control_body.splitlines()
                 if '"ac.bits.binary"' in line
                 and 'opcode = "add"' in line
-                and re.findall(r"#ac.math_int<([0-9]+)>", line.rsplit("->", 1)[1])[-1]
+                and re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.rsplit("->", 1)[1])[-1]
                 == "5"
             ]
             assert len(operand_adds) == 1, operand_adds
@@ -588,14 +559,17 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.ac").write_text(header)
-    (scratch / "provider.interface.ac").write_text(provider_header)
+    (scratch / "consumer.interface.sac").write_text(header)
+    (scratch / "provider.interface.sac").write_text(provider_header)
     parameters = parameter_kinds(header, "count_zero_probe.design.Top")
     assert parameters == {
         **{f"w{w}": '"fixed_bits"' for w in WIDTHS},
         "state": '"nominal"',
     }, parameters
-    dependencies = dependency_ports(header, "count_zero_probe.design.Top")
+    dependencies = field_dependencies(
+        cli, run, args.dependency_checker, (provider, unit), "count_zero_probe.design.Top",
+        build / "field-dependencies",
+    )
     expected_dependencies = {
         f"{direction}{width}": {index}
         for index, width in enumerate(WIDTHS)
@@ -614,12 +588,6 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
             }
         )
     assert dependencies == expected_dependencies, dependencies
-    assert (
-        attribute(
-            module_header(header, "count_zero_probe.design.Top"), "ac.domain_inputs"
-        )
-        == ""
-    )
     assert '"ac.bits.binary"' in body and '"ac.bits.extract"' in body
     assert all(f'"ac.{name}"' not in body for name in ("reg", "variable", "table"))
     # Base field declarations retain natural count widths, including fixed W=1.
@@ -637,14 +605,14 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     assert [
         (
             json.loads(field["name"]),
-            int(re.findall(r"#ac.math_int<([0-9]+)>", field["type"])[-1]),
+            int(re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", field["type"])[-1]),
         )
         for field in result_fields
     ] == FIELDS
     assert (
         'opcode = "sub"' in body
     ), "four-state endpoint poison must survive source lowering"
-    (scratch / "source-body.ac").write_text(body)
+    (scratch / "source-body.sac").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -670,19 +638,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         if row["path"].endswith(".cpp")
     ]
     assert cpp
-    toolroot = Path(args.source_compiler).resolve().parent.parent
-    runtime = next(
-        (
-            path
-            for path in (
-                toolroot / "runtime/libpyc6_runtime.a",
-                toolroot / "lib/libpyc6_runtime.a",
-            )
-            if path.is_file()
-        ),
-        None,
-    )
-    assert runtime is not None, "Runtime archive missing from this build/install"
+    runtime = runtime_archive(args.source_compiler)
     runner = output / "runner"
     run(
         [
@@ -789,7 +745,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         observe_unit = build / ("observe-" + direction + "-unit")
         compile_source(filename, observe_unit)
         observed_body = payload(observe_unit, "body").read_text()
-        assert '"ac.bits.extract"' in observed_body and '"ac.observe"' in observed_body
+        assert '"ac.bits.extract"' in observed_body and 'sac.effect report(' in observed_body
         observe_final = build / ("observe-" + direction + ".ac")
         cli(
             "link",
@@ -905,43 +861,18 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                 for line in reversed(huge_body.splitlines())
                 if 'opcode = "xor"' in line
             )
-            assert re.findall(r"#ac.math_int<([0-9]+)>", correction.rsplit("->", 1)[1])[
+            assert re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", correction.rsplit("->", 1)[1])[
                 -1
             ] == str(width.bit_length())
             huge_final = build / f"huge-{direction}-{width}.ac"
-            cli(
-                "link",
-                huge,
-                "--top",
-                f"count_zero_probe.huge_{direction}_{width}.Top",
-                "-o",
-                huge_final,
+            huge_graph = huge_final.with_suffix(".gfir")
+            protected_paths.append(huge)
+            before[str(huge)] = managed(huge)
+            diagnostic = verify_packed_width_limit(
+                cli, huge, f"count_zero_probe.huge_{direction}_{width}.Top", huge_graph, huge_final, final,
             )
-            protected_paths.extend((huge, huge_final))
-            before.update({str(path): managed(path) for path in (huge, huge_final)})
-            failures = {}
-            for target in ("cpp", "verilog"):
-                absent = build / f"huge-{direction}-{width}-{target}"
-                rejected = cli(
-                    "emit", huge_final, "--target", target, "-o", absent, code=1
-                )
-                assert_absent(absent)
-                assert (
-                    "exceeds the current Runtime bit-width capacity" in rejected.stderr
-                ), rejected.stderr
-                cli(
-                    "emit",
-                    huge_final,
-                    "--target",
-                    target,
-                    "-o",
-                    output / target,
-                    "--replace",
-                    code=1,
-                )
-                assert_protected()
-                failures[target] = rejected.stderr
-            (scratch / f"huge-{direction}-{width}-body.ac").write_text(huge_body)
+            assert_protected()
+            (scratch / f"huge-{direction}-{width}-body.sac").write_text(huge_body)
             huge_receipts.append(
                 {
                     "helper": helper,
@@ -955,8 +886,8 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                     "largest_literal_bits": max(
                         value.bit_length() for value in literals
                     ),
-                    "emission_diagnostics": failures,
-                    "scope": "bounded compilation graph/literals; existing emission capacity guard, no Runtime allocation claim",
+                    "refinement_diagnostic": diagnostic,
+                    "scope": "bounded compilation graph/literals; Structured physical layout guard, no Runtime allocation claim",
                 }
             )
 
@@ -1049,7 +980,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     assert_absent(mismatch_final)
     assert any(
         word in rejected.stderr.lower()
-        for word in ("match", "interface", "header", "hash")
+        for word in ("match", "interface", "header", "hash", "conflicting nominal type")
     ), rejected.stderr
     cli(
         "link",
@@ -1063,8 +994,8 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         code=1,
     )
     assert_protected()
-    # Matching forged declaration snapshots cannot override the provider body.
-    # A five-bit Integer carrier physically fits; it has no fixed-bit authority.
+    # A false Integer input kind keeps the five-bit signature but must
+    # fail authentication against the defining SAC body.
     forged_units = build / "forged-units"
     forged_units.mkdir()
 
@@ -1089,31 +1020,9 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
 
     forged_provider = copy_managed_unit(provider, "forged-provider")
     forged_consumer = copy_managed_unit(unit, "forged-consumer")
-    needle = 'source_kind = "fixed_bits"'
-    replacement = (
-        'source_kind = "integer", domain = '
-        '#ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, upper = #ac.math_int<32>}>'
+    forge_fixed_input_kind(
+        payload(forged_provider, "interface"), "count_zero_probe.provider.Fixed"
     )
-
-    def forge_fixed_header(path):
-        lines = path.read_text().splitlines(keepends=True)
-        matches = [
-            index
-            for index, line in enumerate(lines)
-            if 'sym_name = "count_zero_probe.provider.Fixed"' in line and needle in line
-        ]
-        assert len(matches) == 1, (path, matches)
-        lines[matches[0]] = lines[matches[0]].replace(needle, replacement, 1)
-        path.write_text("".join(lines))
-
-    forge_fixed_header(payload(forged_provider, "interface"))
-    snapshot_mutations = 0
-    for kind in ("body", "interface"):
-        path = payload(forged_consumer, kind)
-        if 'sym_name = "count_zero_probe.provider.Fixed"' in path.read_text():
-            forge_fixed_header(path)
-            snapshot_mutations += 1
-    assert snapshot_mutations, "consumer must retain the provider declaration snapshot"
     forged_before = {
         str(path): managed(path) for path in (forged_provider, forged_consumer)
     }
@@ -1129,10 +1038,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         code=1,
     )
     assert_absent(absent)
-    assert any(
-        word in forged.stderr.lower()
-        for word in ("published interface", "contract", "source", "constraint")
-    ), forged.stderr
+    assert "body-derived interface" in forged.stderr, forged.stderr
     cli(
         "link",
         forged_provider,
@@ -1148,7 +1054,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     assert {
         str(path): managed(path) for path in (forged_provider, forged_consumer)
     } == forged_before
-    (scratch / "forged-provider.interface.ac").write_bytes(
+    (scratch / "forged-provider.interface.sac").write_bytes(
         payload(forged_provider, "interface").read_bytes()
     )
 
@@ -1200,7 +1106,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                     "forged-fixed-authority",
                 ],
                 "authority_tamper": {
-                    "snapshot_mutations": snapshot_mutations,
+                    "provider_argument_kind_mutations": 1,
                     "diagnostic": forged.stderr,
                 },
                 "compile_link_controls": sorted(controls),

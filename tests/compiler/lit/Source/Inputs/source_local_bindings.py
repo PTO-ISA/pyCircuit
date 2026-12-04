@@ -1,7 +1,6 @@
 """Public immutable local binding, capture fact, four-state and publication oracles."""
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -110,8 +109,8 @@ def snapshot(path):
 
 
 def retain_ordered_stages(filename, unit):
-    # Reproduce the public compilation through the existing native capture
-    # entrance, retaining its full source-import IR and published pair.
+    # Replay the native compiler from the source capture and compare its SAC
+    # body and interface with the published pair.
     sys.path.insert(0, str(repo / "python"))
     from pycircuit._source_capture import _capture_source_file
     from pycircuit._source_transport import _emit_source_transport
@@ -135,16 +134,16 @@ def retain_ordered_stages(filename, unit):
             "--path",
             filename,
             "--body-out",
-            stages / "body.ac",
+            stages / "body.sac",
             "--interface-out",
-            stages / "interface.ac",
+            stages / "interface.sac",
             "--deps-out",
             stages / "deps.json",
         ]
     )
     receipt = json.loads((unit / "unit.json").read_text())
     for kind in ("body", "interface"):
-        assert (stages / (kind + ".ac")).read_bytes() == (
+        assert (stages / (kind + ".sac")).read_bytes() == (
             unit / receipt["files"][kind]
         ).read_bytes()
     return str(stages)
@@ -260,46 +259,28 @@ def execute(units, top, stem, frames):
 child, unit = root / "child-unit", root / "local-unit"
 compile_unit("local_binding_child.py", child)
 compile_unit("local_binding_root.py", unit, [child])
-# Check producer sharing through original SSA and ordinary boundary resizes.
+# The compact SAC body omits debug locations. Check the value shared by the
+# first Module output and the update Rule's explicit capture in the Module graph.
 body = unit / json.loads((unit / "unit.json").read_text())["files"]["body"]
 ir = body.read_text()
-ast_root = ast.parse((source / "local_binding_root.py").read_text()).body[-1]
-line_number = next(
-    node.value.lineno
-    for node in ast_root.body
-    if isinstance(node, ast.Assign) and node.targets[0].id == "candidate"
-)
-locations = set(
-    re.findall(r'^#(loc\d+) = loc\("[^"\n]+":' + str(line_number) + r":\d+\)", ir, re.M)
-)
-producer_lines = [
-    line
-    for line in ir.splitlines()
-    if '"ac.bits.binary"' in line
-    and 'opcode = "and"' in line
-    and any("loc(#" + location + ")" in line for location in locations)
-]
-assert len(producer_lines) == 1, producer_lines
-producer = re.match(r"\s*(%\w+) =", producer_lines[0]).group(1)
-rule_line = next(
-    line
-    for line in ir.splitlines()
-    if '"ac.method"(' in line and 'sym_name = "update"' in line
-)
-assert producer in re.search(r'"ac.method"\(([^)]*)\)', rule_line).group(1).split(", ")
-outer_yield = next(
-    line for line in ir.splitlines() if line.startswith('    "ac.yield"(')
-)
-result = re.search(r'"ac.yield"\(([^)]*)\)', outer_yield).group(1).split(", ")[0]
+capture = re.search(r"^    sac\.rule @update\(\)\s*\[%\w+ = (%\w+) :", ir, re.M)
+output = re.search(r"^    sac\.yield (%\w+)(?:,| :)", ir, re.M)
+assert capture and output, ir
+producer = capture.group(1)
+assert re.search(
+    rf'^    {re.escape(producer)} = "ac\.bits\.binary"\(.*opcode = "and"', ir, re.M
+), producer
+
+result = output.group(1)
 resizes = {
     match.group(1): match.group(2)
-    for match in re.finditer(r'^\s*(%\w+) = "ac.bits.resize"\((%\w+)\)', ir, re.M)
+    for match in re.finditer(r'^    (%\w+) = "ac\.bits\.resize"\((%\w+)\)', ir, re.M)
 }
 # Tuple/mapping result lowering may project a full low-zero lane after the
 # ordinary boundary resize. That projection still shares the original producer.
 for line in ir.splitlines():
-    match = re.match(r'^\s*(%\w+) = "ac.bits.extract"\((%\w+)\)', line)
-    if match and "value = #ac.math_int<0>}}>}> :" in line:
+    match = re.match(r'^    (%\w+) = "ac\.bits\.extract"\((%\w+)\)', line)
+    if match and "value = #ac.math_int<0>" in line:
         resizes[match.group(1)] = match.group(2)
 seen = set()
 while result in resizes and result not in seen:
@@ -643,6 +624,7 @@ evidence_files = [
     fixtures / "source_local_bindings.py",
     *root.rglob("generated.json"),
     *root.rglob("unit.json"),
+    *root.rglob("*.sac"),
     *root.rglob("*.ac"),
 ]
 (scratch / "files.json").write_text(

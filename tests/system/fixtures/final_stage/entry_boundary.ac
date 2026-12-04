@@ -1,0 +1,17 @@
+#owner = {package = "compat", path = "top.py"}
+#authored = {expansion = [], site = {ast_path = [], definition = @compat.top.Passthrough}}
+#placement = {expansion = [], site = {ast_path = [], definition = @pycircuit.__link_entry__}}
+#entry = {callee = @compat.top.Passthrough, parameters = [], type_arguments = []}
+#loc = loc("top.py":1:1)
+module attributes {ac.routed_contract = 5 : i64, ac.source_units = [#owner], ac.stage = "final"} {
+  "ac.module"() ({
+  ^bb0(%word: !ac.bits<8>):
+    "ac.yield"(%word) : (!ac.bits<8>) -> ()
+  }) {sym_name = "compat.top.Passthrough", source_owner = #owner, parameters = [], type_parameters = [], function_type = (!ac.bits<8>) -> !ac.bits<8>, input_names = ["word"], output_names = ["result"], ac.origin = #authored} : () -> () loc(#loc)
+  "ac.module"() ({
+  ^bb0(%word: !ac.bits<8>):
+    %result = "ac.instance"(%word) {instance_name = "entry", callee = @compat.top.Passthrough, parameters = [], type_arguments = [], occurrence = #placement} : (!ac.bits<8>) -> !ac.bits<8> loc(#loc)
+    "ac.yield"(%result) : (!ac.bits<8>) -> () loc(#loc)
+  }) {sym_name = "pycircuit.__link_entry__", source_owner = #owner, parameters = [], type_parameters = [], function_type = (!ac.bits<8>) -> !ac.bits<8>, input_names = ["word"], output_names = ["result"]} : () -> () loc(#loc)
+  "ac.system"() {entry = {callee = @pycircuit.__link_entry__, parameters = [], type_arguments = []}, domain = "default", ac.entry_boundary = {logical_entry = #entry, version = 1 : i64}} : () -> ()
+}

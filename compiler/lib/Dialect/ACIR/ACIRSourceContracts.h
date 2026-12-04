@@ -39,17 +39,28 @@ mlir::LogicalResult shapeSchema(mlir::ArrayAttr shape,
 
 using EmitError = llvm::function_ref<mlir::InFlightDiagnostic()>;
 
+// Queue geometry keeps the usual signless i64 representation and uses ui64
+// for the portion of the supported range above INT64_MAX.
+inline bool isPositiveQueueSize(mlir::IntegerAttr size) {
+  if (!size || size.getValue().isZero())
+    return false;
+  auto type = mlir::dyn_cast<mlir::IntegerType>(size.getType());
+  return type && type.getWidth() == 64 &&
+         (type.isUnsigned() ||
+          (type.isSignless() && !size.getValue().isNegative()));
+}
+
 // Observation grammar shared by the native SourceObserveOp and ModuleOp
 // verifiers (ops layer, where these are defined) and the staged check-plan
 // tier, which re-runs the structure before resolving the observation owner.
 struct ObservationLocalKey {
   mlir::DictionaryAttr identity;
   mlir::DictionaryAttr owner;
+  mlir::ArrayAttr flattenedPath;
   mlir::StringAttr reportName;
 };
 /// Statement Method/transaction bodies own source-effect placement; every
 /// other region owner (including guards and pure helpers) never acquires it.
-mlir::Operation *sourceEffectCallable(mlir::Operation *operation);
 mlir::LogicalResult verifySourceObservationStructure(SourceObserveOp observe);
 mlir::LogicalResult verifySourceObservationSpec(mlir::StringAttr kind,
                                                 mlir::DictionaryAttr spec,
@@ -67,6 +78,11 @@ inline constexpr unsigned staticGrammarInlineBuckets = 16;
 mlir::Operation *findUnloweredTransaction(mlir::Operation *root);
 mlir::LogicalResult verifyNoUnloweredTransactions(mlir::Operation *root);
 bool isCombinationalHardwareOperation(mlir::Operation *operation);
+// The source circuit can explicitly instantiate these two catalog registers.
+// Verify the resolved pin contract separately before lowering.
+bool isExplicitRegisterImport(ModuleImportOp imported);
+bool isExplicitMemoryImport(ModuleImportOp imported);
+bool isExplicitStorageImport(ModuleImportOp imported);
 // Validate every closed layout constraint while retaining only well-scoped
 // Integer-formal dependencies until occurrence binding. Reports concreteness
 // separately so a template declaration cannot establish executable validity.
@@ -129,17 +145,20 @@ mlir::LogicalResult verifyHardwareTypeScope(mlir::Type type,
                                             mlir::Operation *owner);
 
 mlir::DictionaryAttr declarationSourceOwner(mlir::Operation *operation);
+bool hasCompactStructuredSource(mlir::Operation *operation);
 bool hasQualifiedDeclarationIdentityForOwner(mlir::Operation *operation,
                                              mlir::DictionaryAttr owner);
 mlir::LogicalResult verifyOriginDefinition(mlir::DictionaryAttr origin,
                                            mlir::FlatSymbolRefAttr expected,
                                            llvm::StringRef description,
                                            EmitError emitError);
-mlir::LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp unit,
-                                                EmitError emitError);
+mlir::LogicalResult verifyNamespaceRecordShapes(
+    mlir::ModuleOp unit, mlir::ArrayAttr interfaces, mlir::ArrayAttr exports,
+    mlir::ArrayAttr importBindings, EmitError emitError);
 mlir::LogicalResult verifyRetainedNamespaceTargets(
-    mlir::ModuleOp unit, const llvm::StringMap<mlir::Operation *> &declarations,
-    EmitError emitError);
+    mlir::DictionaryAttr owner, mlir::ArrayAttr exports,
+    mlir::ArrayAttr importBindings,
+    const llvm::StringMap<mlir::Operation *> &declarations, EmitError emitError);
 mlir::LogicalResult
 verifyNamespaceTargetCategory(mlir::Operation *declaration,
                               mlir::FlatSymbolRefAttr target,
@@ -237,6 +256,8 @@ mlir::LogicalResult verifyUseID(mlir::DictionaryAttr value,
                                 EmitError emitError);
 mlir::LogicalResult verifyCheckID(mlir::DictionaryAttr value,
                                   EmitError emitError);
+mlir::LogicalResult verifyFlattenedObservationPath(mlir::ArrayAttr path,
+                                                    EmitError emitError);
 mlir::LogicalResult verifyObservationID(mlir::DictionaryAttr value,
                                         EmitError emitError);
 mlir::LogicalResult verifyProofScope(mlir::DictionaryAttr value,

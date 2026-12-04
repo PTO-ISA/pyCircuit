@@ -33,6 +33,7 @@ struct Engine {
   struct LocalReport {
     SourceObserveOp observe;
     StringAttr name;
+    ArrayAttr flattenedPath;
     SmallVector<InstanceOp, 0> ownerPath;
   };
   struct CompletedModule {
@@ -43,6 +44,11 @@ struct Engine {
   // A result depends on the definition and its full binding environment, not on
   // the parent occurrence. Keep it only for this immutable analysis traversal.
   std::multimap<Operation *, CompletedModule> completed;
+  struct CompletedImport {
+    HardwareBindings bindings;
+    SmallVector<OutputDependency> dependencies;
+  };
+  std::multimap<Operation *, CompletedImport> importedSummaries;
   FailureOr<const CompletedModule *>
   findCompleted(ModuleOp module, const HardwareBindings &bindings,
                 Operation *site) const {
@@ -128,32 +134,22 @@ struct Engine {
       out.push_back(base);
     return out;
   }
-  // Repeated operands often use the same nominal record layout. Cache only
-  // exact empty-binding layouts within this immutable analysis invocation;
-  // actual parameterized occurrences retain their original resolution path.
-  llvm::DenseMap<std::pair<Operation *, Type>, SmallVector<FieldPath>>
+  // Repeated operands share a resolved layout within this immutable
+  // invocation. Both aggregate field paths and the scalar empty path stay
+  // borrowed; parameterized occurrences keep their bound resolution path.
+  using FieldLayout = SmallVector<FieldPath>;
+  llvm::DenseMap<std::pair<Operation *, Type>, std::unique_ptr<FieldLayout>>
       pathLayouts{};
-  FailureOr<SmallVector<FieldPath>>
-  paths(Type type, const HardwareBindings &bindings, Operation *site) {
-    if (isa<BitsType, EnumType>(type) || !bindings.integers.empty() ||
-        !bindings.types.empty())
-      return computePaths(type, bindings, site);
+  static bool hasSharedLayout(const HardwareBindings &bindings) {
+    return bindings.integers.empty() && bindings.types.empty();
+  }
+  FailureOr<const FieldLayout *>
+  sharedLayout(Type type, const HardwareBindings &bindings, Operation *site) {
     if (failed(charge(4, site)))
       return failure();
     auto key = std::make_pair(bindings.owner, type);
-    if (auto found = pathLayouts.find(key); found != pathLayouts.end()) {
-      uint64_t cost =
-          detail::SourceCheckBudget::bytes(sizeof(SmallVector<FieldPath>));
-      for (const auto &path : found->second)
-        cost = detail::SourceCheckBudget::add(
-            cost, detail::SourceCheckBudget::add(
-                      path.size(), detail::SourceCheckBudget::bytes(
-                                       sizeof(FieldPath) +
-                                       path.size() * sizeof(StringAttr))));
-      if (failed(charge(cost, site)))
-        return failure();
-      return found->second;
-    }
+    if (auto found = pathLayouts.find(key); found != pathLayouts.end())
+      return found->second.get();
     auto result = computePaths(type, bindings, site);
     if (failed(result))
       return failure();
@@ -166,19 +162,52 @@ struct Engine {
         return failure();
       capacity = Budget::multiply(capacity, 2);
     }
-    uint64_t copy = 16;
-    for (const auto &path : *result)
-      copy = Budget::add(copy, Budget::bytes(sizeof(FieldPath) +
-                                             path.size() * sizeof(StringAttr)));
+    uint64_t copy = 16 + Budget::bytes(sizeof(FieldLayout));
     if (capacity > old)
       copy = Budget::add(
           copy, Budget::add(old, Budget::bytes(Budget::multiply(
                                      capacity - old, sizeof(Bucket)))));
     if (failed(charge(copy, site)))
       return failure();
-    pathLayouts.try_emplace(key, *result);
-    return result;
+    auto inserted = pathLayouts.try_emplace(
+        key, std::make_unique<FieldLayout>(std::move(*result)));
+    return inserted.first->second.get();
   }
+  FailureOr<FieldLayout>
+  paths(Type type, const HardwareBindings &bindings, Operation *site) {
+    if (!hasSharedLayout(bindings))
+      return computePaths(type, bindings, site);
+    auto layout = sharedLayout(type, bindings, site);
+    if (failed(layout))
+      return failure();
+    uint64_t cost = Budget::bytes(sizeof(FieldLayout));
+    for (const auto &path : **layout)
+      cost = Budget::add(cost, Budget::add(path.size(), Budget::bytes(
+          sizeof(FieldPath) + path.size() * sizeof(StringAttr))));
+    if (failed(charge(cost, site)))
+      return failure();
+    return **layout;
+  }
+
+  LogicalResult withPaths(Type type, const HardwareBindings &bindings,
+                          Operation *site,
+                          llvm::function_ref<LogicalResult(const FieldPath &)> use) {
+    auto each = [&](ArrayRef<FieldPath> paths) {
+      for (const FieldPath &path : paths)
+        if (failed(use(path)))
+          return failure();
+      return success();
+    };
+    if (hasSharedLayout(bindings)) {
+      auto layout = sharedLayout(type, bindings, site);
+      // The field layout has stable ownership if recursing into a newly
+      // encountered type grows the cache.
+      return failed(layout) ? failure() : each(**layout);
+    }
+    auto resolved = computePaths(type, bindings, site);
+    return failed(resolved) ? failure() : each(*resolved);
+  }
+
   FailureOr<Type> subtree(Type type, ArrayRef<StringAttr> path,
                           const HardwareBindings &bindings, Operation *site) {
     auto resolved = analysis.resolveType(type, bindings, site);
@@ -328,6 +357,34 @@ struct Engine {
     }
     return out;
   }
+  FailureOr<ArrayRef<OutputDependency>>
+  boundImportSummary(ModuleImportOp imported, const HardwareBindings &bindings) {
+    if (failed(charge(Budget::orderedLookupCost(importedSummaries.size()),
+                      imported)))
+      return failure();
+    for (auto it = importedSummaries.lower_bound(imported);
+         it != importedSummaries.end() && it->first == imported; ++it) {
+      const auto &cached = it->second;
+      uint64_t cost = Budget::add(Budget::bindings(bindings),
+                                  Budget::bindings(cached.bindings));
+      if (failed(charge(Budget::add(1, cost), imported)))
+        return failure();
+      if (detail::sameHardwareBindings(cached.bindings, bindings))
+        return ArrayRef<OutputDependency>(cached.dependencies);
+    }
+    auto dependencies = summary(imported, bindings);
+    if (failed(dependencies))
+      return failure();
+    using Entry = decltype(importedSummaries)::value_type;
+    uint64_t insert =
+        Budget::orderedInsertCost(importedSummaries.size(), sizeof(Entry));
+    if (failed(charge(Budget::add(insert, Budget::bindings(bindings)), imported)))
+      return failure();
+    auto it = importedSummaries.emplace(
+        imported, CompletedImport{bindings, std::move(*dependencies)});
+    return ArrayRef<OutputDependency>(it->second.dependencies);
+  }
+
   FailureOr<SmallVector<WireEndpoint>>
   dependencies(WireEndpoint endpoint, const HardwareBindings &bindings) {
     if (failed(charge(detail::SourceCheckBudget::add(1, endpoint.path.size()),
@@ -352,12 +409,10 @@ struct Engine {
     if (!op)
       return failure();
     auto addAll = [&](Value input) -> LogicalResult {
-      auto leaves = paths(input.getType(), bindings, op);
-      if (failed(leaves))
-        return failure();
-      for (auto path : *leaves)
+      return withPaths(input.getType(), bindings, op, [&](const FieldPath &path) {
         out.push_back({input, path});
-      return success();
+        return success();
+      });
     };
     if (isa<BitsConstantOp, BitsConstant4Op, EnumCreateOp,
              acir::LogicalStateOpInterface, ValueZeroOp>(op))
@@ -417,14 +472,12 @@ struct Engine {
               : analysis.bindInstance(cast<CollectionOp>(op), bindings);
       if (failed(binding))
         return failure();
-      SmallVector<OutputDependency> importedEntries;
       ArrayRef<OutputDependency> entries;
       if (auto imported = dyn_cast<ModuleImportOp>(binding->owner)) {
-        auto deps = summary(imported, *binding);
+        auto deps = boundImportSummary(imported, *binding);
         if (failed(deps))
           return failure();
-        importedEntries = std::move(*deps);
-        entries = importedEntries;
+        entries = *deps;
       } else {
         auto module = cast<ModuleOp>(binding->owner);
         auto proof = analyze(module, *binding);
@@ -553,13 +606,16 @@ struct Engine {
       if (observe.getKind() != "report")
         continue;
       auto name = observe.getSpec().getAs<StringAttr>("name");
+      auto flattenedPath = observe->getAttrOfType<DictionaryAttr>("ac.observation_id")
+                               .getAs<ArrayAttr>("flattened_owner");
       for (const auto &prior : reports) {
         if (failed(charge(
                 detail::SourceCheckBudget::add(
                     2, std::max(prior.ownerPath.size(), owner->path.size())),
                 observe)))
           return failure();
-        if (prior.name == name && ArrayRef<InstanceOp>(prior.ownerPath) ==
+        if (prior.name == name && prior.flattenedPath == flattenedPath &&
+            ArrayRef<InstanceOp>(prior.ownerPath) ==
                                       ArrayRef<InstanceOp>(owner->path))
           return observe.emitOpError()
                  << "duplicate report name at logical owner";
@@ -573,7 +629,7 @@ struct Engine {
               observe)))
         return failure();
       reports.push_back(
-          {observe, name,
+          {observe, name, flattenedPath,
            SmallVector<InstanceOp, 0>(owner->path.begin(), owner->path.end())});
     }
     if (failed(charge(detail::SourceCheckBudget::add(
@@ -581,20 +637,12 @@ struct Engine {
                       module)))
       return failure();
     ModuleAnalysis result;
-    struct StoredWire {
-      Value value;
-      SmallVector<StringAttr, 0> path;
-      bool matches(const WireEndpoint &other) const {
-        return value == other.value &&
-               ArrayRef<StringAttr>(path) == ArrayRef<StringAttr>(other.path);
-      }
-    };
-    SmallVector<StoredWire> visiting, done;
-    // A wire endpoint is a Value plus its field path. Index candidate paths by
-    // Value, retaining vector order for schedules and the original cycle span.
+    // Reuse the same compact key to mark an endpoint active or complete.
+    // The stack preserves the exact cycle path for diagnostics.
     using EndpointKey = std::pair<Value, ArrayAttr>;
-    llvm::DenseMap<EndpointKey, size_t> doneEndpoints;
-    llvm::DenseMap<Value, SmallVector<size_t, 0>> visitingForValue;
+    SmallVector<EndpointKey> visiting;
+    llvm::DenseMap<EndpointKey, size_t> activeEndpoints, doneEndpoints;
+    llvm::DenseMap<StringAttr, ArrayAttr> singleFieldPaths;
     auto reserveEndpoint = [&](auto &map) -> LogicalResult {
       using Budget = detail::SourceCheckBudget;
       using Bucket =
@@ -620,70 +668,57 @@ struct Engine {
     // Each distinct module input field is interned once. Per-wire dependency
     // caches carry only its index, rather than copying the full field path at
     // every computation and cache lookup.
-    SmallVector<InputIndices> inputsForDone;
+    SmallVector<InputIndices> inputSets(1);
     llvm::DenseSet<Operation *> scheduled;
-    std::function<FailureOr<InputIndices>(WireEndpoint)> visit;
-    visit = [&](WireEndpoint e) -> FailureOr<InputIndices> {
+    std::function<FailureOr<size_t>(WireEndpoint)> visit;
+    visit = [&](WireEndpoint e) -> FailureOr<size_t> {
       if (failed(charge(1, module)))
         return failure();
-      if (failed(charge(4 + 3 * e.path.size(), module)))
-        return failure();
-      SmallVector<Attribute> path(e.path.begin(), e.path.end());
-      EndpointKey key{e.value, ArrayAttr::get(module.getContext(), path)};
-      if (auto found = doneEndpoints.find(key); found != doneEndpoints.end()) {
-        const auto &ports = inputsForDone[found->second];
-        if (failed(charge(
-                detail::SourceCheckBudget::bytes(sizeof(InputIndices) +
-                                                 ports.size() * sizeof(size_t)),
-                module)))
+      ArrayAttr keyPath;
+      if (e.path.size() == 1) {
+        if (failed(charge(2, module)))
           return failure();
-        return ports;
-      }
-      auto cycle = visiting.end();
-      if (auto found = visitingForValue.find(e.value);
-          found != visitingForValue.end()) {
-        for (size_t index : found->second) {
-          if (failed(charge(1 + e.path.size(), module)))
+        StringAttr field = e.path.front();
+        if (auto found = singleFieldPaths.find(field);
+            found != singleFieldPaths.end()) {
+          keyPath = found->second;
+        } else {
+          if (failed(reserveEndpoint(singleFieldPaths)) ||
+              failed(charge(Budget::bytes(sizeof(Attribute)), module)))
             return failure();
-          if (visiting[index].matches(e)) {
-            cycle = visiting.begin() + index;
-            break;
-          }
+          keyPath = ArrayAttr::get(module.getContext(), {field});
+          singleFieldPaths.try_emplace(field, keyPath);
         }
+      } else if (!e.path.empty()) {
+        if (failed(charge(4 + 3 * e.path.size(), module)))
+          return failure();
+        SmallVector<Attribute> path(e.path.begin(), e.path.end());
+        keyPath = ArrayAttr::get(module.getContext(), path);
       }
-      if (cycle != visiting.end()) {
-        bool tableSummary =
-            llvm::any_of(llvm::make_range(cycle, visiting.end()),
-                         [](const StoredWire &node) {
-                           return isa<TableType>(node.value.getType());
-                         });
+      EndpointKey key{e.value, keyPath};
+      if (auto found = doneEndpoints.find(key); found != doneEndpoints.end())
+        return found->second;
+      if (auto found = activeEndpoints.find(key); found != activeEndpoints.end()) {
+        bool tableSummary = llvm::any_of(ArrayRef<EndpointKey>(visiting).drop_front(found->second),
+                                       [](const EndpointKey &node) {
+          return isa<TableType>(node.first.getType());
+        });
         return module.emitOpError()
                << (tableSummary
                        ? "cannot prove absence of combinational cycle "
                          "in compact table field dependencies"
                        : "combinational cycle in hardware field dependencies");
       }
-      if (failed(
-              charge(detail::SourceCheckBudget::add(
-                         detail::SourceCheckBudget::bytes(sizeof(StoredWire)),
-                         e.path.size()),
-                     module)))
+      if (failed(reserveEndpoint(activeEndpoints)) ||
+          failed(charge(Budget::bytes(sizeof(EndpointKey)), module)))
         return failure();
-      if (failed(charge(detail::SourceCheckBudget::bytes(
-                            sizeof(std::pair<Value, SmallVector<size_t, 0>>) +
-                            sizeof(size_t)),
-                        module)))
-        return failure();
-      visitingForValue[e.value].push_back(visiting.size());
-      visiting.push_back(
-          {e.value, SmallVector<StringAttr, 0>(e.path.begin(), e.path.end())});
+      activeEndpoints.try_emplace(key, visiting.size());
+      visiting.push_back(key);
       llvm::scope_exit pop([&] {
         visiting.pop_back();
-        auto found = visitingForValue.find(e.value);
-        found->second.pop_back();
-        if (found->second.empty())
-          visitingForValue.erase(found);
+        activeEndpoints.erase(key);
       });
+      size_t firstInputSet = 0;
       InputIndices ports;
       std::optional<llvm::DenseSet<size_t>> portMembership;
       if (auto argument = dyn_cast<BlockArgument>(e.value);
@@ -706,7 +741,22 @@ struct Engine {
           auto nested = visit(dependency);
           if (failed(nested))
             return failure();
-          for (size_t p : *nested) {
+          // Set zero represents no dependencies. Projections and other
+          // aliases can reuse the first nonempty set without copying it.
+          if (!*nested || *nested == firstInputSet)
+            continue;
+          if (!firstInputSet) {
+            firstInputSet = *nested;
+            continue;
+          }
+          if (ports.empty()) {
+            const auto &first = inputSets[firstInputSet];
+            if (failed(charge(Budget::bytes(first.size() * sizeof(size_t)),
+                              module)))
+              return failure();
+            ports.append(first.begin(), first.end());
+          }
+          for (size_t p : inputSets[*nested]) {
             bool present;
             if (ports.size() < 32) {
               if (failed(charge(ports.size() + 1, module)))
@@ -759,22 +809,24 @@ struct Engine {
             result.schedule.push_back(op);
         }
       }
-      uint64_t cacheCost = detail::SourceCheckBudget::add(
-          detail::SourceCheckBudget::add(
-              detail::SourceCheckBudget::bytes(sizeof(StoredWire)),
-              e.path.size()),
-          detail::SourceCheckBudget::bytes(sizeof(InputIndices) +
-                                           ports.size() * sizeof(size_t)));
-      if (failed(charge(detail::SourceCheckBudget::multiply(2, cacheCost),
-                        module)))
-        return failure();
       if (failed(reserveEndpoint(doneEndpoints)))
         return failure();
-      doneEndpoints[key] = done.size();
-      done.push_back(
-          {e.value, SmallVector<StringAttr, 0>(e.path.begin(), e.path.end())});
-      inputsForDone.push_back(ports);
-      return ports;
+      size_t index = firstInputSet;
+      if (!ports.empty()) {
+        uint64_t cacheCost = Budget::bytes(
+            sizeof(InputIndices) + ports.capacity() * sizeof(size_t));
+        if (failed(charge(cacheCost, module)))
+          return failure();
+        index = inputSets.size();
+        inputSets.push_back(std::move(ports));
+      }
+      doneEndpoints.try_emplace(key, index);
+      return index;
+    };
+    auto visitFields = [&](Value value, Operation *site) {
+      return withPaths(value.getType(), bindings, site, [&](const FieldPath &path) {
+        return success(succeeded(visit({value, path})));
+      });
     };
     auto yield = cast<YieldOp>(module.getBody().front().back());
     for (auto [port, value] : llvm::enumerate(yield.getValues())) {
@@ -793,7 +845,7 @@ struct Engine {
           return failure();
         OutputDependency dependency;
         dependency.output = {static_cast<unsigned>(port), path};
-        for (size_t index : *inputs) {
+        for (size_t index : inputSets[*inputs]) {
           const auto &input = inputEndpoints[index];
           if (failed(charge(
                   detail::SourceCheckBudget::add(
@@ -813,31 +865,21 @@ struct Engine {
         return failure();
       if (isa<SourceObserveOp, SourceExpectOp, acir::LogicalStateUpdateOpInterface, CDCRefinementOp>(op)) {
         for (auto operand : op.getOperands()) {
-          auto leaves = paths(operand.getType(), bindings, &op);
-          if (failed(leaves))
+          if (failed(visitFields(operand, &op)))
             return failure();
-          for (auto path : *leaves)
-            if (failed(visit({operand, path})))
-              return failure();
         }
         if (!validationOnly)
           result.schedule.push_back(&op);
         continue;
       }
       for (Value value : op.getResults()) {
-        auto leaves = paths(value.getType(), bindings, &op);
-        if (failed(leaves))
+        if (failed(visitFields(value, &op)))
           return failure();
-        for (auto path : *leaves)
-          if (failed(visit({value, path})))
-            return failure();
       }
       if (isa<acir::LogicalStateOpInterface>(op)) {
         for (Value input : op.getOperands()) {
-          auto leaves = paths(input.getType(), bindings, &op);
-          if (failed(leaves)) return failure();
-          for (auto path : *leaves)
-            if (failed(visit({input, path}))) return failure();
+          if (failed(visitFields(input, &op)))
+            return failure();
         }
       }
       if (validationOnly && op.getNumRegions()) {
@@ -847,10 +889,8 @@ struct Engine {
           if (inner == &op) return WalkResult::advance();
           if (failed(charge(1, inner))) return WalkResult::interrupt();
           for (Value value : inner->getResults()) {
-            auto leaves = paths(value.getType(), bindings, inner);
-            if (failed(leaves)) return WalkResult::interrupt();
-            for (auto path : *leaves)
-              if (failed(visit({value, path}))) return WalkResult::interrupt();
+            if (failed(visitFields(value, inner)))
+              return WalkResult::interrupt();
           }
           return WalkResult::advance();
         });
@@ -871,7 +911,7 @@ struct Engine {
           if (failed(analyze(child, *binding)))
             return failure();
         } else if (auto imported = dyn_cast<ModuleImportOp>(binding->owner)) {
-          if (failed(summary(imported, *binding)))
+          if (failed(boundImportSummary(imported, *binding)))
             return failure();
         }
         if (failed(isa<InstanceOp>(op)
@@ -880,12 +920,8 @@ struct Engine {
                                                  bindings)))
           return failure();
         for (auto input : instance->getOperands()) {
-          auto leaves = paths(input.getType(), bindings, instance);
-          if (failed(leaves))
+          if (failed(visitFields(input, instance)))
             return failure();
-          for (auto path : *leaves)
-            if (failed(visit({input, path})))
-              return failure();
         }
         // A result-free occurrence can still own checks or state. Retain its
         // Work after preparing inputs even when no output wire roots it.
@@ -933,6 +969,7 @@ struct Engine {
                   report.observe)))
             return failure();
           if (local.name == report.name &&
+              local.flattenedPath == report.flattenedPath &&
               ArrayRef<InstanceOp>(local.ownerPath) == suffix)
             return report.observe->emitOpError()
                    << "duplicate report name at logical owner across instances";

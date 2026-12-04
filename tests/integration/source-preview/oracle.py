@@ -289,12 +289,9 @@ def assert_design_top_run(payload: bytes) -> None:
     logs = [event for event in events if event["kind"] == "log"]
     reports = [event for event in events if event["kind"] == "report"]
     expected_logs = [
-        ("left", 0, 1, 100),
-        ("right", 0, 1, 200),
-        ("left", 1, 2, 0),
-        ("right", 1, 2, 0),
-        ("left", 2, 3, 3),
-        ("right", 2, 3, 10),
+        (name, epoch, epoch + 1, values[epoch // 2])
+        for epoch in range(6)
+        for name, values in (("left", (100, 0, 3)), ("right", (200, 0, 10)))
     ]
     actual_logs = [
         (
@@ -308,12 +305,9 @@ def assert_design_top_run(payload: bytes) -> None:
     assert actual_logs == expected_logs
 
     expected_reports = [
-        ("left", 0, 1, 0),
-        ("right", 0, 1, 0),
-        ("left", 1, 2, 3),
-        ("right", 1, 2, 10),
-        ("left", 2, 3, 3),
-        ("right", 2, 3, 10),
+        (name, epoch, epoch + 1, values[epoch // 2])
+        for epoch in range(6)
+        for name, values in (("left", (0, 3, 3)), ("right", (0, 10, 10)))
     ]
     actual_reports = [
         (
@@ -325,7 +319,7 @@ def assert_design_top_run(payload: bytes) -> None:
         for event in reports
     ]
     assert actual_reports == expected_reports
-    assert_runtime_result(result, status="TERMINATED", epoch=3, cycles=3, stop_reason=1)
+    assert_runtime_result(result, status="TERMINATED", epoch=6, cycles=6, stop_reason=0)
 
     stats = result["statistics"]
     assert type(stats) is list
@@ -337,69 +331,48 @@ def assert_hold_run(payload: bytes, *, limit: int) -> None:
     events, result = parse_jsonl(payload)
     assert events == []
     assert_runtime_result(
-        result, status="TERMINATED", epoch=limit, cycles=limit, stop_reason=1
+        result, status="TERMINATED", epoch=2 * limit, cycles=2 * limit, stop_reason=0
     )
 
 
-def assert_zero_rule_run(payload: bytes) -> None:
+def assert_zero_rule_run(payload: bytes, *, limit: int) -> None:
     events, result = parse_jsonl(payload)
     assert events == []
-    assert_runtime_result(result, status="QUIESCENT", epoch=0, cycles=0, stop_reason=0)
+    assert_runtime_result(result, status="TERMINATED", epoch=2 * limit, cycles=2 * limit, stop_reason=0)
 
 
 def assert_failure_run(payload: bytes) -> None:
     events, result = parse_jsonl(payload)
-    logs = [event for event in events if event["kind"] == "log"]
-    reports = [event for event in events if event["kind"] == "report"]
-    assert len(logs) == 1 and _integer_values(logs[0]) == (0,)
-    assert len(reports) == 1 and _integer_values(reports[0]) == (0,)
-    assert _u64_string(logs[0]["commit_epoch"]) == 1
-    assert_runtime_result(result, status="FAILED", epoch=1, cycles=1, stop_reason=0)
-    report_rows = [
-        row
-        for row in result["statistics"]  # type: ignore[union-attr]
-        if row["name"] == "last_successful_count"
-    ]
-    assert len(report_rows) == 1 and report_rows[0]["value"] == 0
+    assert_failure_events(events)
+    assert_runtime_result(result, status="FAILED", epoch=2, cycles=2, stop_reason=0)
+    stats = result["statistics"]
+    last_successful = [row for row in stats if row["name"] == "last_successful_count"]
+    assert len(last_successful) == 1 and last_successful[0]["value"] == 0
+
+
+def assert_failure_events(events: list[dict[str, object]]) -> None:
+    assert [event["kind"] for event in events] == ["log", "report"] * 2
+    for epoch in range(2):
+        for event in events[2 * epoch : 2 * epoch + 2]:
+            assert (_u64_string(event["evaluation_epoch"]),
+                    _u64_string(event["commit_epoch"])) == (epoch, epoch + 1)
+            assert _integer_values(event) == (0,)
 
 
 def assert_value_probe_run(payload: bytes, *, word: int) -> None:
     events, result = parse_jsonl(payload)
-    assert len(events) == 9
-    expected = [
-        ("log", "word", word),
-        ("log", "flag", True),
-        ("print", "value probe", None),
-    ] * 3
-    observed: list[tuple[str, str, object]] = []
-    for index, event in enumerate(events):
-        cycle = index // 3
-        assert _u64_string(event["evaluation_epoch"]) == cycle
-        assert _u64_string(event["commit_epoch"]) == cycle + 1
-        spec = event["spec"]
-        assert type(spec) is dict
-        if event["kind"] == "print":
-            assert spec == {
-                "items": [{"kind": "literal", "text": "value probe"}],
-                "sep": " ",
-                "end": "\n",
-            }
-            assert event["values"] == []
-            observed.append(("print", "value probe", None))
-        else:
-            assert event["kind"] == "log"
-            name = spec["event"]
-            value = event["values"][0]
-            assert type(value) is dict
-            if name == "word":
-                assert value["kind"] == "integer"
-                actual: object = int(value["value"])
-            else:
-                assert name == "flag" and value["kind"] == "bool"
-                actual = value["value"]
-            observed.append(("log", name, actual))
-    assert observed == expected
-    assert_runtime_result(result, status="TERMINATED", epoch=3, cycles=3, stop_reason=1)
+    assert len(events) == 18
+    for epoch in range(6):
+        rows = events[3 * epoch : 3 * epoch + 3]
+        for row in rows:
+            assert (_u64_string(row["evaluation_epoch"]),
+                    _u64_string(row["commit_epoch"])) == (epoch, epoch + 1)
+            assert row["kind"] == "log"
+        assert [row["spec"]["event"] for row in rows] == ["word", "flag", "value probe"]
+        assert rows[0]["values"] == [{"kind": "integer", "value": str(word)}]
+        assert rows[1]["values"] == [{"kind": "bool", "value": True}]
+        assert rows[2]["values"] == []
+    assert_runtime_result(result, status="TERMINATED", epoch=6, cycles=6, stop_reason=0)
 
 
 def assert_repeated_run_identical(first: bytes, second: bytes) -> None:

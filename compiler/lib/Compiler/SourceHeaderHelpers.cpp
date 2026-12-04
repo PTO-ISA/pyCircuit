@@ -1,4 +1,5 @@
 #include "SourceHeaderHelpers.h"
+#include "ArtifactDigest.h"
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -252,17 +253,54 @@ Attribute normalizedAttribute(Attribute attribute, StringRef key = {}) {
   return attribute;
 }
 
+std::string moduleContractDigest(Operation *declaration) {
+  NamedAttrList attrs(declaration->getAttrs());
+  attrs.erase("ac.origin");
+  std::string serialized;
+  llvm::raw_string_ostream stream(serialized);
+  normalizedAttribute(attrs.getDictionary(declaration->getContext())).print(stream);
+  return artifactSha256(stream.str());
+}
+
 bool sameDeclaration(Operation *definition, Operation *snapshot) {
-  if (definition->getName() != snapshot->getName() ||
-      definition->getAttrs().size() != snapshot->getAttrs().size() ||
-      normalizedAttribute(definition->getPropertiesAsAttribute()) !=
-          normalizedAttribute(snapshot->getPropertiesAsAttribute()))
+  if (definition->getName() != snapshot->getName())
     return false;
-  auto left = cast<DictionaryAttr>(normalizedAttribute(
-      DictionaryAttr::get(definition->getContext(), definition->getAttrs())));
-  auto right = cast<DictionaryAttr>(normalizedAttribute(
-      DictionaryAttr::get(snapshot->getContext(), snapshot->getAttrs())));
-  if (left != right || definition->getNumRegions() != snapshot->getNumRegions())
+  auto leftFunction = dyn_cast<func::FuncOp>(definition);
+  auto rightFunction = dyn_cast<func::FuncOp>(snapshot);
+  // A consumer publishes an imported helper as a private external declaration.
+  // It has no body and its private visibility is not part of the published
+  // contract; everything else must equal the owning definition.
+  bool externalHelper = leftFunction && rightFunction &&
+                        !leftFunction.isExternal() && rightFunction.isExternal();
+  // Op properties surface both through getPropertiesAsAttribute() and as
+  // entries of getAttrs(), so the visibility exemption applies to both.
+  auto withoutVisibility = [&](Attribute attributes) -> Attribute {
+    auto dictionary = dyn_cast<DictionaryAttr>(attributes);
+    if (!externalHelper || !dictionary)
+      return attributes;
+    SmallVector<NamedAttribute> fields;
+    for (NamedAttribute field : dictionary)
+      if (field.getName() != "sym_visibility")
+        fields.push_back(field);
+    return DictionaryAttr::get(dictionary.getContext(), fields);
+  };
+  if (normalizedAttribute(withoutVisibility(definition->getPropertiesAsAttribute())) !=
+      normalizedAttribute(withoutVisibility(snapshot->getPropertiesAsAttribute())))
+    return false;
+  auto normalizedAttrs = [&](Operation *operation) {
+    // The dictionary wrapper normalizes the top-level declaration role the
+    // same way as every nested role.
+    return normalizedAttribute(withoutVisibility(
+        DictionaryAttr::get(operation->getContext(), operation->getAttrs())));
+  };
+  if (normalizedAttrs(definition) != normalizedAttrs(snapshot))
+    return false;
+  // An external helper snapshot deliberately has no body. Its signature and
+  // source contract were validated by the owning unit; region equality applies
+  // only to two concrete definitions.
+  if (externalHelper)
+    return true;
+  if (definition->getNumRegions() != snapshot->getNumRegions())
     return false;
   for (auto [leftRegion, rightRegion] :
        llvm::zip(definition->getRegions(), snapshot->getRegions()))

@@ -47,6 +47,7 @@ def run_command(
     *,
     source: str,
     target: str,
+    ir: str = "structured",
     build_dir: str | None,
     toolchain: str | None,
     cycles: int | None,
@@ -60,6 +61,8 @@ def run_command(
 ) -> None:
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
+    if ir != "structured":
+        raise _DriverError("IR must be structured")
     if memory is not None and (
         inputs is not None
         or model is None
@@ -117,7 +120,7 @@ def run_command(
     package = installed / "share/pycircuit/cmake"
     if not (package / "pycircuitConfig.cmake").is_file():
         raise _DriverError(f"toolchain has no Runtime CMake package: {package}")
-    default_run = Path.cwd() / ".pycircuit_out/run" / directory.name
+    default_run = Path.cwd() / ".pycircuit_out/run" / directory.name / "structured"
     if execution:
         default_run = default_run / execution / (model or "system")
     build = Path(build_dir).resolve() if build_dir else (default_run / target).resolve()
@@ -143,6 +146,7 @@ def run_command(
                 "choose a separate build directory"
             )
         for key, selected in (
+            ("PYC_EXAMPLE_IR", ir),
             ("PYC_EXAMPLE_EXECUTION", execution),
             ("PYC_EXAMPLE_MODEL_TOP", model),
         ):
@@ -153,7 +157,7 @@ def run_command(
             ]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(
-                    "build directory belongs to another execution/model selection"
+                    "build directory belongs to another IR, execution or model selection"
                 )
     execution_receipt = build / "run-execution.json"
     execution_receipt.unlink(missing_ok=True)
@@ -181,6 +185,7 @@ def run_command(
         "PYCIRCUIT_SOURCE_COMPILER",
         "PYCIRCUIT_LINKER",
         "PYCIRCUIT_EMITTER",
+        "PYCIRCUIT_OPT",
         "PYCIRCUIT_NATIVE_BUILD",
     ):
         env.pop(name, None)
@@ -196,6 +201,7 @@ def run_command(
         f"-Dpycircuit_DIR={package}",
         "-DPYC_EXAMPLE_VERIFY=OFF",
         f"-DPYC_EXAMPLE_RUN_TARGET={target}",
+        f"-DPYC_EXAMPLE_IR={ir}",
     ]
     if execution is not None:
         configure.append(f"-DPYC_EXAMPLE_EXECUTION:STRING={execution}")
@@ -217,6 +223,14 @@ def run_command(
         env=env,
     )
     source_build_seconds = time.perf_counter() - compiled_at
+    structured_inputs = []
+    if ir == "structured":
+        structured_inputs = [
+            build / "structured/gfir.json",
+            build / "structured/design.gfir.mlir",
+        ]
+        if not all(path.is_file() for path in structured_inputs):
+            raise _DriverError("structured run did not publish its GFIR package")
     generated = build / target
     receipt = json.loads((generated / "generated.json").read_text())
     if memory is not None:
@@ -336,6 +350,7 @@ def run_command(
         "executable": str(executable),
     }
     candidates.extend(sorted(installed.glob("lib*/*pyc6_runtime*")))
+    candidates.extend(structured_inputs)
     candidates.append(generated / "generated.json")
     for item in receipt["files"]:
         relative = Path(item["path"])

@@ -1,19 +1,22 @@
-# ruff: noqa: N802,F841
+# ruff: noqa: N802,F823
+from typing import Annotated
+
 from pycircuit import log, module, report, rule
 
-from .types import Word
+from preview.types import CounterInput
 
 
 @module
-def Counter(incoming: Word, outgoing: Word):
-    count: Word = 0
+def Counter(incoming: Annotated[int, range(256)], outgoing: Annotated[int, range(256)],
+            control: CounterInput) -> Annotated[int, range(256)]:
+    count: Annotated[int, range(256)] = 0
 
-    @rule
-    def tick():
-        nonlocal count, outgoing
+    @rule(guard=lambda: control.enabled)
+    def tick() -> Annotated[int, range(256)]:
         log("info", "counter_tick", outgoing)
         report("count", count)
-        outgoing = count
+        previous = count
         count = incoming
+        return previous
 
-    tick()
+    return tick

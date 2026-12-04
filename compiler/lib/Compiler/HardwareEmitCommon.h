@@ -41,6 +41,7 @@ public:
   bool isSystem();
   bool managesChecks();
   bool isPhysical() const { return physical_; }
+  bool usesNamedDomains() const { return namedDomains_; }
   bool batchesPhysicalEvents() const;
   const ac::HardwareClockSourcePlan *causalClocks() const {
     return clockSources_ ? &*clockSources_ : nullptr;
@@ -74,9 +75,9 @@ public:
                                        mlir::Operation *site) const;
   mlir::FailureOr<std::string> staticValue(ac::StaticExprAttr expression,
                                            mlir::Operation *site) const;
-  bool isClosedStatic(ac::StaticExprAttr expression,
+  bool isClosedStatic(mlir::Attribute expression,
                       const ac::HardwareBindings &bindings = {}) const;
-  mlir::FailureOr<std::string> staticRtlValue(ac::StaticExprAttr expression,
+  mlir::FailureOr<std::string> staticRtlValue(mlir::Attribute expression,
                                               mlir::Operation *site) const;
   mlir::FailureOr<ac::HardwareBindings> rootBindings() const;
   mlir::FailureOr<std::string> rootPortMap(bool rtl = true);
@@ -119,6 +120,7 @@ public:
 private:
   mlir::LogicalResult prepareImpl(bool allowSourceChecks);
   bool physical_ = false;
+  bool namedDomains_ = false;
   std::optional<ac::HardwarePhysicalProjection> physicalProjection_;
   std::optional<ac::HardwareSourceCheckPlan> sourceChecks_;
   std::optional<ac::HardwareClockSourcePlan> clockSources_;
@@ -145,6 +147,9 @@ struct ObservationEmissionOccurrence {
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> path;
   llvm::SmallVector<std::pair<mlir::Operation *, uint64_t>> logicalOwnerPath;
 };
+mlir::FailureOr<std::string>
+observationInstance(const ObservationEmissionOccurrence &occurrence);
+
 struct ObservationEmissionPlan {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<ObservationEmissionSite>>
       definitions;
@@ -165,6 +170,16 @@ mlir::FailureOr<std::string> emissionMetadataJson(mlir::Attribute value,
                                                   mlir::Operation *site);
 mlir::FailureOr<std::string>
 observationSiteMetadataJson(ac::SourceObserveOp observe);
+llvm::StringRef cppObservationSupport();
+llvm::StringRef cppSystemClockSupport();
+void appendCppObservationDescriptor(llvm::raw_ostream &out,
+                                    const std::array<uint64_t, 5> &entry,
+                                    unsigned valueIndex, uint64_t groupSize,
+                                    uint64_t width);
+mlir::LogicalResult appendCppObservationMetadata(
+    llvm::raw_ostream &out, mlir::Operation *site, mlir::DictionaryAttr identity,
+    mlir::DictionaryAttr spec, llvm::StringRef kind, llvm::StringRef instance,
+    uint64_t ordinal, bool carriesValue, unsigned valueIndex, uint64_t groupSize);
 mlir::FailureOr<std::string>
 cppObservationRunnerMetadata(HardwareEmitContext &context);
 mlir::FailureOr<std::string>

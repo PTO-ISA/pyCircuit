@@ -62,6 +62,8 @@ def run(arguments, accepted=True):
 def compile_unit(name, target, imports=(), replace=False):
     arguments = [
         "compile",
+        "--ir",
+        "sac",
         "-c",
         source / name,
         "--source-root",
@@ -76,6 +78,10 @@ def compile_unit(name, target, imports=(), replace=False):
     if replace:
         arguments.append("--replace")
     return arguments
+
+
+def payload(unit, kind):
+    return unit / json.loads((unit / "unit.json").read_text())["files"][kind]
 
 
 def snapshot(target):
@@ -107,7 +113,7 @@ def constants(text):
             continue
         operation = expand(line.split(" : () ->", 1)[0])
         literal = re.findall(
-            r'kind = "integer", value = #ac\.math_int<(-?\d+)>', operation
+            r'\bvalue = #ac\.math_int<(-?\d+)>', operation
         )
         assert len(literal) == 1, operation
         values.append(int(literal[0]))
@@ -119,32 +125,38 @@ units.mkdir()
 child, parent = units / "child", units / "parent"
 run(compile_unit("child.py", child))
 assert {p.name for p in child.iterdir()} == {
-    "child.ac",
-    "child.interface.ac",
+    "child.sac",
+    "child.interface.sac",
     "child.d",
     "unit.json",
 }
-assert 0 in constants((child / "child.ac").read_text())
-assert 1 in constants((child / "child.ac").read_text())
+child_body = payload(child, "body")
+child_header = payload(child, "interface")
+child_dependencies = payload(child, "depfile")
+assert {0, 1} <= set(constants(child_body.read_text()))
 
 # Child source, body and depfile cannot be inputs to parent compile. Restore
 # only the two published artifacts before link, which needs the full closure.
 hidden = root / "hidden"
 hidden.mkdir()
-for path in (source / "child.py", child / "child.ac", child / "child.d"):
+for path in (source / "child.py", child_body, child_dependencies):
     path.rename(hidden / path.name)
 run(compile_unit("parent.py", parent, [child]))
-depfile = (parent / "parent.d").read_text()
-assert str(child / "child.interface.ac") in depfile
+depfile = payload(parent, "depfile").read_text()
+assert str(child_header) in depfile
 assert str(child / "unit.json") in depfile
 assert str(source / "child.py") not in depfile
-assert str(child / "child.ac") not in depfile
-assert str(child / "child.d") not in depfile
-for name in ("child.ac", "child.d"):
-    (hidden / name).rename(child / name)
+assert str(child_body) not in depfile
+assert str(child_dependencies) not in depfile
+for path in (child_body, child_dependencies):
+    (hidden / path.name).rename(path)
 
+top = "bindings.parent.Top"
+graph = root / "program.gfir"
 final = root / "program.ac"
-run(["link", child, parent, "--top", "bindings.parent.Top", "-o", final])
+link = ["link", "--ir", "structured", "--target", "gfir", child, parent, "--top", top]
+run([*link, "-o", graph])
+run(["link", "--from-gfir", graph, "--target", "final", "-o", final])
 final_hash = hashlib.sha256(final.read_bytes()).hexdigest()
 for target in ("cpp", "verilog"):
     output = root / target
@@ -152,26 +164,35 @@ for target in ("cpp", "verilog"):
     assert (output / "generated.json").is_file()
     assert hashlib.sha256(final.read_bytes()).hexdigest() == final_hash
 
+# The historical three-bit input fits a bound nine-bit Integer formal.
+fitting = units / "fitting_width"
+run(compile_unit("bad_width.py", fitting, [child]))
+fitting_graph = root / "fitting.gfir"
+run(["link", "--ir", "structured", "--target", "gfir", child, fitting,
+     "--top", "bindings.bad_width.Top", "-o", fitting_graph])
+run(["link", "--from-gfir", fitting_graph, "--target", "final",
+     "-o", root / "fitting.ac"])
+
+# Reuse the same call boundary with actuals that can exceed its declared range.
+invalid_source = (source / "bad_width.py").read_text().replace("range(1 << 3)", "range(1 << 10)")
+(source / "bad_width.py").write_text(invalid_source)
 bad = units / "bad_width"
 rejected = run(compile_unit("bad_width.py", bad, [child]), accepted=False)
-assert (
-    "boundary requires known integer source and destination kinds"
-    in rejected.stderr.lower()
-), rejected.stderr
+boundary = "expected '!ac.bits<9>', got '!ac.bits<10>'"
+assert boundary in rejected.stderr, rejected.stderr
 assert not bad.exists()
 # Failed replacement must preserve the previous same-owner publication.
 before = snapshot(parent)
-(source / "parent.py").write_text((source / "bad_width.py").read_text())
-run(compile_unit("parent.py", parent, [child], replace=True), accepted=False)
+(source / "parent.py").write_text(invalid_source)
+rejected = run(compile_unit("parent.py", parent, [child], replace=True), accepted=False)
+assert boundary in rejected.stderr, rejected.stderr
 assert snapshot(parent) == before
 
 # Link cannot obtain a missing child's body through a source fallback.
-(child / "child.ac").rename(hidden / "child.ac")
-missing = root / "missing.ac"
-run(
-    ["link", child, parent, "--top", "bindings.parent.Top", "-o", missing],
-    accepted=False,
-)
+child_body.rename(hidden / child_body.name)
+missing = root / "missing.gfir"
+rejected = run([*link, "-o", missing], accepted=False)
+assert "source-unit directory file set is not closed" in rejected.stderr, rejected.stderr
 assert not missing.exists()
 sys.stdout.write(
     "source module bindings: header-only compile, full closure, bool constants, dual emit, type rejection and publication protection passed\n"

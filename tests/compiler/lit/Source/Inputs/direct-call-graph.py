@@ -5,6 +5,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,7 @@ for name in (
     "scratch",
 ):
     parser.add_argument("--" + name, required=True)
+parser.add_argument("--optimizer")
 for name in ("iverilog", "vvp"):
     parser.add_argument("--" + name, default=shutil.which(name))
 parser.add_argument("--baseline-rejection", action="store_true")
@@ -37,6 +39,7 @@ env = dict(
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
     PYCIRCUIT_EMITTER=args.emitter,
+    PYCIRCUIT_OPT=args.optimizer or str(Path(args.linker).with_name("pycircuit-opt")),
 )
 commands = []
 
@@ -72,6 +75,43 @@ def snapshot(directory):
         for path in directory.rglob("*")
         if path.is_file()
     }
+
+
+def source_unit_files(directory):
+    receipt = json.loads((directory / "unit.json").read_text())
+    assert receipt["kind"] == "pycircuit-structured-source-unit", receipt
+    return {kind: directory / path for kind, path in receipt["files"].items()}
+
+
+def verify_pair(directory):
+    files = source_unit_files(directory)
+    run([args.linker, "--verify-only", "--body", files["body"],
+         "--header", files["interface"]])
+    return files
+
+
+def protected_snapshot(path):
+    return snapshot(path) if path.is_dir() else path.read_bytes()
+
+
+def verify_graph_instances(graph, owner, top):
+    expected = {
+        "Calls": {"Echo": 5, "Constant": 1},
+        "Graph": {"Side": 2},
+        "TupleComposition": {"Split": 2, "Singleton": 1, "Logical": 1},
+    }.get(top)
+    if expected is None:
+        return
+    module = re.search(
+        rf"^  gfir\.module @{re.escape(owner)}\([^\n]*\n(.*?)^  }}",
+        graph, re.MULTILINE | re.DOTALL,
+    )
+    assert module, owner
+    allocations = re.findall(r"^    gfir\.instance @([\w.]+) of @([\w.]+)",
+                             module[1], re.MULTILINE)
+    assert len({instance for instance, _ in allocations}) == sum(expected.values()), allocations
+    for name, count in expected.items():
+        assert sum(callee.endswith("." + name) for _, callee in allocations) == count, allocations
 
 
 DESIGN = """import pycircuit as ac
@@ -551,35 +591,35 @@ cases = {
 }
 
 diagnostics = {
-    "instance-rebinding": "Module call result cannot replace a protected binding or instance",
+    "instance-rebinding": "a Module local cannot rebind a declared owner, instance or imported binding",
     "arbitrary-local-forward": "unknown hardware value 'local'",
     "unknown-forward": "unknown hardware value 'missing'",
-    "rebound-future": "ambiguous forward module result 'b'",
-    "mutated-future": "ambiguous forward module result 'b'",
-    "indexed-mutation-future": "ambiguous forward module result 'b'",
-    "annotated-future": "unknown hardware value 'b'",
-    "definition-shadow-future": "ambiguous forward module result 'Later'",
-    "struct-shadow-future": "ambiguous forward module result 'Scalar'",
+    "rebound-future": "ambiguous forward graph result 'b'",
+    "mutated-future": "ambiguous forward graph result 'b'",
+    "indexed-mutation-future": "ambiguous forward graph result 'b'",
+    "annotated-future": "Module calls must bind in the Module graph scope",
+    "definition-shadow-future": "ambiguous forward graph result 'Later'",
+    "struct-shadow-future": "ambiguous forward graph result 'Scalar'",
     "runtime-controlled": "direct module calls under runtime control are unsupported",
-    "rule-local-call": "direct module calls are only admitted at module scope",
+    "rule-local-call": "Module calls must bind in the Module graph scope",
     "recursive-definition": "recursive module instantiation is unsupported",
     "dynamic-static-parameter-call": "hardware static reference must name an integer formal of its owning module",
-    "missing-actual": "missing or unsupported direct module argument for parameter 'value'",
-    "duplicate-actual": "repeated direct module argument",
-    "wrong-kind-actual": "unsigned boundary hardware type mismatch",
+    "missing-actual": "module call arguments differ from the callee declaration",
+    "duplicate-actual": "module call arguments differ from the callee declaration",
+    "wrong-kind-actual": "structured module value changes the hardware type",
     "wrong-nominal-actual": "struct constructor nominal type disagrees with destination",
-    "observed-cycle": "'ac.module' op combinational cycle in hardware field dependencies",
-    "self-cycle": "'ac.module' op combinational cycle in hardware field dependencies",
-    "dead-cycle": "'ac.module' op combinational cycle in hardware field dependencies",
-    "tuple-scalar-target": "tuple module result target arity must match its declaration",
-    "tuple-list-target": "tuple module result target arity must match its declaration",
-    "tuple-star-target": "tuple module result targets must be ordinary Names",
-    "tuple-nested-target": "tuple module result targets must be ordinary Names",
-    "tuple-short-target": "tuple module result target arity must match its declaration",
-    "tuple-long-target": "tuple module result target arity must match its declaration",
-    "tuple-duplicate-target": "tuple module result targets must be distinct Names",
-    "tuple-input-target": "tuple module result cannot write a protected owner",
-    "tuple-owner-target": "tuple module result cannot write a protected owner",
+    "observed-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
+    "self-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
+    "dead-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
+    "tuple-scalar-target": "SAC module assignment targets differ in count from the value results",
+    "tuple-list-target": "SAC module locals require Name targets",
+    "tuple-star-target": "SAC module locals require Name targets",
+    "tuple-nested-target": "SAC module locals require Name targets",
+    "tuple-short-target": "SAC module assignment targets differ in count from the value results",
+    "tuple-long-target": "SAC module assignment targets differ in count from the value results",
+    "tuple-duplicate-target": "tuple Module result targets must be distinct Names",
+    "tuple-input-target": "a Module local cannot rebind an input or allocation",
+    "tuple-owner-target": "a Module local cannot rebind a declared owner, instance or imported binding",
     "tuple-direct-return": "tuple module return requires an explicit Tuple with matching arity",
     "tuple-return-short": "tuple module return requires an explicit Tuple with matching arity",
     "tuple-return-swapped-nominals": "struct constructor nominal type disagrees with destination",
@@ -624,10 +664,12 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
         )
         sys.exit(0)
     compile_source(design, unit)
+    verify_pair(unit)
     reverse = source / "reverse.py"
     reverse.write_text(reordered)
     reverse_unit = build / "reverse-unit"
     compile_source(reverse, reverse_unit)
+    verify_pair(reverse_unit)
     history_leaf, history_wrapper = build / "history-leaf", build / "history-wrapper"
     history_units = {
         "design": build / "history-unit",
@@ -640,19 +682,17 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
     compile_source(leaf_source, history_leaf)
     hidden = build / "hidden-providers"
     hidden.mkdir()
-    # Published interfaces are sufficient for every dependent compilation.
-    for path in (
-        leaf_source,
-        history_leaf / "historical_leaf.ac",
-        history_leaf / "historical_leaf.d",
-    ):
+    # Published interfaces suffice while all provider implementations and
+    # provider Python files are hidden. Restore the implementations for link.
+    history_provider_files = {}
+    history_provider_files[leaf_source] = verify_pair(history_leaf)
+    for path in (leaf_source, *(history_provider_files[leaf_source][kind]
+                               for kind in ("body", "depfile"))):
         path.rename(hidden / path.name)
     compile_source(wrapper_source, history_wrapper, interfaces=[history_leaf])
-    for path in (
-        wrapper_source,
-        history_wrapper / "historical_wrapper.ac",
-        history_wrapper / "historical_wrapper.d",
-    ):
+    history_provider_files[wrapper_source] = verify_pair(history_wrapper)
+    for path in (wrapper_source, *(history_provider_files[wrapper_source][kind]
+                                  for kind in ("body", "depfile"))):
         path.rename(hidden / path.name)
     for variant in ("design", "reverse"):
         filename = "historical" if variant == "design" else "historical_reverse"
@@ -669,21 +709,15 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
         compile_source(
             path, history_units[variant], interfaces=[history_leaf, history_wrapper]
         )
-        dependencies = (history_units[variant] / (filename + ".d")).read_text()
-        for provider, basename in (
-            (history_leaf, "historical_leaf"),
-            (history_wrapper, "historical_wrapper"),
-        ):
-            assert str(provider / (basename + ".interface.ac")) in dependencies
-            for suffix in (".ac", ".d"):
-                assert str(provider / (basename + suffix)) not in dependencies
-            assert str(source / (basename + ".py")) not in dependencies
-    for provider, basename in (
-        (history_leaf, "historical_leaf"),
-        (history_wrapper, "historical_wrapper"),
-    ):
-        for suffix in (".ac", ".d"):
-            (hidden / (basename + suffix)).rename(provider / (basename + suffix))
+        dependencies = verify_pair(history_units[variant])["depfile"].read_text()
+        for provider_source, files in history_provider_files.items():
+            assert str(files["interface"]) in dependencies
+            for kind in ("body", "depfile"):
+                assert str(files[kind]) not in dependencies
+            assert str(provider_source) not in dependencies
+    for files in history_provider_files.values():
+        for kind in ("body", "depfile"):
+            (hidden / files[kind].name).rename(files[kind])
 
     tuple_provider_source = source / "tuple_provider.py"
     tuple_consumer_source = source / "tuple_consumer.py"
@@ -692,35 +726,25 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
     tuple_provider = build / "tuple-provider"
     tuple_consumer = build / "tuple-consumer"
     compile_source(tuple_provider_source, tuple_provider)
-    tuple_receipt = json.loads((tuple_provider / "unit.json").read_text())
-    tuple_interface = (tuple_provider / tuple_receipt["files"]["interface"]).read_text()
-    split_contract = next(
-        line
-        for line in tuple_interface.splitlines()
-        if 'sym_name = "graph_binding.tuple_provider.Split"' in line
-    )
-    assert 'output_names = ["result_0", "result_1", "result_2"]' in split_contract
-    assert 'ac.return_form = "tuple"' in split_contract
-    assert split_contract.count('source_kind = "nominal"') == 2
-    assert split_contract.count('source_kind = "fixed_bits"') >= 1
-    singleton_contract = next(
-        line
-        for line in tuple_interface.splitlines()
-        if 'sym_name = "graph_binding.tuple_provider.Singleton"' in line
-    )
-    assert 'output_names = ["result_0"]' in singleton_contract
-    assert 'ac.return_form = "tuple"' in singleton_contract
-    logical_contract = next(
-        line
-        for line in tuple_interface.splitlines()
-        if 'sym_name = "graph_binding.tuple_provider.Logical"' in line
-    )
-    assert 'output_names = ["result_0"]' in logical_contract
-    assert 'ac.return_form = "tuple"' in logical_contract
-    assert 'source_kind = "boolean"' in logical_contract
-    assert 'domain = #ac.source_domain<{kind = "bool"}>' in logical_contract
-    tuple_body = tuple_provider / tuple_receipt["files"]["body"]
-    tuple_depfile = tuple_provider / tuple_receipt["files"]["depfile"]
+    tuple_files = verify_pair(tuple_provider)
+    tuple_interface = tuple_files["interface"].read_text()
+    contracts = {
+        name: next(
+            line for line in tuple_interface.splitlines()
+            if f"sac.module.import @graph_binding.tuple_provider.{name}(" in line
+        )
+        for name in ("Split", "Singleton", "Logical")
+    }
+    nominal = lambda name: f'!ac.struct<"graph_binding.tuple_provider.{name}">'
+    assert (f"-> ({nominal('Header')}, {nominal('Payload')}, !ac.bits<1>)"
+            in contracts["Split"])
+    assert 'output_names = ["result_0", "result_1", "result_2"]' in contracts["Split"]
+    assert 'result_kinds = {result_2 = "fixed_bits"}' in contracts["Split"]
+    assert f"-> ({nominal('Header')})" in contracts["Singleton"]
+    assert 'output_names = ["result_0"]' in contracts["Singleton"]
+    assert 'output_names = ["result_0"]' in contracts["Logical"]
+    assert 'result_kinds = {result_0 = "boolean"}' in contracts["Logical"]
+    tuple_body, tuple_depfile = tuple_files["body"], tuple_files["depfile"]
     hidden_tuple_body = hidden / tuple_body.name
     hidden_tuple_depfile = hidden / tuple_depfile.name
     hidden_tuple_source = hidden / tuple_provider_source.name
@@ -728,9 +752,10 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
     tuple_body.rename(hidden_tuple_body)
     tuple_depfile.rename(hidden_tuple_depfile)
     compile_source(tuple_consumer_source, tuple_consumer, interfaces=[tuple_provider])
-    tuple_dependencies = (tuple_consumer / "tuple_consumer.d").read_text()
-    assert str(tuple_provider / "tuple_provider.interface.ac") in tuple_dependencies
+    tuple_dependencies = verify_pair(tuple_consumer)["depfile"].read_text()
+    assert str(tuple_files["interface"]) in tuple_dependencies
     assert str(tuple_body) not in tuple_dependencies
+    assert str(tuple_depfile) not in tuple_dependencies
     assert str(tuple_provider_source) not in tuple_dependencies
     hidden_tuple_source.rename(tuple_provider_source)
     hidden_tuple_body.rename(tuple_body)
@@ -743,6 +768,7 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
             for path in (
                 toolroot / "runtime/libpyc6_runtime.a",
                 toolroot / "lib/libpyc6_runtime.a",
+                toolroot / "lib64/libpyc6_runtime.a",
             )
             if path.is_file()
         ),
@@ -771,59 +797,22 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
             output = build / (top + "-" + variant)
             output.mkdir()
             final = output / "design_top.ac"
+            gfir = output / "structured"
             if variant == "tuple_consumer":
-                cli(
-                    "link",
-                    tuple_provider,
-                    tuple_consumer,
-                    "--top",
-                    "graph_binding.tuple_consumer.TupleComposition",
-                    "-o",
-                    final,
-                )
+                units = (tuple_provider, tuple_consumer)
+                owner = "graph_binding.tuple_consumer.TupleComposition"
             elif top in HISTORICAL_ROOTS:
                 module = "historical" if variant == "design" else "historical_reverse"
-                cli(
-                    "link",
-                    history_leaf,
-                    history_wrapper,
-                    history_units[variant],
-                    "--top",
-                    "graph_binding." + module + "." + top,
-                    "-o",
-                    final,
-                )
+                units = (history_leaf, history_wrapper, history_units[variant])
+                owner = f"graph_binding.{module}.{top}"
             else:
-                cli(
-                    "link",
-                    active_unit,
-                    "--top",
-                    "graph_binding." + variant + "." + top,
-                    "-o",
-                    final,
-                )
-            # Count actual semantic call occurrences within the requested owner.
-            text = final.read_text()
-            calls = [
-                line
-                for line in text.splitlines()
-                if "ac.instance(" in line
-                and "definition = @graph_binding." + variant + "." + top
-                in line.split("parameters =")[0]
-            ]
-            if top == "Calls":
-                assert (
-                    len(calls) == 6
-                ), calls  # five Echo sites and one zero-arg Constant
-                assert sum(".Echo" in line for line in calls) == 5
-                assert sum(".Constant" in line for line in calls) == 1
-            if top == "Graph":
-                assert len(calls) == 2 and all(".Side" in line for line in calls), calls
-            if top == "TupleComposition":
-                assert len(calls) == 4, calls
-                assert sum(".Split" in line for line in calls) == 2
-                assert sum(".Singleton" in line for line in calls) == 1
-                assert sum(".Logical" in line for line in calls) == 1
+                units = (active_unit,)
+                owner = f"graph_binding.{variant}.{top}"
+            cli("link", *units, "--top", owner, "--target", "gfir", "-o", gfir)
+            saved = snapshot(gfir)
+            verify_graph_instances(saved["design.gfir.mlir"].decode(), owner, top)
+            cli("link", "--from-gfir", gfir, "--target", "final", "-o", final)
+            assert snapshot(gfir) == saved
             for target in ("cpp", "verilog"):
                 cli("emit", final, "--target", target, "-o", output / target)
             receipt = json.loads((output / "cpp/generated.json").read_text())
@@ -925,30 +914,49 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
                     for row in four.splitlines()
                     if row.startswith(("WORK ", "MASK "))
                 ] == traces[0]
-            products.extend([final, output / "cpp", output / "verilog"])
+            products.extend([gfir, final, output / "cpp", output / "verilog"])
             summaries.append(
                 {"top": top, "variant": variant, "frames": frames, "masks": masks}
             )
 
+    # Combinational dependency legality belongs to the Structured GFIR
+    # program, after the separately valid SAC definitions are linked.
+    design.write_text(ordinary("    a = Single(first)\n    return a\n"))
+    cycle_control = build / "cycle-control-unit"
+    compile_source(design, cycle_control)
+    cycle_gfir = build / "cycle-control-gfir"
+    cycle_final = build / "cycle-control.ac"
+    cycle_top = "graph_binding.design.Top"
+    cli("link", cycle_control, "--top", cycle_top, "--target", "gfir", "-o", cycle_gfir)
+    cli("link", "--from-gfir", cycle_gfir, "--target", "final", "-o", cycle_final)
+    products.extend((cycle_gfir, cycle_final))
     before = snapshot(unit)
-    protected = {
-        path: snapshot(path) if path.is_dir() else path.read_bytes()
-        for path in products
-    }
+    protected = {path: protected_snapshot(path) for path in products}
+    cycle_cases = {"observed-cycle", "self-cycle", "dead-cycle"}
     for name, text in cases.items():
         design.write_text(text)
         (scratch / (name + ".py")).write_text(text)
         absent = build / ("invalid-" + name)
-        rejected = compile_source(design, absent, accepted=False)
+        if name in cycle_cases:
+            cycle_unit = build / (name + "-unit")
+            invalid_graph = build / (name + "-gfir")
+            compile_source(design, cycle_unit)
+            cli("link", cycle_unit, "--top", cycle_top, "--target", "gfir", "-o", invalid_graph)
+            cycle_before = snapshot(cycle_unit)
+            saved_before = snapshot(invalid_graph)
+            command = ("link", "--from-gfir", invalid_graph, "--target", "final")
+            rejected = cli(*command, "-o", absent, accepted=False)
+            replacement = cli(*command, "-o", cycle_final, "--replace", accepted=False)
+            assert snapshot(cycle_unit) == cycle_before
+            assert snapshot(invalid_graph) == saved_before
+        else:
+            rejected = compile_source(design, absent, accepted=False)
+            replacement = compile_source(design, unit, accepted=False, replace=True)
         assert diagnostics[name] in rejected.stderr, rejected.stderr
-        assert not absent.exists()
-        replacement = compile_source(design, unit, accepted=False, replace=True)
         assert diagnostics[name] in replacement.stderr, replacement.stderr
+        assert not absent.exists()
         assert snapshot(unit) == before
-        assert all(
-            (snapshot(path) if path.is_dir() else path.read_bytes()) == value
-            for path, value in protected.items()
-        )
+        assert all(protected_snapshot(path) == value for path, value in protected.items())
     inputs = [
         fixtures / ("direct-call-graph" + extension)
         for extension in (".py", ".cpp", ".sv")
@@ -957,14 +965,15 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
         json.dumps(
             {
                 "fixtures": {
-                    str(path.relative_to(repo)): hashlib.sha256(
+                    str(Path("tests/compiler/lit/Source/Inputs") / path.name): hashlib.sha256(
                         path.read_bytes()
                     ).hexdigest()
                     for path in inputs
                 },
                 "execution": summaries,
                 "historical_roots": HISTORICAL_ROOTS,
-                "rejected_cases": sorted(cases),
+                "rejected_cases": {name: "gfir-refine" if name in cycle_cases else "sac"
+                                   for name in sorted(cases)},
                 "protected_rejections": len(cases) * 2,
             },
             indent=2,

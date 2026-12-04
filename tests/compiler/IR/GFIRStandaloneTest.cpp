@@ -11,7 +11,7 @@
 // object whose symbols live in an archive this executable does not link
 // fails here at link time. It cannot bound closure GROWTH: an explicitly
 // added upper-layer dependency on GFIRDialect would still link. GFIRDialect
-// links ACIRCore + the shared interfaces; the configure-time
+// links ACIRCore; the configure-time
 // pycircuit_verify_layering walk (now accumulating every visited target)
 // guards the transitive direction (B1/B2 boundary record).
 namespace {
@@ -23,8 +23,11 @@ TEST(GFIRStandalone, LoadsAndResolvesItsOperations) {
   auto *dialect = context.getOrLoadDialect<acir::gfir::GFIRDialect>();
   ASSERT_TRUE(dialect != nullptr);
   EXPECT_EQ(dialect->getNamespace(), "gfir");
-  EXPECT_TRUE(mlir::RegisteredOperationName::lookup("gfir.state", &context));
-  EXPECT_TRUE(
+  EXPECT_TRUE(mlir::RegisteredOperationName::lookup("gfir.register", &context));
+  EXPECT_TRUE(mlir::RegisteredOperationName::lookup("gfir.read", &context));
+  EXPECT_TRUE(mlir::RegisteredOperationName::lookup("gfir.write", &context));
+  EXPECT_FALSE(mlir::RegisteredOperationName::lookup("gfir.state", &context));
+  EXPECT_FALSE(
       mlir::RegisteredOperationName::lookup("gfir.state.update", &context));
 }
 

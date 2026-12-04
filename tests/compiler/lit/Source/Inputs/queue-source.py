@@ -40,12 +40,17 @@ oracle_dir = repo / "tests/compiler/oracles/queue_source"
 evidence = Path(args.scratch).resolve()
 evidence.mkdir(parents=True, exist_ok=True)
 build = Path(tempfile.mkdtemp(prefix="queue-source-", dir=evidence))
+linker = Path(args.linker).resolve()
+optimizer = Path(
+    os.environ.get("PYCIRCUIT_OPT") or linker.with_name("pycircuit-opt" + linker.suffix)
+).resolve()
 env = dict(
     os.environ,
     PYTHONPATH=str(repo / "python"),
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=str(optimizer),
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -59,7 +64,7 @@ candidate_paths = [
     Path(args.source_compiler),
     Path(args.linker),
     Path(args.emitter),
-    Path(args.source_compiler).resolve().parent / "pycircuit-opt",
+    optimizer,
     Path(__file__).resolve(),
     fixtures / "queue-source.cpp",
     fixtures / "queue-source.sv",
@@ -195,15 +200,15 @@ def unit_payload(unit, kind):
 
 def queue_owners(unit):
     text = unit_payload(unit, "body").read_text()
-    assert '"ac.queue"' not in text
-    assert '"ac.queue.' not in text
+    module = None
     owners = []
     for line in text.splitlines():
-        if "ac.instance(" not in line or "@pycircuit.__builtins__.fifo_" not in line:
-            continue
-        match = re.search(r"definition = @([^,}]+)", line)
-        assert match, line
-        owners.append(match.group(1))
+        declaration = re.match(r'^\s*sac\.module @(?:"([^"]+)"|([-\w.$]+))\(', line)
+        if declaration:
+            module = declaration.group(1) or declaration.group(2)
+        elif re.match(r"^\s*%\S+ = sac\.queue @", line):
+            assert module is not None, line
+            owners.append(module)
     return owners
 
 
@@ -1374,22 +1379,22 @@ for target in ("cpp", "verilog"):
         "-o",
         build / ("legacy-structural-" + target),
     )
-for kind in ("body", "interface"):
+for kind, operation in (("body", "sac.module"), ("interface", "sac.module.import")):
     lines = [
         line
         for line in unit_payload(provider, kind).read_text().splitlines()
-        if 'sym_name = "q4_queue.provider.LegacyEcho"' in line
+        if line.lstrip().startswith(f"{operation} @q4_queue.provider.LegacyEcho(")
     ]
     assert len(lines) == 1, (kind, lines)
+    assert 'output_names = ["out"]' in lines[0], lines[0]
     assert all(
         attribute not in lines[0]
-        for attribute in (
-            "ac.return_form",
-            "ac.parameters",
-            "ac.result_constraints",
-            "ac.domain_inputs",
-        )
+        for attribute in ("ac.return_form", "argument_kinds =", "result_kinds =")
     ), lines[0]
+    if kind == "body":
+        assert "parameters = []" in lines[0], lines[0]
+    else:
+        assert "parameters =" not in lines[0], lines[0]
 protected_products.extend(
     (
         boundary_unit,
@@ -1420,81 +1425,67 @@ protected = {str(path): snapshot(path) for path in protected_products}
 rejections = []
 
 
-# A forged provider header and matching consumer snapshots cannot override the
-# unchanged provider body. Source-unit receipts are copied intact; only the
-# equal-width fixed-u1 authority is relabeled as a one-bit Integer.
+# A forged provider header and a matching consumer contract cannot override the
+# unchanged provider body. The alternate SAC units change fixed u1 to a one-bit
+# Integer while retaining the same hardware signature.
 forged_units = build / "forged-units"
 forged_units.mkdir()
-
-
-def copy_managed_unit(source, name):
-    destination = forged_units / name
-    shutil.copytree(source, destination)
-    source_control = source.parent / ("." + source.name + ".pycircuit-publication")
-    destination_control = forged_units / ("." + name + ".pycircuit-publication")
-    shutil.copytree(source_control, destination_control)
-    (destination_control / "owner.json").write_text(
-        json.dumps(
-            {"destination": name, "kind": "pycircuit-publication-control"},
-            separators=(",", ":"),
-        )
+alternate_units = []
+for name, module in (("provider", "LocalTwin"), ("consumer", "ScalarParent")):
+    root = forged_units / (name + "-input")
+    root.mkdir()
+    path = root / (name + ".py")
+    source = (designs / path.name).read_text()
+    if "from typing import Annotated" not in source:
+        source = "from typing import Annotated\n" + source
+    signature = f"def {module}(valid: ac.u1,"
+    assert source.count(signature) == 1, module
+    path.write_text(
+        source.replace(signature, f"def {module}(valid: Annotated[int, range(2)],")
     )
-    return destination
-
-
-forged_provider = copy_managed_unit(provider, "forged-provider")
-forged_consumer = copy_managed_unit(consumer, "forged-consumer")
-needle = 'source_kind = "fixed_bits"'
-replacement = (
-    'source_kind = "integer", domain = '
-    '#ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, '
-    "upper = #ac.math_int<2>}>"
+    unit = forged_units / name
+    compile_source(path, root, unit, alternate_units)
+    alternate_units.append(unit)
+alternate_provider, alternate_consumer = alternate_units
+alternate_header = unit_payload(alternate_provider, "interface").read_bytes()
+assert alternate_header != unit_payload(provider, "interface").read_bytes()
+assert (
+    unit_payload(consumer, "interface").read_bytes()
+    != unit_payload(alternate_consumer, "interface").read_bytes()
 )
-provider_header = unit_payload(forged_provider, "interface")
+cli(
+    "link",
+    alternate_provider,
+    alternate_consumer,
+    "--top",
+    "q4_queue.consumer.ScalarParent",
+    "-o",
+    forged_units / "alternate.ac",
+)
 
-
-def forge_local_twin(path):
-    lines = path.read_text().splitlines(keepends=True)
-    matches = [
-        index
-        for index, line in enumerate(lines)
-        if 'sym_name = "q4_queue.provider.LocalTwin"' in line and needle in line
-    ]
-    assert len(matches) == 1, (path, matches)
-    lines[matches[0]] = lines[matches[0]].replace(needle, replacement, 1)
-    path.write_text("".join(lines))
-
-
-forge_local_twin(provider_header)
-snapshot_mutations = 0
-for kind in ("body", "interface"):
-    path = unit_payload(forged_consumer, kind)
-    text = path.read_text()
-    if 'sym_name = "q4_queue.provider.LocalTwin"' in text and needle in text:
-        forge_local_twin(path)
-        snapshot_mutations += 1
-assert snapshot_mutations, "consumer must retain the provider declaration snapshot"
+forged_provider = forged_units / "published" / provider.name
+shutil.copytree(provider, forged_provider)
+control = "." + provider.name + ".pycircuit-publication"
+shutil.copytree(provider.parent / control, forged_provider.parent / control)
+unit_payload(forged_provider, "interface").write_bytes(alternate_header)
 forged_absent = build / "forged-absent.ac"
 forged = cli(
     "link",
     forged_provider,
-    forged_consumer,
+    alternate_consumer,
     "--top",
     "q4_queue.consumer.ScalarParent",
     "-o",
     forged_absent,
     code=1,
 )
-assert (
-    "published interface" in forged.stderr.lower()
-    or "contract" in forged.stderr.lower()
-)
+assert "SAC interface is stale or differs" in forged.stderr, forged.stderr
 assert not forged_absent.exists()
 protected_final = build / "consumer-ScalarParent/design.ac"
 forged = cli(
     "link",
     forged_provider,
-    forged_consumer,
+    alternate_consumer,
     "--top",
     "q4_queue.consumer.ScalarParent",
     "-o",
@@ -1502,10 +1493,7 @@ forged = cli(
     "--replace",
     code=1,
 )
-assert (
-    "published interface" in forged.stderr.lower()
-    or "contract" in forged.stderr.lower()
-)
+assert "SAC interface is stale or differs" in forged.stderr, forged.stderr
 assert {str(path): snapshot(path) for path in protected_products} == protected
 rejections.append(
     {

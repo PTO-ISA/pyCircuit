@@ -60,6 +60,7 @@ def _prefix() -> Path:
         prefix / "bin/pycircuit-source-unit",
         prefix / "bin/pycircuit-link",
         prefix / "bin/pycircuit-emit",
+        prefix / "bin/pycircuit-opt",
         prefix / "share/pycircuit/cmake/pycircuitConfig.cmake",
     )
     missing = [str(path) for path in required if not path.is_file()]
@@ -246,16 +247,16 @@ def _build_case(
     for source in sources:
         stem = source.stem
         unit = units[stem]
-        assert (unit / f"{stem}.ac").is_file()
-        assert (unit / f"{stem}.interface.ac").is_file()
+        assert (unit / f"{stem}.sac").is_file()
+        assert (unit / f"{stem}.interface.sac").is_file()
         receipt_path = unit / "unit.json"
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         assert receipt == {
-            "kind": "pycircuit-source-unit",
+            "kind": "pycircuit-structured-source-unit",
             "source": {"package": "measurement", "path": f"{stem}.py"},
             "files": {
-                "body": f"{stem}.ac",
-                "interface": f"{stem}.interface.ac",
+                "body": f"{stem}.sac",
+                "interface": f"{stem}.interface.sac",
                 "depfile": f"{stem}.d",
             },
         }
@@ -324,19 +325,19 @@ def test_distinct_leaf_invalidation_and_header_receipt_edges_are_independent(
     top_unit = units["design_top"]
     dependencies = _make_dependencies(top_unit / "design_top.d")
     for leaf in leaf_names:
-        assert str(units[leaf] / f"{leaf}.interface.ac") in dependencies
+        assert str(units[leaf] / f"{leaf}.interface.sac") in dependencies
         assert str(units[leaf] / "unit.json") in dependencies
-        assert str(units[leaf] / f"{leaf}.ac") not in dependencies
+        assert str(units[leaf] / f"{leaf}.sac") not in dependencies
 
     top_query = _ninja(
         build,
         "-t",
         "query",
-        str(top_unit / "design_top.ac"),
+        str(top_unit / "design_top.sac"),
     )
-    assert "units/leaf_0/leaf_0.interface.ac" in top_query
+    assert "units/leaf_0/leaf_0.interface.sac" in top_query
     assert "units/leaf_0/unit.json" in top_query
-    assert "units/leaf_0/leaf_0.ac" not in top_query
+    assert "units/leaf_0/leaf_0.sac" not in top_query
 
     # A leaf implementation edit rebuilds its producer and the root consumer,
     # and leaves every independent sibling unit byte- and mtime-identical. The
@@ -372,7 +373,7 @@ def test_distinct_leaf_invalidation_and_header_receipt_edges_are_independent(
     # producers stay independent.
     interface_leaf = source_by_name["leaf_1"]
     interface_unit = units["leaf_1"]
-    interface_before = (interface_unit / "leaf_1.interface.ac").read_bytes()
+    interface_before = (interface_unit / "leaf_1.interface.sac").read_bytes()
     header_watchers = tuple(units[name] for name in sorted(leaf_names - {"leaf_1"}))
     before_headers = _owned_snapshot(header_watchers)
     interface_leaf.write_text(
@@ -394,7 +395,7 @@ def test_distinct_leaf_invalidation_and_header_receipt_edges_are_independent(
             source_by_name["design_top"].resolve(): 1,
         }
     )
-    assert (interface_unit / "leaf_1.interface.ac").read_bytes() != interface_before
+    assert (interface_unit / "leaf_1.interface.sac").read_bytes() != interface_before
     assert _cli_actions(changed_interface)["link"] == 1
     assert _owned_snapshot(header_watchers) == before_headers
 

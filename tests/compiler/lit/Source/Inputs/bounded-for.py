@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -216,13 +217,17 @@ def compile_source(output, *, accepted=True, replace=False):
     return cli(*arguments, accepted=accepted)
 
 
-# The old compiler fails here with the bounded-loop diagnostic, establishing RED.
 compile_source(unit)
-published = (unit / "design.ac").read_text()
-assert 'kind = "iteration"' in published
-for ordinal in range(5):
-    if ordinal in (0, 1, 2, 4):
-        assert f"ordinal = {ordinal}" in published or f"ordinal = {ordinal} : i64" in published
+receipt = json.loads((unit / "unit.json").read_text())
+published = (unit / receipt["files"]["body"]).read_text()
+# SAC keeps the loop and its ordinal. The result checks below cover its iterations.
+loop = re.search(
+    r"^(?P<indent> +)[^\n]*\bsac\.loop range 5\b[^\n]*\{\n"
+    r"(?P<body>.*?)^(?P=indent)\}",
+    published,
+    flags=re.MULTILINE | re.DOTALL,
+)
+assert loop and "sac.ordinal" in loop["body"], published
 
 final = build / "top.ac"
 cli("link", unit, "--top", "bounded_for.design.Top", "-o", final)

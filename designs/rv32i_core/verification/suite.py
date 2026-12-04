@@ -16,6 +16,7 @@ def main():
     p.add_argument("--prefix", type=Path, required=True)
     p.add_argument("--programs", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--ir", choices=["structured"], default="structured")
     p.add_argument("--case", action="append")
     p.add_argument("--target", action="append", choices=["cpp", "verilog"])
     p.add_argument("--strategy", action="append", choices=["functional", "timing"])
@@ -26,9 +27,15 @@ def main():
         help="Select existing latency/reset scenarios without changing them",
     )
     a = p.parse_args()
+    strategies = a.strategy or ["timing", "functional"]
+    build_dir = a.output / "build"
+    if a.ir == "structured":
+        build_dir /= "structured"
+    targets = a.target or ["cpp", "verilog"]
     a.prefix = a.prefix.resolve()
     a.programs = a.programs.resolve()
     a.output = a.output.resolve()
+    build_dir = build_dir.resolve()
     a.output.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parents[1]
     cli = a.prefix / "bin/pycircuit"
@@ -73,15 +80,17 @@ def main():
             )
             config = cfgdir / "simulation.json"
             config.write_text(json.dumps(cfg, indent=2) + "\n")
-            for strategy in a.strategy or ["timing", "functional"]:
-                for target in a.target or ["cpp", "verilog"]:
-                    build = a.output / "build" / f"{strategy}-{target}"
+            for strategy in strategies:
+                for target in targets:
+                    build = build_dir / f"{strategy}-{target}"
                     out = a.output / "runs" / name / schedule / f"{strategy}-{target}"
                     out.mkdir(parents=True, exist_ok=True)
                     command = [
                         str(cli),
                         "run",
                         str(source),
+                        "--ir",
+                        a.ir,
                         "--model",
                         "rv32i_core.core.Core",
                         "--execution",
@@ -104,6 +113,7 @@ def main():
                     report = {
                         "case": name,
                         "schedule": schedule,
+                        "ir": a.ir,
                         "strategy": strategy,
                         "target": target,
                         "returncode": run.returncode,
@@ -114,6 +124,13 @@ def main():
                     try:
                         if run.returncode:
                             raise AssertionError("public run failed; see command.log")
+                        if (
+                            a.ir == "structured"
+                            and not (
+                                build / "structured" / "design.gfir.mlir"
+                            ).is_file()
+                        ):
+                            raise AssertionError("structured GFIR was not published")
                         current = build / "clocked-run"
                         for file in current.iterdir():
                             if file.is_file():

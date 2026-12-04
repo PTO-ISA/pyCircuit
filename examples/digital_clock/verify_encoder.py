@@ -96,6 +96,7 @@ test_inputs = {
     )
 }
 final = build / "digital_clock.ac"
+structured = build / "structured"
 run(
     [
         args.driver,
@@ -103,11 +104,20 @@ run(
         unit,
         "--top",
         "example_digital_clock.digital_clock.EncodeBcd",
+        "--target",
+        "gfir",
         "-o",
-        final,
+        structured,
         "--replace",
     ],
     "link",
+)
+run(
+    [
+        args.driver, "link", "--from-gfir", structured,
+        "--target", "final", "-o", final, "--replace",
+    ],
+    "lower",
 )
 for target in ("cpp", "verilog"):
     run(
@@ -241,6 +251,8 @@ proof.write_text(
     json.dumps(
         {
             "source_unit": str(unit),
+            "ir": "structured",
+            "structured_inputs": inventory(structured),
             "source_unit_inputs": unit_before,
             "test_inputs": test_inputs,
             "final_sha256": digest(final),

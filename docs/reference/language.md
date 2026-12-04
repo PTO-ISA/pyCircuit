@@ -924,13 +924,13 @@ propagates a hidden physical domain through ordinary module calls, including
 imported stateless parents. Queue domain propagation does not establish general
 source collection allocation or parameter-dependent Queue configuration.
 
-Both source forms produce ordinary `ac.instance` nodes referring to canonical
-native FIFO Modules. Typed accesses use `ac.method.call`; the existing transaction
-lowerer supplies their pins and verifies the final instance wiring. The physical
-FIFO also has a compiler-only committed-capacity output, independent of current
-requests. It is not a fourth Python output. C++ and Verilog retain the existing
-FIFO kernels; retired `ac.queue` and `ac.queue.push/pop/peek` IR operations reject.
-Python `ac.queue[T]` remains the public constructor syntax.
+Both source forms produce `sac.queue` with their declared Queue type. Structured
+GFIR represents the Queue as a native FIFO primitive and an instance. Its
+`gfir.call` operations carry the requested access. Hardware refinement connects
+the actual FIFO instance pins and verifies proposal wiring. The physical FIFO
+exposes a compiler-only committed-capacity output, independent of current
+requests. Python exposes three raw outputs. C++ and Verilog use the shared FIFO
+kernels.
 
 The named form may bind raw `in_valid`/`in_data` together or raw `out_ready` at
 construction. A raw-bound direction cannot also be driven transactionally, even

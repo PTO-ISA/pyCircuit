@@ -1,16 +1,22 @@
-# ruff: noqa: N802,F841
-from pycircuit import module
+# ruff: noqa: N802,F823
+from typing import Annotated
 
-from .counter import Counter
-from .types import Word
+from pycircuit import rule, system
+
+from preview.counter import Counter
+from preview.types import CounterInput
 
 
-@module
+@system
 def DesignTop():
-    left_input: Word = 3
-    right_input: Word = 10
-    left_output: Word = 100
-    right_output: Word = 200
+    left_input: Annotated[int, range(256)] = 3
+    right_input: Annotated[int, range(256)] = 10
+    left_output: Annotated[int, range(256)] = 100
+    right_output: Annotated[int, range(256)] = 200
+    left = Counter(left_input, left_output, CounterInput(enabled=True))
+    right = Counter(right_input, right_output, CounterInput(enabled=True))
 
-    left = Counter(left_input, left_output)
-    right = Counter(right_input, right_output)
+    @rule
+    def transfer() -> None:
+        left_output = left
+        right_output = right

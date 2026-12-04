@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import subprocess
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
 from ._driver import _DriverError, _validate_published_program
 from ._generated_bundle import _execution_metadata, _relative_file_path
-from ._native_verify import native_helper, verify_program_owner
+from ._native_verify import (
+    _native_failure_detail,
+    native_helper,
+    verify_program_owner,
+)
 from ._publication import (
     _paths_conflict,
     _paths_for,
@@ -277,76 +280,75 @@ def emit_command(
         _require_initialized_control(_paths_for(destination, fs), fs)
     helper = native_helper("emit")
     control = _paths_for(source, fs).control
-    with tempfile.TemporaryDirectory(prefix="pycircuit-emit-") as temporary:
-        saved = Path(temporary) / "design_top.ac"
-        while True:
-            inputs = []
-            snapshot = None
-            if fs.kind(control) is not None:
-                owner = _managed_owner(source, fs)
-                inputs.append(
-                    _PublicationInput(
-                        source,
-                        owner,
-                        _validate_published_program,
-                        _validate_published_program,
-                    )
+    while True:
+        inputs = []
+        snapshot = None
+        if fs.kind(control) is not None:
+            owner = _managed_owner(source, fs)
+            inputs.append(
+                _PublicationInput(
+                    source,
+                    owner,
+                    _validate_published_program,
+                    _validate_published_program,
                 )
-            else:
-                try:
-                    fs.require_kind(source, "file")
-                    snapshot = _read_stable_file_bytes(source)
-                except (OSError, ValueError, RuntimeError):
-                    if fs.kind(control) is not None:
-                        continue
-                    raise
+            )
+        else:
+            try:
+                fs.require_kind(source, "file")
+                snapshot = _read_stable_file_bytes(source)
+            except (OSError, ValueError, RuntimeError):
                 if fs.kind(control) is not None:
                     continue
-            with _publication_lock_set(
-                inputs=inputs,
-                outputs=[_PublicationOutput(destination, _validate_emitted_bundle)],
+                raise
+            if fs.kind(control) is not None:
+                continue
+        with _publication_lock_set(
+            inputs=inputs,
+            outputs=[_PublicationOutput(destination, _validate_emitted_bundle)],
+            filesystem=fs,
+        ) as locks:
+            if inputs:
+                snapshot = locks.snapshot(source, _read_stable_file_bytes)
+            elif fs.kind(control) is not None:
+                continue
+            # Parsing the locked snapshot from stdin gives parser fallback
+            # locations a stable name. Explicit source locations stay intact.
+            emitted = subprocess.run(
+                [str(helper), "-", "--target", target]
+                + (["--rtl-mode", rtl_mode] if target == "verilog" else []),
+                input=snapshot,
+                capture_output=True,
+                check=False,
+            )
+            if emitted.returncode:
+                detail = _native_failure_detail(emitted, fold=True)
+                raise _DriverError(f"native emit rejected final design: {detail}")
+            payload = json.loads(emitted.stdout)
+            files, receipt = _target_files(payload, target)
+            owner = _publication_owner_generated(
+                **payload["entry_source"],
+                definition=payload["entry"]["definition"],
+                target=target,
+            )
+
+            def build(stage: Path, files=files, receipt=receipt):
+                for relative, (text, _role) in files.items():
+                    path = stage / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                (stage / "generated.json").write_text(
+                    json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            return _publish_directory(
+                destination,
+                owner=owner,
+                build=build,
+                validate=_validate_emitted_bundle,
+                replace=replace,
                 filesystem=fs,
-            ) as locks:
-                if inputs:
-                    snapshot = locks.snapshot(source, _read_stable_file_bytes)
-                elif fs.kind(control) is not None:
-                    continue
-                saved.write_bytes(snapshot)
-                emitted = subprocess.run(
-                    [str(helper), str(saved), "--target", target]
-                    + (["--rtl-mode", rtl_mode] if target == "verilog" else []),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if emitted.returncode:
-                    detail = " ".join((emitted.stderr or emitted.stdout).split())
-                    raise _DriverError(f"native emit rejected final design: {detail}")
-                payload = json.loads(emitted.stdout)
-                files, receipt = _target_files(payload, target)
-                owner = _publication_owner_generated(
-                    **payload["entry_source"],
-                    definition=payload["entry"]["definition"],
-                    target=target,
-                )
-
-                def build(stage: Path, files=files, receipt=receipt):
-                    for relative, (text, _role) in files.items():
-                        path = stage / relative
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_text(text, encoding="utf-8")
-                    (stage / "generated.json").write_text(
-                        json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
-                        + "\n",
-                        encoding="utf-8",
-                    )
-
-                return _publish_directory(
-                    destination,
-                    owner=owner,
-                    build=build,
-                    validate=_validate_emitted_bundle,
-                    replace=replace,
-                    filesystem=fs,
-                    locks=locks,
-                )
+                locks=locks,
+            )

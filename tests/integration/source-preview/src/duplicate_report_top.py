@@ -1,16 +1,14 @@
 # ruff: noqa: N802,F841
-from pycircuit import module, report, rule
+from typing import Annotated
 
-from .types import Word
+from pycircuit import system, report, rule
 
 
-@module
+@system
 def DuplicateReportTop():
-    value: Word = 7
+    value: Annotated[int, range(256)] = 7
 
     @rule
     def observe_duplicate_report():
         report("same", value)
         report("same", value)
-
-    observe_duplicate_report()

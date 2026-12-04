@@ -10,6 +10,9 @@
 #include <limits>
 
 namespace acir::ac::detail {
+
+/// Limit for physically creating occurrences of compact helper and loop bodies.
+inline constexpr uint64_t maxExpansionOccurrences = 4096;
 /// Invocation-local work accounting. Saturation never permits wraparound to
 /// turn an unaffordable closure into an admitted one.
 class SourceCheckBudget {

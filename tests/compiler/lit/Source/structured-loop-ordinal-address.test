@@ -1,0 +1,3 @@
+# A loop ordinal used as a memory address compiles; a loop without carried
+# values ends in `sac.step() : ()`, which must round-trip through verification.
+# RUN: %python %S/Inputs/structured-loop-ordinal-address.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t

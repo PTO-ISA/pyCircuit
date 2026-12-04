@@ -11,6 +11,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import (
+    field_dependencies, module_header, parameter_kinds, runtime_archive, verify_packed_width_limit,
+)
+
 parser = argparse.ArgumentParser()
 for name in (
     "repo",
@@ -18,6 +22,7 @@ for name in (
     "linker",
     "emitter",
     "optimizer",
+    "dependency-checker",
     "cxx",
     "verilator",
     "iverilog",
@@ -36,6 +41,7 @@ env = dict(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.optimizer,
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -267,7 +273,7 @@ cases = {
     ),
     "unresolved-width": (
         scalar("ac.popcount(value)", base="ac.bits[MISSING]"),
-        "hardware static reference must name an integer formal",
+        "requires a positive resolved width",
     ),
     "width-over-u64": (
         scalar("ac.popcount(value)", base="ac.bits[1 << 64]"),
@@ -337,36 +343,7 @@ def dictionary(text):
     return dict(part.split(" = ", 1) for part in split_fields(text))
 
 
-def module_header(header, symbol):
-    return next(
-        line for line in header.splitlines() if f'sym_name = "{symbol}"' in line
-    )
 
-
-def parameter_kinds(header, symbol):
-    return {
-        json.loads(fields["name"]): dictionary(fields["constraint"][1:-1])[
-            "source_kind"
-        ]
-        for item in split_fields(
-            attribute(module_header(header, symbol), "ac.parameters")
-        )
-        for fields in [dictionary(item[1:-1])]
-    }
-
-
-def dependency_ports(header, symbol):
-    return {
-        json.loads(dictionary(output[1:-1])["path"])[0]: {
-            int(dictionary(item[1:-1])["port"].split()[0])
-            for item in split_fields(inputs[1:-1])
-        }
-        for entry in split_fields(
-            attribute(module_header(header, symbol), "dependency_summary")
-        )
-        for fields in [dictionary(entry[1:-1])]
-        for inputs, output in [(fields["inputs"], fields["output"])]
-    }
 
 
 with tempfile.TemporaryDirectory(prefix="popcount-", dir=scratch) as temporary:
@@ -410,15 +387,9 @@ with tempfile.TemporaryDirectory(prefix="popcount-", dir=scratch) as temporary:
         "value": '"fixed_bits"'
     }
     fixed_line = module_header(provider_header, "popcount_probe.provider.Fixed")
-    result_constraint = dictionary(
-        split_fields(attribute(fixed_line, "ac.result_constraints"))[0][1:-1]
-    )
-    assert result_constraint["source_kind"] == '"nominal"'
-    assert (
-        result_constraint["type"] == '!ac.struct<"popcount_probe.provider.FixedResult">'
-    )
+    assert '-> (!ac.struct<"popcount_probe.provider.FixedResult">)' in fixed_line
     logical_line = module_header(provider_header, "popcount_probe.provider.Logical")
-    assert "ac.result_constraints = " not in logical_line
+    assert 'result_kinds = {boolean = "boolean", integer = "integer"}' in logical_line
     (source / "provider.py").unlink()
     (source / "design.py").write_text(DESIGN)
     (scratch / "design.py").write_text(DESIGN)
@@ -475,7 +446,7 @@ def Top(value: ac.u5) -> Result:
             assert len(extracts) == 1
             natural = extracts[0]
             assert (
-                re.findall(r"#ac.math_int<([0-9]+)>", natural.rsplit("->", 1)[1])[-1]
+                re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", natural.rsplit("->", 1)[1])[-1]
                 == "7"
             )
             result_name = natural.strip().split(" = ", 1)[0]
@@ -486,7 +457,7 @@ def Top(value: ac.u5) -> Result:
             )
             assert 'mode = "zext"' in resize
             assert (
-                re.findall(r"#ac.math_int<([0-9]+)>", resize.rsplit("->", 1)[1])[-1]
+                re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", resize.rsplit("->", 1)[1])[-1]
                 == "13"
             )
         control_final = build / (name + ".ac")
@@ -501,14 +472,17 @@ def Top(value: ac.u5) -> Result:
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.ac").write_text(header)
-    (scratch / "provider.interface.ac").write_text(provider_header)
+    (scratch / "consumer.interface.sac").write_text(header)
+    (scratch / "provider.interface.sac").write_text(provider_header)
     parameters = parameter_kinds(header, "popcount_probe.design.Top")
     assert parameters == {
         **{f"w{w}": '"fixed_bits"' for w in WIDTHS},
         "state": '"nominal"',
     }, parameters
-    dependencies = dependency_ports(header, "popcount_probe.design.Top")
+    dependencies = field_dependencies(
+        cli, run, args.dependency_checker, (provider, unit), "popcount_probe.design.Top",
+        build / "field-dependencies",
+    )
     expected_dependencies = {f"n{w}": {index} for index, w in enumerate(WIDTHS)}
     expected_dependencies.update(
         widen1={0},
@@ -520,24 +494,18 @@ def Top(value: ac.u5) -> Result:
         nested73={17},
     )
     assert dependencies == expected_dependencies, dependencies
-    assert (
-        attribute(
-            module_header(header, "popcount_probe.design.Top"), "ac.domain_inputs"
-        )
-        == ""
-    )
     assert '"ac.bits.binary"' in body and '"ac.bits.extract"' in body
     assert all(f'"ac.{name}"' not in body for name in ("reg", "variable", "table"))
     # Natural K-bit extraction precedes any destination conversion.
     natural_widths = [
-        re.findall(r"#ac.math_int<([0-9]+)>", line.rsplit("->", 1)[1])[-1]
+        re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.rsplit("->", 1)[1])[-1]
         for line in body.splitlines()
         if '"ac.bits.extract"' in line
     ]
     assert {str(w.bit_length()) for w in WIDTHS if w > 1} <= set(
         natural_widths
     ), natural_widths
-    (scratch / "source-body.ac").write_text(body)
+    (scratch / "source-body.sac").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -563,19 +531,7 @@ def Top(value: ac.u5) -> Result:
         if row["path"].endswith(".cpp")
     ]
     assert cpp
-    toolroot = Path(args.source_compiler).resolve().parent.parent
-    runtime = next(
-        (
-            path
-            for path in (
-                toolroot / "runtime/libpyc6_runtime.a",
-                toolroot / "lib/libpyc6_runtime.a",
-            )
-            if path.is_file()
-        ),
-        None,
-    )
-    assert runtime is not None, "Runtime archive missing from this build/install"
+    runtime = runtime_archive(args.source_compiler)
     runner = output / "runner"
     run(
         [
@@ -676,7 +632,7 @@ def Top(value: ac.u5) -> Result:
     observe_unit = build / "observe-unit"
     compile_source("observe.py", observe_unit)
     observed_body = payload(observe_unit, "body").read_text()
-    assert '"ac.bits.extract"' in observed_body and '"ac.observe"' in observed_body
+    assert '"ac.bits.extract"' in observed_body and 'sac.effect report(' in observed_body
     observe_final = build / "observe.ac"
     cli(
         "link", observe_unit, "--top", "popcount_probe.observe.Top", "-o", observe_final
@@ -770,33 +726,17 @@ def Top(value: ac.u5) -> Result:
             line for line in huge_body.splitlines() if '"ac.bits.extract"' in line
         ]
         assert extractions
-        assert re.findall(r"#ac.math_int<([0-9]+)>", extractions[0].rsplit("->", 1)[1])[
+        assert re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", extractions[0].rsplit("->", 1)[1])[
             -1
         ] == str(width.bit_length())
         huge_final = build / f"huge-{width}.ac"
-        cli("link", huge, "--top", f"popcount_probe.huge_{width}.Top", "-o", huge_final)
-        protected_paths.extend((huge, huge_final))
-        before.update({str(path): managed(path) for path in (huge, huge_final)})
-        failures = {}
-        for target in ("cpp", "verilog"):
-            absent = build / f"huge-{width}-{target}"
-            rejected = cli("emit", huge_final, "--target", target, "-o", absent, code=1)
-            assert not absent.exists()
-            assert (
-                "exceeds the current Runtime bit-width capacity" in rejected.stderr
-            ), rejected.stderr
-            cli(
-                "emit",
-                huge_final,
-                "--target",
-                target,
-                "-o",
-                output / target,
-                "--replace",
-                code=1,
-            )
-            assert_protected()
-            failures[target] = rejected.stderr
+        huge_graph = huge_final.with_suffix(".gfir")
+        protected_paths.append(huge)
+        before[str(huge)] = managed(huge)
+        diagnostic = verify_packed_width_limit(
+            cli, huge, f"popcount_probe.huge_{width}.Top", huge_graph, huge_final, final,
+        )
+        assert_protected()
         huge_receipts.append(
             {
                 "width": width,
@@ -805,8 +745,8 @@ def Top(value: ac.u5) -> Result:
                 "stages": stages,
                 "body_bytes": len(huge_body.encode()),
                 "largest_literal_bits": max(value.bit_length() for value in literals),
-                "emission_diagnostics": failures,
-                "scope": "bounded compilation graph/literals; existing emission representation guard, no Runtime allocation claim",
+                "refinement_diagnostic": diagnostic,
+                "scope": "bounded compilation graph/literals; Structured physical layout guard, no Runtime allocation claim",
             }
         )
 
@@ -900,7 +840,7 @@ def Top(value: ac.u5) -> Result:
     assert not mismatch_final.exists()
     assert any(
         word in rejected.stderr.lower()
-        for word in ("match", "interface", "header", "hash")
+        for word in ("match", "interface", "header", "hash", "conflicting nominal type")
     ), rejected.stderr
     cli(
         "link",

@@ -233,6 +233,8 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
   auto samples = ac::getSystemSamples(root);
   if (failed(samples))
     return failure();
+  const bool sampleRootDomain =
+      controls->sampled.empty() && context.sourceChecks().managedSampling;
   std::string scheduleDeclaration, scheduleSteps, cycleGuard;
   auto controlNames =
       controls->sampled.empty()
@@ -273,17 +275,11 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
     auto name = observe.getSpec().getAs<StringAttr>("name");
     if (!name)
       return observe.emitOpError() << "report observation has no name";
-    std::string instance = "root";
-    for (auto [operation, lane] : occurrence.logicalOwnerPath) {
-      auto allocation = operation->getAttrOfType<StringAttr>("instance_name");
-      if (!allocation)
-        return operation->emitOpError() << "instance has no name";
-      instance += "/" + allocation.getValue().str();
-      if (isa<ac::CollectionOp>(operation))
-        instance += "[" + std::to_string(lane) + "]";
-    }
+    auto instance = observationInstance(occurrence);
+    if (failed(instance))
+      return failure();
     reports.push_back(
-        {occurrence.ordinal, std::move(instance), name.getValue().str()});
+        {occurrence.ordinal, std::move(*instance), name.getValue().str()});
   }
   llvm::sort(reports, [](const ReportOutput &left, const ReportOutput &right) {
     return std::tie(left.instance, left.name) <
@@ -316,6 +312,8 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
          "    .pyc_check_complete(pyc_check_complete),\n"
          "    .pyc_sampling_error(pyc_sampling_error),\n"
          "    .pyc_local_error(pyc_local_error)\n  );\n";
+  if (sampleRootDomain)
+    out << "  bit pyc_previous_clock = 1'b0;\n";
   for (const auto &report : reports)
     out << "  longint unsigned pyc_report_value_" << report.ordinal
         << " = 0;\n  longint unsigned pyc_report_update_" << report.ordinal
@@ -474,20 +472,14 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
         emissionMetadataJson(identity.get("registration"), observe);
     auto site = observationSiteMetadataJson(observe);
     auto spec = emissionMetadataJson(observe.getSpec(), observe);
-    if (failed(registration) || failed(site) || failed(spec))
+    auto instance = observationInstance(occurrence);
+    if (failed(registration) || failed(site) || failed(spec) || failed(instance))
       return failure();
-    std::string instance = "root";
-    for (auto [operation, lane] : occurrence.logicalOwnerPath) {
-      auto name = operation->getAttrOfType<StringAttr>("instance_name");
-      instance += "/" + name.getValue().str();
-      if (isa<ac::CollectionOp>(operation))
-        instance += "[" + std::to_string(lane) + "]";
-    }
     // Escape authored metadata before inserting format slots. No source text
     // is reserved as a placeholder: event names and literals may contain it.
     std::string record =
         displayLiteral("{\"kind\":" + jsonString(observe.getKind()) +
-                       ",\"instance\":" + jsonString(instance) +
+                       ",\"instance\":" + jsonString(*instance) +
                        ",\"registration\":" + jsonString(*registration) +
                        ",\"site\":" + jsonString(*site) +
                        ",\"evaluation_epoch\":\"") +
@@ -536,7 +528,14 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
          "        $fatal(1, \"pycircuit_sim: incomplete check snapshot "
          "at epoch %0d\", pyc_epoch);\n"
          "      end\n"
-         "      if (pyc_sampling_error !== 1'b0) begin\n"
+         "      if (pyc_sampling_error !== 1'b0";
+  if (sampleRootDomain) {
+    out << " || (levels[1] !== 1'b0 && levels[1] !== 1'b1)";
+    if (!context.resetIfOne())
+      out << " || (!pyc_previous_clock && levels[1] === 1'b1 && "
+             "levels[0] !== 1'b0 && levels[0] !== 1'b1)";
+  }
+  out << ") begin\n"
          "        pyc_phase = 3'd3; #1;\n"
          "        $fatal(1, \"pycircuit_sim: physical sampling check failed "
          "at epoch %0d\", pyc_epoch);\n"
@@ -554,8 +553,10 @@ FailureOr<std::string> systemSimulationTop(HardwareEmitContext &context,
          "at epoch %0d\", pyc_epoch);\n"
          "      end\n"
          "      pyc_root_commit_ok = 1'b1;\n"
-         "      pyc_phase = 3'd2; #1;\n"
-         "      pyc_publish_observations();\n"
+         "      pyc_phase = 3'd2; #1;\n";
+  if (sampleRootDomain)
+    out << "      pyc_previous_clock = levels[1];\n";
+  out << "      pyc_publish_observations();\n"
          "      pyc_phase = 3'd0;\n"
          "      pyc_root_commit_ok = 1'b0;\n"
          "      pyc_epoch = pyc_epoch + 1;\n"

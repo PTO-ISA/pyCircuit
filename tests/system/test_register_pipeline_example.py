@@ -1,23 +1,22 @@
-"""Public value register-pipeline example: source ownership and runtime oracle."""
+"""Register pipeline ownership and replay through saved Structured GFIR."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import shlex
 import shutil
-import subprocess
-import sys
-from collections import Counter
 from pathlib import Path
 
 import pytest
+from test_public_emit import _tree
+from test_source_system_execution import _bundle, _cli, _compile, _ok, _records, _run
 
 pytestmark = pytest.mark.system
-ROOT = Path(__file__).resolve().parents[2]
-EXAMPLE = ROOT / "examples/register_pipeline"
+
 SOURCES = ("types", "stage", "design_top")
+OBSERVATIONS = ("source", "middle", "output", "held")
+TOP = "checks.design_top.ExercisePipeline"
+
 HISTORY = [
     [254, 17, 99, 7],
     [255, 254, 17, 7],
@@ -26,330 +25,203 @@ HISTORY = [
     [2, 0, 0, 7],
     [3, 2, 0, 7],
 ]
+LAST_SAMPLE = [4, 3, 2, 7]
+BEFORE_RESET = [5, 4, 3, 7]
+TRAINING = ((0, 0), (1, 0)) * 7
+SAMPLES = TRAINING + ((0, 1), (1, 1)) + TRAINING
 
+TYPES = """\
+import pycircuit as ac
 
-def _prefix() -> Path:
-    prefix = Path(
-        os.environ.get(
-            "PYCIRCUIT_TEST_PREFIX", ROOT / ".pycircuit_out/record-verifier-install"
-        )
-    ).resolve()
-    required = (
-        prefix / "bin/pycircuit",
-        prefix / "share/pycircuit/toolchain-metadata.json",
-        prefix / "share/pycircuit/cmake/pycircuitConfig.cmake",
-        *(
-            prefix / "bin" / f"acir-{name}-harness"
-            for name in ("source-unit", "design", "cpp-source-parts")
-        ),
-    )
-    assert all(path.is_file() for path in required), f"incomplete prefix: {prefix}"
-    return prefix
+@ac.struct
+class Word:
+    value: ac.u8
+"""
 
+# Both stages share the same update logic and have distinct reset literals.
+STAGE = """\
+import pycircuit as ac
+from checks.types import Word
+""" + "".join(
+    f"""
+@ac.module
+def {name}(incoming: Word, enabled: bool) -> Word:
+    saved: Word = Word(value={initial})
 
-def _run(
-    command: list[str], *, cwd: Path, timeout: int = 900
-) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        env=os.environ.copy(),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=timeout,
-    )
-    assert result.returncode == 0, (
-        f"command failed ({result.returncode}): {command!r}\n"
-        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    )
-    return result
+    @ac.rule(guard=lambda: enabled)
+    def advance() -> None:
+        saved = incoming
 
+    return saved
+"""
+    for name, initial in (("StageFirst", 17), ("StageSecond", 99))
+)
 
-def _commands(output: str) -> list[list[str]]:
-    parsed = []
-    for line in output.splitlines():
-        try:
-            parsed.append(shlex.split(line))
-        except ValueError:
-            continue
-    return parsed
+DESIGN = f"""\
+import pycircuit as ac
+from checks.stage import StageFirst, StageSecond
+from checks.types import Word
 
+@ac.system(samples={SAMPLES!r})
+def ExercisePipeline():
+    source: Word = Word(value=254)
+    held: ac.u8 = 7
+    middle = StageFirst(source, source.value != 1)
+    output = StageSecond(middle, True)
 
-def _generated_files(bundle: Path) -> dict[str, dict[str, str]]:
-    receipt = json.loads((bundle / "generated.json").read_text(encoding="utf-8"))
-    assert all((bundle / row["path"]).is_file() for row in receipt["files"])
-    return {row["path"]: row for row in receipt["files"]}
+    @ac.rule
+    def advance() -> None:
+        source.value = source.value + 1
 
-
-def _source_groups(bundle: Path) -> dict[str, dict[str, object]]:
-    receipt = json.loads((bundle / "generated.json").read_text(encoding="utf-8"))
-    groups = receipt["source_groups"]
-    return {row["source"]["path"]: row for row in groups}
-
-
-def _assert_runtime_history(runner: Path, config: Path, events: Path) -> None:
-    quiet = _run([str(runner), "--config", str(config)], cwd=events.parent)
-    assert quiet.stdout == "", f"default runner emitted output: {quiet.stdout!r}"
-    assert quiet.stderr == "", f"default runner emitted diagnostics: {quiet.stderr!r}"
-
-    _run(
-        [str(runner), "--config", str(config), "--events", str(events)],
-        cwd=events.parent,
-    )
-    rows = [
-        json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()
-    ]
-    observations = [row for row in rows if row.get("kind") == "report"]
-    assert [row["spec"]["name"] for row in observations] == [
-        name for _ in HISTORY for name in ("source", "middle", "output", "held")
-    ]
-    actual = [
-        [int(row["values"][0]["value"]) for row in observations[i : i + 4]]
-        for i in range(0, len(observations), 4)
-    ]
-    assert actual == HISTORY
-
-
-REPLAY_CONSUMER = r"""#ifdef PYCIRCUIT_RTL_RUNNER
-#include "rtl_system.hpp"
-using ReplaySystem = PycircuitRtlSystem;
-#else
-#include "pycircuit_system.hpp"
-using ReplaySystem = FinalSystem;
-#endif
-#include <cstdint>
-#include <iostream>
-#include <utility>
-#include <vector>
-
-using Event = std::pair<std::uint32_t, std::uint64_t>;
-
-static bool run(ReplaySystem &model, std::vector<Event> &events) {
-  model.Reset();
-  for (unsigned cycle = 0; cycle < 7; ++cycle) {
-    const auto step = model.Step();
-    if (step == gfsim::SimStepResult::Failed ||
-        step == gfsim::SimStepResult::InvalidState)
-      return false;
-    for (const auto &report : model.Observations().Gauges())
-      events.emplace_back(report.stableOrdinal, report.value.bits);
-  }
-  return true;
-}
-
-int main() {
-  ReplaySystem model;
-  model.Build();
-  std::vector<Event> first, replay;
-  if (!run(model, first)) return 2;
-  if (!run(model, replay)) return 3;
-  if (first != replay) return 4;
-  if (first.size() != 28) {
-    std::cerr << "expected 28 events, got " << first.size() << '\n';
-    return 5;
-  }
-  for (const auto &[ordinal, value] : first)
-    std::cout << ordinal << ':' << value << '\n';
-  return 0;
-}
+    @ac.rule
+    def observe() -> None:
+        ac.report("source", source.value)
+        ac.report("middle", middle.value)
+        ac.report("output", output.value)
+        ac.report("held", held)
 """
 
 
+def _files(unit: Path) -> dict[str, str]:
+    return json.loads((unit / "unit.json").read_text(encoding="utf-8"))["files"]
+
+
+def _publish(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    source.mkdir()
+    for stem, text in zip(SOURCES, (TYPES, STAGE, DESIGN), strict=True):
+        (source / f"{stem}.py").write_text(text, encoding="utf-8")
+
+    units = tmp_path / "units"
+    units.mkdir()
+    types, stage, top = (units / stem for stem in SOURCES)
+    _ok(_compile(source, "types.py", types, ir="sac"))
+    _ok(_compile(source, "stage.py", stage, [types], ir="sac"))
+    provider_bytes = [_tree(unit) for unit in (types, stage)]
+    bodies = []
+    for stem, unit in (("types", types), ("stage", stage)):
+        (source / f"{stem}.py").unlink()
+        body = unit / _files(unit)["body"]
+        hidden = tmp_path / f"hidden-{stem}.sac"
+        body.rename(hidden)
+        bodies.append((body, hidden))
+    try:
+        _ok(_compile(source, "design_top.py", top, [types, stage], ir="sac"))
+    finally:
+        for body, hidden in bodies:
+            hidden.rename(body)
+    assert [_tree(unit) for unit in (types, stage)] == provider_bytes
+
+    dependencies = {
+        stage: [types],
+        top: [types, stage],
+    }
+    for unit, providers in dependencies.items():
+        depfile = (unit / _files(unit)["depfile"]).read_text(encoding="utf-8")
+        for provider in providers:
+            files = _files(provider)
+            assert str(provider / files["interface"]) in depfile
+            assert str(provider / "unit.json") in depfile
+            assert str(provider / files["body"]) not in depfile
+
+    package = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            *map(str, (types, stage, top)),
+            "--top",
+            TOP,
+            "--target",
+            "gfir",
+            "-o",
+            str(package),
+        )
+    )
+    saved = _tree(package)
+    assert set(saved) == {"gfir.json", "design.gfir.mlir"}
+    manifest = json.loads(saved["gfir.json"])
+    assert {entry["source"]["path"] for entry in manifest["sources"]} == {
+        f"{stem}.py" for stem in SOURCES
+    }
+    assembly = saved["design.gfir.mlir"].decode("utf-8")
+    assert '"ac.struct"' in assembly and "checks.types.Word" in assembly
+    stages = re.findall(
+        r"^\s*gfir\.instance @(\w+) of @(checks\.stage\.Stage\w+)",
+        assembly,
+        re.MULTILINE,
+    )
+    assert sorted(stages) == [
+        ("middle", "checks.stage.StageFirst"),
+        ("output", "checks.stage.StageSecond"),
+    ]
+
+    shutil.rmtree(source)
+    shutil.rmtree(units)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "register-pipeline.ac"
+    _ok(
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
+    )
+    assert _tree(package) == saved
+    registers = re.findall(
+        r"\bac\.instance\(.*\bcallee = @pycircuit\.__builtins__\.dffe?,",
+        final.read_text(encoding="utf-8"),
+    )
+    assert len(registers) == 4
+    return final
+
+
+def _check_observations(rows) -> None:
+    expected = [sample for sample in (*HISTORY, LAST_SAMPLE) for _ in range(2)]
+    # Both reset samples observe the disturbed Q. The rising sample then
+    # restores the initial contents for replay on the very next low sample.
+    expected = expected + [BEFORE_RESET, BEFORE_RESET] + expected
+    reports = [row for row in rows if row["kind"] == "report"]
+    assert len(reports) == len(expected) * len(OBSERVATIONS)
+    actual = []
+    for epoch, offset in enumerate(range(0, len(reports), len(OBSERVATIONS))):
+        sample = reports[offset : offset + len(OBSERVATIONS)]
+        assert [row["spec"]["name"] for row in sample] == list(OBSERVATIONS)
+        assert all(
+            int(row["evaluation_epoch"]) == epoch
+            and int(row["commit_epoch"]) == epoch + 1
+            for row in sample
+        )
+        assert all(
+            len(row["values"]) == 1 and row["values"][0]["kind"] == "integer"
+            for row in sample
+        )
+        actual.append([int(row["values"][0]["value"]) for row in sample])
+    assert actual == expected
+    results = [row for row in rows if row["kind"] == "result"]
+    assert len(results) == 1
+    assert results[0]["status"] == "TERMINATED"
+    assert int(results[0]["epoch_time"]) == len(SAMPLES)
+
+
 def test_register_pipeline_public_build_and_both_backends(tmp_path: Path) -> None:
-    prefix = _prefix()
-    cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
-    assert cmake and ninja, "register-pipeline system test requires CMake and Ninja"
-    assert shutil.which("verilator"), "register-pipeline test requires Verilator"
-
-    source_root = tmp_path / "example-tree"
-    source = source_root / "register_pipeline"
-    shutil.copytree(EXAMPLE, source)
-    (source_root / "counter").mkdir()
-    shutil.copy2(
-        ROOT / "cmake/prepare_output.py",
-        source_root / "counter/prepare_output.py",
-    )
-    build = tmp_path / "register-pipeline-build"
-    _run(
-        [
-            cmake,
-            "-S",
-            str(source),
-            "-B",
-            str(build),
-            "-G",
-            "Ninja",
-            f"-DPython3_EXECUTABLE={sys.executable}",
-            f"-DCMAKE_PREFIX_PATH={prefix}",
-        ],
-        cwd=tmp_path,
-    )
-
-    units = {stem: build / "units" / stem for stem in SOURCES}
-    for stem, unit in units.items():
-        query = _run(
-            [ninja, "-C", str(build), "-t", "query", str(unit / f"{stem}.ac")],
-            cwd=tmp_path,
-        ).stdout
-        assert str(source / f"{stem}.py") in query
-        if stem == "types":
-            continue
-        dependency = "types"
-        assert f"units/{dependency}/{dependency}.interface.ac" in query
-        assert f"units/{dependency}/unit.json" in query
-        assert f"units/{dependency}/{dependency}.ac" not in query
-        if stem == "design_top":
-            assert "units/stage/stage.interface.ac" in query
-            assert "units/stage/unit.json" in query
-            assert "units/stage/stage.ac" not in query
-
-    build_result = subprocess.run(
-        [ninja, "-C", str(build), "-v", "all"],
-        cwd=tmp_path,
-        env=os.environ.copy(),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=900,
-    )
-    compile_sources: Counter[str] = Counter()
-    emit_targets: Counter[str] = Counter()
-    for args in _commands(build_result.stdout):
-        if "compile" in args:
-            for index, arg in enumerate(args[:-1]):
-                if arg == "-c" and args[index + 1].endswith(".py"):
-                    compile_sources[Path(args[index + 1]).name] += 1
-                    break
-        if "emit" in args:
-            emit_targets.update(
-                target for target in ("cpp", "verilog") if target in args
-            )
-    assert compile_sources == Counter(
-        {f"{stem}.py": 1 for stem in SOURCES}
-    ), build_result.stdout
-    if build_result.returncode != 0:
-        pytest.fail(
-            "public example source compilation/link failed after all three independent "
-            f"producers ran:\n{build_result.stdout}\n{build_result.stderr}"
-        )
-    assert emit_targets == Counter({"cpp": 1, "verilog": 1})
-
-    final = build / "design_top.ac"
-    assert final.is_file()
-    final_hash = final.read_bytes()
-    mlir = final_hash.decode("utf-8")
-    assert mlir.count('"ac.reg"') == 4
-    assert mlir.count("ac.instance(") == 2
-
-    # Each target is emitted by its own public CLI process from this saved final.
-    bundles = {target: tmp_path / f"public-{target}" for target in ("cpp", "verilog")}
-    for target, output in bundles.items():
-        _run(
-            [
-                str(prefix / "bin/pycircuit"),
-                "emit",
-                str(final),
-                "--target",
-                target,
-                "-o",
-                str(output),
-                "--replace",
-            ],
-            cwd=tmp_path,
-        )
-        assert _generated_files(output)
-    assert final.read_bytes() == final_hash
-    cpp_groups = _source_groups(bundles["cpp"])
-    assert set(cpp_groups) == {f"{stem}.py" for stem in SOURCES}
-    assert not any(path.endswith(".cpp") for path in cpp_groups["types.py"]["files"])
-    for stem in ("stage", "design_top"):
-        assert any(path.endswith(".cpp") for path in cpp_groups[f"{stem}.py"]["files"])
-
-    runners: dict[str, Path] = {}
-    for target, bundle in bundles.items():
-        # Inject a test-only consumer into a temporary copy of the emitted project.
-        consumer_bundle = tmp_path / f"consumer-{target}"
-        shutil.copytree(bundle, consumer_bundle)
-        driver = consumer_bundle / "register_pipeline_reset_replay.cpp"
-        driver.write_text(REPLAY_CONSUMER, encoding="utf-8")
-        cmake_file = consumer_bundle / "CMakeLists.txt"
-        cmake_text = cmake_file.read_text(encoding="utf-8")
-        source_paths = [
-            path
-            for row in _source_groups(bundle).values()
-            for path in row["files"]
-            if path.endswith(".cpp" if target == "cpp" else ".sv")
-        ]
-        if target == "verilog":
-            # The source-group RTL does not include the runtime bridge modules.
-            source_paths.extend(
-                path
-                for path in ("design_top.sv", "runner_bridge.sv")
-                if (consumer_bundle / path).is_file()
-            )
-        source_paths = list(dict.fromkeys(source_paths))
-        append = (
-            "\nadd_executable(register_pipeline_reset_replay "
-            '"${CMAKE_CURRENT_SOURCE_DIR}/register_pipeline_reset_replay.cpp"\n'
-            + "".join(
-                f'  "${{CMAKE_CURRENT_SOURCE_DIR}}/{path}"\n' for path in source_paths
-            )
-            + ")\n"
-            + 'target_include_directories(register_pipeline_reset_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")\n'
-            + "target_link_libraries(register_pipeline_reset_replay PRIVATE pycircuit::pyc6_runtime)\n"
-        )
-        if target == "verilog":
-            block = re.search(
-                r"verilate\(pycircuit_system SOURCES.*?\n\s*VERILATOR_ARGS --Wno-fatal\)",
-                cmake_text,
-                re.S,
-            )
-            assert block, "generated Verilator CMake block missing"
-            replay_block = block.group(0).replace(
-                "verilate(pycircuit_system", "verilate(register_pipeline_reset_replay"
-            )
-            append += (
-                "\ntarget_compile_definitions(register_pipeline_reset_replay PRIVATE PYCIRCUIT_RTL_RUNNER VL_TIME_CONTEXT)\n"
-                + replay_block
-                + "\n"
-            )
-        cmake_file.write_text(cmake_text + append, encoding="utf-8")
-        model_build = tmp_path / f"model-{target}"
-        _run(
-            [
-                cmake,
-                "-S",
-                str(consumer_bundle),
-                "-B",
-                str(model_build),
-                "-G",
-                "Ninja",
-                f"-DCMAKE_PREFIX_PATH={prefix}",
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            ],
-            cwd=tmp_path,
-        )
-        _run([cmake, "--build", str(model_build), "--parallel", "4"], cwd=tmp_path)
-        runners[target] = model_build / "pycircuit_system"
-        replay = model_build / "register_pipeline_reset_replay"
-        compile_commands = json.loads(
-            (model_build / "compile_commands.json").read_text(encoding="utf-8")
-        )
+    final = _publish(tmp_path)
+    baseline = final.read_bytes()
+    transcripts = []
+    for target in ("cpp", "verilog"):
+        binary = _bundle(final, tmp_path, target)
+        bundle = tmp_path / target
+        receipt = json.loads((bundle / "generated.json").read_text(encoding="utf-8"))
+        assert all((bundle / row["path"]).is_file() for row in receipt["files"])
         if target == "cpp":
-            compiled_names = [Path(entry["file"]).name for entry in compile_commands]
+            groups = {
+                row["source"]["path"]: row["files"] for row in receipt["source_groups"]
+            }
+            assert set(groups) == {f"{stem}.py" for stem in SOURCES}
+            assert not any(path.endswith(".cpp") for path in groups["types.py"])
             for stem in ("stage", "design_top"):
-                assert compiled_names.count(f"{stem}.cpp") == 3
-            assert "types.cpp" not in compiled_names
-        replay_run = _run([str(replay)], cwd=tmp_path)
-        lines = [line.split(":", 1) for line in replay_run.stdout.splitlines()]
-        assert len(lines) == 28
-        expected = [value for row in HISTORY + [[4, 3, 2, 7]] for value in row]
-        assert [int(value) for _, value in lines] == expected
-
-    for target, runner in runners.items():
-        _assert_runtime_history(
-            runner,
-            source / "config.json",
-            tmp_path / f"{target}-events.jsonl",
-        )
+                assert any(path.endswith(".cpp") for path in groups[f"{stem}.py"])
+        for workers in (1, 2) if target == "cpp" else (1,):
+            arguments = ["--workers", str(workers)] if target == "cpp" else []
+            rows = _records(_ok(_run([str(binary), *arguments], timeout=30)))
+            _check_observations(rows)
+            transcripts.append([row for row in rows if row["kind"] != "result"])
+    assert transcripts[0] == transcripts[1] == transcripts[2]
+    assert final.read_bytes() == baseline

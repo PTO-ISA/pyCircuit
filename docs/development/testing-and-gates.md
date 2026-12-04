@@ -134,21 +134,21 @@ fallback dispatch. The language reference records the current source surface.
 | --- | --- |
 | Capture/source semantics | Accepted module/rule fixtures, source provenance, range/type rejection, autonomous declarations and explicit global-template bindings, current/next and child-state identity |
 | Unit compile and link | One producer per source, published interface use, complete closure, duplicate/missing/mismatched unit rejection, verified final artifact |
-| Saved anchors | Exact schema/spec/body/configuration identities, managed and portable snapshots, source removal and relocation, native direct rejection, explicit refinement, unchanged dual-target execution and failure rollback |
+| Saved Structured GFIR | Verified root and closure, content identity, source removal and relocation, explicit refinement, unchanged dual-target execution and failure rollback |
 | C++ emit | Source-owned module groups and `pycircuit_modules` CMake target, bound root arguments, Runtime-only consumer build and explicit test drivers |
 | Verilog emit | Same final artifact, source-owned RTL/map inventory, unsupported configuration rejection, target output preservation |
 | Runtime/package | Runtime-only install without LLVM discovery; CompilerDev install with LLVM/MLIR 22.1.8; exported target and external consumer smoke |
 | Hard break | Source, CLI, CMake, package and installed-payload scans show no active retired frontend/compiler/fallback |
 | Documentation | Active docs agree on profile, command path, unsupported contracts and current test selection |
 
-Source interface extraction has a standalone MLIR boundary:
-`pycircuit-opt --ac-extract-source-interface`. Its direct tests cover
-all-definition inference before replacement, exact signatures/metadata,
-Table/Collection dependencies, temporal Q cuts and rollback after input,
-analysis or staged-interface failure. Shared structural validators are tested
-separately from provider/canonical-builtin authority. Keep owning-summary
-tampering and public failed-replacement oracles; a range failure in the importer
-does not prove failure originating in the pass.
+Verify a compiled SAC implementation against its published interface with
+`pycircuit-link --verify-only --body unit/top.sac --header unit/top.interface.sac`.
+Use the implementation and interface paths recorded in the unit's `unit.json`.
+The pair check covers declaration identity and exact interface authority. Run
+`pycircuit link` on the real unit closure to check field dependencies, old-Q
+cuts and provider resolution. Exercise tampered interfaces, missing providers
+and failed replacement independently, and compare the previously published
+artifacts after each expected failure.
 
 Record optimization has a separate native gate for declaration-based forwarding,
 exact result types, dominance, source metadata, untouched scalar/effect operations,
@@ -221,16 +221,22 @@ passing lane or an older candidate. See the [source-unit workflow](source-unit-w
 for build ownership and the [language reference](../reference/language.md) for
 unsupported capabilities.
 
-## Routed anchor checks
+## Saved Structured GFIR checks
 
-The native `ACIRRoutedAnchorTests` executable separates local operation checks
-from standalone graph legality, including fresh-context parse/verify, state
-ownership and temporal cuts, metadata mutations and ordinary extern availability.
-Existing transaction-effect tests retain original-source authentication and add
-independent routed-to-physical mutation checks. A graph-only pass does not prove
-either transformation preserved its input.
+Publish and verify the graph separately from physical refinement. For a unit
+whose exported root is `demo.top.Top`, the public workflow is
 
-Run focused native tests before the API and example gates. Hardware-only budget
-regressions, failed-stage/output preservation, shared-definition state isolation
-and generated C++/four-state RTL execution remain required. The native routed
-link target does not establish high-level emission or public anchor packaging.
+```sh
+pycircuit link unit --top demo.top.Top --target gfir -o graph
+pycircuit link --from-gfir graph --verify-only
+pycircuit link --from-gfir graph --target final -o design.ac
+pycircuit-opt design.ac --ac-verify-hardware -o verified.ac
+pycircuit emit verified.ac --target cpp -o cpp
+pycircuit emit verified.ac --target verilog -o rtl
+```
+
+Use a fresh output directory for the replay. Remove or relocate the source
+units after graph publication when testing independent reload. Mutate saved
+content, ownership or closure and require rejection with the previous output
+intact. Retain hardware budgets, instance storage isolation and independent C++
+and four-state RTL execution checks at their respective boundaries.

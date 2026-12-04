@@ -36,6 +36,7 @@ def test_private_captured_payload_stalls_outer_rule_but_unused_input_does_not(tm
         _ok(_compile(source, "captured_validity_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
+    package = tmp_path / "captured-validity-gfir"
     final = tmp_path / "captured-validity.ac"
     _ok(
         _cli(
@@ -44,11 +45,15 @@ def test_private_captured_payload_stalls_outer_rule_but_unused_input_does_not(tm
             str(consumer),
             "--top",
             "checks.captured_validity_bench.ExerciseCapturedValidity",
+            "--target",
+            "gfir",
             "-o",
-            str(final),
+            str(package),
         )
     )
-    assert "ac.routed_output_validity" in final.read_text()
+    _ok(_cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final)))
+    assembly = final.read_text(encoding="utf-8")
+    assert "ac.output_validity" in assembly and '"ac.value.require"' in assembly
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     transcripts = []
     for target in ("cpp", "verilog"):

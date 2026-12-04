@@ -7,9 +7,15 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+
+extern "C" gfsim::WorkExecutor *makeBorrowedExecutor();
+extern "C" void destroyBorrowedExecutor(gfsim::WorkExecutor *);
+extern "C" void runBorrowedExecutor(gfsim::WorkExecutor *, const gfsim::WorkItem *);
 
 namespace {
 using namespace std::chrono_literals;
@@ -40,29 +46,22 @@ TEST(WorkExecutorTest, PositiveWorkerCountAndExactOnceBorrowedTasks) {
   }
 }
 
-TEST(WorkExecutorTest, TwoCallbacksActuallyOverlapAndJoinBeforeReturning) {
-  struct Gate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    unsigned entered = 0, finished = 0;
-    bool timeout = false;
-    static void work(void *p) {
-      auto &gate = *static_cast<Gate *>(p);
-      std::unique_lock lock(gate.mutex);
-      ++gate.entered;
-      gate.changed.notify_all();
-      if (!gate.changed.wait_for(lock, 5s, [&] { return gate.entered == 2; }))
-        gate.timeout = true;
-      ++gate.finished;
-    }
-  } gate;
-  gfsim::WorkExecutor executor(2);
-  const std::array tasks{gfsim::WorkItem{&gate, &Gate::work},
-                         gfsim::WorkItem{&gate, &Gate::work}};
+TEST(WorkExecutorTest, WideBatchWakesBothWorkerGroupsAfterIdle) {
+  constexpr std::size_t workers = 33;
+  std::array<std::atomic<unsigned>, workers> calls{};
+  std::array<gfsim::WorkItem, workers> tasks{};
+  for (std::size_t i = 0; i != calls.size(); ++i)
+    tasks[i] = {&calls[i], [](void *ptr) {
+                  ++*static_cast<std::atomic<unsigned> *>(ptr);
+                }};
+  gfsim::WorkExecutor executor(tasks.size());
   executor.run(tasks);
-  EXPECT_FALSE(gate.timeout);
-  EXPECT_EQ(gate.entered, 2u);
-  EXPECT_EQ(gate.finished, 2u);
+  std::this_thread::sleep_for(2ms);
+  executor.run(std::span(tasks).first(3));
+  std::this_thread::sleep_for(2ms);
+  executor.run(tasks);
+  for (std::size_t i = 0; i != calls.size(); ++i)
+    EXPECT_EQ(calls[i].load(), i < 3 ? 3u : 2u);
 }
 
 TEST(WorkExecutorTest, EveryTaskFinishesAndEarliestIndexFailureWins) {
@@ -117,37 +116,135 @@ TEST(WorkExecutorTest, EveryTaskFinishesAndEarliestIndexFailureWins) {
       } catch (const std::runtime_error &error) {
         EXPECT_STREQ(error.what(), "0");
       }
+      EXPECT_FALSE(executor.isWorkerThread());
       for (const auto &count : counts)
         EXPECT_EQ(count.load(), run + 1);
     }
   }
 }
 
-TEST(WorkExecutorTest, SamePoolNestedRunCannotDeadlock) {
+TEST(WorkExecutorTest, FailedBatchReleasesCallbackExceptions) {
+  struct Failure {
+    std::shared_ptr<int> payload;
+  };
+  auto first = std::make_shared<int>(1);
+  auto second = std::make_shared<int>(2);
+  std::weak_ptr<int> firstLifetime = first, secondLifetime = second;
+  auto work = [](void *ptr) {
+    throw Failure{std::move(*static_cast<std::shared_ptr<int> *>(ptr))};
+  };
+  const std::array tasks{gfsim::WorkItem{&first, work},
+                         gfsim::WorkItem{&second, work}};
+  gfsim::WorkExecutor executor(2);
+  EXPECT_THROW(executor.run(tasks), Failure);
+  EXPECT_TRUE(firstLifetime.expired());
+  EXPECT_TRUE(secondLifetime.expired());
+}
+
+TEST(WorkExecutorTest, CallerAndWorkerRunNestedTasksOnTheirOwnThreads) {
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned entered = 0;
+  };
   struct Parent {
     gfsim::WorkExecutor &executor;
-    std::array<std::atomic<unsigned>, 2> children{};
+    Gate &gate;
+    std::thread::id thread{};
+    std::array<std::thread::id, 2> children{};
     static void work(void *p) {
       auto &self = *static_cast<Parent *>(p);
+      self.thread = std::this_thread::get_id();
+      if (self.executor.workers() == 2) {
+        std::unique_lock lock(self.gate.mutex);
+        ++self.gate.entered;
+        self.gate.changed.notify_all();
+        if (!self.gate.changed.wait_for(lock, 5s, [&] { return self.gate.entered == 2; }))
+          throw std::runtime_error("two parent callbacks did not overlap");
+      }
       std::array<gfsim::WorkItem, 2> inner{};
       for (unsigned i = 0; i < inner.size(); ++i)
         inner[i] = {&self.children[i], [](void *q) {
-                      ++*static_cast<std::atomic<unsigned> *>(q);
+                      *static_cast<std::thread::id *>(q) = std::this_thread::get_id();
                     }};
       self.executor.run(inner);
     }
   };
   for (unsigned workers : {1u, 2u}) {
     gfsim::WorkExecutor executor(workers);
-    Parent first{executor}, second{executor};
+    Gate gate;
+    Parent first{executor, gate}, second{executor, gate};
     const std::array tasks{gfsim::WorkItem{&first, &Parent::work},
                            gfsim::WorkItem{&second, &Parent::work}};
     executor.run(tasks);
-    for (const auto &count : first.children)
-      EXPECT_EQ(count.load(), 1u);
-    for (const auto &count : second.children)
-      EXPECT_EQ(count.load(), 1u);
+    EXPECT_FALSE(executor.isWorkerThread());
+    const auto caller = std::this_thread::get_id();
+    EXPECT_TRUE(first.thread == caller || second.thread == caller);
+    EXPECT_EQ(first.thread == second.thread, workers == 1);
+    for (const auto &parent : {&first, &second})
+      for (const auto &child : parent->children)
+        EXPECT_EQ(child, parent->thread);
   }
+}
+
+TEST(WorkExecutorTest, BorrowedPoolWorkersCanReenterOuterPool) {
+  gfsim::WorkExecutor outer;
+  const std::unique_ptr<gfsim::WorkExecutor, decltype(&destroyBorrowedExecutor)>
+      inner(makeBorrowedExecutor(), &destroyBorrowedExecutor);
+  struct Nested {
+    gfsim::WorkExecutor &outer, &inner;
+    std::atomic<unsigned> calls{0};
+  } nested{outer, *inner};
+  const gfsim::WorkItem enter{&nested, [](void *ptr) {
+    auto &state = *static_cast<Nested *>(ptr);
+    const gfsim::WorkItem reenter{&state, [](void *context) {
+      auto &nested = *static_cast<Nested *>(context);
+      // A missing inherited frame would make run() wait on the caller.
+      if (!nested.outer.isWorkerThread())
+        return;
+      const gfsim::WorkItem count{&nested.calls, [](void *value) {
+        ++*static_cast<std::atomic<unsigned> *>(value);
+      }};
+      nested.outer.run(std::span(&count, 1));
+    }};
+    const std::array callbacks{reenter, reenter};
+    state.inner.run(callbacks);
+  }};
+  outer.run(std::span(&enter, 1));
+  EXPECT_EQ(nested.calls.load(), 2u);
+  EXPECT_FALSE(outer.isWorkerThread());
+  EXPECT_FALSE(inner->isWorkerThread());
+}
+
+TEST(WorkExecutorTest, WorkerInheritsBothVisibleImageFrames) {
+  using Borrowed = std::unique_ptr<gfsim::WorkExecutor, decltype(&destroyBorrowedExecutor)>;
+  gfsim::WorkExecutor host;
+  const Borrowed middle(makeBorrowedExecutor(), &destroyBorrowedExecutor);
+  const Borrowed leaf(makeBorrowedExecutor(), &destroyBorrowedExecutor);
+  struct Nested {
+    gfsim::WorkExecutor &host, &middle, &leaf;
+    std::atomic<unsigned> calls{0};
+  } nested{host, *middle, *leaf};
+  const gfsim::WorkItem enter{&nested, [](void *ptr) {
+    auto &state = *static_cast<Nested *>(ptr);
+    const gfsim::WorkItem borrow{&state, [](void *context) {
+      auto &state = *static_cast<Nested *>(context);
+      const gfsim::WorkItem check{&state, [](void *checkContext) {
+        auto &state = *static_cast<Nested *>(checkContext);
+        // Missing either ancestry link would block on an outer active pool.
+        if (state.host.isWorkerThread() && state.middle.isWorkerThread())
+          ++state.calls;
+      }};
+      const std::array checks{check, check};
+      state.leaf.run(checks);
+    }};
+    runBorrowedExecutor(&state.middle, &borrow);
+  }};
+  host.run(std::span(&enter, 1));
+  EXPECT_EQ(nested.calls.load(), 2u);
+  EXPECT_FALSE(host.isWorkerThread());
+  EXPECT_FALSE(middle->isWorkerThread());
+  EXPECT_FALSE(leaf->isWorkerThread());
 }
 
 class ParallelRoot final : public gfsim::SimModule {

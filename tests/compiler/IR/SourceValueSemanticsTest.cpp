@@ -256,6 +256,24 @@ TEST_F(SourceValueSemanticsTest, IntegerComparisonsRemainExactBeyondHostWidth) {
                 {integer("-18446744073709551617"), integer("-1")}, true);
 }
 
+TEST_F(SourceValueSemanticsTest, EveryFiniteOrderingPredicateReturnsBoolean) {
+  auto compare = [&](int lower, int upper, int right) {
+    auto rhs = integer(std::to_string(right));
+    for (int sample = lower; sample < upper; ++sample) {
+      SCOPED_TRACE(sample);
+      auto lhs = integer(std::to_string(sample));
+      expectBoolean(ValueOpcode::Eq, {lhs, rhs}, sample == right);
+      expectBoolean(ValueOpcode::Ne, {lhs, rhs}, sample != right);
+      expectBoolean(ValueOpcode::Lt, {lhs, rhs}, sample < right);
+      expectBoolean(ValueOpcode::Le, {lhs, rhs}, sample <= right);
+      expectBoolean(ValueOpcode::Gt, {lhs, rhs}, sample > right);
+      expectBoolean(ValueOpcode::Ge, {lhs, rhs}, sample >= right);
+    }
+  };
+  compare(-3, 4, -1);
+  compare(0, 8, 3);
+}
+
 TEST_F(SourceValueSemanticsTest, BooleansAndIntegerZeroOrOneAreDifferentKinds) {
   for (bool bit : {false, true}) {
     expectBoolean(ValueOpcode::Not, {boolean(bit)}, !bit);

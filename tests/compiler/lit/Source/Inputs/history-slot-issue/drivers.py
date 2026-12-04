@@ -129,29 +129,6 @@ def cpp_config(system_header, provider_header, kind):
                 f"bits({right_payload if path == right else path + '->pyc_instance_slot_payload_state'}->current(0).q)",
                 f"queue_bits(*{root}->{outgoing}, 1)",
             ]
-        control_wires = {}
-        for side, path, incoming, outgoing in (
-            ("left", left, fifo[0], fifo[2]),
-            ("right", right, fifo[1], fifo[3]),
-        ):
-            inp, out = incoming.removesuffix("_state"), outgoing.removesuffix("_state")
-            for port, base in (("in", inp), ("out", out)):
-                for label, actual in (
-                    ("ready", "ready"),
-                    ("available", "valid"),
-                    ("head", "data"),
-                ):
-                    control_wires[f"{side}_{port}_{label}"] = (
-                        f"{root}->{base}_{actual}.element(0)"
-                    )
-            result = f"{path}->result.element(0).packed()"
-            control_wires.update(
-                {
-                    f"{side}_capture": f"gfsim::wire<gfsim::Bits<1>>::fromPacked(gfsim::extract<1>({result}, 9))",
-                    f"{side}_publish": f"gfsim::wire<gfsim::Bits<1>>::fromPacked(gfsim::extract<1>({result}, 8))",
-                    f"{side}_publish_data": f"gfsim::wire<gfsim::Bits<8>>::fromPacked(gfsim::extract<8>({result}, 0))",
-                }
-            )
 
     else:
         root += "->" + child(section, "issue")
@@ -171,48 +148,7 @@ def cpp_config(system_header, provider_header, kind):
             for i in range(4)
         ]
         image += [f"queue_bits(*{root}->{fifo[2]}, 1)"]
-        names = (
-            "allocation_ready",
-            "allocation_available",
-            "allocation_head",
-            "wakeup_ready",
-            "wakeup_available",
-            "wakeup_head",
-            "issued_ready",
-            "issued_available",
-            "issued_head",
-            "allocation_capture",
-            "wakeup_capture",
-            "allocation_install",
-            "wakeup_release",
-            "selected",
-            "publish",
-            "publish_data",
-        )
-        # IssuePorts preserves declaration order; inspect actual packed output
-        # bits through that interface, independently of expected vector values.
-        widths = {name: 27 if name in {"allocation_head", "issued_head", "publish_data"}
-                  else 9 if name == "wakeup_head" else 1 for name in names}
-        offset = 0
-        control_wires = {}
-        for name in reversed(names):
-            width = widths[name]
-            control_wires[name] = (
-                f"gfsim::wire<gfsim::Bits<{width}>>::fromPacked("
-                f"gfsim::extract<{width}>({root}->result.element(0).packed(), {offset}))")
-            offset += width
-        control_wires = {name: control_wires[name] for name in names}
-    controls = "\n".join(
-        f'out += "{name}=" + std::to_string(unsigned_value({wire})) + ";";'
-        for name, wire in control_wires.items()
-    )
-    return (
-        "auto snapshot = [&]() { return "
-        + " + ".join(image)
-        + "; };\nauto controls = [&]() { std::string out; "
-        + controls
-        + " return out; };"
-    )
+    return "auto snapshot = [&]() { return " + " + ".join(image) + "; };"
 
 
 def unpack(name, value, kind):

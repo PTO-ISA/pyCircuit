@@ -17,10 +17,18 @@ def test_installed_model_project(tmp_path):
         pytest.skip("installed CompilerDev/Runtime required")
     cli = str(Path(prefix) / "bin/pycircuit")
     project, build = tmp_path / "project", tmp_path / "build"
+    environment = os.environ.copy()
+    for name in (
+        "PYTHONPATH", "PYCIRCUIT_SOURCE_COMPILER", "PYCIRCUIT_LINKER",
+        "PYCIRCUIT_OPT", "PYCIRCUIT_EMITTER", "PYCIRCUIT_NATIVE_BUILD",
+        "PYCIRCUIT_COMPILER_INSTALL",
+    ):
+        environment.pop(name, None)
 
     def invoke(*args, success=True):
         result = subprocess.run(
-            [cli, *map(str, args)], text=True, capture_output=True, timeout=180
+            [cli, *map(str, args)], cwd=tmp_path, env=environment,
+            text=True, capture_output=True, timeout=300
         )
         with (tmp_path / "commands.log").open("a") as stream:
             stream.write(result.stdout + result.stderr)
@@ -30,11 +38,18 @@ def test_installed_model_project(tmp_path):
         return result
 
     invoke("init", project, "--template", "backpressure")
-    invoke("verify", project, "--build-dir", build, "--toolchain", prefix, "--rtl")
+    verify = ("verify", project, "--ir", "structured", "--build-dir", build, "--toolchain", prefix)
+    invoke(*verify, "--rtl")
     result = json.loads((build / "verification.json").read_text())
     assert result["status"] == "passed" and len(result["views"]) == 4
     assert result["same_final_ir_per_strategy"] is True
     assert all(view["final_state"] == [4, 27912, 4, 1] for view in result["views"])
+    for strategy in ("functional", "timing"):
+        for target in ("cpp", "verilog"):
+            directory = build / f"{strategy}-{target}"
+            package = directory / "structured"
+            assert (package / "design.gfir.mlir").is_file()
+            invoke("link", "--from-gfir", package, "--verify-only")
     # Independent discrete reference: input depth2/L1, output depth1/L2,
     # II1, consumer waits until6. No DUT event times or outputs enter this model.
     requests = json.loads((project / "requests.json").read_text())
@@ -103,14 +118,30 @@ def test_installed_model_project(tmp_path):
                     for field in completion["fields"]
                 } == packet
             assert [int(outputs[f"snapshot_{n}"]["bits"], 2) for n in range(4)] == state
+    benchmark = tmp_path / "benchmark"
+    invoke(
+        "benchmark", project, "--ir", "structured", "--toolchain", prefix,
+        "--output", benchmark, "--samples", 5, "--warmup", 1, "--batches", 1,
+    )
+    report = json.loads((benchmark / "benchmark.json").read_text())
+    assert report["status"] == "passed"
+    views = {view["strategy"]: view for view in report["views"]}
+    assert set(views) == {"functional", "timing"}
+    assert views["functional"]["rate_unit"] == "completed_requests_per_second"
+    assert views["timing"]["rate_unit"] == "successful_cycles_per_second"
+    for view in views.values():
+        assert view["completed_requests_per_sample"] == 4
+        assert view["valid_results_per_sample"] == 3
+        assert view["native_executable_bytes"] > 0
+        assert len(view["native_loop_rate"]["samples"]) == 5
+        assert all(rate > 0 for rate in view["native_loop_rate"]["samples"])
+
     # Golden mismatch is a failed verification, never a new source or DUT value.
     golden = project / "expected.json"
     data = json.loads(golden.read_text())
     data["functional_completions"][0]["value"] += 1
     golden.write_text(json.dumps(data))
-    error = invoke(
-        "verify", project, "--build-dir", build, "--toolchain", prefix, success=False
-    )
+    error = invoke(*verify, success=False)
     assert "completion[0]" in error.stderr
     assert json.loads((build / "verification.json").read_text())["status"] == "failed"
 
@@ -118,7 +149,5 @@ def test_installed_model_project(tmp_path):
     rows = json.loads(inputs.read_text())
     rows[0]["request"]["value"] = 65536
     inputs.write_text(json.dumps(rows))
-    error = invoke(
-        "verify", project, "--build-dir", build, "--toolchain", prefix, success=False
-    )
+    error = invoke(*verify, success=False)
     assert "inputs[0].request.value" in error.stderr

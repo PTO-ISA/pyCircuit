@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "HardwarePhysicalEvents.h"
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
@@ -15,8 +16,7 @@ FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
     HardwareSourceCheckLimits limits) const {
   if (failed(verifySourceCheckPlan(plan, limits)))
     return failure();
-  auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  if (contract && contract.getInt() == 7)
+  if (usesNamedHardwareDomains(package))
     return detail::getBatchedPhysicalProjection(*this, plan, limits);
   if (plan.owners.empty())
     return package.emitOpError() << "physical RTL requires a root owner";
@@ -149,6 +149,7 @@ FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
         return failure();
       for (const auto &control : view->controls)
         if (control.kind != detail::SampledControlKind::CallableGuard &&
+            control.kind != detail::SampledControlKind::OrderedGuard &&
             control.kind != detail::SampledControlKind::BranchSelect)
           return rule.emitOpError() << "physical RTL requires managed "
                                        "execution for non-guard controls";

@@ -17,6 +17,31 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def unit_inputs(build):
+    return [
+        path
+        for path in sorted((build / "units").rglob("*"))
+        if path.is_file() and path.suffix in {".ac", ".sac", ".json", ".d"}
+    ]
+
+
+def structured_inputs(build):
+    package = build / "structured"
+    return [package / "gfir.json", package / "design.gfir.mlir"]
+
+
+def require_structured_inputs(build):
+    units = set(unit_inputs(build))
+    has_pair = any(
+        path.suffix == ".sac" and path.with_suffix(".interface.sac") in units
+        for path in units
+    )
+    if not has_pair or not all(path.is_file() for path in structured_inputs(build)):
+        raise ValueError(
+            "structured verification requires SAC units and a GFIR package"
+        )
+
+
 def bound_inputs(source, build, runner, include):
     """Bind the real source, generated payloads, runner and RTL primitives."""
     inputs = {}
@@ -41,8 +66,8 @@ def bound_inputs(source, build, runner, include):
             )
     for path in sorted(build.glob("*.ac")):
         inputs["build/" + path.name] = digest(path)
-    for path in sorted((build / "units").rglob("*")):
-        if path.is_file() and path.suffix in {".ac", ".json", ".d"}:
+    for path in (*unit_inputs(build), *structured_inputs(build)):
+        if path.is_file():
             inputs["build/" + path.relative_to(build).as_posix()] = digest(path)
     for path in sorted((include / "verilog").glob("*.v")):
         inputs["runtime-rtl/" + path.name] = digest(path)
@@ -71,8 +96,10 @@ def epoch_number(value):
     return None
 
 
-def verify(source, build, runner, include, verilator, timeout=180):
+def verify(source, build, runner, include, verilator, timeout=180, *, ir="structured"):
     (build / "verification.json").unlink(missing_ok=True)
+    if ir == "structured":
+        require_structured_inputs(build)
     timeout = positive_timeout(timeout)
     commands = []
 
@@ -176,6 +203,7 @@ def verify(source, build, runner, include, verilator, timeout=180):
         json.dumps(
             {
                 "schema": "pycircuit-example-verification-v1",
+                "ir": ir,
                 "inputs": inputs_before,
                 "runtime_include": str(include),
                 "execution_sha256": digest(build / "execution.json"),
@@ -350,7 +378,9 @@ def compile_system(
         )
 
 
-def verify_system(source, build, driver, include, toolchain, cycles, timeout):
+def verify_system(
+    source, build, driver, include, toolchain, cycles, timeout, *, ir="structured"
+):
     """Reuse public run and compare complete source observations on both targets.
 
     Authored system assertions and the retained module oracles establish the
@@ -380,12 +410,16 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
                 bound["source/" + path.relative_to(source).as_posix()] = digest(path)
         for path in sorted((include / "verilog").glob("*.v")):
             bound["runtime-rtl/" + path.name] = digest(path)
-        for name in (
+        helpers = [
             "pycircuit",
             "pycircuit-source-unit",
             "pycircuit-link",
             "pycircuit-emit",
-        ):
+        ]
+        if ir == "structured":
+            executable_suffix = ".exe" if sys.platform == "win32" else ""
+            helpers.append("pycircuit-opt" + executable_suffix)
+        for name in helpers:
             bound["toolchain/" + name] = digest(toolchain / "bin" / name)
         for directory in ("share/pycircuit/python", "share/pycircuit/cmake"):
             for path in sorted((toolchain / directory).rglob("*")):
@@ -420,6 +454,8 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
             str(driver),
             "run",
             str(source),
+            "--ir",
+            ir,
             "--target",
             target,
             "--build-dir",
@@ -467,6 +503,10 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
         ):
             raise ValueError("system inputs changed during verification")
         target_build = build / target
+        if ir == "structured":
+            require_structured_inputs(target_build)
+            for path in structured_inputs(target_build):
+                bind_artifact(path)
         bundle = target_build / target
         receipt = json.loads((bundle / "generated.json").read_text())
         metadata = json.loads((bundle / "simulation_verification.json").read_text())
@@ -563,9 +603,8 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
             execution_inputs[name] = expected
         commands[-1]["execution_inputs"] = executed["inputs"]
         (build / "execution.json").write_text(json.dumps(commands, indent=2) + "\n")
-        for path in sorted((target_build / "units").rglob("*")):
-            if path.is_file() and path.suffix in {".ac", ".json", ".d"}:
-                bind_artifact(path)
+        for path in unit_inputs(target_build):
+            bind_artifact(path)
         for path in sorted(target_build.glob("*.ac")):
             bind_artifact(path)
         final_ir.append(
@@ -660,6 +699,7 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
         json.dumps(
             {
                 "schema": "pycircuit-system-example-verification-v1",
+                "ir": ir,
                 "cycles": (
                     None
                     if system_metadata[0].get("system_samples")
@@ -711,6 +751,9 @@ def main():
         parser.add_argument("--system", action="store_true")
         for name in ("runner", "build", "include", "source", "toolchain"):
             parser.add_argument("--" + name, required=True)
+        parser.add_argument(
+            "--ir", choices=("structured",), default="structured"
+        )
         parser.add_argument("--cycles", type=int, default=None)
         parser.add_argument("--timeout", type=positive_timeout, default=180)
         args = parser.parse_args()
@@ -722,11 +765,13 @@ def main():
             Path(args.toolchain).resolve(),
             args.cycles,
             args.timeout,
+            ir=args.ir,
         )
         return
     parser = argparse.ArgumentParser()
     for name in ("runner", "build", "include", "verilator", "source"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--ir", choices=("structured",), default="structured")
     parser.add_argument(
         "--timeout",
         type=positive_timeout,
@@ -741,6 +786,7 @@ def main():
         Path(args.include).resolve(),
         args.verilator,
         timeout=args.timeout,
+        ir=args.ir,
     )
 
 

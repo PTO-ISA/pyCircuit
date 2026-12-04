@@ -7,8 +7,10 @@ oracle. These tests deliberately use implicit admission only.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import re
 import shutil
 
 import pytest
@@ -18,13 +20,42 @@ from test_source_system_execution import (
     _bundle,
     _cli,
     _compile,
+    _install,
     _ok,
     _records,
     _run,
-    _source_occurrence,
 )
+from test_source_map import _origin
 
 pytestmark = pytest.mark.system
+
+
+def _refine_queues(tmp_path, name, top, *units):
+    graph = tmp_path / (name + "-gfir")
+    _ok(
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            "--target",
+            "gfir",
+            *(str(unit) for unit in units),
+            "--top",
+            top,
+            "-o",
+            str(graph),
+        )
+    )
+    assembly = graph / "design.gfir.mlir"
+    compact = assembly.read_bytes()
+    assert b"gfir.call" in compact and b"gfir.rule" in compact
+    final = tmp_path / (name + ".ac")
+    _ok(
+        _cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final))
+    )
+    assert assembly.read_bytes() == compact
+    assert "ac.queue_wiring" in final.read_text()
+    return final
 
 
 def _program(tmp_path, top, latency=1):
@@ -38,31 +69,21 @@ def _program(tmp_path, top, latency=1):
     )
     provider = tmp_path / "queue provider"
     consumer = tmp_path / "queue consumer"
-    _ok(_compile(source, "rule_queue_provider.py", provider))
+    _ok(_compile(source, "rule_queue_provider.py", provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable queue provider body.ac"
+    hidden = tmp_path / "unavailable queue provider body.sac.mlir"
     # Publication must carry resource identity and effect requirements. A
     # consumer cannot repair an incomplete interface by reading provider code.
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, "rule_queue_bench.py", consumer, [provider]))
+        _ok(_compile(source, "rule_queue_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
-    final = tmp_path / "rule-queue-system.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(consumer),
-            "--top",
-            f"checks.rule_queue_bench.{top}",
-            "-o",
-            str(final),
-        )
+    return _refine_queues(
+        tmp_path, "rule-queue-system", f"checks.rule_queue_bench.{top}", provider, consumer
     )
-    return final
 
 
 def _execute(final, tmp_path, cycles, expected, identity_check=None):
@@ -111,60 +132,108 @@ def _execute(final, tmp_path, cycles, expected, identity_check=None):
             # Exact nonempty samples prevent a blocked or missing Rule from
             # passing by simply publishing no observations.
             assert sum(len(samples) for samples in expected.values()) > 0
-            (identity_check or _assert_closed_observation_identities)(rows)
+            if identity_check:
+                generated = target_root / target
+                maps = {}
+                for item in manifests[target]["files"]:
+                    if item["role"] == "source-map":
+                        entry = json.loads((generated / item["path"]).read_text())
+                        maps[entry["source"]["path"]] = entry["origins"]
+                identity_check(rows, maps)
+            else:
+                _assert_closed_observation_identities(rows)
             transcripts.append([row for row in rows if row["kind"] != "result"])
     assert transcripts[0] == transcripts[1] == transcripts[2]
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
 
 
-def _assert_feedback_observation_identities(rows):
-    # Frozen authored AST paths, independent of emitted rows/source maps.
-    bench = "checks.rule_queue_feedback_bench.ExerciseBranchJoinedFeedback"
-    provider = "checks.rule_queue_feedback_provider.BranchJoinedFeedback"
+def _body(index):
+    return ("field", "body"), ("index", index)
 
-    def body(index):
-        return (("field", "body"), ("index", index))
 
-    owner = _source_occurrence(bench, *body(2), *body(1))
-    expected = {
-        "queue feedback visited": (
-            "root/owner",
-            _source_occurrence(bench, *body(2), *body(3)),
-            {
-                "site": _source_occurrence(provider, *body(2), *body(4), *body(2)),
-                "ordinal": 0,
-                "invocation": [
-                    {
-                        "call": _source_occurrence(
-                            bench, *body(2), *body(3), *body(0), ("field", "value")
-                        ),
-                        "receiver": {"instance_path": [owner]},
-                    }
-                ],
-            },
-        ),
-        "queue feedback retired": (
-            "root",
-            _source_occurrence(bench, *body(2), *body(4)),
-            {
-                "site": _source_occurrence(bench, *body(2), *body(4), *body(1)),
-                "ordinal": 0,
-                "invocation": [],
-            },
-        ),
-    }
-    seen = set()
+def _assert_origin(maps, operation, symbol, *components):
+    filename = symbol.split(".")[-2] + ".py"
+    node = ast.parse((FIXTURE / filename).read_text())
+    for kind, value in components:
+        node = getattr(node, value) if kind == "field" else node[value]
+    start = f"{node.lineno}:{node.col_offset + 1}"
+    span = start
+    if operation == "ac.observe":
+        end_line = "" if node.end_lineno == node.lineno else str(node.end_lineno)
+        span += f" to {end_line}:{node.end_col_offset + 1}"
+    assert {
+        "operation": operation,
+        "origin": _origin(symbol, components),
+        "location": f'loc("{filename}":{span})',
+    } in maps[filename]
+
+
+def _assert_observation_roles(rows, entry, expected):
+    registrations = {}
+    sites = {}
     for row in rows:
         if row["kind"] == "result":
             continue
-        event = row["spec"]["event"]
-        instance, registration, identity = expected[event]
-        assert row["instance"] == instance
-        assert json.loads(row["registration"]) == registration
-        assert json.loads(row["site"]) == identity
-        seen.add(event)
-    assert seen == set(expected)
+        role = (row["spec"]["event"], row["instance"])
+        rule, ordinal = expected[role]
+        registration = json.loads(row["registration"])
+        assert registration["site"]["definition"] == entry
+        site = json.loads(row["site"])
+        assert site["ordinal"] == ordinal and site["invocation"] == []
+        assert registrations.setdefault(rule, row["registration"]) == row["registration"]
+        assert sites.setdefault(role, row["site"]) == row["site"]
+    assert len(set(registrations.values())) == len(registrations)
+    assert sites.keys() == expected.keys()
+
+
+def _assert_feedback_observation_identities(rows, maps):
+    bench = "checks.rule_queue_feedback_bench.ExerciseBranchJoinedFeedback"
+    provider = "checks.rule_queue_feedback_provider.BranchJoinedFeedback"
+    _assert_origin(maps, "ac.instance", bench, *_body(2), *_body(1), ("field", "value"))
+    _assert_origin(maps, "ac.rule", bench, *_body(2), *_body(3))
+    _assert_origin(maps, "ac.rule", bench, *_body(2), *_body(4))
+    _assert_origin(maps, "ac.observe", provider, *_body(2), *_body(4), *_body(2))
+    _assert_origin(maps, "ac.observe", bench, *_body(2), *_body(4), *_body(1))
+    _assert_observation_roles(
+        rows,
+        bench,
+        {
+            ("queue feedback visited", "root/owner"): ("step", 0),
+            ("queue feedback retired", "root"): ("receive", 0),
+        },
+    )
+
+
+def _assert_flattened_source_is_authenticated(final, directory):
+    text = final.read_text()
+    reference = re.compile(r"ac.source_site = array<i32: [0-9]+, [0-9]+, [0-9]+>")
+    span = re.compile(
+        r'(end_column = )([0-9]+)( : i64, end_line = [0-9]+ : i64, '
+        r'line = [0-9]+ : i64, path = "rule_queue_feedback_provider.py")'
+    )
+    for name, changed in (
+        (
+            "reference",
+            reference.subn("ac.source_site = array<i32: 2147483647, 0, 0>", text),
+        ),
+        ("extent", span.subn(lambda m: m[1] + str(int(m[2]) - 1) + m[3], text)),
+    ):
+        altered, count = changed
+        assert count == 1
+        raw = directory / f"altered-{name}.ac"
+        raw.write_text(altered)
+        result = _run(
+            [
+                str(_install() / "bin/pycircuit-opt"),
+                "--ac-verify-hardware",
+                str(raw),
+                "-o",
+                str(directory / "unexpected-output.ac"),
+            ]
+        )
+        assert result.returncode != 0
+        assert "flattened effect span must equal its authored source reference" in result.stderr
 
 
 @pytest.mark.parametrize("latency", [1, 3], ids=["available", "delayed"])
@@ -213,12 +282,13 @@ def test_rule_queue_same_physical_port_conflicts_reject(
         "    tokens = ac.queue[ac.u8](depth=2, latency=1)\n" + body
     )
     unit = tmp_path / "queue conflict unit"
-    _ok(_compile(source, "conflict.py", unit))
+    _ok(_compile(source, "conflict.py", unit, ir="sac"))
     # Actual-owner conflicts are decided after the complete unit closure links.
     final = tmp_path / "conflict.ac"
     final.write_text("preserve prior output\n")
     result = _cli(
-        "link", str(unit), "--top", "checks.conflict.QueueConflict", "-o", str(final)
+        "link", "--ir", "structured", "--target", "final",
+        str(unit), "--top", "checks.conflict.QueueConflict", "-o", str(final),
     )
     assert result.returncode != 0
     assert final.read_text() == "preserve prior output\n"
@@ -249,29 +319,20 @@ def _branch_joined_feedback_program(tmp_path, depth, latency):
     )
     provider = tmp_path / "branch feedback provider"
     consumer = tmp_path / "branch feedback consumer"
-    _ok(_compile(source, provider_name, provider))
+    _ok(_compile(source, provider_name, provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable feedback provider body.ac"
+    hidden = tmp_path / "unavailable feedback provider body.sac.mlir"
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider]))
+        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
-    final = tmp_path / "branch-feedback-system.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(consumer),
-            "--top",
-            "checks.rule_queue_feedback_bench.ExerciseBranchJoinedFeedback",
-            "-o",
-            str(final),
-        )
+    return _refine_queues(
+        tmp_path, "branch-feedback-system",
+        "checks.rule_queue_feedback_bench.ExerciseBranchJoinedFeedback", provider, consumer,
     )
-    return final
 
 
 @pytest.mark.parametrize(
@@ -281,6 +342,8 @@ def test_rule_queue_branch_pop_then_joined_push_preserves_replacement(
     tmp_path, depth, latency
 ):
     final = _branch_joined_feedback_program(tmp_path, depth, latency)
+    if (depth, latency) == (1, 1):
+        _assert_flattened_source_is_authenticated(final, tmp_path)
     # Independent old-Q schedules: three ingress values10/11/12 each need two
     # increments before retirement. Every push becomes available after the
     # feedback Queue's actual latency; no same-edge empty bypass is permitted.
@@ -333,17 +396,10 @@ def test_rule_queue_raw_bound_pop_preserves_full_replacement(tmp_path, depth, la
         text.replace("depth=1, latency=1", f"depth={depth}, latency={latency}")
     )
     unit = tmp_path / "raw-bound queue unit"
-    _ok(_compile(source, name, unit))
-    final = tmp_path / "raw-bound-queue-system.ac"
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.rule_queue_raw_bound_bench.ExerciseRawBoundQueue",
-            "-o",
-            str(final),
-        )
+    _ok(_compile(source, name, unit, ir="sac"))
+    final = _refine_queues(
+        tmp_path, "raw-bound-queue-system",
+        "checks.rule_queue_raw_bound_bench.ExerciseRawBoundQueue", unit,
     )
     # The raw out_ready boundary is independent traffic policy, with no Rule
     # pop claim. Full same-edge replacement is permitted only for an actually
@@ -362,64 +418,32 @@ def test_rule_queue_raw_bound_pop_preserves_full_replacement(tmp_path, depth, la
     _execute(final, tmp_path, 9, expected)
 
 
-def _assert_hierarchy_observation_identities(rows):
+def _assert_hierarchy_observation_identities(rows, maps):
     bench = "checks.rule_queue_hierarchy_bench.ExerciseQueueHierarchy"
     provider = "checks.rule_queue_hierarchy_provider.HierarchyQueue"
 
-    def body(index):
-        return (("field", "body"), ("index", index))
-
-    def signature(event, instance, registration, site):
-        return (
-            event,
-            instance,
-            json.dumps(registration, sort_keys=True),
-            json.dumps(site, sort_keys=True),
-        )
-
-    expected = set()
+    _assert_origin(maps, "ac.rule", provider, *_body(1), *_body(6))
+    _assert_origin(
+        maps, "ac.observe", provider, *_body(1), *_body(6), *_body(0), *_body(1)
+    )
+    expected = {}
     for side, callable_index in (("left", 4), ("right", 5)):
-        expected.add(
-            signature(
-                "queue hierarchy local",
-                f"root/{side}/child",
-                _source_occurrence(provider, *body(1), *body(6)),
-                {
-                    "site": _source_occurrence(
-                        provider, *body(1), *body(6), *body(0), *body(1)
-                    ),
-                    "invocation": [],
-                    "ordinal": 0,
-                },
-            )
-        )
-        expected.add(
-            signature(
-                "queue hierarchy parent",
-                "root",
-                _source_occurrence(bench, *body(2), *body(callable_index)),
-                {
-                    "site": _source_occurrence(
-                        bench, *body(2), *body(callable_index), *body(1), *body(1)
-                    ),
-                    "invocation": [],
-                    "ordinal": 0,
-                },
-            )
-        )
-    seen = set()
+        rule = (*_body(2), *_body(callable_index))
+        _assert_origin(maps, "ac.rule", bench, *rule)
+        _assert_origin(maps, "ac.observe", bench, *rule, *_body(1), *_body(1))
+        expected["queue hierarchy local", f"root/{side}/child"] = (f"local {side}", 0)
+        expected[f"queue hierarchy parent {side}", "root"] = (f"parent {side}", 0)
+    # Both receivers report through the root. Their original token streams
+    # independently identify the two selected Rules in the runtime trace.
+    with_receiver = []
     for row in rows:
-        if row["kind"] == "result":
-            continue
-        actual = signature(
-            row["spec"]["event"],
-            row["instance"],
-            json.loads(row["registration"]),
-            json.loads(row["site"]),
-        )
-        assert actual in expected
-        seen.add(actual)
-    assert seen == expected
+        if row.get("spec", {}).get("event") == "queue hierarchy parent":
+            token = int(row["values"][1]["value"])
+            side = "left" if token < 30 else "right"
+            event = f"queue hierarchy parent {side}"
+            row = {**row, "spec": {**row["spec"], "event": event}}
+        with_receiver.append(row)
+    _assert_observation_roles(with_receiver, bench, expected)
 
 
 def test_rule_queue_two_actual_instances_route_cross_level_pop_credit(tmp_path):
@@ -431,29 +455,23 @@ def test_rule_queue_two_actual_instances_route_cross_level_pop_credit(tmp_path):
         shutil.copy2(FIXTURE / name, source)
     provider = tmp_path / "hierarchical queue provider"
     consumer = tmp_path / "hierarchical queue consumer"
-    _ok(_compile(source, provider_name, provider))
+    _ok(_compile(source, provider_name, provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable hierarchy provider body.ac"
+    hidden = tmp_path / "unavailable hierarchy provider body.sac.mlir"
     (source / provider_name).unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider]))
+        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
-    final = tmp_path / "hierarchical-queue-system.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(consumer),
-            "--top",
-            "checks.rule_queue_hierarchy_bench.ExerciseQueueHierarchy",
-            "-o",
-            str(final),
-        )
+    final = _refine_queues(
+        tmp_path, "hierarchical-queue-system",
+        "checks.rule_queue_hierarchy_bench.ExerciseQueueHierarchy", provider, consumer,
     )
-    assert "UnselectedQueueHierarchy" in final.read_text()
+    consumer_files = json.loads((consumer / "unit.json").read_text())["files"]
+    assert "UnselectedQueueHierarchy" in (consumer / consumer_files["body"]).read_text()
+    assert "UnselectedQueueHierarchy" not in final.read_text()
     # Each physical Queue receives six values. Its local Rule drains on even
     # cycles and its ancestor Rule drains on odd cycles, using the same old-Q
     # u1 selector. All five pushes after cycle0 must replace a full old head.
@@ -484,52 +502,22 @@ def test_rule_queue_two_actual_instances_route_cross_level_pop_credit(tmp_path):
     )
 
 
-def _assert_conditional_exchange_identities(rows):
+def _assert_conditional_exchange_identities(rows, maps):
     bench = "checks.rule_queue_exchange_bench.ExerciseConditionalQueueExchange"
     provider = "checks.rule_queue_exchange_provider.ConditionalQueueExchange"
 
-    def body(index):
-        return (("field", "body"), ("index", index))
-
-    registration = _source_occurrence(bench, *body(2), *body(3))
-    invocation = [
-        {
-            "call": _source_occurrence(
-                bench,
-                *body(2),
-                *body(3),
-                *body(0),
-                ("field", "orelse"),
-                ("index", 0),
-                ("field", "value"),
-            ),
-            "receiver": {
-                "instance_path": [_source_occurrence(bench, *body(2), *body(2))]
-            },
-        }
-    ]
-    expected = {
-        event: {
-            "site": _source_occurrence(
-                provider, *body(1), *body(3), *body(3 + ordinal)
-            ),
-            "invocation": invocation,
-            "ordinal": ordinal,
-        }
-        for ordinal, event in enumerate(
-            ("queue conditional first", "queue conditional second")
+    _assert_origin(maps, "ac.instance", bench, *_body(2), *_body(2), ("field", "value"))
+    _assert_origin(maps, "ac.rule", bench, *_body(2), *_body(3))
+    events = ("queue conditional first", "queue conditional second")
+    for ordinal in range(len(events)):
+        _assert_origin(
+            maps, "ac.observe", provider, *_body(1), *_body(3), *_body(3 + ordinal)
         )
-    }
-    seen = set()
-    for row in rows:
-        if row["kind"] == "result":
-            continue
-        event = row["spec"]["event"]
-        assert row["instance"] == "root/owner"
-        assert json.loads(row["registration"]) == registration
-        assert json.loads(row["site"]) == expected[event]
-        seen.add(event)
-    assert seen == set(expected)
+    _assert_observation_roles(
+        rows,
+        bench,
+        {(event, "root/owner"): ("run", ordinal) for ordinal, event in enumerate(events)},
+    )
 
 
 @pytest.mark.parametrize("latency", [1, 3], ids=["both-full", "both-delayed"])
@@ -548,27 +536,19 @@ def test_rule_queue_conditional_two_queue_exchange_is_atomic(tmp_path, latency):
     )
     provider = tmp_path / "conditional queue exchange provider"
     consumer = tmp_path / "conditional queue exchange consumer"
-    _ok(_compile(source, provider_name, provider))
+    _ok(_compile(source, provider_name, provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable exchange provider body.ac"
+    hidden = tmp_path / "unavailable exchange provider body.sac.mlir"
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider]))
+        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
-    final = tmp_path / "conditional-queue-exchange-system.ac"
-    _ok(
-        _cli(
-            "link",
-            str(provider),
-            str(consumer),
-            "--top",
-            "checks.rule_queue_exchange_bench.ExerciseConditionalQueueExchange",
-            "-o",
-            str(final),
-        )
+    final = _refine_queues(
+        tmp_path, "conditional-queue-exchange-system",
+        "checks.rule_queue_exchange_bench.ExerciseConditionalQueueExchange", provider, consumer,
     )
     # Old heads start at10/40. Odd selected cycles increment each side; even
     # cycles swap the old heads before adding1/2. Every replacement restarts
