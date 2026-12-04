@@ -45,7 +45,7 @@ def test_timeout_stops_owned_build_children_and_preserves_unrelated_process(tmp_
         while time.monotonic() < deadline:
             try:
                 state = Path(f"/proc/{child_pid}/stat").read_text().split(") ", 1)[1][0]
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 break
             if state == "Z":
                 break
