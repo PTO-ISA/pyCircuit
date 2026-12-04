@@ -1084,11 +1084,11 @@ LogicalResult ClockedMaterializer::cloneGraph() {
         }
     } else {
       state.addAttributes(op.getAttrs());
-      if (isa<gfir::RegisterOp>(op)) {
+      if (isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(op))
         state.name = OperationName(ac::InstanceOp::getOperationName(),
                                    builder.getContext());
+      if (isa<gfir::RegisterOp>(op))
         state.addAttribute("parameters", builder.getArrayAttr({}));
-      }
     }
     for (unsigned index = 0; index < op.getNumRegions(); ++index)
       state.addRegion();

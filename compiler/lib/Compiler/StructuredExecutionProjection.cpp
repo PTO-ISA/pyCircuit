@@ -172,6 +172,7 @@ FailureOr<RequestProjection> planRequests(
       !collect<sac::QueueOp>(workerDef).empty() ||
       !collect<sac::MemoryOp>(workerDef).empty() ||
       !collect<sac::RegisterOp>(workerDef).empty() ||
+      !collect<sac::ExplicitMemoryOp>(workerDef).empty() ||
       !collect<sac::RuleOp>(workerDef).empty() ||
       !collect<sac::CallOp>(workerDef).empty())
     return root.emitOpError("request execution requires a resource-free worker with an unconditional process method");

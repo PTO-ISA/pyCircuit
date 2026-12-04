@@ -138,6 +138,15 @@ def SAC_RegisterOp : SAC_Op<"register"> {
   let hasVerifier = 1;
 }
 
+def SAC_ExplicitMemoryOp : SAC_Op<"memory.explicit"> {
+  let summary = "Retain a native Memory with authored clock and reset pins";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$parameters, ArrayAttr:$type_arguments,
+      DictionaryAttr:$occurrence, Variadic<AnyType>:$inputs);
+  let results = (outs Variadic<AnyType>:$outputs);
+  let hasVerifier = 1;
+}
+
 def SAC_CallOp : SAC_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>, AttrSizedOperandSegments]> {
   let summary = "Invoke a method, evaluate a child module or access a resource";

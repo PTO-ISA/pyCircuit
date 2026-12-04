@@ -47,6 +47,7 @@ StringRef structuredName(StringRef name) {
       .Case("sac.state", "gfir.var")
       .Case("sac.instance", "gfir.instance")
       .Case("sac.register", "gfir.register")
+      .Case("sac.memory.explicit", "gfir.memory.explicit")
       .Case("sac.call", "gfir.call")
       .Case("sac.result", "gfir.result")
       .Case("sac.load", "gfir.read")
@@ -97,7 +98,7 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
     bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, ac::ConstantOp>(op);
     if (kind == "implementation")
       allowed |= isa<func::FuncOp, sac::ModuleOp, sac::ModuleImportOp>(op) ||
-                 ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op));
+                 ac::detail::isExplicitStorageImport(dyn_cast<ac::ModuleImportOp>(op));
     else
       allowed |= isa<sac::ModuleImportOp, func::FuncOp>(op);
     if (!allowed)
@@ -177,7 +178,7 @@ public:
     NamedAttrList attrs(source.getAttrs());
     if (!source.hasAttr("ac.verification_observer"))
       attrs.erase("ac.origin");
-    if (!isa<sac::RegisterOp>(source))
+    if (!isa<sac::RegisterOp, sac::ExplicitMemoryOp>(source))
       attrs.erase("occurrence");
     if (isa<ac::ModuleImportOp>(source))
       attrs.erase("ac.declaration_role");
@@ -921,11 +922,11 @@ private:
           constantSymbols_.insert(
               FlatSymbolRefAttr::get(context, constant.getSymName()));
         } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
-          auto [existing, inserted] = registerImports_.try_emplace(imported.getSymName(), &op);
+          auto [existing, inserted] = storageImports_.try_emplace(imported.getSymName(), &op);
           if (!inserted &&
               !OperationEquivalence::isEquivalentTo(existing->second, &op,
                                                      OperationEquivalence::IgnoreLocations))
-            return imported.emitOpError("conflicting explicit register declaration");
+            return imported.emitOpError("conflicting explicit storage declaration");
         }
       }
     }
@@ -993,10 +994,11 @@ private:
       if (auto instance = dyn_cast<sac::InstanceOp>(op))
         if (failed(requestModule(instance.getCallee(), *instance.getOperation())))
           status = failure();
-      if (auto reg = dyn_cast<sac::RegisterOp>(op)) {
-        Operation *imported = registerImports_.lookup(reg.getCallee());
+      if (isa<sac::RegisterOp, sac::ExplicitMemoryOp>(op)) {
+        auto callee = op.getAttrOfType<FlatSymbolRefAttr>("callee");
+        Operation *imported = storageImports_.lookup(callee.getValue());
         if (!imported)
-          status = reg.emitOpError("explicit register has no imported primitive definition");
+          status = op.emitOpError("explicit storage has no imported primitive definition");
         else
           request(imported);
       }
@@ -1403,7 +1405,7 @@ private:
   llvm::StringMap<Operation *> functions_;
   SmallVector<func::FuncOp> helperSnapshots_;
   llvm::StringMap<Operation *> declarations_;
-  llvm::StringMap<Operation *> registerImports_;
+  llvm::StringMap<Operation *> storageImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
   DenseMap<Operation *, ArrayAttr> sourceSites_;
   DenseSet<Attribute> constantSymbols_;
@@ -1471,7 +1473,7 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   for (Operation &op : package.getBody()->getOperations()) {
     if (!isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, func::FuncOp,
              gfir::ModuleOp, gfir::PrimitiveOp, gfir::RootOp>(op) &&
-        !ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op)))
+        !ac::detail::isExplicitStorageImport(dyn_cast<ac::ModuleImportOp>(op)))
       return op.emitOpError("operation is not part of a structured package");
     if (auto function = dyn_cast<func::FuncOp>(op))
       if (function.isExternal())

@@ -194,9 +194,9 @@ LogicalResult verifyFixedPointExecution(
             op->emitOpError(message);
             return WalkResult::interrupt();
           };
-          if (isa<RegisterOp, EffectOp>(op))
+          if (isa<RegisterOp, ExplicitMemoryOp, EffectOp>(op))
             return reject("fixed-point execution does not admit explicit "
-                          "registers, assertions or observations");
+                          "storage, assertions or observations");
           if (auto guard = dyn_cast<GuardOp>(op))
             if (!ac::detail::literalIs(guard.getPredicate(), 1, hardware, op))
               return reject("fixed-point callable guards must be total and unconditional");
@@ -292,8 +292,8 @@ LogicalResult verifyFunctionalRequestClosure(
               variable.emitOpError("functional requests require finite scalar state");
               return WalkResult::interrupt();
             }
-          if (isa<RegisterOp>(op)) {
-            op->emitOpError("functional requests do not admit hidden registers");
+          if (isa<RegisterOp, ExplicitMemoryOp>(op)) {
+            op->emitOpError("functional requests do not admit explicit storage");
             return WalkResult::interrupt();
           }
           return failed(verifyReplayValue(op, hardware, "functional request execution"))
@@ -454,6 +454,7 @@ private:
   ac::detail::SourceCheckBudget budget{{}};
   llvm::DenseMap<Operation *, unsigned> done;
   llvm::DenseMap<Operation *, InstanceOp> receivers;
+  llvm::DenseMap<Operation *, SmallVector<ac::OutputDependency>> explicitMemoryDependencies;
   llvm::DenseMap<Operation *, llvm::BitVector> usedResultPorts;
   llvm::DenseSet<Operation *> clockedModules;
   llvm::DenseMap<Operation *, llvm::SmallDenseSet<unsigned>> inputDemands;
@@ -619,42 +620,59 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return fifo.emitOpError("pins must match their declared domain inputs");
       continue;
     }
-    if (auto reg = dyn_cast<RegisterOp>(op)) {
-      if (failed(verifyAttributes(reg, {"instance_name", "callee",
-                                        "type_arguments", "occurrence",
-                                        "edge", "reset_kind", "reset_polarity",
-                                        "init_kind"})))
+    if (isa<RegisterOp, ExplicitMemoryOp>(op)) {
+      const bool memory = isa<ExplicitMemoryOp>(op);
+      if (failed(memory
+                     ? verifyAttributes(&op, {"instance_name", "callee", "parameters",
+                                               "type_arguments", "occurrence"})
+                     : verifyAttributes(&op, {"instance_name", "callee",
+                                               "type_arguments", "occurrence",
+                                               "edge", "reset_kind", "reset_polarity",
+                                               "init_kind"})))
         return failure();
-      if (!registers.insert(reg.getInstanceName()).second ||
-          instances.contains(reg.getInstanceName()))
-        return reg.emitOpError("explicit register instance name is repeated");
+      auto name = op.getAttrOfType<StringAttr>("instance_name").getValue();
+      if (!registers.insert(name).second || instances.contains(name))
+        return op.emitOpError("explicit storage instance name is repeated");
+      auto callee = op.getAttrOfType<FlatSymbolRefAttr>("callee");
       auto imported = dyn_cast_or_null<ac::ModuleImportOp>(
-          hardware.lookupDefinition(reg.getCallee()));
-      if (!ac::detail::isExplicitRegisterImport(imported))
-        return reg.emitOpError("requires a canonical DFF/DFFE declaration");
+          hardware.lookupDefinition(callee.getValue()));
+      if (!(memory ? ac::detail::isExplicitMemoryImport(imported)
+                   : ac::detail::isExplicitRegisterImport(imported)))
+        return op.emitOpError("requires a canonical explicit storage declaration");
       auto signature = imported.getFunctionType();
-      if (reg.getInputs().size() != signature.getNumInputs())
-        return reg.emitOpError("explicit register requires all declared pins");
+      if (op.getNumOperands() != signature.getNumInputs() ||
+          op.getNumResults() != signature.getNumResults())
+        return op.emitOpError("explicit storage requires all declared pins");
+      auto parameters = memory ? cast<ExplicitMemoryOp>(op).getParameters()
+                               : Builder(op.getContext()).getArrayAttr({});
       auto bindings = hardware.bindCallee(
-          imported, Builder(reg.getContext()).getArrayAttr({}),
-          reg.getTypeArguments(), {}, reg);
+          imported, parameters, op.getAttrOfType<ArrayAttr>("type_arguments"), {}, &op);
       if (failed(bindings))
         return failure();
       auto check = [&](Type actual, Type formal) -> LogicalResult {
-        auto expected = hardware.resolveType(formal, *bindings, reg);
+        auto expected = hardware.resolveType(formal, *bindings, &op);
         if (failed(expected))
           return failure();
         if (!ac::areEquivalentHardwareTypes(actual, *expected))
-          return reg.emitOpError("explicit register pin type differs from its declaration");
+          return op.emitOpError("explicit storage pin type differs from its declaration");
         return success();
       };
-      for (auto [input, type] :
-           llvm::zip_equal(reg.getInputs(), signature.getInputs()))
-        if (failed(check(input.getType(), type)))
+      for (auto [actual, formal] :
+           llvm::zip_equal(op.getOperandTypes(), signature.getInputs()))
+        if (failed(check(actual, formal)))
           return failure();
-      if (failed(check(reg.getQ().getType(), signature.getResult(0))) ||
-          failed(hardware.verifyResolvedOperation(reg, {})))
+      for (auto [actual, formal] :
+           llvm::zip_equal(op.getResultTypes(), signature.getResults()))
+        if (failed(check(actual, formal)))
+          return failure();
+      if (failed(hardware.verifyResolvedOperation(&op, {})))
         return failure();
+      if (memory) {
+        auto dependencies = hardware.getImportDependencies(imported, *bindings);
+        if (failed(dependencies))
+          return failure();
+        explicitMemoryDependencies.try_emplace(&op, std::move(*dependencies));
+      }
       continue;
     }
     if (auto call = dyn_cast<CallOp>(op)) {
@@ -1368,8 +1386,9 @@ LogicalResult Analyzer::analyzeAvailability(
     }
     return success();
   };
-  for (auto reg : body.getOps<RegisterOp>())
-    if (failed(checkInputs(reg, reg.getInputs())))
+  for (Operation &op : body)
+    if (isa<RegisterOp, ExplicitMemoryOp>(op) &&
+        failed(checkInputs(&op, op.getOperands())))
       return failure();
   for (auto call : body.getOps<CallOp>()) {
     if (call.getInterfaceAttr()) {
@@ -1851,6 +1870,13 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       unsigned rule = rules.lookup(output.getRuleAttr().getValue());
       wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
       wire.dependencies.push_back(definition.wires.size() + rule);
+    } else if (auto memory = dyn_cast_or_null<ExplicitMemoryOp>(op)) {
+      unsigned result = cast<OpResult>(endpoint.value).getResultNumber();
+      for (const ac::OutputDependency &dependency :
+           explicitMemoryDependencies.find(op)->second)
+        if (dependency.output.port == result && dependency.output.path == endpoint.path)
+          for (const ac::PortEndpoint &input : dependency.inputs)
+            edges.push_back({memory.getInputs()[input.port], input.path});
     } else if (auto clock = dyn_cast_or_null<ClockSourceOp>(op)) {
       edges.push_back({clock.getInput(), {}});
     } else if (op && !isa<RegisterOp, AsyncRegOp, AsyncFifoOp>(op)) {
@@ -2107,8 +2133,8 @@ FailureOr<StructuredProgram> Analyzer::run() {
       if (failed(hardware.verifyResolvedOperation(&op, {})))
         return failure();
     } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
-      if (!ac::detail::isExplicitRegisterImport(imported))
-        return imported.emitOpError("only explicit DFF/DFFE declarations are allowed");
+      if (!ac::detail::isExplicitStorageImport(imported))
+        return imported.emitOpError("only explicit storage declarations are allowed");
       if (failed(hardware.verifyImport(imported)))
         return failure();
     } else if (auto primitive = dyn_cast<PrimitiveOp>(op)) {

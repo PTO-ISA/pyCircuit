@@ -725,6 +725,14 @@ void CallOp::print(OpAsmPrinter &printer) {
                               getFunctionType().getResults());
 }
 
+LogicalResult ExplicitMemoryOp::verify() {
+  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+      getInstanceName().empty())
+    return emitOpError("requires a named allocation in the module graph");
+  return ac::detail::verifyOccurrence(getOccurrence(),
+                                     [&] { return emitOpError(); });
+}
+
 LogicalResult RegisterOp::verify() {
   if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
       getInstanceName().empty())

@@ -71,6 +71,8 @@ bool isCombinationalHardwareOperation(mlir::Operation *operation);
 // The source circuit can explicitly instantiate these two catalog registers.
 // Verify the resolved pin contract separately before lowering.
 bool isExplicitRegisterImport(ModuleImportOp imported);
+bool isExplicitMemoryImport(ModuleImportOp imported);
+bool isExplicitStorageImport(ModuleImportOp imported);
 // Validate every closed layout constraint while retaining only well-scoped
 // Integer-formal dependencies until occurrence binding. Reports concreteness
 // separately so a template declaration cannot establish executable validity.

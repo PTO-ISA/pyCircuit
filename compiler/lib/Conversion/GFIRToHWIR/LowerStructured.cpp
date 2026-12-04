@@ -79,7 +79,9 @@ bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
     return false;
   if (llvm::any_of(program.definitions, [](const gfir::StructuredDefinition &def) {
         auto module = def.module;
-        return !module.getBody().front().getOps<gfir::RegisterOp>().empty();
+        return llvm::any_of(module.getBody().front(), [](Operation &op) {
+          return isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(op);
+        });
       }))
     return false;
   // One raw FIFO owns the only state update. Its native edge checks can
@@ -316,7 +318,7 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     StringRef name = operation.getName().getStringRef();
     if (isa<gfir::CallOp>(operation))
       name = ac::InstanceOp::getOperationName();
-    else if (isa<gfir::RegisterOp>(operation))
+    else if (isa<gfir::RegisterOp, gfir::ExplicitMemoryOp>(operation))
       name = ac::InstanceOp::getOperationName();
     else if (isa<gfir::ClockSourceOp>(operation))
       name = ac::ClockSourceOp::getOperationName();

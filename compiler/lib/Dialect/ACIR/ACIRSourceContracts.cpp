@@ -63,6 +63,26 @@ bool isExplicitRegisterImport(ModuleImportOp imported) {
           symbol.getValue() == "pycircuit.__builtins__.dffe");
 }
 
+bool isExplicitMemoryImport(ModuleImportOp imported) {
+  if (!imported)
+    return false;
+  auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
+  auto symbol =
+      imported->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (!kind || !symbol)
+    return false;
+  return (kind.getValue() == "sync_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem") ||
+         (kind.getValue() == "sync_mem_dp" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem_dp") ||
+         (kind.getValue() == "byte_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.byte_mem");
+}
+
+bool isExplicitStorageImport(ModuleImportOp imported) {
+  return isExplicitRegisterImport(imported) || isExplicitMemoryImport(imported);
+}
+
 bool hasCompactStructuredSource(Operation *operation) {
   auto unit = dyn_cast<mlir::ModuleOp>(operation);
   if (!unit)

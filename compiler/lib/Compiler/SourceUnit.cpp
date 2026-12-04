@@ -139,7 +139,7 @@ LogicalResult verifyStructuredSourceUnit(ModuleOp unit, bool interface,
     bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp,
                        ac::ConstantOp, func::FuncOp>(operation);
     allowed |= interface ? name == "sac.module.import" : name == "sac.module";
-    if (!interface && ac::detail::isExplicitRegisterImport(
+    if (!interface && ac::detail::isExplicitStorageImport(
                           dyn_cast<ac::ModuleImportOp>(operation)))
       allowed = true;
     if (!allowed)
@@ -425,12 +425,15 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   if (failed(lowering.run(*body)))
     return failure();
   // The binding pass snapshots the trusted memory Modules beside the source to
-  // resolve their signatures. A structured unit lowers every allocation to one
-  // sac.memory and publishes none of those; snapshots of imported declarations
-  // stay for the linker.
+  // resolve their signatures. Implicit allocations carry their geometry in
+  // sac.memory. Only allocations with authored physical pins need a snapshot.
+  llvm::StringSet<> explicitMemories;
+  body->walk([&](sac::ExplicitMemoryOp memory) {
+    explicitMemories.insert(memory.getCallee());
+  });
   for (StringRef kind : {"sync_mem", "sync_mem_dp", "byte_mem"}) {
     auto builtin = headers.lookupBuiltin(kind);
-    if (!builtin.symbol)
+    if (!builtin.symbol || explicitMemories.contains(builtin.symbol.getValue()))
       continue;
     Operation *snapshot = SymbolTable::lookupSymbolIn(*body, builtin.symbol);
     if (!snapshot)

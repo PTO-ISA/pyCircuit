@@ -47,6 +47,15 @@ def GFIR_RegisterOp : GFIR_Op<"register"> {
   let hasVerifier = 1;
 }
 
+def GFIR_ExplicitMemoryOp : GFIR_Op<"memory.explicit"> {
+  let summary = "Retain a native Memory with authored clock and reset pins";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$parameters, ArrayAttr:$type_arguments,
+      DictionaryAttr:$occurrence, Variadic<AnyType>:$inputs);
+  let results = (outs Variadic<AnyType>:$outputs);
+  let hasVerifier = 1;
+}
+
 def GFIR_AsyncRegOp : GFIR_Op<"async_reg"> {
   let summary = "Sample a level from another explicit clock domain";
   let description = [{

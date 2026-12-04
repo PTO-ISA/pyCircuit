@@ -330,8 +330,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // itself binds the child's outputs: the Name still names the child for
   // method calls.
   llvm::StringMap<Value> instanceHandles;
-  SmallVector<std::unique_ptr<Instance>> registerStorage;
-  auto registerCallee = [&](const AstNode &call) -> ac::ModuleImportOp {
+  SmallVector<std::unique_ptr<Instance>> explicitStorage;
+  auto explicitStorageCallee = [&](const AstNode &call) -> ac::ModuleImportOp {
     if (call.kind() != "Call")
       return {};
     AstNode constructor = call.child("func");
@@ -343,36 +343,46 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     auto imported = binding && binding->builtin
                         ? dyn_cast_or_null<ac::ModuleImportOp>(binding->declaration)
                         : ac::ModuleImportOp();
-    return ac::detail::isExplicitRegisterImport(imported) &&
+    return ac::detail::isExplicitStorageImport(imported) &&
                    headers.isTrustedBuiltin(imported)
                ? imported
                : ac::ModuleImportOp();
   };
-  auto declareRegister = [&](const AstNode &statement, const AstNode &call,
+  auto declareExplicitStorage = [&](const AstNode &statement, const AstNode &call,
                              StringRef name,
                              ac::ModuleImportOp callee) -> LogicalResult {
     if (declaredNames.contains(name) || moduleValues.contains(name))
-      return error() << "explicit register requires a fresh instance name";
+      return error() << "explicit storage requires a fresh instance name";
     DictionaryAttr attrs = callee->getAttrDictionary();
     auto parameters = bindParameters(attrs, call, decl.symbol);
     auto typeArguments = bindTypeArguments(attrs, call, decl.symbol);
     if (failed(parameters) || failed(typeArguments))
       return failure();
-    if (!parameters->empty() || typeArguments->size() != 1)
-      return error() << "explicit register requires one payload type argument";
+    const bool memory = ac::detail::isExplicitMemoryImport(callee);
+    if (typeArguments->size() != 1)
+      return error() << "explicit storage requires one payload type argument";
 
     auto instance = std::make_unique<Instance>();
     instance->name = name.str();
     instance->node = statement;
     instance->callee = FlatSymbolRefAttr::get(callee.getSymNameAttr());
+    instance->parameters = std::move(*parameters);
     instance->typeArguments = std::move(*typeArguments);
     auto annotatePort = [&](StringRef portName, Type formal) -> FailureOr<Port> {
-      auto type = substitute(formal, attrs, {}, instance->typeArguments);
+      auto type = substitute(formal, attrs, instance->parameters,
+                             instance->typeArguments);
       if (failed(type))
         return failure();
-      if (!isa<ac::TypeParamType>(formal))
+      if (!isa<ac::TypeParamType>(formal)) {
+        const bool predicate = !memory || portName == "clk" ||
+                               portName == "rst" || portName == "wvalid" ||
+                               portName.starts_with("ren") ||
+                               portName.starts_with("rlive");
         return Port{portName.str(), *type, statement,
-                    ac::detail::ValueKind::Boolean, false};
+                    predicate ? ac::detail::ValueKind::Boolean
+                              : ac::detail::ValueKind::Integer,
+                    !predicate};
+      }
       for (size_t i = 0; i < call.array("keywords").size(); ++i) {
         auto keyword = call.item("keywords", i);
         if (keyword.string("arg") == "T") {
@@ -381,7 +391,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                       annotationKind(annotation), fixedAnnotation(annotation)};
         }
       }
-      return error() << "explicit register requires the T type argument";
+      return error() << "explicit storage requires the T type argument";
     };
     for (auto [pin, formal] :
          llvm::zip_equal(callee.getInputNames(), callee.getFunctionType().getInputs())) {
@@ -390,30 +400,41 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return failure();
       instance->inputs.push_back(std::move(*port));
     }
-    auto output = annotatePort("q", callee.getFunctionType().getResult(0));
-    if (failed(output))
-      return failure();
-    instance->outputs.push_back(*output);
+    SmallVector<Type> resultTypes;
+    for (auto [pin, formal] : llvm::zip_equal(callee.getOutputNames(),
+                                             callee.getFunctionType().getResults())) {
+      auto output = annotatePort(cast<StringAttr>(pin).getValue(), formal);
+      if (failed(output))
+        return failure();
+      resultTypes.push_back(output->type);
+      instance->outputs.push_back(std::move(*output));
+    }
     if (!SymbolTable::lookupSymbolIn(*body, instance->callee)) {
       Operation *snapshot = callee->clone();
       snapshot->setAttr("ac.declaration_role", b.getStringAttr("import_snapshot"));
       body->getBody()->push_back(snapshot);
     }
+    SmallVector<NamedAttribute> opAttrs{
+        at.getNamedAttr("instance_name", at.getStringAttr(name)),
+        at.getNamedAttr("callee", instance->callee),
+        at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
+        at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))};
+    if (memory)
+      opAttrs.push_back(at.getNamedAttr("parameters",
+                                       at.getArrayAttr(instance->parameters)));
     instance->op = createOp(
-        at, statement.location(b.getContext(), source.path), "sac.register",
-        {}, {output->type},
-        {at.getNamedAttr("instance_name", at.getStringAttr(name)),
-         at.getNamedAttr("callee", instance->callee),
-         at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
-         at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))});
+        at, statement.location(b.getContext(), source.path),
+        memory ? "sac.memory.explicit" : "sac.register", {}, resultTypes, opAttrs);
     recordSourceSite("ac.instance", decl.symbol, statement, at.getStringAttr(name));
-    Value q = instance->op->getResult(0);
-    remember(q, output->sourceKind);
-    if (output->fixedBits)
-      fixedValues.insert(q);
+    for (auto [result, output] : llvm::zip_equal(instance->op->getResults(),
+                                                 instance->outputs)) {
+      remember(result, output.sourceKind);
+      if (output.fixedBits)
+        fixedValues.insert(result);
+    }
     declaredNames.insert(name);
     instances[name] = instance.get();
-    registerStorage.push_back(std::move(instance));
+    explicitStorage.push_back(std::move(instance));
     return success();
   };
   struct ModuleCallInputs {
@@ -3429,10 +3450,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         continue;
       }
-      if (auto callee = registerCallee(rhs)) {
+      if (auto callee = explicitStorageCallee(rhs)) {
         if (target.kind() != "Name")
-          return error() << "explicit register allocation requires one Name";
-        if (failed(declareRegister(statement, rhs, target.string("id"), callee)))
+          return error() << "explicit storage allocation requires one Name";
+        if (failed(declareExplicitStorage(statement, rhs, target.string("id"),
+                                          callee)))
           return failure();
         continue;
       }
@@ -3603,9 +3625,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(emitLexicalCallable(declaration)))
       return failure();
   }
-  for (const auto &reg : registerStorage)
-    if (!reg->bound)
-      return reg->op->emitOpError("explicit register requires one complete pin binding");
+  for (const auto &storage : explicitStorage)
+    if (!storage->bound)
+      return storage->op->emitOpError("explicit storage requires one complete pin binding");
   for (PendingModuleInputs &pending : pendingModuleInputs) {
     if (failed(bindForwardResults(pending.evaluation, pending.bindings)))
       return failure();
