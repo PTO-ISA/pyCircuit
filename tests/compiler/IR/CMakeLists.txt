@@ -100,6 +100,12 @@ target_link_libraries(ACIRCDCComponentProof PRIVATE GFIRToHWIR HWIRValidation ML
 add_test(NAME ACIRCDCComponentProof COMMAND ACIRCDCComponentProof
   "${PYCIRCUIT_REPO_ROOT}/tests/system/fixtures/state_reset/async_fifo_structured.mlir")
 set_tests_properties(ACIRCDCComponentProof PROPERTIES LABELS "api;gate;nightly")
+add_executable(ACIRQueueContractProof HardwareQueueContractProof.cpp)
+target_include_directories(ACIRQueueContractProof PRIVATE "${PYCIRCUIT_SOURCE_DIR}/lib")
+target_link_libraries(ACIRQueueContractProof PRIVATE ACIRCodegen HWIRValidation MLIRParser)
+add_test(NAME ACIRQueueContractProof COMMAND ACIRQueueContractProof
+  "${PYCIRCUIT_REPO_ROOT}/tests/system/fixtures/source_system/queue_geometry_final.mlir")
+set_tests_properties(ACIRQueueContractProof PROPERTIES LABELS "api;gate;nightly")
 add_acir_api_test(ACIRHardwareSourceChecksTests
   GUARD "${CMAKE_CURRENT_SOURCE_DIR}/run_source_checks_guarded.py"
   FILTER "-HardwareSourceChecksExecution.*"
@@ -217,7 +223,7 @@ add_custom_target(check-pycircuit
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests
     ACIRSourceContractsTests ACIRTransactionEffectsTests
-    ACIRHardwareSourceChecksTests ACIRCDCComponentProof
+    ACIRHardwareSourceChecksTests ACIRCDCComponentProof ACIRQueueContractProof
     ACIREnumHardwareAnalysisTests
     ACIRFinalSourceUnitsTests
     ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
