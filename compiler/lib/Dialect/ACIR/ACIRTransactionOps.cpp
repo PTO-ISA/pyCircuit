@@ -50,9 +50,9 @@ bool equivalentTypes(TypeRange left, TypeRange right) {
 
 LogicalResult transactionPlacement(Operation *operation) {
   Operation *parent = operation->getParentOp();
-  if (!isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent))
+  if (!isa_and_nonnull<SourceMethodOp>(parent))
     return operation->emitOpError()
-           << "requires direct method or transaction region placement";
+           << "requires direct Method region placement";
   if (operation->getParentRegion() != &parent->getRegion(1))
     return operation->emitOpError()
            << "state writes and method calls are forbidden in guards";
@@ -243,52 +243,13 @@ LogicalResult SourceMethodCallOp::verifySymbolUses(SymbolTableCollection &) {
   return success();
 }
 
-LogicalResult SourceTransactionOp::verify() {
-  if ((*this)->hasAttr("sym_name"))
-    return emitOpError() << "transaction uses name; sym_name is unsupported";
-  if (failed(namedDeclaration(*this, getNameAttr())))
-    return failure();
-  if (failed(
-          moduleOccurrence(*this, getDeclaration(), "transaction declaration")))
-    return failure();
-  auto owner = cast<ModuleOp>((*this)->getParentOp());
-  auto error = [&] { return emitOpError(); };
-  if (failed(detail::verifySourceGuardLocation(
-          (*this)->getAttrOfType<DictionaryAttr>("ac.guard_location"),
-          owner.getSourceOwner(), error)))
-    return failure();
-  for (auto other : owner.getBody().front().getOps<SourceTransactionOp>()) {
-    if (other == *this)
-      continue;
-    if (failed(moduleOccurrence(other, other.getDeclaration(),
-                                "transaction declaration")))
-      return failure();
-    if (detail::compareClosedSourceStructure(getOccurrence(),
-                                             other.getOccurrence()) == 0)
-      return emitOpError() << "transaction registration occurrence must be unique";
-  }
-  if ((*this)->hasAttr("ac.after") || (*this)->hasAttr("ac.callable_after"))
-    return emitOpError() << "source after ordering is retired; independent Rules read current state";
-  // The clock/reset control predicates and the guard-yield predicate are
-  // the staged transaction-surface entry.
-  return success();
-}
-
-LogicalResult SourceTransactionOp::verifyRegions() {
-  if (failed(region(*this, 0, getCaptures().getTypes(), {})))
-    return failure();
-  if (failed(region(*this, 1, getCaptures().getTypes(), getResultTypes())))
-    return failure();
-  return success();
-}
-
 Operation *detail::findUnloweredTransaction(Operation *root) {
   SmallVector<Operation *> pending;
   if (root)
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(operation) ||
+    if (isa<SourceMethodOp, SourceMethodCallOp>(operation) ||
         (isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||
           operation->hasAttr("ac.source_unbound_pop") ||

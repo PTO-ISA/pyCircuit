@@ -430,27 +430,6 @@ def ACIR_SourceMethodCallOp : ACIR_Op<"method.call", [
   }];
 }
 
-def ACIR_SourceTransactionOp : ACIR_Op<"transaction", [
-    IsolatedFromAbove, SingleBlock,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Register a source Rule with explicit guard and ordered effects";
-  let description = [{
-    Both regions take captures. The guard yields one four-state predicate and
-    the body yields ordinary results. declaration identifies the source Rule;
-    occurrence identifies its unique registration in the owning module.
-    Admission and state SSA must be resolved before lowering to pure ac.rule.
-    Mandatory ac.guard_location has the same SourceSpan contract as ac.method;
-    it refers to the declaration's guard, never the registration call site.
-  }];
-  let arguments = (ins ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      Variadic<ACIR_HardwareType>:$captures, StrAttr:$name,
-      DictionaryAttr:$declaration, DictionaryAttr:$occurrence);
-  let results = (outs Variadic<ACIR_HardwareType>:$results);
-  let regions = (region AnyRegion:$guard, AnyRegion:$body);
-  let hasVerifier = 1;
-  let hasRegionVerifier = 1;
-}
-
 def ACIR_SourceObserveOp : ACIR_Op<"observe", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Retain one source observation for managed publication";

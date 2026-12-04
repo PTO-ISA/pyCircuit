@@ -100,6 +100,49 @@ def Top():
     ] == [(1, 10), (1, 10), (2, 11), (2, 11), (3, 12), (3, 12)]
 
 
+def test_shared_rule_template_publishes_distinct_registrations(tmp_path: Path) -> None:
+    final, _units, _gfir = _build_saved(
+        tmp_path,
+        [
+            ("top", """\
+import pycircuit as ac
+
+@ac.rule
+def sample(value: ac.u8) -> ac.u8:
+    ac.log("info", "sample", value)
+    return value + 1
+
+@ac.module
+def Owner(value: ac.u8) -> tuple[ac.u8, ac.u8]:
+    left = sample(value)
+    right = sample(value + 10)
+    return left, right
+
+@ac.system
+def Top():
+    phase: ac.u8 = 0
+    left, right = Owner(phase)
+    @ac.rule
+    def tick() -> None:
+        phase = phase + 1
+    @ac.rule
+    def observe() -> None:
+        ac.log("info", "pair", left, right)
+""", ()),
+        ],
+    )
+    rows = _dual_trace(final, tmp_path, 3)
+    samples = [row for row in rows if row["kind"] == "log" and row["spec"]["event"] == "sample"]
+    registrations = {}
+    for row in samples:
+        registrations.setdefault(row["registration"], []).append(int(row["values"][0]["value"]))
+    assert sorted(registrations.values()) == [[0, 0, 1, 1, 2, 2], [10, 10, 11, 11, 12, 12]]
+    assert [
+        tuple(int(value["value"]) for value in row["values"])
+        for row in rows if row["kind"] == "log" and row["spec"]["event"] == "pair"
+    ] == [(1, 11), (1, 11), (2, 12), (2, 12), (3, 13), (3, 13)]
+
+
 def test_child_placement_and_ordinary_queue_names_keep_lexical_identity(
     tmp_path: Path,
 ) -> None:

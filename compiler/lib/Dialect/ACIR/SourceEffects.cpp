@@ -26,19 +26,4 @@ void SourceMethodCallOp::getEffects(
   effects.emplace_back(mlir::MemoryEffects::Write::get(),
                        SourceObservationResource::get());
 }
-void SourceTransactionOp::getEffects(
-    llvm::SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
-  effects.emplace_back(mlir::MemoryEffects::Read::get(),
-                       SourceQueueResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceQueueResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Read::get(),
-                       SourceStateResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceStateResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceCheckResource::get());
-  effects.emplace_back(mlir::MemoryEffects::Write::get(),
-                       SourceObservationResource::get());
-}
 } // namespace acir::ac

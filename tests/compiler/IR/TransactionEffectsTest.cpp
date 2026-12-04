@@ -70,7 +70,7 @@ module {
   ^bb0(%clk: !b1, %rst: !b1, %seed: !b8, %packet: !ac.struct<"Packet">):
     %left = "ac.instance"(%clk, %rst, %seed, %packet) {instance_name = "left", callee = @Counter, parameters = [], type_arguments = [], occurrence = #left_instance} : (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8
     %right = "ac.instance"(%clk, %rst, %seed, %packet) {instance_name = "right", callee = @Counter, parameters = [], type_arguments = [], occurrence = #right_instance} : (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8
-    %answer = "ac.transaction"(%clk, %rst, %rst, %seed) ({
+    "ac.method"(%rst, %seed) ({
     ^bb0(%path: !b1, %value: !b8):
       "ac.yield"(%path) : (!b1) -> ()
     }, {
@@ -79,8 +79,8 @@ module {
       %again = "ac.method.call"(%path, %value) {callee = @Counter::@add, instance_path = ["left"], occurrence = #root} : (!b1, !b8) -> !b8
       %b = "ac.method.call"(%path, %value) {callee = @Counter::@add, instance_path = ["right"], occurrence = #root} : (!b1, !b8) -> !b8
       "ac.yield"(%b) : (!b8) -> ()
-    }) {name = "step", declaration = #root, occurrence = #root, ac.guard_location = #span} : (!b1, !b1, !b1, !b8) -> !b8
-    "ac.yield"(%answer) : (!b8) -> ()
+    }) {sym_name = "relay_children", function_type = () -> !b8, argument_names = [], ac.parameters = [], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #root} : (!b1, !b8) -> ()
+    "ac.yield"(%seed) : (!b8) -> ()
   }) {sym_name = "Root", source_owner = {package = "", path = "transactions.py"}, parameters = [], type_parameters = [], function_type = (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8, input_names = ["clk", "rst", "seed", "packet"], output_names = ["answer"]} : () -> ()
   "ac.system"() {entry = {callee = @Root, parameters = [], type_arguments = []}, domain = "default"} : () -> ()
 }
@@ -133,8 +133,7 @@ protected:
     ac::HardwareAnalysis analysis(file);
     mlir::LogicalResult result = mlir::success();
     file.walk([&](mlir::Operation *op) {
-      if (isa<ac::SourceMethodOp, ac::SourceMethodCallOp,
-              ac::SourceTransactionOp>(op)) {
+      if (isa<ac::SourceMethodOp, ac::SourceMethodCallOp>(op)) {
         result = analysis.verifyTransactionSurfaceOperation(op, {}, true);
         return failed(result) ? mlir::WalkResult::interrupt()
                               : mlir::WalkResult::advance();
@@ -260,10 +259,25 @@ module {
 }
 
 TEST_F(TransactionEffectsTest, CallsAndTransactionsRetainConservativeEffects) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  for (llvm::StringRef name : {"ac.method.call", "ac.transaction"}) {
-    auto *op = find(*file, name);
+  context.loadDialect<sac::SACDialect>();
+  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"sac(
+module {
+  sac.module @surface.design.Top(%input: !ac.bits<8>) -> () attributes {domains = ["default"], input_names = ["input"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+    sac.method @read(%delta: !ac.bits<8>) attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Top}}} -> (!ac.bits<8>) {
+      sac.yield %delta : !ac.bits<8>
+    }
+    sac.rule @tick() [%capture = %input : !ac.bits<8>] -> () {
+      %unused = sac.call self["read"](%capture) : (!ac.bits<8>) -> (!ac.bits<8>)
+      sac.yield
+    }
+    sac.yield
+  }
+}
+)sac", &context);
+  ASSERT_TRUE(unit);
+  auto *call = find(*unit, "sac.call");
+  ASSERT_TRUE(call->use_empty());
+  for (auto *op : {call, find(*unit, "sac.rule")}) {
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(op, "source.state")));
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(op, "source.state")));
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(op, "source.check")));
@@ -271,10 +285,6 @@ TEST_F(TransactionEffectsTest, CallsAndTransactionsRetainConservativeEffects) {
         (hasEffect<mlir::MemoryEffects::Write>(op, "source.observation")));
     retained(op);
   }
-  auto *call = find(*file, "ac.method.call", 1);
-  ASSERT_TRUE(call->use_empty());
-  retained(call);
-  retained(find(*file, "ac.method"));
 }
 
 TEST_F(TransactionEffectsTest,
@@ -319,10 +329,9 @@ TEST_F(TransactionEffectsTest, RegionsRespectCaptureAndReturnTypes) {
   }
   auto file = parse();
   ASSERT_TRUE(file);
-  auto *transaction = find(*file, "ac.transaction");
-  auto *yield = transaction->getRegion(0).front().getTerminator();
-  yield->setOperand(0, transaction->getRegion(0).front().getArgument(1));
-  // The guard-yield control predicate is the staged transaction entry.
+  auto *method = find(*file, "ac.method");
+  auto &guard = method->getRegion(0).front();
+  guard.getTerminator()->setOperand(0, guard.getArgument(0));
   rejectStaged(*file, "guard");
 }
 
@@ -338,23 +347,17 @@ TEST_F(TransactionEffectsTest, GuardCannotPerformMethodCalls) {
 }
 
 TEST_F(TransactionEffectsTest, DeclarationAndOccurrenceMetadataAreVerified) {
-  for (llvm::StringRef name :
-       {"ac.method", "ac.method.call", "ac.transaction"}) {
+  for (llvm::StringRef name : {"ac.method", "ac.method.call"}) {
     auto file = parse();
     ASSERT_TRUE(file);
     find(*file, name)->setAttr("occurrence", builder.getDictionaryAttr({}));
     reject(*file, "Occurrence");
   }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  find(*file, "ac.transaction")
-      ->setAttr("declaration", builder.getDictionaryAttr({}));
-  reject(*file, "Occurrence");
 }
 
 TEST_F(TransactionEffectsTest,
        GuardLocationsAreMandatoryClosedSpansOwnedByTheLexicalSource) {
-  for (llvm::StringRef operation : {"ac.method", "ac.transaction"}) {
+  for (llvm::StringRef operation : {"ac.method"}) {
     for (unsigned mutation = 0; mutation != 4; ++mutation) {
       SCOPED_TRACE(operation.str());
       SCOPED_TRACE(mutation);
@@ -380,54 +383,12 @@ TEST_F(TransactionEffectsTest,
   }
 }
 
-TEST_F(TransactionEffectsTest,
-       DuplicateRegistrationCannotHideBehindAnotherName) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *transaction = find(*file, "ac.transaction");
-  auto *copy = transaction->clone();
-  copy->setAttr("name", builder.getStringAttr("second_registration"));
-  transaction->getBlock()->getOperations().insert(transaction->getIterator(),
-                                                  copy);
-  reject(*file, "registration occurrence");
-}
-
-TEST_F(TransactionEffectsTest,
-       DistinctRegistrationsMayInvokeOneCallableDeclaration) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *transaction = find(*file, "ac.transaction");
-  auto original = transaction->getAttrOfType<mlir::DictionaryAttr>("occurrence");
-  auto site = original.getAs<mlir::DictionaryAttr>("site");
-  llvm::SmallVector<mlir::Attribute> path(
-      site.getAs<mlir::ArrayAttr>("ast_path").getValue());
-  path.push_back(builder.getDictionaryAttr(
-      {builder.getNamedAttr("kind", builder.getStringAttr("index")),
-       builder.getNamedAttr("value", builder.getI64IntegerAttr(99))}));
-  auto distinct = changed(
-      original, "site", changed(site, "ast_path", builder.getArrayAttr(path)));
-  auto *copy = transaction->clone();
-  copy->setAttr("name", builder.getStringAttr("second_registration"));
-  copy->setAttr("occurrence", distinct);
-  transaction->getBlock()->getOperations().insert(transaction->getIterator(),
-                                                  copy);
-  EXPECT_EQ(copy->getAttr("declaration"), transaction->getAttr("declaration"));
-  EXPECT_NE(copy->getAttr("occurrence"), transaction->getAttr("occurrence"));
-  // This verifies declaration/call identity, not simultaneous writer admission.
-  // State conflicts remain an obligation of the transaction analysis.
-  EXPECT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-}
-
 TEST_F(TransactionEffectsTest, TransactionControlPredicatesRequireOneBit) {
-  for (llvm::StringRef name : {"ac.method.call", "ac.transaction"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *op = find(*file, name);
-    auto replacement = op->getBlock()->getArgument(name == "ac.transaction" ? 2 : 0);
-    op->setOperand(0, replacement);
-    rejectStaged(*file, "width-one Bits");
-  }
+  auto file = parse();
+  ASSERT_TRUE(file);
+  auto *call = find(*file, "ac.method.call");
+  call->setOperand(0, call->getBlock()->getArgument(0));
+  rejectStaged(*file, "width-one Bits");
 }
 
 TEST_F(TransactionEffectsTest, CallsAndOrdinaryReturnsKeepExactSignature) {
@@ -443,14 +404,11 @@ TEST_F(TransactionEffectsTest, CallsAndOrdinaryReturnsKeepExactSignature) {
     // transaction entry.
     rejectStaged(*file, arity ? "arity" : "payload type");
   }
-  for (llvm::StringRef name : {"ac.method", "ac.transaction"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto &body = find(*file, name)->getRegion(1).front();
-    auto path = body.getArgument(name == "ac.method" ? 1 : 0);
-    body.getTerminator()->setOperand(0, path);
-    reject(*file, "body yield types");
-  }
+  auto file = parse();
+  ASSERT_TRUE(file);
+  auto &body = find(*file, "ac.method")->getRegion(1).front();
+  body.getTerminator()->setOperand(0, body.getArgument(1));
+  reject(*file, "body yield types");
 }
 
 TEST_F(TransactionEffectsTest,
@@ -579,24 +537,14 @@ TEST_F(TransactionEffectsTest,
 
 TEST_F(TransactionEffectsTest,
        NestedDeclarationsCannotCreateAnotherOwnerScope) {
-  for (llvm::StringRef name : {"ac.method", "ac.transaction"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *nested = find(*file, name)->clone();
-    auto *method = find(*file, "ac.method");
-    auto &body = method->getRegion(1).front();
-    if (name == "ac.method") {
-      nested->setOperand(0, body.getArgument(1));
-    } else {
-      nested->setOperand(0, body.getArgument(1));
-      nested->setOperand(1, body.getArgument(1));
-      nested->setOperand(2, body.getArgument(1));
-      nested->setOperand(3, body.getArgument(0));
-    }
-    body.getOperations().insert(body.getTerminator()->getIterator(), nested);
-    reject(*file,
-           name == "ac.method" ? "SymbolTable" : "direct module placement");
-  }
+  auto file = parse();
+  ASSERT_TRUE(file);
+  auto *method = find(*file, "ac.method");
+  auto *nested = method->clone();
+  auto &body = method->getRegion(1).front();
+  nested->setOperand(0, body.getArgument(1));
+  body.getOperations().insert(body.getTerminator()->getIterator(), nested);
+  reject(*file, "SymbolTable");
 }
 
 TEST_F(TransactionEffectsTest, PureCollectionRegionsDoNotAdmitHiddenEffects) {
@@ -630,25 +578,16 @@ TEST_F(TransactionEffectsTest, ReceiverOccurrenceMustNameItsActualParent) {
 }
 
 TEST_F(TransactionEffectsTest, SourceIdentityMustNameItsActualModuleOwner) {
-  for (llvm::StringRef name : {"ac.method", "ac.transaction"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *op = find(*file, name);
-    auto *foreign =
-        find(*file, name == "ac.transaction" ? "ac.method" : "ac.transaction");
-    op->setAttr("occurrence", foreign->getAttr("occurrence"));
-    reject(*file, "definition");
-  }
   auto file = parse();
   ASSERT_TRUE(file);
-  find(*file, "ac.transaction")
-      ->setAttr("declaration", find(*file, "ac.method")->getAttr("occurrence"));
+  auto *method = find(*file, "ac.method");
+  method->setAttr("occurrence", find(*file, "ac.method", 2)->getAttr("occurrence"));
   reject(*file, "definition");
 }
 
 TEST_F(TransactionEffectsTest,
        MalformedAttributesDiagnoseBeforeTypedAccessors) {
-  for (unsigned mutation = 0; mutation != 9; ++mutation) {
+  for (unsigned mutation = 0; mutation != 7; ++mutation) {
     auto file = parse();
     ASSERT_TRUE(file);
     auto *call = find(*file, "ac.method.call", 1);
@@ -678,17 +617,6 @@ TEST_F(TransactionEffectsTest,
     case 6:
       instance->setAttr("parameters", builder.getStringAttr("invalid"));
       break;
-    case 7: {
-      auto *transaction = find(*file, "ac.transaction");
-      transaction->setAttr("sym_name", builder.getStringAttr("step"));
-      break;
-    }
-    case 8: {
-      auto *transaction = find(*file, "ac.transaction");
-      transaction->removeAttr("name");
-      transaction->setAttr("sym_name", builder.getStringAttr("step"));
-      break;
-    }
     }
     EXPECT_TRUE(mlir::failed(capture([&] { return mlir::verify(*file); })));
     EXPECT_FALSE(diagnostics.empty()) << mutation;
@@ -884,7 +812,7 @@ TEST_F(TransactionEffectsTest, MalformedCalleeMetadataRejectsDuringSymbolUse) {
 
 TEST_F(TransactionEffectsTest,
        RetiredAfterAttributesRejectAtEveryNativeCallableEntry) {
-  for (llvm::StringRef operation : {"ac.method", "ac.transaction"}) {
+  for (llvm::StringRef operation : {"ac.method"}) {
     for (llvm::StringRef field : {"ac.after", "ac.callable_after"}) {
       for (unsigned shape = 0; shape != 3; ++shape) {
         SCOPED_TRACE(operation.str() + "/" + field.str());

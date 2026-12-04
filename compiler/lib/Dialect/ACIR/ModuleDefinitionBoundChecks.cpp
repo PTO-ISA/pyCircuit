@@ -615,7 +615,7 @@ LogicalResult HardwareAnalysis::verifyModuleDeclaration(
   if (auto expect = dyn_cast<SourceExpectOp>(operation)) {
     HardwareBindings owner = bindings;
     auto *parent = expect->getParentOp();
-    owner.owner = isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent)
+    owner.owner = isa_and_nonnull<SourceMethodOp>(parent)
                       ? parent->getParentOp()
                       : parent;
     return detail::verifySourceExpectOperation(*this, expect, owner);

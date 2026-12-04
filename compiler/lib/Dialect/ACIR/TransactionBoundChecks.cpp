@@ -575,16 +575,8 @@ LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
         {},
         call);
   }
-  if (auto transaction = dyn_cast<SourceTransactionOp>(operation)) {
-    if (failed(predicate(*this, transaction.getClk(), scope, transaction,
-                         "transaction clock", requireResolved)) ||
-        failed(predicate(*this, transaction.getRst(), scope, transaction,
-                         "transaction reset", requireResolved)))
-      return failure();
-    return guardYieldPredicate(*this, scope, transaction, requireResolved);
-  }
   return operation->emitOpError()
-         << "operation is not a transaction surface bound check";
+         << "operation is not a source Method or call";
 }
 
 } // namespace acir::ac

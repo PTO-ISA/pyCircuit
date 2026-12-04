@@ -211,11 +211,9 @@ LogicalResult YieldOp::verify() {
   if (isTransactionalPackage(*this)) return verifyTransactionalOperation(*this);
   for (Type type : getOperandTypes())
     if (!hardware(type)) return emitOpError("legacy yield requires hardware payloads");
-  if (!isa_and_nonnull<ModuleOp, RuleOp, TableMapOp, TableMatchOp,
-                       SourceMethodOp, SourceTransactionOp>(
+  if (!isa_and_nonnull<ModuleOp, RuleOp, TableMapOp, TableMatchOp, SourceMethodOp>(
           (*this)->getParentOp()))
-    return emitOpError() << "must terminate a module, rule, table region, "
-                            "Method or transaction";
+    return emitOpError() << "must terminate a module, rule, table region or Method";
   return success();
 }
 LogicalResult ModuleImportOp::verify() {
@@ -313,7 +311,7 @@ namespace detail {
 Operation *sourceEffectCallable(Operation *operation) {
   Region *region = operation->getParentRegion();
   Operation *parent = operation->getParentOp();
-  return isa_and_nonnull<SourceMethodOp, SourceTransactionOp>(parent) &&
+  return isa_and_nonnull<SourceMethodOp>(parent) &&
                  parent->getNumRegions() == 2 && region == &parent->getRegion(1)
              ? parent
              : nullptr;

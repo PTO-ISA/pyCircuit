@@ -337,9 +337,6 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
       if (auto rule = dyn_cast<RuleOp>(owner)) {
         if (argument.getOwner()->getNumArguments() != rule.getCaptures().size() || ordinal >= rule.getCaptures().size()) return failure();
         next = rule.getCaptures()[ordinal];
-      } else if (auto transaction = dyn_cast<SourceTransactionOp>(owner)) {
-        if (argument.getOwner()->getNumArguments() != transaction.getCaptures().size() || ordinal >= transaction.getCaptures().size()) return failure();
-        next = transaction.getCaptures()[ordinal];
       } else if (auto method = dyn_cast<SourceMethodOp>(owner)) {
         auto signature = method.getFunctionType();
         if (argument.getOwner()->getNumArguments() != signature.getNumInputs() + method.getCaptures().size()) return failure();
@@ -604,7 +601,7 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
-  if (isa<SourceMethodOp, SourceMethodCallOp, SourceTransactionOp>(op) &&
+  if (isa<SourceMethodOp, SourceMethodCallOp>(op) &&
       failed(verifyTransactionSurfaceOperation(op, bindings, true)))
     return failure();
   if (auto observe = dyn_cast<SourceObserveOp>(op);
