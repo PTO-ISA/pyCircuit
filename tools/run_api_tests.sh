@@ -78,6 +78,7 @@ nightly_python_tests=(
   tests/system/test_saved_anchor_variants.py
   tests/system/test_selected_module_proposals.py
   tests/system/test_source_rule_queues.py
+  tests/system/test_queue_configuration.py
   tests/system/test_routed_queue_controls.py
   tests/system/test_structured_forward_wiring.py
   tests/system/test_structured_raw_queue_admission.py
