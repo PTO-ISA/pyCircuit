@@ -405,6 +405,10 @@ def test_capture_rejects_source_that_changes_during_snapshot(
         value = real_fstat(descriptor)
         if calls == 2:
             source.write_text("value = 2\n", encoding="utf-8")
+            # Distinguish a same-length overwrite on coarse timestamp filesystems.
+            _source_capture.os.utime(
+                source, ns=(value.st_atime_ns, value.st_mtime_ns + 1_000_000_000)
+            )
         return value
 
     monkeypatch.setattr(_source_capture.os, "fstat", unstable)
