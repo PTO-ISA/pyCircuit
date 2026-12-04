@@ -3,9 +3,14 @@
 
 #include "SourceUnit.h"
 
+#include <string>
+
 namespace acir::compiler::detail {
 
+inline constexpr llvm::StringLiteral moduleContractsAttr = "sac.module_contracts";
+
 bool sameDeclaration(mlir::Operation *definition, mlir::Operation *snapshot);
+std::string moduleContractDigest(mlir::Operation *declaration);
 
 mlir::LogicalResult verifySourcePath(mlir::DictionaryAttr sourceSpan,
                                      mlir::DictionaryAttr owner,

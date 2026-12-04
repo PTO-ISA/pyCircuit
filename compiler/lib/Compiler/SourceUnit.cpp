@@ -1,4 +1,5 @@
 #include "SourceUnit.h"
+#include "SourceHeaderHelpers.h"
 #include "StructuredSource.h"
 #include "Dialect/ACIR/SourceProvenance.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
@@ -429,9 +430,33 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   // resolve their signatures. Implicit allocations carry their geometry in
   // sac.memory. Only allocations with authored physical pins need a snapshot.
   llvm::StringSet<> explicitMemories;
-  body->walk([&](sac::ExplicitMemoryOp memory) {
-    explicitMemories.insert(memory.getCallee());
+  // Preserve the source contracts read while resolving imported Module
+  // defaults and Method arguments. One receipt serves every use in this unit.
+  NamedAttrList moduleContracts;
+  auto recordModule = [&](FlatSymbolRefAttr callee) {
+    if (moduleContracts.get(callee.getValue()))
+      return;
+    Operation *declaration = headers.lookupDeclaration(callee);
+    if (isa_and_nonnull<sac::ModuleImportOp>(declaration) &&
+        declaration->getAttrOfType<DictionaryAttr>("ac.source_owner") != sourceOwner)
+      moduleContracts.set(callee.getValue(),
+                          StringAttr::get(body->getContext(),
+                                          detail::moduleContractDigest(declaration)));
+  };
+  body->walk([&](Operation *operation) {
+    if (auto memory = dyn_cast<sac::ExplicitMemoryOp>(operation)) {
+      explicitMemories.insert(memory.getCallee());
+    } else if (auto instance = dyn_cast<sac::InstanceOp>(operation)) {
+      recordModule(instance.getCalleeAttr());
+    } else if (auto call = dyn_cast<sac::CallOp>(operation)) {
+      if (Value receiver = call.getReceiver())
+        if (auto reference = dyn_cast<ac::ModuleRefType>(receiver.getType()))
+          recordModule(reference.getModule());
+    }
   });
+  if (!moduleContracts.empty())
+    (*body)->setAttr(detail::moduleContractsAttr,
+                     moduleContracts.getDictionary(body->getContext()));
   for (StringRef kind : {"sync_mem", "sync_mem_dp", "byte_mem"}) {
     auto builtin = headers.lookupBuiltin(kind);
     if (!builtin.symbol || explicitMemories.contains(builtin.symbol.getValue()))

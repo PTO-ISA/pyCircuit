@@ -26,6 +26,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -976,6 +977,7 @@ private:
   LogicalResult admit(bool requireOwningDefinitions) {
     SmallVector<ModuleOp> headers;
     bool hasNamespaceImports = false;
+    bool hasModuleContracts = false;
     for (StructuredLinkUnit unit : units) {
       if (!unit.body || !unit.header)
         return emitError() << "structured link requires body/interface pairs";
@@ -1002,6 +1004,21 @@ private:
         return failure();
       hasNamespaceImports |= interface->interfaces.size() > 1 ||
                              !interface->importBindings.empty();
+      if (Attribute raw = unit.header->getAttr(detail::moduleContractsAttr)) {
+        auto contracts = dyn_cast<DictionaryAttr>(raw);
+        if (!contracts)
+          return unit.header.emitOpError("SAC Module import contracts must be a dictionary");
+        for (NamedAttribute record : contracts) {
+          auto digest = dyn_cast<StringAttr>(record.getValue());
+          if (!digest || digest.getValue().size() != 64 ||
+              !llvm::all_of(digest.getValue(), [](char character) {
+                return llvm::isDigit(character) ||
+                       (character >= 'a' && character <= 'f');
+              }))
+            return unit.header.emitOpError("invalid SAC Module import contract digest");
+        }
+        hasModuleContracts = true;
+      }
       headers.push_back(unit.header);
       // Rich SAC artifacts remain linkable alongside new compact units.
       if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {
@@ -1075,9 +1092,34 @@ private:
         }
       }
     }
-    if (requireOwningDefinitions && hasNamespaceImports &&
-        failed(SourceHeaderRegistry::create(context, headers, emitError)))
-      return failure();
+    if (requireOwningDefinitions && (hasNamespaceImports || hasModuleContracts)) {
+      auto registry = SourceHeaderRegistry::create(context, headers, emitError);
+      if (failed(registry))
+        return failure();
+      llvm::StringMap<std::string> digests;
+      for (ModuleOp header : headers) {
+        auto contracts = header->getAttrOfType<DictionaryAttr>(detail::moduleContractsAttr);
+        if (!contracts)
+          continue;
+        for (NamedAttribute record : contracts) {
+          StringRef name = record.getName().getValue();
+          auto digest = digests.find(name);
+          if (digest == digests.end()) {
+            auto symbol = FlatSymbolRefAttr::get(context, name);
+            Operation *declaration = registry->lookupDeclaration(symbol);
+            if (!isa_and_nonnull<sac::ModuleImportOp>(declaration))
+              return header.emitOpError()
+                     << "SAC Module import contract has no owning declaration: " << symbol;
+            digest = digests.try_emplace(name,
+                         detail::moduleContractDigest(declaration)).first;
+          }
+          if (digest->second != cast<StringAttr>(record.getValue()).getValue())
+            return header.emitOpError()
+                   << "SAC Module import contract differs from its owning declaration: @"
+                   << name << ". Rebuild the consumer source unit.";
+        }
+      }
+    }
     // Every import snapshot must resolve to the owning definition of the
     // explicitly supplied units and equal it. A single published unit is
     // checked on its own, without the units it imports.
