@@ -1183,6 +1183,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   using RuleOwners = SmallVector<std::pair<unsigned, const StateOwner *>>;
   std::function<FailureOr<BoundRule>(const SourceCallableDecl &, const RuleOwners &)>
       bindInvokedRule;
+  auto authoredLocation = [&](OpBuilder &at, const AstNode &site) {
+    auto span = sourceSpan(at, source.path, site);
+    auto coordinate = [&](StringRef key) {
+      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
+    };
+    return FileLineColRange::get(
+        at.getContext(), source.path, coordinate("line"), coordinate("column"),
+        coordinate("end_line"), coordinate("end_column"));
+  };
   DenseMap<std::pair<DictionaryAttr, StringAttr>, unsigned> recordedControls;
   auto recordControlSite = [&](Operation *control, const AstNode &site,
                                sac::RuleOp rule) {
@@ -1191,7 +1200,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     auto [entry, inserted] =
         recordedControls.try_emplace({occurrence, anchor}, recordedControls.size());
     if (inserted)
-      recordSourceSite("ac.control", decl.symbol, site, anchor);
+      authoredSites.push_back(
+          {at.getStringAttr("ac.control"), occurrence, authoredLocation(at, site), anchor});
     control->setAttr("ac.authored_control", at.getArrayAttr({
         decl.symbol, at.getI32IntegerAttr(entry->second)}));
   };
@@ -1211,14 +1221,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     // The distinct Rule registrations still own their runtime observations.
     if (!recordedEffectSites.insert({operation, site}).second)
       return;
-    auto span = sourceSpan(at, source.path, statement);
-    auto coordinate = [&](StringRef key) {
-      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
-    };
-    auto range = FileLineColRange::get(
-        at.getContext(), source.path, coordinate("line"), coordinate("column"),
-        coordinate("end_line"), coordinate("end_column"));
-    authoredSites.push_back({operation, occurrence, range, {}});
+    authoredSites.push_back(
+        {operation, occurrence, authoredLocation(at, statement), {}});
   };
 
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
@@ -1964,6 +1968,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       auto emitRuleBranch = [&](Value predicate, const AstNode &site,
                                 OpBuilder &ifAt, RuleValues &ifValues,
                                 RuleLocals &ifLocals, RuleArm lowerArm,
+                                AstNode authoredTest = {},
                                 StringRef phase = "source branch")
           -> LogicalResult {
         Location ifLoc = site.location(b.getContext(), source.path);
@@ -2045,6 +2050,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         complete.addRegion()->takeBody(branch->getRegion(0));
         complete.addRegion()->takeBody(branch->getRegion(1));
         Operation *done = ifAt.create(complete);
+        if (auto rule = dyn_cast<sac::RuleOp>(region.getParentOp());
+            rule && authoredTest)
+          recordControlSite(done, authoredTest, rule);
         branch->erase();
         for (auto [index, name] : llvm::enumerate(merged)) {
           Value joined = done->getResult(index);
@@ -2407,7 +2415,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                               [&](unsigned index, OpBuilder &arm, RuleValues &values) {
           return emitRuleSuite(statement, index ? "orelse" : "body", 0,
                                arm, values, locals, false);
-        });
+        }, test);
       };
       emitRuleMatch = [&](const AstNode &statement, OpBuilder &at,
                           RuleValues &scope, RuleLocals &locals) -> LogicalResult {
@@ -2433,7 +2441,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (alternative)
               return self(self, index + 1, armAt, armScope);
             return emitRuleSuite(arm.originalSite, "body", 0, armAt, armScope, locals, false);
-          });
+          }, arm.originalSite.child("pattern"));
         };
         return next(next, 0, at, scope);
       };
@@ -2809,7 +2817,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     scope[whileBroken] = broken;
                   }
                   return success();
-                })))
+                }, test)))
               return failure();
             stop = bodyValues.lookup(whileStop);
           }
@@ -2858,7 +2866,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     return success();
                   return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals,
                                        false);
-                }, "source loop-else branch")))
+                }, {}, "source loop-else branch")))
               return failure();
           }
         }

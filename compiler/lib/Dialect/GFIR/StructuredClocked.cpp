@@ -668,7 +668,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         return guard.emitOpError("guard requires one bit");
       ++uses.sampledControls;
     } else if (auto branch = dyn_cast<IfOp>(op)) {
-      if (failed(verifyAttributes(branch, {})))
+      if (failed(verifyAttributes(branch, {"ac.control_site"})))
         return failure();
       if (!isBitOne(hardware, branch.getPredicate().getType(), branch))
         return branch.emitOpError("condition requires one bit");

@@ -30,8 +30,9 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
                               package->getAttrOfType<ArrayAttr>(detail::sourceSitesAttr),
                               dyn_cast<DenseI32ArrayAttr>(attribute.getValue()), "ac.control")
                         : detail::AuthoredSiteReference();
+    StringRef opName = operation->getName().getStringRef();
     if ((!isa<BitsCompareOp, BitsUnaryOp, BitsBinaryOp, BitsSelectOp>(operation) &&
-         operation->getName().getStringRef() != "gfir.guard") ||
+         opName != "gfir.guard" && opName != "gfir.if") ||
         !site.location || !site.anchor)
       return operation->emitOpError("ac.control_site requires an authored Rule control");
   }
