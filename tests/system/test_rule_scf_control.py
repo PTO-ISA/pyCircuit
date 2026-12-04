@@ -537,6 +537,85 @@ def test_loop_else_rejections_preserve_published_unit(tmp_path, body, diagnostic
     assert final.read_bytes() == final_before
 
 
+@pytest.mark.parametrize(
+    ("valid_loop", "old", "new", "diagnostic"),
+    [
+        pytest.param(
+            "while index < limit:\n"
+            "            if stop:\n"
+            "                break\n"
+            "            index = index + 1",
+            "+ 1",
+            "- 1",
+            "unconditional unit progress",
+            id="wrong-direction",
+        ),
+        pytest.param(
+            "while index < limit:\n"
+            "            if stop:\n"
+            "                break\n"
+            "            index = index + 1",
+            "break",
+            "continue",
+            "unconditional unit progress",
+            id="continue-without-advance",
+        ),
+        pytest.param(
+            "for ordinal in range(3):\n"
+            "            index = index + 1",
+            "range(3)",
+            "range(9223372036854775808)",
+            "trip count must be a closed nonnegative integer",
+            id="range-overflows-induction-domain",
+        ),
+    ],
+)
+def test_nonprogressing_loops_preserve_sac_publication(
+    tmp_path, valid_loop, old, new, diagnostic
+):
+    source = tmp_path / "progress.py"
+    text = f"""\
+import pycircuit as ac
+
+@ac.module
+def Top(limit: ac.u2, stop: ac.u1) -> ac.u2:
+    owner: ac.u2 = 0
+    @ac.rule
+    def work() -> None:
+        index: ac.u2 = 0
+        {valid_loop}
+        owner = index
+    return owner
+"""
+    source.write_text(text)
+    unit = tmp_path / "unit"
+    _ok(_compile(tmp_path, source.name, unit, ir="sac"))
+    graph = tmp_path / "gfir"
+    _ok(_cli("link", "--ir", "structured", str(unit), "--top", "checks.progress.Top",
+             "--target", "gfir", "-o", str(graph)))
+    final = tmp_path / "final.ac"
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
+    protected = {
+        path: path.read_bytes()
+        for directory in (unit, tmp_path / ".unit.pycircuit-publication", graph)
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+    protected[final] = final.read_bytes()
+    assert text.count(old) == 1
+    source.write_text(text.replace(old, new))
+    fresh = tmp_path / "rejected"
+    for output, replace in ((fresh, ()), (unit, ("--replace",))):
+        rejected = _cli(
+            "compile", "--ir", "sac", "-c", str(source), "--source-root",
+            str(tmp_path), "--package-prefix", "checks", "-o", str(output), *replace,
+        )
+        assert rejected.returncode == 1 and diagnostic in rejected.stderr
+        assert "Traceback" not in rejected.stderr, rejected.stderr
+    assert not fresh.exists()
+    assert {path: path.read_bytes() for path in protected} == protected
+
+
 def test_loop_else_failure_discards_state_clocks_and_observations(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
