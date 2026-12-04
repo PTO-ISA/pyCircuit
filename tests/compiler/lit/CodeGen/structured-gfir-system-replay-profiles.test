@@ -1,0 +1,15 @@
+# System verification must reject profiles that can erase X/Z or change sampling.
+# RUN: %pycircuit_opt %inputs/structured-gfir-system.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
+# RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
+# RUN: %pycircuit_emit %t.hwir --target cpp > %t.final.json
+# RUN: for kind in behavior final; do %python %inputs/unpack_bundle.py %t.$kind.json %t.$kind || exit; done
+# RUN: printf '#include "pycircuit_system.hpp"\n' > %t.cpp
+# RUN: for kind in behavior final; do %cxx -std=c++20 -pthread -I%include -I%t.$kind -fsyntax-only %t.cpp || exit; done
+# RUN: for kind in behavior final; do not %cxx -std=c++20 -pthread -I%include -I%t.$kind -DPYC_GFSIM_TWO_STATE=1 -fsyntax-only %t.cpp > %t.$kind.binary.log 2>&1 || exit; %FileCheck %s --check-prefix=BINARY < %t.$kind.binary.log || exit; done
+# RUN: not %cxx -std=c++20 -pthread -I%include -I%t.behavior -DPYC_GFSIM_SINGLE_EDGE=1 -fsyntax-only %t.cpp 2>&1 | %FileCheck %s --check-prefix=BEHAVIORAL-EDGE
+# RUN: not %cxx -std=c++20 -pthread -I%include -I%t.final -DPYC_GFSIM_SINGLE_EDGE=1 -fsyntax-only %t.cpp 2>&1 | %FileCheck %s --check-prefix=FINAL-EDGE
+
+# BINARY: Generated System verification requires four-state GFSIM
+# BEHAVIORAL-EDGE: Single-edge replay requires a closed GFIR Module
+# FINAL-EDGE: Single-edge replay is only supported by generated GFIR C++
