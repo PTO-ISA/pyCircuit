@@ -573,9 +573,6 @@ LogicalResult Importer::validateAssignmentRoot(const AstNode &target,
                                                 OpBuilder &at) {
   StringRef root = assignmentRoot(target);
   if (failed(requireNestedRuleDataTarget(root, node))) return failure();
-  if (isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()) &&
-      (queueResultNames.contains(root) || memoryResultNames.contains(root)))
-    return error() << "queue result binding is immutable: '" << root << "'";
   if (root == "pyc_clk" || root == "pyc_rst")
     return error() << "reserved physical domain pin '" << root
                    << "' cannot be assigned in source";

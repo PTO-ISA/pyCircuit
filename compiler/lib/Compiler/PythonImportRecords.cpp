@@ -171,10 +171,6 @@ struct FixedCountShape {
   uint64_t width;
   Type resultType;
 };
-struct DirectCallSite {
-  Operation *op;
-  bool bound = false;
-};
 enum class IntegerBoundaryMode { Inferred, Representation, Range };
 struct BindingBoundary {
   // Fresh boundaries own their descriptor. Environment-copy reservation moves
@@ -439,16 +435,6 @@ std::string moduleName(DictionaryAttr owner) {
   return result;
 }
 
-OwningOpRef<ModuleOp> unit(MLIRContext *ctx, Location loc, DictionaryAttr owner,
-                           StringRef kind, ArrayAttr interfaces) {
-  OwningOpRef<ModuleOp> result(ModuleOp::create(loc));
-  result->getOperation()->setAttr("ac.source_owner", owner);
-  result->getOperation()->setAttr("ac.unit_kind", StringAttr::get(ctx, kind));
-  result->getOperation()->setAttr("ac.stage", StringAttr::get(ctx, "source"));
-  result->getOperation()->setAttr("ac.interfaces", interfaces);
-  return result;
-}
-
 #include "PythonImportGrantProof.inc"
 
 struct LoopAdmissionSummary {
@@ -649,27 +635,11 @@ private:
                                        size_t arity = 1,
                                        bool mapAggregates = false,
                                        SmallVectorImpl<AstNode> *captureSites = nullptr);
-  Instance *queueInstance(Instance *instance) const;
-  FailureOr<std::optional<Value>> queueRawExpression(
-      const AstNode &node, OpBuilder &at, FlatSymbolRefAttr symbol,
-      llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances);
-  FailureOr<std::optional<Type>> queueExpressionType(
-      const AstNode &node, FlatSymbolRefAttr symbol,
-      llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances);
   bool queueCall(const AstNode &node) const;
   bool moduleCall(const AstNode &node) const;
   bool methodOwner(const AstNode &function) const;
   FailureOr<SmallVector<StringRef, 3>>
   queueTargets(const AstNode &assignment) const;
-  LogicalResult declareQueue(const AstNode &assignment, ModuleDecl &decl,
-                             OpBuilder &at, StringRef instanceName);
-  FailureOr<bool> bindQueueResults(const AstNode &assignment, OpBuilder &at,
-                                   FlatSymbolRefAttr symbol,
-                                   llvm::StringMap<Value> &values,
-                                   llvm::StringMap<Instance *> &instances,
-                                   SmallVectorImpl<Instance> &instanceStorage);
   FailureOr<DictionaryAttr> sourceConstraint(const Port &port);
   Port sourceCallPort(DictionaryAttr constraint, StringRef name,
                       const AstNode &callSite) const;
@@ -689,17 +659,6 @@ private:
                        FlatSymbolRefAttr symbol,
                        llvm::StringMap<Value> &values,
                        llvm::StringMap<Instance *> &instances);
-  LogicalResult bindMemoryInputs(const MemoryCallPlan &plan,
-                                 Operation *instance, OpBuilder &at,
-                                 FlatSymbolRefAttr symbol,
-                                 llvm::StringMap<Value> &values,
-                                 llvm::StringMap<Instance *> &instances);
-  FailureOr<bool> bindMemoryResults(const AstNode &statement, OpBuilder &at,
-                                    FlatSymbolRefAttr symbol,
-                                    llvm::StringMap<Value> &values,
-                                    llvm::StringMap<Instance *> &instances,
-                                    SmallVectorImpl<Instance> &instanceStorage);
-  Instance *memoryInstance(Instance *instance) const;
   llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
@@ -1127,10 +1086,7 @@ private:
     });
   }
   SmallVector<MemoryCallPlan, 0> memoryPlans;
-  llvm::StringSet<> memoryResultNames;
-  llvm::DenseMap<DictionaryAttr, DirectCallSite> directCallSites;
   llvm::DenseSet<DictionaryAttr> structuralCallSites;
-  llvm::StringSet<> queueResultNames;
   llvm::StringMap<unsigned> queueNameWrites;
   ModuleDecl *activeBehavioralDecl = nullptr;
   SmallVector<StateOwner> *activeStates = nullptr;
@@ -4142,22 +4098,6 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
   if ((node.kind() == "Name" || node.kind() == "Attribute" || node.kind() == "Subscript") &&
       failed(requireNestedRuleDataVisible(assignmentRoot(node), node))) return failure();
 
-  AstNode memoryMember = node.kind() == "Call" ? node.child("func") : node;
-  if (memoryMember.kind() == "Attribute" &&
-      memoryMember.child("value").kind() == "Name") {
-    auto found = instances.find(memoryMember.child("value").string("id"));
-    if (found != instances.end() && memoryInstance(found->second)) {
-      StringRef member = memoryMember.string("attr");
-      if (node.kind() == "Call" && (member == "result" || member == "read"))
-        return found->second->outputs.front().type;
-      return error() << "Memory handle exposes operations, not raw payload fields";
-    }
-  }
-
-  auto queued = queueExpressionType(node, ownerSymbol, values, instances);
-  if (failed(queued)) return failure();
-  if (*queued) return **queued;
-
   auto literalWidth = [&](unsigned width) -> Type {
     return internalBits(width, node, ownerSymbol);
   };
@@ -5557,13 +5497,15 @@ FailureOr<SmallVector<Value>> Importer::tableQueryResults(
 LogicalResult Importer::prepare() {
   if (failed(scanImports()))
     return failure();
-  SmallVector<Attribute> interfaces{owner};
+  SmallVector<Attribute> imports;
   for (auto dependency : dependencies)
     if (dependency != owner)
-      interfaces.push_back(dependency);
+      imports.push_back(dependency);
   Location loc = source.module.location(b.getContext(), source.path);
-  body = unit(b.getContext(), loc, owner, "declarations",
-              b.getArrayAttr(interfaces));
+  body = OwningOpRef<ModuleOp>(ModuleOp::create(loc));
+  (*body)->setAttr("ac.source_owner", owner);
+  (*body)->setAttr("sac.stage", b.getStringAttr("source"));
+  (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
   // Imported compact declarations already lack inline provenance. Use the
   // same verification contract while staging them and after publication.
   (*body)->setAttr("sac.compact", b.getUnitAttr());
@@ -5591,9 +5533,6 @@ LogicalResult Importer::prepare() {
       failed(prepareMemoryBindings()) ||
       failed(inferModuleGraph()))
     return failure();
-  (*body)->setAttr(
-      "ac.unit_kind",
-      b.getStringAttr(modules.empty() ? "declarations" : "implementation"));
   ac::HardwareAnalysis declarationAnalysis(*body);
   for (auto &item : structs)
     if (failed(declarationAnalysis.getPackedWidth(
@@ -5636,16 +5575,6 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
-  SmallVector<Attribute> importOwners;
-  if (auto interfaces = (*body)->getAttrOfType<ArrayAttr>("ac.interfaces"))
-    for (Attribute raw : interfaces)
-      if (raw != owner)
-        importOwners.push_back(raw);
-  (*body)->setAttr("sac.stage", b.getStringAttr("source"));
-  (*body)->setAttr("sac.imports", b.getArrayAttr(importOwners));
-  (*body)->removeAttr("ac.unit_kind");
-  (*body)->removeAttr("ac.stage");
-  (*body)->removeAttr("ac.interfaces");
   grantProof =
       std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)

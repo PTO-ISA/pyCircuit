@@ -2136,8 +2136,7 @@ Importer::validateModuleStatement(const AstNode &statement,
                 context.protectedNames.contains(name) ||
                 context.instances.contains(name) || names.contains(name) ||
                 structs.contains(name) || enums.contains(name) ||
-                queueResultNames.contains(name) ||
-                memoryResultNames.contains(name) || name == "pyc_clk" ||
+                name == "pyc_clk" ||
                 name == "pyc_rst")
               return mlir::emitError(leaf.location(b.getContext(), source.path))
                      << "Module ordinary assignment cannot write a persistent "
