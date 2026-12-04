@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 from pathlib import Path
 
@@ -148,8 +149,17 @@ def test_cmake_package_exports_only_the_approved_runtime_and_compiler_components
     root_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
     assert "pycircuit::pyc6_runtime" in runtime
-    assert "install(TARGETS ACIRDialect ACIRSourceCompiler" in root_cmake
-    assert "EXPORT pycircuitCompilerTargets" in root_cmake
+    compiler_targets = re.search(
+        r"install\(TARGETS\s+([^()]+?)\s+EXPORT\s+pycircuitCompilerTargets\b",
+        root_cmake,
+    )
+    assert compiler_targets is not None
+    assert {
+        "ACIRDialect",
+        "ACIRSourceCompiler",
+        "GFIRDialect",
+        "GFIRStructured",
+    } <= set(compiler_targets.group(1).split())
     assert 'component STREQUAL "CompilerDev"' in config
     assert 'component STREQUAL "Runtime"' in config
     assert "pycircuit::AgenticCircuit" not in config

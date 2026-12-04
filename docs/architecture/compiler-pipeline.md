@@ -58,7 +58,23 @@ Their implementations live in `lib/Conversion/ACIRToGFIR/` and
 The conversion targets have no dependency on each other or on the emitters;
 tools assemble the required pass registrations explicitly.
 
-GFIR-to-high-level-C++ and GFIR-to-DOT consumers remain future work. The current
-C++ and Verilog backends continue to consume the same verified HWIR artifact.
-Unsupported source or backend capabilities fail before output publication; see
-[known limitations](../development/known-limitations.md).
+## Handwritten structured GFIR in CompilerDev
+
+The CompilerDev tools accept a closed, handwritten package with
+`gfir.contract = 1 : i64` and one `gfir.root` of kind `module` or `system`.
+Typed Module calls form the instance graph. The verifier derives field
+dependencies from SSA and keeps logical state, Rule admission, and ordered
+resource effects explicit.
+
+Behavioral C++ uses the installed gfsim runtime and prepares candidate state
+from committed values. Clocked children prepare once per sample. The root
+checks the whole sample before committing, including when an explicit wrapper
+maps multiple clock and reset domains.
+
+The hardware path lowers the package to verified HWIR, deriving physical
+storage, controls, and availability companions. Clocked structured roots
+request managed sampling for final C++ and Verilog. Python source compilation
+continues to use the routed GFIR and saved-anchor contract.
+
+See the [structured GFIR workflow](../development/source-unit-workflow.md#verify-handwritten-structured-gfir)
+for the CLI commands and the contract for state, resources, and replay.

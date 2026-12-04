@@ -1,0 +1,17 @@
+# The root FIFO connects two banks through old state. Their ordinary getters
+# forward the lanes' ready/valid logic. Their scalar state updates batch only
+# on effective rising edges.
+# The generated System publishes each successful sample and discards the
+# failing sample's already staged log and report.
+# RUN: %pycircuit_opt %inputs/structured-gfir-parallel-system.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %python %inputs/structured-gfir-parallel-probe.py %t.cpp observe
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %t.cpp/simulation_main.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: not %t.exe --config %t.cpp/config.json --workers 1 > %t.serial 2> %t.serial.err
+# RUN: not %t.exe --config %t.cpp/config.json --workers 2 > %t.pool 2> %t.pool.err
+# RUN: %python %inputs/structured-gfir-system-result.py %t.serial FAILED 13
+# RUN: %python %inputs/structured-gfir-system-result.py %t.pool FAILED 13
+# RUN: %python %inputs/structured-gfir-parallel-system-result.py 1 %t.serial %t.serial.err
+# RUN: %python %inputs/structured-gfir-parallel-system-result.py 2 %t.pool %t.pool.err
