@@ -9,6 +9,7 @@ module tb;
   initial begin
 `ifdef ENUM_SOURCE_MANAGED
     pyc_7079635f636c6b=0;pyc_7079635f727374=0;
+    #1; // Settle initializers before RESET_PREPARE.
     pyc_root_commit_ok=1;pyc_phase=4;#1;pyc_phase=2;#1;
     pyc_phase=0;pyc_root_commit_ok=0;#1;
 `elsif ENUM_SOURCE_STATE
@@ -20,7 +21,13 @@ module tb;
 `ifndef ENUM_SOURCE_FOUR_STATE
       if(known_row(row))begin
 `endif
-        drive(row);#1;
+        drive(row);
+`ifdef ENUM_SOURCE_MANAGED
+`ifdef ENUM_SOURCE_STATE
+        pyc_7079635f636c6b=next_clock;
+`endif
+`endif
+        #1;
 `ifdef ENUM_SOURCE_MANAGED
         pyc_phase=1;#1;
         if(pyc_check_complete !== 1'b1 || pyc_sampling_error !== 1'b0 ||
@@ -33,12 +40,8 @@ module tb;
         pyc_phase=0;pyc_root_commit_ok=0;#1;
 `endif
 `ifdef ENUM_SOURCE_STATE
+`ifndef ENUM_SOURCE_MANAGED
         pyc_7079635f636c6b=next_clock;
-`ifdef ENUM_SOURCE_MANAGED
-        pyc_root_commit_ok=0;pyc_phase=1;#1;
-        pyc_root_commit_ok=1;pyc_phase=2;#1;
-        pyc_phase=0;pyc_root_commit_ok=0;#1;
-`else
         #1;
 `endif
 `endif
