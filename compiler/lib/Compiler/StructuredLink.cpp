@@ -326,6 +326,7 @@ public:
       attrs.erase("parameters");
       attrs.erase("argument_kinds");
       attrs.erase("result_kinds");
+      attrs.erase("ac.return_form");
       attrs.erase("root_kind");
       attrs.erase("execution_model");
       attrs.erase("system_samples");

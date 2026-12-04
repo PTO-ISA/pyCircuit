@@ -397,6 +397,8 @@ extractStructuredSourceInterface(ModuleOp body) {
     if (auto parameters = operation.getAttrOfType<ArrayAttr>("parameters");
         parameters && !parameters.empty())
       state.addAttribute("parameters", parameters);
+    if (auto form = operation.getAttrOfType<StringAttr>("ac.return_form"))
+      state.addAttribute("ac.return_form", form);
     for (StringRef contract : {"argument_kinds", "result_kinds"})
       if (auto kinds = operation.getAttrOfType<DictionaryAttr>(contract);
           kinds && !kinds.empty())

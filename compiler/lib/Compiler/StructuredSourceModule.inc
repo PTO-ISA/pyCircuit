@@ -1,6 +1,22 @@
 namespace {
 // Suffix of the capture key that carries a named instance's handle.
 constexpr char kInstanceHandleSuffix[] = "#handle";
+
+bool hasOrdinalTuplePorts(ArrayAttr ports) {
+  if (!ports || ports.empty())
+    return false;
+  for (auto [index, raw] : llvm::enumerate(ports)) {
+    StringRef name = cast<StringAttr>(raw).getValue();
+    std::string prefix = "result_" + std::to_string(index);
+    if (!name.consume_front(prefix))
+      return false;
+    unsigned collision;
+    if (!name.empty() &&
+        (!name.consume_front("_") || name.getAsInteger(10, collision)))
+      return false;
+  }
+  return true;
+}
 } // namespace
 
 LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
@@ -48,6 +64,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (failed(signature))
     return failure();
   b.setInsertionPointToEnd(body->getBody());
+  ArrayAttr outputNames = portNames(b, decl.outputs);
   SmallVector<NamedAttribute> moduleAttrs{
       b.getNamedAttr("sym_name", b.getStringAttr(decl.symbol.getValue())),
       b.getNamedAttr("source_owner", owner),
@@ -58,11 +75,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           TypeAttr::get(FunctionType::get(b.getContext(), mergedInputTypes,
                                           decl.type.getResults()))),
       b.getNamedAttr("input_names", portNames(b, mergedInputs)),
-      b.getNamedAttr("output_names", portNames(b, decl.outputs)),
+      b.getNamedAttr("output_names", outputNames),
       b.getNamedAttr("domains",
                      b.getArrayAttr({b.getStringAttr("default")})),
       b.getNamedAttr("root_kind",
                      b.getStringAttr(decl.system ? "system" : "module"))};
+  if (decl.returnShape == ReturnShape::Tuple)
+    moduleAttrs.push_back(b.getNamedAttr("ac.return_form", b.getStringAttr("tuple")));
+  else if (decl.returnShape == ReturnShape::Mapping && hasOrdinalTuplePorts(outputNames))
+    moduleAttrs.push_back(b.getNamedAttr("ac.return_form", b.getStringAttr("mapping")));
   using ac::detail::ValueKind;
   SmallVector<NamedAttribute> argumentKinds;
   for (const Port &input : mergedInputs) {
@@ -892,6 +913,32 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return callResults;
   };
 
+  auto hasTupleReturn = [&](const AstNode &call) {
+    auto function = call.child("func");
+    if (auto found = local.find(function.string("id")); found != local.end())
+      return modules[found->second].returnShape == ReturnShape::Tuple;
+    auto binding = lookupBinding(function);
+    if (!binding || !binding->declaration)
+      return false;
+    auto declaration = binding->declaration;
+    if (auto form = declaration->getAttrOfType<StringAttr>("ac.return_form"))
+      return form.getValue() == "tuple";
+    // Saved SAC interfaces from before return-form metadata use the
+    // canonical ordinal port spelling for authored tuples.
+    return hasOrdinalTuplePorts(declaration->getAttrOfType<ArrayAttr>("output_names"));
+  };
+  auto resultBindingOffset = [&](const AstNode &call, const AstNode &target,
+                                  size_t targets, size_t results) -> unsigned {
+    if (target.kind() == "Name" && results == 1)
+      return 0;
+    // An ordinary Module result can be bound together with its receiver.
+    // A source tuple already defines its exact number of ordinary outputs.
+    if (target.kind() == "Tuple" && results > 1 && targets == results &&
+        !hasTupleReturn(call))
+      return 0;
+    return 1;
+  };
+
   struct PredeclaredModuleCall {
     SmallVector<Value> results;
     size_t pending;
@@ -948,10 +995,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             .first;
       }
       const auto &outputs = existing->second.results;
-      if (outputs.size() != arity + 1)
+      unsigned offset = resultBindingOffset(call, target, arity, outputs.size());
+      if (outputs.size() != arity + offset)
         return mlir::emitError(call.location(b.getContext(), source.path))
                << "forward Module result target arity must match its declaration";
-      values.try_emplace(name, outputs[ordinal + 1]);
+      if (ordinal + offset != 0)
+        values.try_emplace(name, outputs[ordinal + offset]);
     }
     return success();
   };
@@ -3823,12 +3872,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (target.kind() == "Name" &&
             (call->size() == 2 || explicitModuleInputs.contains(bindingName)))
           instanceHandles[targets.front().string("id")] = call->front();
-        // The implicit receiver is never a tuple output. A Name can retain it
-        // for an output-free or separately bound instance.
-        auto first = call->begin();
-        if (target.kind() != "Name" || call->size() != 1)
-          ++first;
-        results.assign(first, call->end());
+        unsigned offset = resultBindingOffset(rhs, target, targets.size(), call->size());
+        results.assign(call->begin() + offset, call->end());
       } else {
         if (failed(completeGraphExpressionValues(rhs, values)))
           return failure();

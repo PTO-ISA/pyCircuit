@@ -287,6 +287,17 @@ static LogicalResult verifyMethodValueKinds(Operation *op, Attribute raw,
                            attribute, subject);
 }
 
+static LogicalResult verifyModuleReturnForm(Operation *op, FunctionType signature) {
+  Attribute raw = op->getAttr("ac.return_form");
+  if (!raw)
+    return success();
+  auto form = dyn_cast<StringAttr>(raw);
+  if (!form || (form.getValue() != "tuple" && form.getValue() != "mapping") ||
+      signature.getNumResults() == 0)
+    return op->emitOpError("ac.return_form requires a tuple or mapping with outputs");
+  return success();
+}
+
 LogicalResult ModuleOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
@@ -295,6 +306,8 @@ LogicalResult ModuleOp::verify() {
                                              [&] { return emitOpError(); })))
       return failure();
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
@@ -402,6 +415,8 @@ LogicalResult ModuleImportOp::verify() {
   if (getKind() != "pure" && getKind() != "clocked")
     return emitOpError("kind must be pure or clocked");
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (auto rootKind = getRootKindAttr()) {
     if (rootKind.getValue() != "system")
       return emitOpError("interface root_kind must be system when present");
