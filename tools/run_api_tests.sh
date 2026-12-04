@@ -44,6 +44,7 @@ nightly_python_tests=(
   tests/system/test_bound_method_control.py
   tests/system/test_structured_transaction_surface.py
   tests/system/test_structured_historical_graph.py
+  tests/system/test_structured_historical_oracles.py
   tests/system/test_shared_execution_models.py
   tests/system/test_clocked_fixedpoint.py
   tests/system/test_structured_dff_storage.py

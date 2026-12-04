@@ -922,8 +922,8 @@ for name, text, diagnostic in [*NEGATIVES, *SHADOWS]:
             "fixtures": {
                 str(Path(__file__).resolve()): digest(Path(__file__)),
                 str(
-                    Path(__file__).resolve().parent.parent / "enum-source.test"
-                ): digest(Path(__file__).resolve().parent.parent / "enum-source.test"),
+                    repo / "tests/system/test_structured_historical_oracles.py"
+                ): digest(repo / "tests/system/test_structured_historical_oracles.py"),
             },
             "tools": {
                 str(Path(p).resolve()): digest(Path(p))

@@ -1,0 +1,61 @@
+"""Run migrated public-compiler oracles with the installed Structured tools."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_public_emit import ROOT, _install
+
+pytestmark = pytest.mark.system
+
+FIXTURES = ROOT / "tests/compiler/lit/Source/Inputs"
+
+
+def _run_oracle(tmp_path: Path, name: str, *options: str, backends=()) -> None:
+    binaries = _install() / "bin"
+    command = [
+        sys.executable, str(FIXTURES / f"{name}.py"), "--repo", str(ROOT),
+        "--source-compiler", str(binaries / "pycircuit-source-unit"),
+        "--linker", str(binaries / "pycircuit-link"),
+        "--emitter", str(binaries / "pycircuit-emit"),
+        "--scratch", str(tmp_path), *options,
+    ]
+    if name != "record-projection-simplification":
+        command += ["--optimizer", str(binaries / "pycircuit-opt")]
+    for backend in backends:
+        tool = shutil.which(os.environ.get("CXX", "c++") if backend == "cxx" else backend)
+        if not tool:
+            pytest.skip(f"the {name} oracle requires {backend}")
+        command += [f"--{backend}", tool]
+    result = subprocess.run(
+        command, capture_output=True, text=True, cwd=ROOT, check=False, timeout=3600,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+THREE_BACKENDS = ("cxx", "verilator", "iverilog", "vvp")
+
+
+@pytest.mark.parametrize("family", ["enum", "table-query"])
+def test_historical_enum_and_table(tmp_path: Path, family: str) -> None:
+    _run_oracle(
+        tmp_path, "enum-source", "--semantics", "--case-family", family,
+        backends=THREE_BACKENDS,
+    )
+
+
+def test_historical_pure_scalar_helpers(tmp_path: Path) -> None:
+    _run_oracle(tmp_path, "pure-scalar-helpers", backends=THREE_BACKENDS)
+
+
+def test_historical_record_projection(tmp_path: Path) -> None:
+    _run_oracle(tmp_path, "record-projection-simplification", backends=THREE_BACKENDS)
+
+
+def test_historical_serial_methods(tmp_path: Path) -> None:
+    _run_oracle(tmp_path, "serial-method-public", backends=("cxx", "iverilog", "vvp"))
