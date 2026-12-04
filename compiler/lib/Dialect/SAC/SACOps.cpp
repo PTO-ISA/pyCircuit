@@ -241,7 +241,9 @@ void ModuleOp::print(OpAsmPrinter &printer) {
 }
 
 static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
-                                       ArrayAttr names, TypeRange types) {
+                                       ArrayAttr names, TypeRange types,
+                                       StringRef attribute = "result_kinds",
+                                       StringRef subject = "result") {
   if (!kinds)
     return success();
   unsigned matched = 0;
@@ -255,30 +257,34 @@ static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
     if (!bits || !kind || (kind.getValue() != "fixed_bits" &&
                            kind.getValue() != "boolean" &&
                            kind.getValue() != "integer"))
-      return op->emitOpError("result_kinds must name a Bits result and its source kind");
+      return op->emitOpError() << attribute << " must name a Bits " << subject
+                               << " and its source kind";
     if (kind.getValue() == "boolean") {
       auto width = bits.getLiteralWidth();
       if (!width || width.getCanonicalValue() != "1")
-        return op->emitOpError("boolean source results require Bits1");
+        return op->emitOpError() << "boolean source " << subject << "s require Bits1";
     }
   }
   if (matched != kinds.size())
-    return op->emitOpError("result_kinds must refer to distinct declared results");
+    return op->emitOpError() << attribute << " must refer to distinct declared "
+                             << subject << "s";
   return success();
 }
 
-static LogicalResult verifyMethodResultKinds(Operation *op, Attribute raw,
-                                             TypeRange results) {
+static LogicalResult verifyMethodValueKinds(Operation *op, Attribute raw,
+                                            TypeRange types, StringRef attribute,
+                                            StringRef subject) {
   if (!raw)
     return success();
   auto kinds = dyn_cast<DictionaryAttr>(raw);
   if (!kinds)
-    return op->emitOpError("Method result_kinds must be a dictionary");
+    return op->emitOpError() << "Method " << attribute << " must be a dictionary";
   Builder builder(op->getContext());
   SmallVector<Attribute> ordinals;
-  for (size_t ordinal = 0; ordinal < results.size(); ++ordinal)
+  for (size_t ordinal = 0; ordinal < types.size(); ++ordinal)
     ordinals.push_back(builder.getStringAttr(std::to_string(ordinal)));
-  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), results);
+  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), types,
+                           attribute, subject);
 }
 
 LogicalResult ModuleOp::verify() {
@@ -437,8 +443,10 @@ LogicalResult ModuleImportOp::verify() {
     if (failed(verifyMethodArgumentNames(getOperation(), argumentNames,
                                          methodType)))
       return failure();
-    if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
-                                      methodType.getResults())))
+    if (failed(verifyMethodValueKinds(getOperation(), method.get("argument_kinds"),
+                                      methodType.getInputs(), "argument_kinds", "argument")) ||
+        failed(verifyMethodValueKinds(getOperation(), method.get("result_kinds"),
+                                      methodType.getResults(), "result_kinds", "result")))
       return failure();
   }
   return success();
@@ -1735,9 +1743,10 @@ LogicalResult MethodOp::verify() {
   if (Attribute names = (*this)->getAttr("argument_names");
       names && failed(verifyMethodArgumentNames(getOperation(), names, signature)))
     return failure();
-  if (failed(verifyMethodResultKinds(getOperation(),
-                                    (*this)->getAttr("result_kinds"),
-                                    signature.getResults())))
+  if (failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("argument_kinds"),
+                                    signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("result_kinds"),
+                                    signature.getResults(), "result_kinds", "result")))
     return failure();
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");

@@ -392,6 +392,7 @@ private:
     if (isa<sac::MethodOp>(owner)) {
       llvm::append_range(signatureInputs, signature.getInputs());
       attrs.erase("argument_names");
+      attrs.erase("argument_kinds");
       attrs.erase("sym_visibility");
       attrs.erase("result_kinds");
       operands.clear();

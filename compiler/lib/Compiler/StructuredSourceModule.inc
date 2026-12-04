@@ -149,6 +149,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
            intrinsic(rhs.child("func").child("value"), "table");
   };
 
+  auto bindMethodActual = [&](Value value, const Port &formal,
+                              const AstNode &site, OpBuilder &at) -> FailureOr<Value> {
+    auto bound = applyBindingBoundary(value, BindingBoundary{formal, true},
+                                      site, at, decl.symbol);
+    if (failed(bound))
+      return failure();
+    return exactType(*bound, formal.type, site, at);
+  };
+
   // Helpers are already checked as pure functions in SAC, and their explicit
   // operands include every captured value. Check closure here. GFIR linking
   // checks the actual constant initializer after inlining those functions.
@@ -1355,8 +1364,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                   callValues, instances);
               if (failed(value))
                 return failure();
-              auto converted = exactType(*value, formal.type, actualNode,
-                                          callAt);
+              auto converted = callee.syntax.marker == MarkerKind::Method
+                                   ? bindMethodActual(*value, formal, actualNode, callAt)
+                                   : exactType(*value, formal.type, actualNode, callAt);
               if (failed(converted))
                 return failure();
               actuals.push_back(*converted);
@@ -1620,7 +1630,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                         target->getName().getStringRef() != "sac.module.import"))
           target = headers.lookupDeclaration(refType.getModule());
         FunctionType methodType;
-        DictionaryAttr methodResultKinds;
+        DictionaryAttr methodArgumentKinds, methodResultKinds;
         if (target && target->getName().getStringRef() == "sac.module") {
           for (Operation &op : target->getRegion(0).front())
             if (op.getName().getStringRef() == "sac.method" &&
@@ -1630,6 +1640,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     methodName) {
               methodType = cast<FunctionType>(
                   op.getAttrOfType<TypeAttr>("function_type").getValue());
+              methodArgumentKinds = op.getAttrOfType<DictionaryAttr>("argument_kinds");
               methodResultKinds = op.getAttrOfType<DictionaryAttr>("result_kinds");
               break;
             }
@@ -1642,6 +1653,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               auto type = entry.getAs<TypeAttr>("type");
               if (name && type && name.getValue() == methodName) {
                 methodType = cast<FunctionType>(type.getValue());
+                methodArgumentKinds = entry.getAs<DictionaryAttr>("argument_kinds");
                 methodResultKinds = entry.getAs<DictionaryAttr>("result_kinds");
                 break;
               }
@@ -1669,17 +1681,33 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           }
         }
         size_t argCount = call.array("args").size();
-        if (argCount != methodType.getNumInputs())
-          return error() << "Method call arguments differ from Method '"
-                         << methodName << "'";
+        if (argCount != methodType.getNumInputs() ||
+            !call.array("keywords").empty())
+          return error() << "Method '" << methodName
+                         << "' takes its positional arguments only";
         SmallVector<Value> actuals;
         for (size_t index = 0; index < argCount; ++index) {
-          auto actual = expression(call.item("args", index), callAt,
-                                   decl.symbol, callValues, instances,
-                                   methodType.getInput(index));
+          AstNode site = call.item("args", index);
+          Type type = methodType.getInput(index);
+          auto kind = methodArgumentKinds
+                          ? methodArgumentKinds.getAs<StringAttr>(std::to_string(index))
+                          : StringAttr();
+          using ac::detail::ValueKind;
+          std::optional<ValueKind> sourceKind;
+          if (kind && kind.getValue() == "boolean")
+            sourceKind = ValueKind::Boolean;
+          else if (kind && kind.getValue() == "integer")
+            sourceKind = ValueKind::Integer;
+          Port formal{"", type, site, sourceKind,
+                      isa<ac::BitsType>(type) && !sourceKind};
+          auto actual = expression(site, callAt, decl.symbol, callValues,
+                                   instances, type);
           if (failed(actual))
             return failure();
-          actuals.push_back(*actual);
+          auto converted = bindMethodActual(*actual, formal, site, callAt);
+          if (failed(converted))
+            return failure();
+          actuals.push_back(*converted);
         }
         SmallVector<Type> callInputs{receiverValue.getType()};
         // The call signature follows the evaluated actuals: declared types
@@ -3337,18 +3365,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           at.getNamedAttr("argument_names", at.getArrayAttr(argumentNames)));
     }
     if (isMethod) {
-      SmallVector<NamedAttribute> kinds;
-      for (auto [ordinal, output] : llvm::enumerate(callable.resultContracts)) {
-        StringRef kind;
-        if (output.sourceKind == ac::detail::ValueKind::Boolean)
-          kind = "boolean";
-        else if (output.sourceKind == ac::detail::ValueKind::Integer)
-          kind = "integer";
-        if (!kind.empty())
-          kinds.push_back(at.getNamedAttr(std::to_string(ordinal), at.getStringAttr(kind)));
-      }
-      if (!kinds.empty())
-        callableAttrs.push_back(at.getNamedAttr("result_kinds", at.getDictionaryAttr(kinds)));
+      auto appendValueKinds = [&](StringRef name, ArrayRef<Port> ports) {
+        SmallVector<NamedAttribute> kinds;
+        for (auto [ordinal, port] : llvm::enumerate(ports)) {
+          StringRef kind;
+          if (port.sourceKind == ac::detail::ValueKind::Boolean)
+            kind = "boolean";
+          else if (port.sourceKind == ac::detail::ValueKind::Integer)
+            kind = "integer";
+          if (!kind.empty())
+            kinds.push_back(at.getNamedAttr(std::to_string(ordinal),
+                                            at.getStringAttr(kind)));
+        }
+        if (!kinds.empty())
+          callableAttrs.push_back(at.getNamedAttr(name, at.getDictionaryAttr(kinds)));
+      };
+      appendValueKinds("argument_kinds", callable.inputs);
+      appendValueKinds("result_kinds", callable.resultContracts);
     }
     Operation *rule = createOp(
         at, declaration.location(b.getContext(), source.path),

@@ -366,6 +366,8 @@ extractStructuredSourceInterface(ModuleOp body) {
              builder.getNamedAttr(
                  "guard", builder.getBoolAttr(nested.getNumRegions() > 1 &&
                                               !nested.getRegion(1).empty()))});
+        if (auto kinds = nested.getAttrOfType<DictionaryAttr>("argument_kinds"))
+          method.set("argument_kinds", kinds);
         if (auto kinds = nested.getAttrOfType<DictionaryAttr>("result_kinds"))
           method.set("result_kinds", kinds);
         methods.push_back(method.getDictionary(builder.getContext()));
