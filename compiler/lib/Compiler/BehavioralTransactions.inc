@@ -376,16 +376,10 @@ LogicalResult BehavioralEmitter::emitBody(raw_ostream &out, Block &body,
       }
     }
     if (current == nextRegion) {
-      SmallVector<Operation *, 16> scalar;
-      for (; nextRegion != body.end() &&
-             scalar.size() < maxScalarOperations &&
-             (nextRegion == current || &*nextRegion != snapshotBoundary) &&
-             isNativeScalar(*nextRegion); ++nextRegion)
-        scalar.push_back(&*nextRegion);
-      if (scalar.empty()) {
-        nextRegion = iterator;
-      } else if (scalar.size() >= minScalarOperations) {
-        auto emitted = emitScalarRegion(out, scalar, values);
+      auto region = collectBitRegion(current, body.end(), clocked, snapshotBoundary);
+      nextRegion = region.operations.empty() ? iterator : region.next;
+      if (region.operations.size() >= minScalarOperations) {
+        auto emitted = emitBitRegion(out, region.operations, values, region.wide);
         if (failed(emitted))
           return failure();
         if (*emitted) {
@@ -1015,13 +1009,23 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
       out << ", " << memory.readPorts();
     out << "> " << *name << ";\n";
   }
+  const auto *known = knownRecord(definition);
+  // A deferred mirror can be materialized by a read. Keep that mutation in the
+  // selected root, whose committed record is used on the control thread.
+  const bool deferMirror = known && &definition == &program.definitions[program.rootIndex] &&
+      definition.incomingStates.empty() &&
+      llvm::none_of(program.definitions, [&](const auto &parent) {
+        return llvm::any_of(parent.clockedCalls, [&](const auto &call) {
+          return call.definition == program.rootIndex;
+        });
+      });
   for (unsigned index = 0; index < clocked.variables.size(); ++index) {
     auto variable = clocked.variables[index];
     auto type = common.cppType(variable.getInitial().getType(), variable);
     if (failed(type) || failed(emitInitial(out, variable, index)))
       return failure();
     if (const auto *layout = recordLayout(definition, index))
-      declareRecordState(out, *layout, *type, index, knownRecord(definition));
+      declareRecordState(out, *layout, *type, index, known, deferMirror);
     else
       out << "  pyc_behavior::State<" << *type << "> " << stateName(index) << ";\n";
   }
@@ -1070,6 +1074,11 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
       return failure();
     out << "  }\n";
   }
+  auto module = definition.module;
+  if (auto fields = bitRegionMemoFields.find(module.getOperation());
+      fields != bitRegionMemoFields.end())
+    for (const auto &field : fields->second)
+      out << field;
   for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
     auto name = "TxnFrame" + std::to_string(index);
     out << "  struct " << name << " {\n";

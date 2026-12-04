@@ -126,7 +126,8 @@ const KnownRecordPlan *BehavioralEmitter::knownRecord(
   return found == knownRecords.end() ? nullptr : &found->second;
 }
 
-void BehavioralEmitter::declareKnownRecord(raw_ostream &out, const KnownRecordPlan &plan) {
+void BehavioralEmitter::declareKnownRecord(raw_ostream &out, const KnownRecordPlan &plan,
+                                            bool deferMirror) {
   out << "    struct KnownEdit {\n";
   for (const auto &edit : plan.edits) {
     auto field = recordFieldName(edit.field->low);
@@ -135,9 +136,12 @@ void BehavioralEmitter::declareKnownRecord(raw_ostream &out, const KnownRecordPl
       out << "      " << nativeInteger(edit.field->indexWidth) << ' ' << field << "_row;\n"
           << "      bool " << field << "_enabled;\n";
   }
-  out << "    };\n"
-         "    void applyKnown(Wire &mirror, const KnownEdit &edit) noexcept {\n"
-         "      auto image = mirror.packed().value();\n";
+  out << "    };\n";
+  if (deferMirror)
+    out << "    void applyKnown(gfsim::Bits<Wire::width> &image, const KnownEdit &edit) noexcept {\n";
+  else
+    out << "    void applyKnown(Wire &mirror, const KnownEdit &edit) noexcept {\n"
+           "      auto image = mirror.packed().value();\n";
   for (const auto &edit : plan.edits) {
     auto field = recordFieldName(edit.field->low);
     auto low = std::to_string(edit.field->low);
@@ -157,6 +161,7 @@ void BehavioralEmitter::declareKnownRecord(raw_ostream &out, const KnownRecordPl
           << low << ", " << field << ");\n";
     }
   }
-  out << "      mirror = Wire::fromPacked(Wire::packed_type::known(image));\n"
-         "    }\n";
+  if (!deferMirror)
+    out << "      mirror = Wire::fromPacked(Wire::packed_type::known(image));\n";
+  out << "    }\n";
 }

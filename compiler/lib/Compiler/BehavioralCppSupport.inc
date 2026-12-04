@@ -144,6 +144,36 @@ auto evaluateFourState(Evaluate evaluate, const Inputs &...inputs) noexcept {
 } // namespace pyc_behavior
 )cpp";
 
+constexpr llvm::StringLiteral behavioralBitRegionMemoSupport = R"cpp(
+namespace pyc_behavior {
+
+template <class Key, class Result>
+class BitRegionMemo {
+  struct Entry {
+    template <class Evaluate, class... Inputs>
+    Entry(Evaluate evaluate, const Inputs &...inputs) noexcept
+        : key(inputs...), result(evaluate(inputs...)) {}
+
+    Key key;
+    Result result;
+  };
+
+  std::optional<Entry> entry_;
+
+public:
+  template <class Evaluate, class... Inputs>
+  const Result &evaluate(Evaluate evaluate, const Inputs &...inputs) noexcept {
+    if (!entry_ || !std::apply([&](const auto &...saved) {
+          return (sameMasks(saved, inputs) && ...);
+        }, entry_->key))
+      entry_.emplace(evaluate, inputs...);
+    return entry_->result;
+  }
+};
+
+} // namespace pyc_behavior
+)cpp";
+
 constexpr llvm::StringLiteral behavioralCppSupport = R"cpp(#include <gfsim/byte_mem.h>
 #include <gfsim/fifo.h>
 #include <gfsim/sync_mem.h>
@@ -501,12 +531,45 @@ auto bindRow(BoundState<Whole> owner, const Index &index) noexcept {
 
 constexpr llvm::StringLiteral behavioralRecordSupport = R"cpp(namespace pyc_behavior {
 
-template <class Wire, class Layout> class RecordState {
+template <class Wire, class Layout, bool Deferred = false> class RecordState {
+  using Image = Bits<Wire::width>;
+  using Packed = typename Wire::packed_type;
+
+  struct KnownWire {
+    const Image &image;
+    operator Wire() const noexcept { return Wire::fromPacked(Packed::known(image)); }
+  };
+
+  struct DeferredMirror {
+    mutable std::optional<Wire> packed{std::in_place};
+    // Native commits keep the value plane current until a packed read.
+    Image image;
+    mutable bool dirty = false;
+  };
+
 public:
   using Candidate = typename Layout::Candidate;
 
   Layout fields;
-  const Wire &value() const noexcept { return mirror_; }
+  const Wire &value() const noexcept {
+    if constexpr (Deferred) {
+      if (mirror_.dirty) {
+        mirror_.packed.emplace(KnownWire{mirror_.image});
+        mirror_.dirty = false;
+      }
+      return *mirror_.packed;
+    } else {
+      return mirror_;
+    }
+  }
+
+  template <unsigned Low, unsigned Width, class Field>
+  decltype(auto) readField(const Field &field) const noexcept {
+    if constexpr (std::is_integral_v<Field>)
+      return slice<Width>(value().packed(), Low);
+    else
+      return field.packed();
+  }
 
   void prepare(const Level &enabled, const Candidate &candidate) {
     if (!enabled.isFullyKnown())
@@ -529,35 +592,64 @@ public:
     reset_ = initial;
   }
 
-  void commit() noexcept {
+  bool commit() noexcept {
     if (reset_) {
-      mirror_ = *reset_;
-      fields.load(mirror_);
-    } else if (pending_) {
-      fields.apply(mirror_, *pending_);
+      if constexpr (Deferred)
+        mirror_.dirty = false;
+      auto &committed = packedMirror();
+      committed = *reset_;
+      fields.load(committed);
+      return true;
     }
+    if (!pending_)
+      return false;
+    if constexpr (Deferred)
+      value(); // Preserve the committed bits outside the partial edit.
+    fields.apply(packedMirror(), *pending_);
+    return true;
   }
 
   void merge(Candidate &result, const Level &condition, const Candidate &yes,
              const Candidate &no) const noexcept {
-    fields.merge(mirror_, result, condition, yes, no);
+    fields.merge(value(), result, condition, yes, no);
   }
 
 protected:
   template <class Edit>
   void applyKnown(const Edit &edit) noexcept {
-    fields.applyKnown(mirror_, edit);
+    if constexpr (Deferred) {
+      fields.applyKnown(mirror_.image, edit);
+      mirror_.dirty = true;
+    } else {
+      fields.applyKnown(mirror_, edit);
+    }
+  }
+
+  bool refreshKnownness() noexcept {
+    const auto &current = packedMirror().packed();
+    const bool known = current.isFullyKnown();
+    if constexpr (Deferred)
+      if (known)
+        mirror_.image = current.value();
+    return known;
   }
 
 private:
-  Wire mirror_;
+  Wire &packedMirror() noexcept {
+    if constexpr (Deferred)
+      return *mirror_.packed;
+    else
+      return mirror_;
+  }
+
+  std::conditional_t<Deferred, DeferredMirror, Wire> mirror_;
   std::optional<Wire> reset_;
   std::optional<Candidate> pending_;
 };
 
-template <class Wire, class Layout>
-class KnownRecordState : public RecordState<Wire, Layout> {
-  using Base = RecordState<Wire, Layout>;
+template <class Wire, class Layout, bool Deferred = false>
+class KnownRecordState : public RecordState<Wire, Layout, Deferred> {
+  using Base = RecordState<Wire, Layout, Deferred>;
 
 public:
   void prepare(const Level &enabled, const typename Layout::Candidate &candidate) {
@@ -578,6 +670,14 @@ public:
   void discard() noexcept { pendingKnown_ = false; }
   bool isFullyKnown() const noexcept { return known_; }
 
+  template <unsigned Low, unsigned Width, class Field>
+  decltype(auto) readField(const Field &field) const noexcept {
+    if constexpr (Deferred && std::is_integral_v<Field>)
+      if (known_)
+        return FourState<Width>::known(Bits<Width>{static_cast<std::uint64_t>(field)});
+    return Base::template readField<Low, Width>(field);
+  }
+
   // The caller owns the memo entry until commit. Keep only the prepared
   // intent here so neither a pointer nor a copy survives a subsequent Work.
   void commit(const typename Layout::KnownEdit *edit) noexcept {
@@ -585,9 +685,8 @@ public:
       // Native capture requires a fully known record. Only a writing Xfer
       // can change committed state, and it invalidates the capture key.
       Base::applyKnown(*edit);
-    } else {
-      Base::commit();
-      known_ = Base::value().isFullyKnown();
+    } else if (Base::commit()) {
+      known_ = Base::refreshKnownness();
     }
     pendingKnown_ = false;
   }

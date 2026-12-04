@@ -148,7 +148,7 @@ BehavioralEmitter::bitExpression(Operation *op, unsigned bitWidth,
   return op->emitOpError("operation lacks behavioral C++ emission");
 }
 
-bool BehavioralEmitter::isNativeScalar(Operation &op, bool allowShifts) {
+bool isNativeBitOperation(Operation &op, bool allowShifts) {
   if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
     if (constant.getPattern().find_first_not_of("01") != StringRef::npos)
       return false;
@@ -164,6 +164,12 @@ bool BehavioralEmitter::isNativeScalar(Operation &op, bool allowShifts) {
                   ac::BitsResizeOp>(op)) {
     return false;
   }
+  return true;
+}
+
+bool BehavioralEmitter::isNativeScalar(Operation &op, bool allowShifts) {
+  if (!isNativeBitOperation(op, allowShifts))
+    return false;
   auto fits = [&](Type type) {
     auto width = analysis.getPackedWidth(type, {}, &op);
     return succeeded(width) && *width > 0 && *width <= 64;
@@ -252,24 +258,233 @@ FailureOr<std::string> BehavioralEmitter::nativeScalarExpression(
   return args.front();
 }
 
-FailureOr<bool> BehavioralEmitter::emitScalarRegion(
-    raw_ostream &out, ArrayRef<Operation *> operations,
-    llvm::DenseMap<Value, std::string> &values) {
+FailureOr<std::string> BehavioralEmitter::nativeBitsExpression(
+    Operation &op, unsigned width, ArrayRef<std::string> args) {
+  if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
+    auto value = integer(constant.getValue(), analysis, &op);
+    if (failed(value))
+      return failure();
+    return bitWords(value->zextOrTrunc(width));
+  }
+  if (auto constant = dyn_cast<ac::BitsConstant4Op>(op))
+    return bitWords(llvm::APInt(width, constant.getPattern(), 2));
+  if (isa<ac::BitsUnaryOp, ac::BitsBinaryOp>(op))
+    return nativeScalarExpression(op, width, args);
+  if (auto compare = dyn_cast<ac::BitsCompareOp>(op)) {
+    auto predicate = compare.getPredicate();
+    std::string test;
+    if (predicate.starts_with("s")) {
+      bool reverse = predicate == "sgt" || predicate == "sle";
+      bool negate = predicate == "sge" || predicate == "sle";
+      test = std::string(negate ? "!" : "") + "gfsim::slt(" + args[reverse] +
+             ", " + args[!reverse] + ")";
+    } else {
+      auto expression = nativeScalarExpression(op, width, args);
+      if (failed(expression))
+        return failure();
+      test = std::move(*expression);
+    }
+    return "gfsim::Bits<1>{(" + test + ") ? 1u : 0u}";
+  }
+  if (auto select = dyn_cast<ac::BitsSelectOp>(op)) {
+    if (select.getTrueValue() == select.getFalseValue())
+      return args[1];
+    return args[0] + ".toBool() ? " + args[1] + " : " + args[2];
+  }
+  if (isa<ac::BitsConcatOp>(op))
+    return "gfsim::concat(" + join(args, ", ") + ")";
+  auto outputWidth = std::to_string(width);
+  if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
+    auto low = integer(extract.getLow(), analysis, &op);
+    if (failed(low))
+      return failure();
+    return "gfsim::extract<" + outputWidth + ">(" + args.front() + ", " +
+           std::to_string(low->getZExtValue()) + ")";
+  }
+  auto resize = cast<ac::BitsResizeOp>(op);
+  return "gfsim::" + resize.getMode().str() + "<" + outputWidth + ">(" +
+         args.front() + ")";
+}
+
+BitRegionRun BehavioralEmitter::collectBitRegion(
+    Block::iterator start, Block::iterator end, const gfir::StructuredClocked &clocked,
+    Operation *snapshotBoundary) {
+  BitRegionRun run{start, {}, false};
+  bool packedSupported = true;
+  for (; run.next != end && run.operations.size() < maxScalarOperations; ++run.next) {
+    auto &op = *run.next;
+    if (run.next != start &&
+        (&op == snapshotBoundary || clocked.dataCaptureUses.contains(&op)))
+      break;
+    bool scalar = isNativeScalar(op);
+    auto resize = dyn_cast<ac::BitsResizeOp>(op);
+    auto concat = dyn_cast<ac::BitsConcatOp>(op);
+    // The runtime's multiword sign extension follows the ordinary path.
+    // Large concatenations use its linear packing in the four-state path.
+    bool packed = isNativeBitOperation(op, /*allowShifts=*/false) &&
+                  (!resize || resize.getMode() != "sext") &&
+                  (!concat || concat->getNumOperands() <= 2);
+    if ((!scalar && !(packed && packedSupported)) || (run.wide && !packed))
+      break;
+    packedSupported &= packed;
+    run.wide |= !scalar;
+    run.operations.push_back(&op);
+  }
+  return run;
+}
+
+ValueRange wideBitOperands(Operation *op) {
+  if (auto select = dyn_cast<ac::BitsSelectOp>(op);
+      select && select.getTrueValue() == select.getFalseValue())
+    return op->getOperands().slice(1, 1);
+  return op->getOperands();
+}
+
+BitRegionData bitRegionData(ArrayRef<Operation *> operations, bool wide) {
   llvm::SmallDenseSet<Operation *> members(operations.begin(), operations.end());
-  llvm::SmallDenseSet<Value> seenInputs;
-  SmallVector<Value> inputs, outputs;
-  for (Operation *op : operations) {
-    for (Value input : op->getOperands())
-      if (!members.contains(input.getDefiningOp()) && seenInputs.insert(input).second)
-        inputs.push_back(input);
+  BitRegionData data;
+  for (auto *op : operations) {
     Value result = op->getResult(0);
     if (llvm::any_of(result.getUsers(),
                      [&](Operation *user) { return !members.contains(user); }))
-      outputs.push_back(result);
+      data.outputs.push_back(result);
   }
-  if (inputs.empty() || outputs.empty())
-    return false;
+  llvm::SmallDenseSet<Value> live(data.outputs.begin(), data.outputs.end());
+  if (wide)
+    for (auto *op : llvm::reverse(operations))
+      if (live.contains(op->getResult(0))) {
+        auto operands = wideBitOperands(op);
+        live.insert(operands.begin(), operands.end());
+      }
+  llvm::SmallDenseSet<Value> seenInputs;
+  for (auto *op : operations) {
+    if (wide && !live.contains(op->getResult(0)))
+      continue;
+    data.operations.push_back(op);
+    for (Value input : wide ? wideBitOperands(op) : ValueRange(op->getOperands()))
+      if (!members.contains(input.getDefiningOp()) && seenInputs.insert(input).second)
+        data.inputs.push_back(input);
+  }
+  return data;
+}
 
+llvm::SmallDenseSet<Value> liveBitRegionValues(
+    Block &body, const gfir::StructuredClocked &clocked) {
+  llvm::SmallDenseSet<Value> live;
+  for (auto &op : body)
+    for (Value result : op.getResults())
+      if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+            return user->getBlock() != &body;
+          }))
+        live.insert(result);
+  for (auto &op : llvm::reverse(body)) {
+    if (isTotalBitOperation(&op) && !clocked.dataCaptureUses.contains(&op)) {
+      if (live.contains(op.getResult(0))) {
+        auto operands = wideBitOperands(&op);
+        live.insert(operands.begin(), operands.end());
+      }
+    } else {
+      live.insert(op.operand_begin(), op.operand_end());
+    }
+  }
+  return live;
+}
+
+uint64_t packedWords(unsigned width) { return 1 + (width - 1) / 64; }
+
+std::string bitRegionMemoName(unsigned ordinal) {
+  return "pyc_bit_memo_" + std::to_string(ordinal);
+}
+
+LogicalResult BehavioralEmitter::planBitRegionMemos() {
+  for (const auto &definition : program.definitions) {
+    if (!definition.clocked)
+      continue;
+    const auto &clocked = *definition.clocked;
+    // Each key and exported result contains three four-state planes.
+    uint64_t remaining = 64 * 1024 / (3 * sizeof(uint64_t));
+    for (const auto &rule : clocked.rules) {
+      auto operation = rule.operation;
+      auto &body = operation.getBody().front();
+      Operation *snapshot = rule.assertions.empty() ? rule.afterSnapshot : nullptr;
+      auto live = liveBitRegionValues(body, clocked);
+      for (auto current = body.begin(); current != body.end();) {
+        auto run = collectBitRegion(current, body.end(), clocked, snapshot);
+        current = run.operations.empty() ? std::next(current) : run.next;
+        if (!run.wide || run.operations.size() < minScalarOperations)
+          continue;
+        auto data = bitRegionData(run.operations, /*wide=*/true);
+        if (data.operations.size() < minScalarOperations ||
+            data.inputs.empty() || data.outputs.empty() ||
+            llvm::any_of(data.outputs, [&](Value result) { return !live.contains(result); }) ||
+            llvm::all_of(data.operations, [&](Operation *op) { return isNativeScalar(*op); }))
+          continue;
+        uint64_t stored = 0, work = 0;
+        SmallVector<std::string> keyTypes, outputTypes;
+        for (Value input : data.inputs) {
+          auto width = analysis.getPackedWidth(input.getType(), {}, operation);
+          if (failed(width))
+            return failure();
+          stored += packedWords(*width);
+          keyTypes.push_back(carrier(*width));
+        }
+        for (Value output : data.outputs) {
+          auto width = analysis.getPackedWidth(output.getType(), {}, operation);
+          auto type = typedWire(output.getType(), output.getDefiningOp());
+          if (failed(width) || failed(type))
+            return failure();
+          stored += packedWords(*width);
+          outputTypes.push_back(std::move(*type));
+        }
+        if (stored > remaining)
+          continue;
+        llvm::SmallDenseSet<Value> varying(data.inputs.begin(), data.inputs.end());
+        for (auto *op : data.operations) {
+          if (!llvm::any_of(wideBitOperands(op), [&](Value value) { return varying.contains(value); }))
+            continue;
+          Value result = op->getResult(0);
+          varying.insert(result);
+          if (isa<ac::BitsBinaryOp, ac::BitsUnaryOp>(op)) {
+            auto width = analysis.getPackedWidth(result.getType(), {}, op);
+            if (failed(width))
+              return failure();
+            work += packedWords(*width);
+          }
+        }
+        // Comparing a key and storing a miss scan multiple planes. Require
+        // substantially more arithmetic than the combined key/result size.
+        if (work < 8 * stored)
+          continue;
+        remaining -= stored;
+        auto module = definition.module;
+        auto &fields = bitRegionMemoFields[module.getOperation()];
+        auto ordinal = fields.size();
+        fields.push_back("  pyc_behavior::BitRegionMemo<std::tuple<" + join(keyTypes, ", ") +
+                         ">, std::tuple<" + join(outputTypes, ", ") + ">> " +
+                         bitRegionMemoName(ordinal) + ";\n");
+        // Record the entire run for lookup at its entry. The preparation
+        // estimate uses the same entries to exclude work skipped on a hit.
+        for (auto *op : run.operations)
+          bitRegionMemos.try_emplace(op, ordinal);
+      }
+    }
+  }
+  return success();
+}
+
+FailureOr<bool> BehavioralEmitter::emitBitRegion(
+    raw_ostream &out, ArrayRef<Operation *> operations,
+    llvm::DenseMap<Value, std::string> &values, bool wide) {
+  auto data = bitRegionData(operations, wide);
+  const auto &inputs = data.inputs;
+  const auto &outputs = data.outputs;
+  if (inputs.empty() || outputs.empty() || data.operations.size() < minScalarOperations)
+    return false;
+  if (wide && llvm::all_of(data.operations, [&](Operation *op) { return isNativeScalar(*op); }))
+    wide = false;
+
+  llvm::SmallDenseSet<Operation *> members(operations.begin(), operations.end());
+  llvm::SmallDenseSet<Value> seenInputs(inputs.begin(), inputs.end());
   llvm::DenseMap<Value, std::string> local;
   SmallVector<std::string> parameters, arguments, known, exported;
   for (auto [index, input] : llvm::enumerate(inputs)) {
@@ -284,7 +499,7 @@ FailureOr<bool> BehavioralEmitter::emitScalarRegion(
     values.try_emplace(output, exported.back());
   }
   llvm::DenseMap<Value, unsigned> widths;
-  for (Operation *op : operations) {
+  for (Operation *op : data.operations) {
     Value result = op->getResult(0);
     auto width = analysis.getPackedWidth(result.getType(), {}, op);
     if (failed(width))
@@ -292,10 +507,21 @@ FailureOr<bool> BehavioralEmitter::emitScalarRegion(
     widths.try_emplace(result, *width);
     local.try_emplace(result, "pyc_scalar_" + std::to_string(local.size()));
   }
+  SmallVector<std::string> outputTypes;
+  for (Value result : outputs) {
+    auto type = typedWire(result.getType(), result.getDefiningOp());
+    if (failed(type))
+      return failure();
+    outputTypes.push_back(std::move(*type));
+  }
+
+  std::string memo;
+  if (auto it = bitRegionMemos.find(operations.front()); it != bitRegionMemos.end())
+    memo = bitRegionMemoName(it->second);
 
   auto emit = [&](bool native) -> LogicalResult {
     llvm::DenseMap<Value, std::string> singleUse;
-    for (Operation *op : operations) {
+    for (Operation *op : data.operations) {
       Value result = op->getResult(0);
       unsigned width = widths.lookup(result);
       SmallVector<std::string> operands;
@@ -306,14 +532,15 @@ FailureOr<bool> BehavioralEmitter::emitScalarRegion(
         }
         auto argument = local.lookup(input);
         if (native && seenInputs.contains(input))
-          argument += ".value().value()";
+          argument += wide ? ".value()" : ".value().value()";
         operands.push_back(std::move(argument));
       }
-      auto expression = native ? nativeScalarExpression(*op, width, operands)
+      auto expression = native ? (wide ? nativeBitsExpression(*op, width, operands)
+                                       : nativeScalarExpression(*op, width, operands))
                                : bitExpression(op, width, operands);
       if (failed(expression))
         return failure();
-      if (native) {
+      if (native && !wide) {
         *expression = "pyc_behavior::limitBits<" + std::to_string(width) + ">(" +
                       *expression + ")";
         // Expressions used only in one arm stay inside that arm's conditional.
@@ -326,23 +553,25 @@ FailureOr<bool> BehavioralEmitter::emitScalarRegion(
       out << "        const auto " << local.lookup(result) << " = " << *expression << ";\n";
     }
     SmallVector<std::string> returned;
-    for (Value result : outputs) {
+    for (auto [result, type] : llvm::zip_equal(outputs, outputTypes)) {
       unsigned width = widths.lookup(result);
       auto value = local.lookup(result);
-      if (native)
-        value = carrier(width) + "::known(gfsim::Bits<" + std::to_string(width) + ">{" +
-                value + "})";
-      auto type = typedWire(result.getType(), result.getDefiningOp());
-      if (failed(type))
-        return failure();
-      returned.push_back(unpack(*type, value));
+      if (native) {
+        if (!wide)
+          value = "gfsim::Bits<" + std::to_string(width) + ">{" + value + "}";
+        value = carrier(width) + "::known(" + value + ")";
+      }
+      returned.push_back(unpack(type, value));
     }
     out << "        return std::tuple{" << join(returned, ", ") << "};\n";
     return success();
   };
 
-  out << "    const auto [" << join(exported, ", ") << "] = []("
-      << join(parameters, ", ") << ") {\n"
+  out << "    const auto " << (memo.empty() ? "" : "&") << '['
+      << join(exported, ", ") << "] = ";
+  if (!memo.empty())
+    out << memo << ".evaluate(";
+  out << "[](" << join(parameters, ", ") << ") {\n"
       << "      if (" << join(known, " && ") << ") {\n";
   if (failed(emit(true)))
     return failure();
@@ -354,14 +583,15 @@ FailureOr<bool> BehavioralEmitter::emitScalarRegion(
   for (Value input : inputs)
     names.push_back(local.lookup(input));
   out << "      }, " << join(names, ", ") << ");\n"
-      << "    }(" << join(arguments, ", ") << ");\n";
+      << (memo.empty() ? "    }(" : "    }, ") << join(arguments, ", ") << ");\n";
   return true;
 }
 
 LogicalResult BehavioralEmitter::emitWires(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> outputs, StringRef instancePrefix, bool groupSelects,
-    SmallVectorImpl<CaptureGraphStep> *schedule, bool emitAvailability) {
+    SmallVectorImpl<CaptureGraphStep> *schedule, bool emitAvailability,
+    std::optional<unsigned> preparingModule) {
   llvm::DenseMap<unsigned, unsigned> packedLookups;
   auto needed = wireClosure(definition, outputs, [&](unsigned index, unsigned input) {
     if (index >= definition.wires.size() || input >= definition.wires.size() ||
@@ -391,8 +621,19 @@ LogicalResult BehavioralEmitter::emitWires(
     if (index < definition.wires.size() && needed.test(index))
       if (const auto &call = definition.wires[index].call)
         callMembers[call->receiver].push_back(index);
+  ArrayRef<unsigned> order = definition.order;
+  PreparationSchedule parallel;
+  if (preparingModule) {
+    preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
+    if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
+      parallel = planPreparationBatches(*preparingModule, needed);
+      if (!parallel.batches.empty())
+        order = parallel.order;
+    }
+  }
+  unsigned batchOrdinal = 0;
   GroupKnownness knownness;
-  for (unsigned index : definition.order) {
+  for (unsigned index : order) {
     if (!needed.test(index) || emitted.test(index))
       continue;
     if (groupSelects && selectSchedule.delayed.test(index))
@@ -406,6 +647,16 @@ LogicalResult BehavioralEmitter::emitWires(
       continue;
     }
     if (index >= definition.firstClockedCallNode()) {
+      if (batchOrdinal < parallel.batches.size() &&
+          index == parallel.batches[batchOrdinal].calls.front()) {
+        const auto &batch = parallel.batches[batchOrdinal];
+        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal)))
+          return failure();
+        for (unsigned call : batch.calls)
+          emitted.set(call);
+        ++batchOrdinal;
+        continue;
+      }
       if (schedule)
         schedule->push_back({index, std::nullopt});
       if (failed(emitClockedCall(out, definition,
@@ -494,6 +745,8 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     emitted.set(index);
   }
+  if (preparingModule)
+    preparationBatches[*preparingModule] = std::move(parallel.batches);
   return success();
 }
 

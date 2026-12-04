@@ -91,6 +91,27 @@ The [compiler pipeline](../architecture/compiler-pipeline.md#ir-stages-and-libra
 maps ACIR, GFIR and final HWIR to their libraries.
 Public `gfir` and `final` targets select GFIR and HWIR respectively.
 
+## Emit behavioral C++ from GFIR
+
+Use the verified `design.gfir.mlir` from a closed `pycircuit link --target gfir`
+package with the native emitter:
+
+```sh
+pycircuit-emit GFIR_DIR/design.gfir.mlir --input-stage gfir --target cpp > behavioral.json
+```
+
+The bundle uses the installed GFSIM Runtime and exposes the generated DUT or
+System interface. The behavioral profile supports FIFO and transactional
+Memory ports with one Rule per direction or port, and state with one writing
+Rule. It diagnoses explicit storage and clock primitives, functional-step
+execution, and indexed writes to nested row fields at this boundary.
+
+Set the generated DUT worker count with `pyc_dut(workers)` or the generated
+System's `--workers`. The emitter batches independent sibling preparations
+with frozen inputs and disjoint instance storage. Workers join before checks
+and commit. Faults retain the serial preparation order. With one worker or
+insufficient independent work, preparation runs on the calling thread.
+
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
 example, admitting a Table-valued Struct field requires a matching declaration,
