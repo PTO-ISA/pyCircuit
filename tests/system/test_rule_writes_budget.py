@@ -1,4 +1,4 @@
-"""Exercise the shared source Rule writer budgets through the native optimizer."""
+"""Keep source Rule writer budgets and the later owner-enable proof distinct."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pytest
 from pycircuit._source_capture import _capture_source_file
 from pycircuit._source_transport import _emit_source_transport
 from test_public_emit import _environment, _native
+from test_source_system_execution import _cli, _ok
 
 pytestmark = pytest.mark.system
 
@@ -88,3 +89,102 @@ def test_source_writer_work_cap_includes_unused_modules(
         assert "overlapping writer pairs" not in result.stderr
     else:
         assert "work budget exhausted" in result.stderr
+
+
+def _files(directory: Path) -> dict[Path, bytes]:
+    return {
+        path.relative_to(directory): path.read_bytes()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def _write_final(
+    tmp_path: Path, body: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    source = tmp_path / "writers.py"
+    source.write_text(HEADER + _writer_rules(2, conditional=True) + body, encoding="utf-8")
+    original = source.read_bytes()
+    unit = tmp_path / "unit"
+    captured = _cli(
+        "compile",
+        "-c",
+        str(source),
+        "--source-root",
+        str(tmp_path),
+        "--package-prefix",
+        "checks",
+        "-o",
+        str(unit),
+    )
+    _ok(captured)
+    assert "collected 1 overlapping writer pairs" in captured.stderr
+    files = _files(unit)
+    graph = tmp_path / "saved"
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--target",
+            "gfir",
+            "--top",
+            "checks.writers.Top",
+            "-o",
+            str(graph),
+        )
+    )
+    saved = _files(graph)
+    final = tmp_path / "final.ac"
+    refined = _cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final))
+    assert source.read_bytes() == original
+    assert _files(unit) == files
+    assert _files(graph) == saved
+    return refined, final
+
+
+@pytest.mark.parametrize("second", ("~p", "q"), ids=("complementary", "independent"))
+def test_writer_plan_is_not_an_owner_enable_proof(tmp_path: Path, second: str) -> None:
+    result, final = _write_final(
+        tmp_path,
+        f"""@ac.module
+def Top(p: ac.u1, q: ac.u1, data: ac.u8) -> Out:
+    value: ac.u8 = 7
+    put0(value, data, p)
+    put1(value, data, {second})
+    return Out(value=value)
+""",
+    )
+    if second == "~p":
+        _ok(result)
+        assert final.is_file()
+    else:
+        assert result.returncode == 1
+        assert "unordered writers have a possible field/address collision" in result.stderr
+        assert not final.exists()
+
+
+def test_complementary_grants_require_an_acyclic_producer(tmp_path: Path) -> None:
+    result, final = _write_final(
+        tmp_path,
+        """@ac.struct
+class Flag:
+    value: ac.u1
+
+@ac.module
+def Flip(p: ac.u1) -> Flag:
+    return Flag(value=~p)
+
+@ac.module
+def Top(data: ac.u8) -> Out:
+    value: ac.u8 = 7
+    a = Flip(b.value)
+    b = Flip(a.value)
+    grant = a.value
+    put0(value, data, grant)
+    put1(value, data, ~grant)
+    return Out(value=value)
+""",
+    )
+    assert result.returncode == 1
+    assert "structured GFIR combinational cycle in field dependencies" in result.stderr
+    assert not final.exists()
