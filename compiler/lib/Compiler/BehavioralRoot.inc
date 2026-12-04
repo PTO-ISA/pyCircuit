@@ -84,6 +84,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const bool resetIfOne = policy && policy.getAs<StringAttr>("reset").getValue() == "if_one";
   const bool system = entry.getKind() == "system";
   const bool observes = hasObservations(definition);
+  const bool hasBatches = configuresBatches.test(program.rootIndex);
   auto name = qualifiedName(root.getSymName(), root);
   if (failed(name))
     return failure();
@@ -98,7 +99,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   auto className = components.back();
   header << "class " << className << " final : public gfsim::SimModule {\n"
          << "public:\n  explicit " << className
-         << "(std::string name, gfsim::WorkExecutor* = nullptr";
+         << "(std::string name, gfsim::WorkExecutor*"
+         << (hasBatches ? " executor" : "") << " = nullptr";
   if (observes)
     header << ", pyc_observation_sink *sink = nullptr, std::size_t base = 0";
   header << ")\n      : gfsim::SimModule(std::move(name))";
@@ -107,6 +109,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   header << " {\n";
   if (definition.hasChecks())
     header << "    pyc_body.configure_checks(std::string(this->name()));\n";
+  if (hasBatches)
+    header << "    pyc_body.configure_batches(executor);\n";
   header << "  }\n"
          << "  bool HasWork() const noexcept override { return true; }\n"
          << "  " << (inlineWork ? "inline " : "") << "void Work() override;\n";
@@ -265,7 +269,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     }
     // The source leaf may be a scalar projected from a wider result port.
     // Use the layout of that port, not the layout of the producing value.
-    auto leaves = analysis.getLeaves(type.getResult(output.port.port), {}, root);
+    auto portType = type.getResult(output.port.port);
+    auto leaves = analysis.getLeaves(portType, {}, root);
     if (failed(leaves))
       return failure();
     auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
@@ -279,13 +284,18 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
         actuals.push_back(wireName(input));
     auto value = "pyc_body." + functionName(index) + '(' + join(actuals, ", ") + ')';
     usedOutputs[program.rootIndex].set(index);
-    if (isa<ac::TableType>(type.getResult(output.port.port))) {
-      work << "    " << outputs[output.port.port] << " = " << value << ";\n";
+    const auto &port = outputs[output.port.port];
+    if (isa<ac::TableType>(portType)) {
+      work << "    " << port << " = " << value << ";\n";
     } else {
       if (isa<ac::TableType>(leaf->type))
         value = pack(value);
-      work << "    " << outputs[output.port.port] << ".assignSlice(" << leaf->low
-             << ", " << value << ");\n";
+      // A single leaf at zero covers the complete packed port.
+      if (leaves->size() == 1 && leaf->low == 0)
+        work << "    " << port << " = decltype(" << port << ")::fromPacked("
+             << value << ");\n";
+      else
+        work << "    " << port << ".assignSlice(" << leaf->low << ", " << value << ");\n";
     }
   }
   for (const auto &[port, wire] : companions) {

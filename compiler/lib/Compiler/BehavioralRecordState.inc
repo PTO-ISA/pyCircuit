@@ -174,8 +174,8 @@ std::optional<std::string> BehavioralEmitter::recordField(
   auto member = owner + ".fields." + recordFieldName(wire.low);
   if (isa<ac::TableType>(wire.type))
     return member;
-  return "pyc_behavior::readRecordField<" + std::to_string(wire.low) + ", " +
-         std::to_string(wire.width) + ">(" + owner + ".value(), " + member + ")";
+  return owner + ".readField<" + std::to_string(wire.low) + ", " +
+         std::to_string(wire.width) + ">(" + member + ")";
 }
 
 FailureOr<std::string> BehavioralEmitter::ruleInputType(BlockArgument argument,
@@ -211,7 +211,7 @@ void BehavioralEmitter::emitRecordWrite(
 
 void BehavioralEmitter::declareRecordState(raw_ostream &out, const RecordStateLayout &layout,
                                            StringRef payload, unsigned state,
-                                           const KnownRecordPlan *known) {
+                                           const KnownRecordPlan *known, bool deferMirror) {
   const auto name = recordLayoutName(state);
   out << "  struct " << name << " {\n"
       << "    using Wire = gfsim::wire<" << payload << ">;\n"
@@ -234,7 +234,7 @@ void BehavioralEmitter::declareRecordState(raw_ostream &out, const RecordStateLa
         << recordFieldName(field.low) << (native ? "{};\n" : ";\n");
   }
   if (known)
-    declareKnownRecord(out, *known);
+    declareKnownRecord(out, *known, deferMirror);
 
   out << "    void load(const Wire &value) noexcept {\n";
   for (const auto &field : layout) {
@@ -275,6 +275,6 @@ void BehavioralEmitter::declareRecordState(raw_ostream &out, const RecordStateLa
   }
   out << "    }\n  };\n"
       << "  pyc_behavior::" << (known ? "KnownRecordState" : "RecordState") << '<'
-      << name << "::Wire, " << name << "> "
+      << name << "::Wire, " << name << (deferMirror ? ", true> " : "> ")
       << stateName(state) << ";\n";
 }

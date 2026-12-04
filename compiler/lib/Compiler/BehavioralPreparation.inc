@@ -3,30 +3,39 @@
 LogicalResult BehavioralEmitter::emitClockedCall(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     unsigned index, StringRef instancePrefix) {
+  auto member = instanceName(definition.clockedCalls[index].receiver);
+  auto args = clockedArguments(definition, index, instancePrefix);
+  if (failed(member) || failed(args))
+    return failure();
+  out << "    " << instancePrefix << *member << ".prepare(" << join(*args, ", ")
+      << ");\n";
+  return success();
+}
+
+FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
+    const gfir::StructuredDefinition &definition, unsigned index, StringRef instancePrefix) {
   const auto &call = definition.clockedCalls[index];
   const auto &child = program.definitions[call.definition];
   auto operation = call.operation;
-  auto member = instanceName(call.receiver);
-  if (failed(member))
-    return failure();
-  out << "    " << instancePrefix << *member << ".prepare(";
+  SmallVector<std::string> args;
   if (call.domainInputs) {
     auto entry = program.root;
     auto policy = entry.getExecutionPolicyAttr();
     bool ifOne = policy && policy.getAs<StringAttr>("reset").getValue() == "if_one";
-    out << "pyc_behavior::Level::fromPacked(" << wireName(call.domainInputs->first)
-        << "), gfsim::interpretReset(pyc_behavior::Level::fromPacked("
-        << wireName(call.domainInputs->second) << "), gfsim::ResetSemantics::"
-        << (ifOne ? "IfOne" : "Strict") << ')';
+    args.push_back("pyc_behavior::Level::fromPacked(" +
+                   wireName(call.domainInputs->first) + ")");
+    args.push_back("gfsim::interpretReset(pyc_behavior::Level::fromPacked(" +
+                   wireName(call.domainInputs->second) + "), gfsim::ResetSemantics::" +
+                   (ifOne ? "IfOne" : "Strict") + ")");
   } else {
-    out << "pyc_clock, pyc_reset";
+    args.append({"pyc_clock", "pyc_reset"});
   }
   if (const auto *whole = wholeInput(child)) {
     auto actual = operation.getInputs()[whole->argument.getArgNumber()];
     auto input = graphWire(actual, definition, operation);
     if (failed(input))
       return failure();
-    out << ", " << *input;
+    args.push_back(std::move(*input));
   } else {
     for (unsigned input : child.preparationInputs) {
       const auto &endpoint = child.wires[input].endpoint;
@@ -38,7 +47,7 @@ LogicalResult BehavioralEmitter::emitClockedCall(
       });
       if (leaf == leaves.end())
         return operation.emitOpError("clocked child preparation input is unresolved");
-      out << ", " << wireName(*leaf);
+      args.push_back(wireName(*leaf));
     }
   }
   for (const auto &input : child.inputAvailability) {
@@ -53,8 +62,9 @@ LogicalResult BehavioralEmitter::emitClockedCall(
     auto available = availabilityExpression(definition, sources, instancePrefix);
     if (failed(available))
       return failure();
-    out << ", " << (definition.fourStateAvailability ? *available
-                      : levelName.str() + "(" + *available + ")");
+    args.push_back(definition.fourStateAvailability
+                       ? std::move(*available)
+                       : levelName.str() + "(" + *available + ")");
   }
   if (hasIncomingWrites(child)) {
     SmallVector<std::string> candidates;
@@ -78,10 +88,9 @@ LogicalResult BehavioralEmitter::emitClockedCall(
       candidates.push_back(parent == definition.incomingStates.end() ? "nullptr" :
           "pyc_incoming." + incomingCandidateName(parent - definition.incomingStates.begin()));
     }
-    out << ", {" << join(candidates, ", ") << '}';
+    args.push_back("{" + join(candidates, ", ") + "}");
   }
-  out << ");\n";
-  return success();
+  return args;
 }
 
 LogicalResult BehavioralEmitter::emitTemporalWork(
@@ -106,8 +115,7 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
       if (llvm::any_of(plan.rules, [](const gfir::StructuredRule &rule) {
             return rule.sampled || rule.resultUses.empty() || rule.afterSnapshot;
           }))
-        out << "    const bool pyc_active = pyc_sample.rising && !pyc_sample.resetActive && "
-               "pyc_sample.fault == gfsim::SampledClockFault::None;\n";
+        out << "    const bool pyc_active = " << activeSample << ";\n";
     }
     for (unsigned index = 0; index < plan.rules.size(); ++index)
       needed.push_back(definition.wires.size() + index);
@@ -124,8 +132,9 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   }
   for (unsigned index = 0; index < definition.clockedCalls.size(); ++index)
     needed.push_back(definition.firstClockedCallNode() + index);
-  auto emitted = memoizedRules.test(module) ? emitMemoizedRule(out, definition)
-                                            : emitWires(out, definition, needed);
+  auto emitted = memoizedRules.test(module)
+                     ? emitMemoizedRule(out, definition)
+                     : emitWires(out, definition, needed, {}, false, nullptr, true, module);
   if (failed(emitted))
     return failure();
   if (definition.clocked && failed(emitPreparation(out, definition, "pyc_clock")))
