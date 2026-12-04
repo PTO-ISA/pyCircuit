@@ -489,6 +489,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (auto kind = logicalInputs.find(index); kind != logicalInputs.end())
           return bindMethodActual(*value, Port{"", target, node, kind->second}, node, at);
         if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target) &&
+            valueInfo(*value).sourceKind != ac::detail::ValueKind::Boolean &&
             !ac::areEquivalentHardwareTypes((*value).getType(), target)) {
           // A callee's wider unsigned input boundary zero-extends a narrower
           // unsigned Bits actual, matching the legacy module-call boundary.
@@ -1184,6 +1185,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     const bool namedMapping = decl.returnShape == ReturnShape::Mapping;
     auto bindOutput = [&](Value value, const Port &port,
                           const AstNode &site) -> FailureOr<Value> {
+      if (port.sourceKind == ac::detail::ValueKind::Boolean) {
+        auto converted = applyBindingBoundary(
+            value, BindingBoundary{port, true}, site, at, decl.symbol);
+        if (failed(converted))
+          return failure();
+        value = *converted;
+      }
       if (port.fixedBits && value.getType() != port.type &&
           fixedValues.contains(value)) {
         auto converted = unsignedBoundary(value, port.type, site, at,
@@ -3795,16 +3803,28 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(read))
           return failure();
         results.assign(read->begin(), read->end());
+        if (results.size() == targets.size() + 1)
+          results.erase(results.begin());
       } else if (moduleCall(rhs)) {
+        llvm::StringSet<> outputs;
+        for (AstNode target : targets)
+          if (!outputs.insert(target.string("id")).second)
+            return mlir::emitError(target.location(b.getContext(), source.path))
+                   << "tuple Module result targets must be distinct Names";
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
         auto call = bindDeclaredModuleCall(rhs, values, bindingName);
         if (failed(call))
           return failure();
-        results.assign(call->begin(), call->end());
         if (target.kind() == "Name" &&
             (call->size() == 2 || explicitModuleInputs.contains(bindingName)))
           instanceHandles[targets.front().string("id")] = call->front();
+        // The implicit receiver is never a tuple output. A Name can retain it
+        // for an output-free or separately bound instance.
+        auto first = call->begin();
+        if (target.kind() != "Name" || call->size() != 1)
+          ++first;
+        results.assign(first, call->end());
       } else {
         if (failed(completeGraphExpressionValues(rhs, values)))
           return failure();
@@ -3813,10 +3833,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failure();
         results.push_back(*value);
       }
-      // A module call's first result is its instance handle; an assignment
-      // of one fewer Name discards that handle and consumes the outputs.
-      if (results.size() == targets.size() + 1)
-        results.erase(results.begin());
       if (targets.size() != results.size())
         return error() << "SAC module assignment targets differ in count "
                           "from the value results";
