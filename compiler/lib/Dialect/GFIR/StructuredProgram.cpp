@@ -67,7 +67,7 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
   } else if (!isCombinational(op) &&
              !isa<ac::TableCreateOp, ac::TableIndexOp, ac::TableReadOp,
                   ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp,
-                  ac::TableMatchOp, ac::TableChooseOp>(op)) {
+                  ac::TableMatchOp, ac::TableChooseOp, ac::TableFoldOp>(op)) {
     return op->emitOpError() << "operation is unavailable in " << scope;
   }
   ac::HardwareBindings bindings;
