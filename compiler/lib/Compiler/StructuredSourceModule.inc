@@ -1113,6 +1113,32 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     control->setAttr("ac.authored_control", at.getArrayAttr({
         decl.symbol, at.getI32IntegerAttr(entry->second)}));
   };
+  llvm::DenseSet<std::pair<StringAttr, Attribute>> recordedEffectSites;
+  auto emitSourceEffect = [&](OpBuilder &at, const AstNode &statement,
+                              StringRef kind, ValueRange values,
+                              ArrayRef<NamedAttribute> payload) {
+    auto occurrence = sourceOccurrence(at, decl.symbol, statement);
+    auto location = statement.location(b.getContext(), source.path);
+    SmallVector<NamedAttribute> attrs(payload);
+    attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
+    auto site = occurrence.get("site");
+    attrs.push_back(at.getNamedAttr("site", site));
+    createOp(at, location, "sac.effect", values, {}, attrs);
+    auto operation = at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe");
+    // Multiple registrations of a template share its authored effect span.
+    // The distinct Rule registrations still own their runtime observations.
+    if (!recordedEffectSites.insert({operation, site}).second)
+      return;
+    auto span = sourceSpan(at, source.path, statement);
+    auto coordinate = [&](StringRef key) {
+      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
+    };
+    auto range = FileLineColRange::get(
+        at.getContext(), source.path, coordinate("line"), coordinate("column"),
+        coordinate("end_line"), coordinate("end_column"));
+    authoredSites.push_back({operation, occurrence, range, {}});
+  };
+
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
                             bool isMethod,
@@ -1714,27 +1740,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  "sac.store", operands, {}, attrs);
         return success();
       };
-  auto emitSourceEffect = [&](OpBuilder &at, const AstNode &statement,
-                              StringRef kind, ValueRange values,
-                              ArrayRef<NamedAttribute> payload) {
-    auto occurrence = sourceOccurrence(at, decl.symbol, statement);
-    auto location = statement.location(b.getContext(), source.path);
-    SmallVector<NamedAttribute> attrs(payload);
-    attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
-    attrs.push_back(at.getNamedAttr("site", occurrence.get("site")));
-    createOp(at, location, "sac.effect", values, {}, attrs);
-    auto span = sourceSpan(at, source.path, statement);
-    auto coordinate = [&](StringRef key) {
-      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
-    };
-    auto range = FileLineColRange::get(
-        at.getContext(), source.path, coordinate("line"), coordinate("column"),
-        coordinate("end_line"), coordinate("end_column"));
-    authoredSites.push_back(
-        {at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe"),
-         occurrence, range, {}});
-  };
-
       auto ruleLocalBoundary = [&](const AstNode &statement, StringRef name)
           -> FailureOr<BindingBoundary> {
         AstNode annotation = statement.child("annotation");
