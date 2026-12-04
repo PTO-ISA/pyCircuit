@@ -222,14 +222,55 @@ execute(
     4,
 )
 if not args.four_state:
+    # Imported interfaces preserve the declared Boolean/Integer source kinds.
+    imported = root / "accepted-condition_import"
+    compile_unit("select_bad_condition_import.py", imported, [child])
+    imported_final = root / "accepted-condition_import.ac"
+    cli(
+        "link",
+        child,
+        imported,
+        "--top",
+        "selects.select_bad_condition_import.Bad",
+        "-o",
+        imported_final,
+    )
+    for target in ("cpp", "verilog"):
+        cli(
+            "emit",
+            imported_final,
+            "--target",
+            target,
+            "-o",
+            root / ("accepted-condition_import-" + target),
+        )
+    imported = root / "accepted-branch_import"
+    compile_unit("select_bad_branch_import.py", imported, [child])
+    imported_final = root / "accepted-branch_import.ac"
+    cli(
+        "link",
+        child,
+        imported,
+        "--top",
+        "selects.select_bad_branch_import.Bad",
+        "-o",
+        imported_final,
+    )
+    for target in ("cpp", "verilog"):
+        cli(
+            "emit",
+            imported_final,
+            "--target",
+            target,
+            "-o",
+            root / ("accepted-branch_import-" + target),
+        )
     before = snapshot(unit)
     final_before = final.read_bytes()
     emitted_before = {
         target: snapshot(products / target) for target in ("cpp", "verilog")
     }
     cases = [
-        ("condition_import", ("boolean", "kind")),
-        ("branch_import", ("integer", "interval", "kind")),
         ("integer_condition", ("boolean", "kind", "condition")),
         ("boolean_branch", ("integer", "boolean", "kind")),
         ("boolean_destination", ("integer", "boolean", "kind")),
@@ -261,7 +302,7 @@ sys.stdout.write(
     + (
         "6 select +4 parameter +4 opaque X/Z C++/Icarus frames"
         if args.four_state
-        else "8 select +6 parameter +4 opaque C++/RTL frames and26 protected rejections"
+        else "8 select +6 parameter +4 opaque C++/RTL frames and22 protected rejections plus 2 imported-kind closures"
     )
     + "\n"
 )

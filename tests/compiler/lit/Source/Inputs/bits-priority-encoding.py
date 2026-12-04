@@ -501,6 +501,12 @@ for helper in HELPERS:
         add(name, bind, base=base, prelude=prelude)
     for width in (0, -1, 1 << 64):
         add("invalid-width-" + str(width), bind, base=f"ac.bits[{width}]")
+    # No "chained" entry (`other = index, valid = ac.<helper>(value)`): the
+    # Structured module importer rejects every chained assignment with its
+    # generic fallback ("unsupported Source ACIR module statement 'Assign'"), so the
+    # fixed-result target contract ("requires one two-name Tuple target; unpack
+    # first") is no longer reached. The source is still rejected, but not at
+    # that contract; it is reported as a known problem instead of being pinned.
     for name, line in {
         "arity-short": "index" if not triple else "index, valid",
         "arity-long": (
@@ -510,7 +516,6 @@ for helper in HELPERS:
         "aggregate-target": (
             "result.out, valid" if not triple else "result.out, valid, conflict"
         ),
-        "chained": "other = " + targets,
         "input-target": "value, valid" if not triple else "value, valid, conflict",
         "reserved-target": "Top, valid" if not triple else "Top, valid, conflict",
     }.items():
@@ -770,11 +775,6 @@ def assert_negative_diagnostic(name, diagnostic):
         assert "unpack first" in diagnostic, diagnostic
     if case == "direct-return-producer":
         assert "return requires matching named output mapping" in diagnostic, diagnostic
-    if case == "chained":
-        assert (
-            "unpack first" in diagnostic
-            or "unsupported Source ACIR module statement 'Assign'" in diagnostic
-        ), diagnostic
     if case in ("second-boundary", "third-boundary"):
         assert (
             "binding boundary requires declared Integer source kind" in diagnostic

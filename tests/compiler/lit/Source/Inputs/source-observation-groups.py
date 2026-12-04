@@ -978,7 +978,7 @@ def main():
             "nested-unknown-call",
             log_statement,
             "        missing_observation(sample)",
-            "Rule/Method expression requires a direct Method call",
+            "the initial Source ACIR Rule slice accepts expression statements only for log/report",
         ),
     ):
         assert original_source.count(original) == 2, (label, original)

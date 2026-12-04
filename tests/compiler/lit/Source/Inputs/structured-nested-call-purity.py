@@ -108,14 +108,18 @@ def refused_at(name, body, column):
 
 
 def pick_rule(units):
-    # The pick Rule is the last operation of its unit.
     text = units.joinpath("picker.acir").read_text()
-    return text[text.index("ac.source.rule @pick") :]
+    rule = re.search(r"(?m)^([ \t]*)ac\.source\.rule @pick\b[\s\S]*?^\1\}", text)
+    assert rule, text
+    return rule[0]
 
 
 # A call nested in an argument is a call of the body.
 _, units = compile_case("argument", "        out.push(left.pop())\n", accepted=True)
-assert pick_rule(units).count('["pop"]') == 1
+rule = pick_rule(units)
+pops = re.findall(r'(%\w+) = ac\.source\.call %\w+\["pop"\]\(\)', rule)
+pushes = re.findall(r'ac\.source\.call %\w+\["push"\]\((%\w+)\)', rule)
+assert len(pops) == 1 and pushes == pops, rule
 
 # Both arms of a conditional expression, with a state test and a constant one.
 refused_at(

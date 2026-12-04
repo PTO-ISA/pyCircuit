@@ -17,6 +17,7 @@ void require(bool ok,
 template <unsigned W> auto known(unsigned value) {
   return gfsim::wire<gfsim::Bits<W>>::known(gfsim::Bits<W>{value});
 }
+#ifndef DEFAULTS_SCALAR_IMAGE
 struct Row {
   unsigned clock, reset, left, right, index, value;
 };
@@ -149,10 +150,11 @@ void check(const Output &output, const Golden &golden, Row r,
     return (packed << 1) | unsigned(b.flag.value());
   };
   constexpr unsigned defaultWords = (25u << 16) | (42u << 8) | 60u;
+  const unsigned updatedWords = ((r.value * 8 + 1) << 16) | (42u << 8) | 60u;
   const unsigned replacedWords = ((r.value * 8 + 6) << 16) | (73u << 8) | 171u;
   const auto &probe = value.table_probe;
   require(box(probe.saved) == (defaultWords << 1 | 1u));
-  require(box(probe.flagged) == (defaultWords << 1 | r.left));
+  require(box(probe.flagged) == (updatedWords << 1 | r.left));
   require(box(probe.replaced) == (replacedWords << 1 | r.left));
   require(box(probe.selected) ==
           (r.left ? (replacedWords << 1 | 1u) : (defaultWords << 1 | 1u)));
@@ -324,35 +326,6 @@ void dataPlanes(unsigned workers) {
   require(oldBox.packed().knownMask() == expected.knownMask());
   require(oldBox.packed().zMask() == expected.zMask());
 }
-void scalarImages(unsigned workers) {
-  gfsim::WorkExecutor pool(workers);
-  defaults_probe::pyc_64657369676e::ScalarLiteral literal("literal_image",
-                                                          &pool);
-  defaults_probe::pyc_64657369676e::ScalarExpression expression(
-      "expression_image", &pool);
-  auto drive = [&](unsigned clock, unsigned index) {
-    literal.pyc_7079635f636c6b = expression.pyc_7079635f636c6b =
-        known<1>(clock);
-    literal.pyc_7079635f727374 = expression.pyc_7079635f727374 = known<1>(0);
-    literal.index = expression.index = known<1>(index);
-  };
-  drive(0, 0);
-  literal.Reset();
-  expression.Reset();
-  literal.Xfer();
-  expression.Xfer();
-  constexpr std::array clocks{0u, 1u, 1u, 0u, 1u};
-  for (unsigned n = 0; n < clocks.size(); ++n) {
-    drive(clocks[n], n % 2);
-    literal.Work();
-    expression.Work();
-    require(literal.result.isFullyKnown() && expression.result.isFullyKnown());
-    require(literal.result.value().value.value() == 7);
-    require(expression.result.value().value.value() == 7);
-    literal.Xfer();
-    expression.Xfer();
-  }
-}
 int main(int argc, char **argv) {
   require(argc == 2);
   unsigned workers = std::strtoul(argv[1], nullptr, 10);
@@ -373,5 +346,28 @@ int main(int argc, char **argv) {
   failure(workers);
   discardRetry(workers);
   dataPlanes(workers);
-  scalarImages(workers);
 }
+#else
+int main(int argc, char **argv) {
+  require(argc == 2);
+  unsigned workers = std::strtoul(argv[1], nullptr, 10);
+  gfsim::WorkExecutor pool(workers);
+  defaults_probe::pyc_64657369676e::DEFAULTS_SCALAR_IMAGE image("image", &pool);
+  auto drive = [&](unsigned clock, unsigned index) {
+    image.pyc_7079635f636c6b = known<1>(clock);
+    image.pyc_7079635f727374 = known<1>(0);
+    image.index = known<1>(index);
+  };
+  drive(0, 0);
+  image.Reset();
+  image.Xfer();
+  constexpr std::array clocks{0u, 1u, 1u, 0u, 1u};
+  for (unsigned n = 0; n < clocks.size(); ++n) {
+    drive(clocks[n], n % 2);
+    image.Work();
+    require(image.result.isFullyKnown());
+    require(image.result.value().value.value() == 7);
+    image.Xfer();
+  }
+}
+#endif

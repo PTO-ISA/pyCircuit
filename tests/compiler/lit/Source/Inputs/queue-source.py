@@ -40,12 +40,17 @@ oracle_dir = repo / "tests/compiler/oracles/queue_source"
 evidence = Path(args.scratch).resolve()
 evidence.mkdir(parents=True, exist_ok=True)
 build = Path(tempfile.mkdtemp(prefix="queue-source-", dir=evidence))
+linker = Path(args.linker).resolve()
+optimizer = Path(
+    os.environ.get("PYCIRCUIT_OPT") or linker.with_name("pycircuit-opt" + linker.suffix)
+).resolve()
 env = dict(
     os.environ,
     PYTHONPATH=str(repo / "python"),
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=str(optimizer),
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -59,7 +64,7 @@ candidate_paths = [
     Path(args.source_compiler),
     Path(args.linker),
     Path(args.emitter),
-    Path(args.source_compiler).resolve().parent / "pycircuit-opt",
+    optimizer,
     Path(__file__).resolve(),
     fixtures / "queue-source.cpp",
     fixtures / "queue-source.sv",
@@ -195,15 +200,17 @@ def unit_payload(unit, kind):
 
 def queue_owners(unit):
     text = unit_payload(unit, "body").read_text()
-    assert '"ac.queue"' not in text
-    assert '"ac.queue.' not in text
+    module = None
     owners = []
     for line in text.splitlines():
-        if "ac.instance(" not in line or "@pycircuit.__builtins__.fifo_" not in line:
-            continue
-        match = re.search(r"definition = @([^,}]+)", line)
-        assert match, line
-        owners.append(match.group(1))
+        declaration = re.match(
+            r'^\s*ac\.source\.module @(?:"([^"]+)"|([-\w.$]+))\(', line
+        )
+        if declaration:
+            module = declaration.group(1) or declaration.group(2)
+        elif re.match(r"^\s*%\S+ = ac\.source\.queue @", line):
+            assert module is not None, line
+            owners.append(module)
     return owners
 
 
@@ -370,14 +377,6 @@ def fault_checks():
 
         visit(name)
         assert len(owners) >= 5, (name, owners)
-        pipeline = next(
-            member
-            for family, member in re.findall(
-                r"std::shared_ptr<[^;]*::pyc_family_(\w+)<pyc_count>> (\w+);",
-                families[name],
-            )
-            if family.endswith("Pipeline")
-        )
         sibling = next(
             member
             for family, member in re.findall(
@@ -402,9 +401,18 @@ def fault_checks():
             + ",".join(json.dumps(word + "|") for word in expected or [""])
             + "};"
         )
-        result_cpp = f"dut.root_->pyc_implementation->{pipeline}->result.element(0)"
+        # The snapshot input is the full sampled record seen by the parent.
+        # Child output materialization can use bound wires instead of its member.
+        check_prefix = (
+            "std::ostringstream observed;\n"
+            "wire(observed, dut.root_->pyc_implementation->"
+            "pyc_instance_snapshot_d.element(0));\n"
+            "require(observed.str() == expected[epoch * 2 + unsigned(clock)]);"
+            if expected
+            else ""
+        )
         positive_rtl = "\n".join(
-            f'{index}: if (dut.dut.{pipeline}.result !== {output_bits}\'b{word}) $fatal(1,"positive prefix row {index}");'
+            f'{index}: if (dut.dut.pyc_instance_snapshot.d !== {output_bits}\'b{word}) $fatal(1,"positive prefix row {index}");'
             for index, word in enumerate(expected)
         )
         cpp_snapshot = []
@@ -462,7 +470,7 @@ def fault_checks():
             .replace("@EDGE@", str(edge))
             .replace("@MESSAGE@", message)
             .replace("@EXPECTED@", positive_cpp)
-            .replace("@RESULT@", result_cpp)
+            .replace("@CHECK_PREFIX@", check_prefix)
             .replace("@SIBLING@", "dut.root_->pyc_implementation->" + sibling)
             .replace("@SIBLING_QUEUE@", sibling_queue)
         )
@@ -688,11 +696,12 @@ for name in standalone:
             set(owners) == {f"q4_queue.{name}.CreditPipeline"} and len(owners) == 2
         ), owners
     elif name == "pyc_reorder_pipeline":
-        # Reorder: the source queue plus the reorder's own output
-        # queue, both owned by the one root; the 16-entry key-addressed table is
-        # module state (`ac.table`), not a queue.
+        # Input and output each own one FIFO. The controller retains the
+        # 16-entry key-addressed table as module state.
         assert (
-            set(owners) == {f"q4_queue.{name}.ReorderPipeline"} and len(owners) == 2
+            set(owners)
+            == {f"q4_queue.{name}.InputQueue", f"q4_queue.{name}.OutputQueue"}
+            and len(owners) == 2
         ), owners
     else:
         assert owners == [f"q4_queue.{name}.Top", f"q4_queue.{name}.Top"], owners
@@ -868,12 +877,29 @@ for source_name, root_name, oracle_name, closure in positives:
         if row["role"] == "rtl"
     ]
     rtl.sort(key=lambda path: (path.name != "design_top.sv", str(path)))
+    top = re.search(
+        r"\bmodule\s+pyc_root\s*\((.*?)\);",
+        (output / "verilog/design_top.sv").read_text(),
+        re.DOTALL,
+    )
+    assert top, "missing emitted RTL root interface"
+    top_names = set(re.findall(r"\b\w+\b", top.group(1)))
+    phase_ports = {
+        "pyc_phase",
+        "pyc_root_commit_ok",
+        "pyc_check_complete",
+        "pyc_sampling_error",
+        "pyc_local_error",
+    }
+    managed = bool(phase_ports & top_names)
+    assert not managed or phase_ports <= top_names, phase_ports - top_names
+    rtl_defines = [*defines, "-DQ4_MANAGED"] if managed else defines
     icarus = output / "icarus"
     run(
         [
             args.iverilog,
             "-g2012",
-            *defines,
+            *rtl_defines,
             "-s",
             "tb",
             "-I" + str(vector_dir),
@@ -896,7 +922,7 @@ for source_name, root_name, oracle_name, closure in positives:
             [
                 args.iverilog,
                 "-g2012",
-                *defines,
+                *rtl_defines,
                 "-DQ6_DEAD_FAILURE",
                 "-s",
                 "tb",
@@ -910,7 +936,12 @@ for source_name, root_name, oracle_name, closure in positives:
         )
         rejected = run([args.vvp, dead_icarus], code=1)
         assert "DEAD queue maturity completed" in rejected.stdout
-        assert "fifo: effective transfers must be known" in rejected.stdout
+        marker = (
+            "DEAD queue rejected effective unknown pop"
+            if managed
+            else "fifo: effective transfers must be known"
+        )
+        assert marker in rejected.stdout
         assert "dead queue failed to age" not in rejected.stdout
     four_state = oracle_name.endswith("_raw")
     verilator_build = output / "verilator"
@@ -931,7 +962,7 @@ for source_name, root_name, oracle_name, closure in positives:
                 "-Wno-fatal",
                 "-CFLAGS",
                 "-std=c++20",
-                *defines,
+                *rtl_defines,
                 "-I" + str(vector_dir),
                 *primitives,
                 *rtl,
@@ -1028,8 +1059,8 @@ for source_name, root_name, oracle_name, closure in positives:
     (evidence / "executions.json").write_text(json.dumps(executions, indent=2) + "\n")
 
 
-# Both observed and dead bypass/bypass cycles reject replacement of a genuine
-# source unit. The control has the same basename and owner as the bad source.
+# Check the complete linked graph for both observed and dead bypass cycles.
+# The control has the same source identity and entry as the cyclic design.
 cycle_rejections = []
 for name in ("bypass_cycle", "dead_bypass_cycle"):
     root = build / (name + "-input")
@@ -1038,13 +1069,18 @@ for name in ("bypass_cycle", "dead_bypass_cycle"):
     source.write_text((designs / "forward_local.py").read_text())
     unit = units / (name + "-control")
     compile_source(source, root, unit)
-    control = publication_control(unit)
+    final = build / (name + ".ac")
+    top = f"q4_queue.{name}.Top"
+    cli("link", unit, "--top", top, "-o", final)
+    control = publication_control(final)
     assert control.exists(), control
-    before = {str(path): snapshot(path) for path in (unit, control)}
+    before = {str(path): snapshot(path) for path in (final, control)}
     source.write_text((designs / (name + ".py")).read_text())
-    rejected = compile_source(source, root, unit, replace=True, code=1)
+    cyclic = units / (name + "-cyclic")
+    compile_source(source, root, cyclic)
+    rejected = cli("link", cyclic, "--top", top, "-o", final, "--replace", code=1)
     assert "cycle" in rejected.stderr.lower(), rejected.stderr
-    assert {str(path): snapshot(path) for path in (unit, control)} == before
+    assert {str(path): snapshot(path) for path in (final, control)} == before
     cycle_rejections.append({"case": name, "protected_control": str(control)})
 
 
@@ -1374,22 +1410,25 @@ for target in ("cpp", "verilog"):
         "-o",
         build / ("legacy-structural-" + target),
     )
-for kind in ("body", "interface"):
+for kind, operation in (
+    ("body", "ac.source.module"),
+    ("interface", "ac.source.module.import"),
+):
     lines = [
         line
         for line in unit_payload(provider, kind).read_text().splitlines()
-        if 'sym_name = "q4_queue.provider.LegacyEcho"' in line
+        if line.lstrip().startswith(f"{operation} @q4_queue.provider.LegacyEcho(")
     ]
     assert len(lines) == 1, (kind, lines)
+    assert 'output_names = ["out"]' in lines[0], lines[0]
     assert all(
         attribute not in lines[0]
-        for attribute in (
-            "ac.return_form",
-            "ac.parameters",
-            "ac.result_constraints",
-            "ac.domain_inputs",
-        )
+        for attribute in ("ac.return_form", "argument_kinds =", "result_kinds =")
     ), lines[0]
+    if kind == "body":
+        assert "parameters = []" in lines[0], lines[0]
+    else:
+        assert "parameters =" not in lines[0], lines[0]
 protected_products.extend(
     (
         boundary_unit,
@@ -1420,81 +1459,67 @@ protected = {str(path): snapshot(path) for path in protected_products}
 rejections = []
 
 
-# A forged provider header and matching consumer snapshots cannot override the
-# unchanged provider body. Source-unit receipts are copied intact; only the
-# equal-width fixed-u1 authority is relabeled as a one-bit Integer.
+# A forged provider header and a matching consumer contract cannot override the
+# unchanged provider body. The alternate Source ACIR units change fixed u1 to a one-bit
+# Integer while retaining the same hardware signature.
 forged_units = build / "forged-units"
 forged_units.mkdir()
-
-
-def copy_managed_unit(source, name):
-    destination = forged_units / name
-    shutil.copytree(source, destination)
-    source_control = source.parent / ("." + source.name + ".pycircuit-publication")
-    destination_control = forged_units / ("." + name + ".pycircuit-publication")
-    shutil.copytree(source_control, destination_control)
-    (destination_control / "owner.json").write_text(
-        json.dumps(
-            {"destination": name, "kind": "pycircuit-publication-control"},
-            separators=(",", ":"),
-        )
+alternate_units = []
+for name, module in (("provider", "LocalTwin"), ("consumer", "ScalarParent")):
+    root = forged_units / (name + "-input")
+    root.mkdir()
+    path = root / (name + ".py")
+    source = (designs / path.name).read_text()
+    if "from typing import Annotated" not in source:
+        source = "from typing import Annotated\n" + source
+    signature = f"def {module}(valid: ac.u1,"
+    assert source.count(signature) == 1, module
+    path.write_text(
+        source.replace(signature, f"def {module}(valid: Annotated[int, range(2)],")
     )
-    return destination
-
-
-forged_provider = copy_managed_unit(provider, "forged-provider")
-forged_consumer = copy_managed_unit(consumer, "forged-consumer")
-needle = 'source_kind = "fixed_bits"'
-replacement = (
-    'source_kind = "integer", domain = '
-    '#ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, '
-    "upper = #ac.math_int<2>}>"
+    unit = forged_units / name
+    compile_source(path, root, unit, alternate_units)
+    alternate_units.append(unit)
+alternate_provider, alternate_consumer = alternate_units
+alternate_header = unit_payload(alternate_provider, "interface").read_bytes()
+assert alternate_header != unit_payload(provider, "interface").read_bytes()
+assert (
+    unit_payload(consumer, "interface").read_bytes()
+    != unit_payload(alternate_consumer, "interface").read_bytes()
 )
-provider_header = unit_payload(forged_provider, "interface")
+cli(
+    "link",
+    alternate_provider,
+    alternate_consumer,
+    "--top",
+    "q4_queue.consumer.ScalarParent",
+    "-o",
+    forged_units / "alternate.ac",
+)
 
-
-def forge_local_twin(path):
-    lines = path.read_text().splitlines(keepends=True)
-    matches = [
-        index
-        for index, line in enumerate(lines)
-        if 'sym_name = "q4_queue.provider.LocalTwin"' in line and needle in line
-    ]
-    assert len(matches) == 1, (path, matches)
-    lines[matches[0]] = lines[matches[0]].replace(needle, replacement, 1)
-    path.write_text("".join(lines))
-
-
-forge_local_twin(provider_header)
-snapshot_mutations = 0
-for kind in ("body", "interface"):
-    path = unit_payload(forged_consumer, kind)
-    text = path.read_text()
-    if 'sym_name = "q4_queue.provider.LocalTwin"' in text and needle in text:
-        forge_local_twin(path)
-        snapshot_mutations += 1
-assert snapshot_mutations, "consumer must retain the provider declaration snapshot"
+forged_provider = forged_units / "published" / provider.name
+shutil.copytree(provider, forged_provider)
+control = "." + provider.name + ".pycircuit-publication"
+shutil.copytree(provider.parent / control, forged_provider.parent / control)
+unit_payload(forged_provider, "interface").write_bytes(alternate_header)
 forged_absent = build / "forged-absent.ac"
 forged = cli(
     "link",
     forged_provider,
-    forged_consumer,
+    alternate_consumer,
     "--top",
     "q4_queue.consumer.ScalarParent",
     "-o",
     forged_absent,
     code=1,
 )
-assert (
-    "published interface" in forged.stderr.lower()
-    or "contract" in forged.stderr.lower()
-)
+assert "Source ACIR interface is stale or differs" in forged.stderr, forged.stderr
 assert not forged_absent.exists()
 protected_final = build / "consumer-ScalarParent/design.ac"
 forged = cli(
     "link",
     forged_provider,
-    forged_consumer,
+    alternate_consumer,
     "--top",
     "q4_queue.consumer.ScalarParent",
     "-o",
@@ -1502,10 +1527,7 @@ forged = cli(
     "--replace",
     code=1,
 )
-assert (
-    "published interface" in forged.stderr.lower()
-    or "contract" in forged.stderr.lower()
-)
+assert "Source ACIR interface is stale or differs" in forged.stderr, forged.stderr
 assert {str(path): snapshot(path) for path in protected_products} == protected
 rejections.append(
     {
@@ -1543,35 +1565,33 @@ for name, annotation, callee, result in (
         }
     )
 
-# Published nominal fields admit explicit constructors without consulting the
-# provider's Python AST or inventing authority for its unpublished defaults.
-boundary_path.write_text(
-    "import pycircuit as ac\n"
-    "from q4_queue.provider import One\n"
-    "@ac.module\n"
-    "def Top(value: ac.u1) -> One:\n"
-    "    return One(value=value)\n"
-)
-explicit_constructor = build / "imported-struct-constructor-explicit"
-compile_source(boundary_path, boundary_root, explicit_constructor, (provider,))
-cli(
-    "link",
-    provider,
-    explicit_constructor,
-    "--top",
-    "q4_queue.boundary.Top",
-    "-o",
-    build / "imported-struct-constructor-explicit.ac",
-)
-for target in ("cpp", "verilog"):
-    cli(
-        "emit",
-        build / "imported-struct-constructor-explicit.ac",
-        "--target",
-        target,
-        "-o",
-        build / ("imported-struct-constructor-explicit-" + target),
+# Published nominal fields support explicit construction, and a structural
+# mapping with no source-call metadata still supports type-exact wiring.
+for name, source_import, body in (
+    ("imported-struct-constructor-explicit", "One", "return One(value=value)"),
+    ("legacy-structural-direct-wire", "LegacyEcho, One", "return LegacyEcho(value)"),
+):
+    boundary_path.write_text(
+        "import pycircuit as ac\n"
+        f"from q4_queue.provider import {source_import}\n"
+        "@ac.module\n"
+        "def Top(value: ac.u1) -> One:\n"
+        f"    {body}\n"
     )
+    unit = build / name
+    compile_source(boundary_path, boundary_root, unit, (provider,))
+    final = build / (name + ".ac")
+    cli(
+        "link",
+        provider,
+        unit,
+        "--top",
+        "q4_queue.boundary.Top",
+        "-o",
+        final,
+    )
+    for target in ("cpp", "verilog"):
+        cli("emit", final, "--target", target, "-o", build / (name + "-" + target))
 
 for name, text in {
     "imported-struct-constructor-omitted": (
@@ -1581,12 +1601,13 @@ for name, text in {
         "def Top(value: ac.u1) -> One:\n"
         "    return One()\n"
     ),
-    "direct-call-target-without-metadata": (
+    "legacy-structural-wire-cannot-grant-boolean-kind": (
         "import pycircuit as ac\n"
-        "from q4_queue.provider import LegacyEcho, One\n"
+        "from q4_queue.provider import BooleanEcho, LegacyEcho, One\n"
         "@ac.module\n"
         "def Top(value: ac.u1) -> One:\n"
-        "    return LegacyEcho(value)\n"
+        "    echoed = LegacyEcho(value)\n"
+        "    return BooleanEcho(echoed.value)\n"
     ),
 }.items():
     boundary_path.write_text(text)
@@ -1595,20 +1616,14 @@ for name, text in {
     absent = build / ("absent-" + name)
     fresh = compile_source(boundary_path, boundary_root, absent, (provider,), code=1)
     assert fresh.stderr.strip() and not absent.exists(), name
-    if name == "direct-call-target-without-metadata":
-        assert (
-            "direct module call requires complete validated source-call metadata"
-            in fresh.stderr
-        ), fresh.stderr
+    if name == "legacy-structural-wire-cannot-grant-boolean-kind":
+        assert "declared Boolean source kind" in fresh.stderr, fresh.stderr
     replaced = compile_source(
         boundary_path, boundary_root, boundary_unit, (provider,), replace=True, code=1
     )
     assert replaced.stderr.strip(), name
-    if name == "direct-call-target-without-metadata":
-        assert (
-            "direct module call requires complete validated source-call metadata"
-            in replaced.stderr
-        ), replaced.stderr
+    if name == "legacy-structural-wire-cannot-grant-boolean-kind":
+        assert "declared Boolean source kind" in replaced.stderr, replaced.stderr
     assert {str(path): snapshot(path) for path in protected_products} == protected, name
     rejections.append(
         {

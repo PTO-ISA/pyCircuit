@@ -55,8 +55,12 @@ def digest(path):
 
 def run(command, code=0, diagnostic=None):
     command = list(map(str, command))
+    # The 1024-row golden vectors make Verilator generate one 13.5 MB
+    # translation unit; its single-threaded g++ pass needs about 110 s on an
+    # idle core and up to about 190 s when sibling hyperthreads are busy, so
+    # the former 120 s made the gate flap with machine load.
     result = subprocess.run(
-        command, cwd=repo, env=env, text=True, capture_output=True, timeout=120
+        command, cwd=repo, env=env, text=True, capture_output=True, timeout=600
     )
     row = {
         "command": command,
@@ -619,7 +623,7 @@ shadow_diagnostics = {
     "class-enum-shadow": "nominal declaration shadows an existing binding",
     "parameter-nominal-shadow": "module input shadows a source declaration or namespace",
     "parameter-namespace-shadow": "module input shadows a source declaration or namespace",
-    "local-nominal-shadow": "source binding is shadowed in its lexical scope",
+    "local-nominal-shadow": "source binding is shadowed in its lexical scope: 'State'",
 }
 SHADOWS = [(name, text, shadow_diagnostics[name]) for name, text in SHADOWS]
 for category, target in (
@@ -1875,7 +1879,10 @@ S3C_GUARDS = {
     "return-tuple-call": "enum_from_bits produces fixed results; unpack first into ordinary local Names",
     "field-target": "enum_from_bits targets must be ordinary Names",
     "index-target": "enum_from_bits targets must be ordinary Names",
-    "persistent-owner-target": "fixed-result producer cannot rebind a captured input",
+    "persistent-owner-target": (
+        "enum_from_bits target cannot write persistent owner formal 'value'"
+    ),
+    "captured-owner-target": "fixed-result producer cannot rebind a captured input",
     "readonly-owner-target": "overlapping writable owner aliases",
     "nonlocal-target": "unsupported Source ACIR Rule statement 'Nonlocal'",
     "structural-rebind": "enum_from_bits target cannot write an owner or shadow a binding: 'decoded'",
@@ -1999,9 +2006,14 @@ S3C = {
             "guard_intention": "tuple targets cannot be owner table elements",
         },
         "persistent-owner-target": {
-            "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    value: State = State.ZERO\n    @ac.rule\n    def evaluate() -> PairResult:\n        value, member = decode[State](raw)\n        return PairResult(raw=ac.enum_to_bits(value), member=member)\n    return evaluate\n",
+            "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.rule\ndef evaluate(value: State, raw: ac.bits[2]) -> PairResult:\n    value, member = decode[State](raw)\n    return PairResult(raw=ac.enum_to_bits(value), member=member)\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    state: State = State.ZERO\n    return evaluate(state, raw)\n",
             "control": "owner-lifecycle",
             "guard_intention": "an actual persistent owner cannot be a tuple target; later ordinary assignment is legal",
+        },
+        "captured-owner-target": {
+            "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    value: State = State.ZERO\n    @ac.rule\n    def evaluate() -> PairResult:\n        value, member = decode[State](raw)\n        return PairResult(raw=ac.enum_to_bits(value), member=member)\n    return evaluate\n",
+            "control": "owner-lifecycle",
+            "guard_intention": "a captured Module owner cannot be a tuple target",
         },
         "readonly-owner-target": {
             "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.rule\ndef evaluate(value: State, saved: State, raw: ac.bits[2]) -> PairResult:\n    value, member = decode[State](raw)\n    return PairResult(raw=ac.enum_to_bits(saved), member=member)\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    state: State = State.ZERO\n    return evaluate(state, state, raw)\n",

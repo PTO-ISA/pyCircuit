@@ -1028,7 +1028,7 @@ cases["boolean-formal-kind-conflict"] = (
 )
 cases["owner-reannotation"] = (
     bool_owner.replace("state = True", "state: ac.u1 = 1"),
-    "owner shadow declaration is unsupported",
+    "persistent state cannot be redeclared in a Rule",
 )
 rule_local = (
     "import pycircuit as ac\nfrom typing import Annotated\n@ac.struct\nclass Result:\n    value: ac.u13\n"

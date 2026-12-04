@@ -1084,7 +1084,7 @@ for name, ir, inputs, spec, rows, gold, storage in (
             ]
         )
         failed = run([args.vvp, output / "failure.vvp"], 1)
-        assert "enable must be known" in failed.stdout + failed.stderr
+        assert "unknown control at register event" in failed.stdout + failed.stderr
     # Native bad-IR rejection cannot publish JSON; public source-unit --replace is F3.
     previous = {
         str(p): p.read_bytes()

@@ -188,31 +188,57 @@ def protection_checks(graph, final, directory, units, top):
     aliases = (directory / "body-symlink.ac", directory / "body-hardlink.ac")
     aliases[0].symlink_to(source)
     os.link(source, aliases[1])
+    # Each rejection is pinned to its exact driver/native diagnostic.
+    unmanaged = "pycircuit link: unmanaged publication input is not accepted: "
     checks = [
-        ("source-output-alias", (*public_source, "-o", units[0], "--replace")),
-        ("saved-graph-output-alias", (*refine, "-o", graph, "--replace")),
-        ("unmanaged-existing-output", (*refine, "-o", sentinel, "--replace")),
-        ("missing-parent", (*refine, "-o", dangling)),
-        ("existing-final", (*refine, "-o", final)),
-        ("symlink-input-alias", (*refine, "-o", aliases[0], "--replace")),
-        ("hardlink-input-alias", (*refine, "-o", aliases[1], "--replace")),
+        ("source-output-alias", (*public_source, "-o", units[0], "--replace"),
+         "pycircuit link: publication lock paths are equal or ancestor-related: "
+         + str(units[0]) + " and " + str(units[0])),
+        ("saved-graph-output-alias", (*refine, "-o", graph, "--replace"),
+         "pycircuit link: GFIR input and publication output overlap"),
+        ("unmanaged-existing-output", (*refine, "-o", sentinel, "--replace"),
+         unmanaged + str(sentinel)),
+        ("missing-parent", (*refine, "-o", dangling),
+         "pycircuit link: publication parent does not exist"),
+        ("existing-final", (*refine, "-o", final),
+         "pycircuit link: publication destination already exists"),
+        ("symlink-input-alias", (*refine, "-o", aliases[0], "--replace"),
+         unmanaged + str(aliases[0])),
+        ("hardlink-input-alias", (*refine, "-o", aliases[1], "--replace"),
+         unmanaged + str(aliases[1])),
     ]
-    for name, command in checks:
-        cli(*command, accepted=False)
+    for name, command, message in checks:
+        rejected = cli(*command, accepted=False)
+        assert rejected.stderr.strip() == message, (name, rejected.stderr)
         assert {path: snapshot(path) for path in protected} == protected, name
         assert final.read_bytes() == final_bytes
         assert sentinel.read_bytes() == b"existing artifact bytes\n"
         assert not dangling.exists()
         assert all(alias.read_bytes() == source.read_bytes() for alias in aliases)
     rejected = directory / "invalid-final.ac"
-    run([*replay_arguments(units, top), "--output", rejected, "--output", rejected],
-        accepted=False, expected_exit=2)
-    run([args.linker, "--design", final, "--verify-only", "--output", rejected],
-        accepted=False, expected_exit=2)
-    run([args.linker, "--design", final, "--verify-only", "--transaction-input-out", rejected],
-        accepted=False, expected_exit=2)
-    assert not rejected.exists()
-    return [name for name, _ in checks] + ["native-duplicate-output", "native-verify-output", "legacy-stage-option"]
+    failed = run([*replay_arguments(units, top), "--output", rejected, "--output", rejected],
+                 accepted=False, expected_exit=2)
+    assert failed.stderr.strip() == "error: duplicate --output", failed.stderr
+    failed = run([args.linker, "--design", final, "--verify-only", "--output", rejected],
+                 accepted=False, expected_exit=2)
+    assert failed.stderr.strip() == (
+        "error: --verify-only requires either --design with an optional entry-owner "
+        "report, or exactly one --body/--header pair with an optional unit-owner report"
+    ), failed.stderr
+    # The retired transaction stage pair is a usage error on the verify and the
+    # former emit entrances alike, before any output is created.
+    stage_pair = ("--transaction-input-out", rejected, "--transaction-output-out", rejected)
+    failed = run([args.linker, "--design", final, "--verify-only", *stage_pair],
+                 accepted=False, expected_exit=2)
+    assert failed.stderr.strip() == "error: unknown option '--transaction-input-out'", failed.stderr
+    failed = run([args.linker, "--design", final, "--target", "cpp",
+                  "--output", directory / "bad-emitted.cpp", *stage_pair],
+                 accepted=False, expected_exit=2)
+    assert failed.stderr.strip() == "error: unknown option '--transaction-input-out'", failed.stderr
+    assert not rejected.exists() and not (directory / "bad-emitted.cpp").exists()
+    return [name for name, _, _ in checks] + [
+        "native-duplicate-output", "native-verify-output",
+        "legacy-stage-option", "legacy-emit-stage-option"]
 
 runtime = runtime_archive(args.source_compiler)
 owners = ("count", "before", "middle", "saved", "after", "old_seen", "payload",
@@ -598,16 +624,33 @@ compile_unit(source, consumer_path, consumer, [provider])
 assert not provider_path.exists() and not payload(provider, "body").exists()
 published_consumer = snapshot(consumer)
 consumer_text = consumer_path.read_text()
-for changed_text in (
-    consumer_text.replace("Cell(data=a, tag=tag_b))", "original)", 1),
-    consumer_text.replace("@ac.module\ndef NominalTop", "@ac.struct\nclass ForeignCell:\n    data: ac.u8\n    tag: Tag\n@ac.module\ndef NominalTop")
-                 .replace("Cell(data=a, tag=tag_b))", "ForeignCell(data=a, tag=tag_b))", 1),
+# Both rejections keep the pre-refactor source-kind diagnostics: a Pair where
+# a Cell is required, and a same-shaped foreign nominal type.
+for changed_text, diagnostic, located in (
+    (
+        consumer_text.replace("Cell(data=a, tag=tag_b))", "original)", 1),
+        'loc("nominal_consumer.py":27:48): error: binding boundary hardware type mismatch',
+        True,
+    ),
+    (
+        consumer_text.replace("@ac.module\ndef NominalTop", "@ac.struct\nclass ForeignCell:\n    data: ac.u8\n    tag: Tag\n@ac.module\ndef NominalTop")
+        .replace("Cell(data=a, tag=tag_b))", "ForeignCell(data=a, tag=tag_b))", 1),
+        "error: struct constructor nominal type disagrees with destination",
+        False,
+    ),
 ):
     assert changed_text != consumer_text
     consumer_path.write_text(changed_text)
-    cli("compile", "-c", consumer_path, "--source-root", source,
-        "--package-prefix", "serial_methods", "-o", consumer,
-        "-I", provider, accepted=False)
+    rejected = cli("compile", "-c", consumer_path, "--source-root", source,
+                   "--package-prefix", "serial_methods", "-o", consumer,
+                   "-I", provider, accepted=False)
+    text = rejected.stderr.strip()
+    prefix = "pycircuit compile: native source compiler rejected the source: "
+    if located:
+        assert text == prefix + diagnostic, text
+    else:
+        # Its location names a private transport snapshot; pin the text only.
+        assert text.startswith(prefix) and text.count("error:") == 1 and text.endswith(diagnostic), text
     assert snapshot(consumer) == published_consumer
 consumer_path.write_text(consumer_text)
 for path in (payload(provider, "body"), payload(provider, "depfile")):
@@ -823,15 +866,24 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
                       "probe_layout": layout, "sampling_probes": sampling,
                       "protected_failures": protected_cases})
 
-tracked = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"],
-                          cwd=repo, capture_output=True, check=True).stdout
-candidate_files = {name.decode(): digest(repo / name.decode())
-                   for name in sorted(set(tracked.split(b"\0"))) if name and (repo / name.decode()).is_file()}
-candidate_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
-                                capture_output=True, text=True, check=True).stdout.strip()
+# The candidate content receipt enumerates a git checkout. A plain source tree
+# that is not inside a work tree records that fact instead of failing the
+# closure gate after every execution check has already passed.
+checkout = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=repo,
+                          capture_output=True, text=True).stdout.strip() == "true"
+candidate_files, candidate_head = {}, None
+if checkout:
+    tracked = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"],
+                             cwd=repo, capture_output=True, check=True).stdout
+    candidate_files = {name.decode(): digest(repo / name.decode())
+                       for name in sorted(set(tracked.split(b"\0"))) if name and (repo / name.decode()).is_file()}
+    candidate_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                    capture_output=True, text=True, check=True).stdout.strip()
 (scratch / "receipt.json").write_text(json.dumps({
     "scope": "public Method execution: nominal local joins, ordinary results and dynamic sampled atomicity",
-    "cases": summaries, "candidate_head": candidate_head, "candidate_content_sha256": hashlib.sha256(
+    "cases": summaries, "candidate_head": candidate_head,
+    "candidate_checkout": "git work tree" if checkout else
+    "not a git work tree: candidate files were not enumerated", "candidate_content_sha256": hashlib.sha256(
         json.dumps(candidate_files, sort_keys=True).encode()).hexdigest(),
     "candidate_files": candidate_files,
     "tools": {str(Path(tool).resolve()): digest(Path(tool).resolve()) for tool in

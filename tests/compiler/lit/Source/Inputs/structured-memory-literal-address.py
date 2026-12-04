@@ -40,7 +40,7 @@ MODULE = """import pycircuit as ac
 @ac.module
 def Store():
     memory = ac.sync_mem[ac.u8](depth=8)
-    address: ac.u8 = 0
+    address: ac.u3 = 0
 
     @ac.rule
     def access() -> None:

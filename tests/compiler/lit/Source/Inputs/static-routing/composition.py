@@ -7,7 +7,7 @@ from static_routes.worker import Worker
 
 
 @ac.module
-def Parent():
+def Parent() -> None:
     peer = Counter()
     distinct = Counter()
     caller = Worker(peer, distinct)

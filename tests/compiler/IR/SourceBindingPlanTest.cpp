@@ -3,8 +3,10 @@
 #include "Compiler/SourceRuleWrites.h"
 #include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/SmallString.h"
@@ -19,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -87,6 +90,17 @@ protected:
                                 b.getNamedAttr("path", b.getStringAttr(path))});
   }
   auto error() { return [&] { return emitError(UnknownLoc::get(&context)); }; }
+
+  acir::ac::SourceRuleOp findRule(ModuleOp unit, StringRef name) {
+    acir::ac::SourceRuleOp found;
+    unit.walk([&](acir::ac::SourceRuleOp rule) {
+      if (rule.getSymName() == name) {
+        EXPECT_FALSE(found);
+        found = rule;
+      }
+    });
+    return found;
+  }
 
   // Reuse the production capture APIs and the established ExecuteAndWait idiom
   // from EnumSourceUnitAuthorityTest. No handwritten AST or extra test runner.
@@ -287,7 +301,8 @@ def Top(seed: ac.u8) -> Packet:
 }
 
 TEST_F(SourceBindingPlanTest,
-       ExactRuleRegistrationRejectsAnotherDeclarationInTheSameOwner) {
+       ExactRuleRegistrationCannotBeRedirectedToAnotherDeclaration) {
+  OwningOpRef<ModuleOp> baseline;
   for (bool forged : {false, true}) {
     auto captured = capture("ordered_plan.py", R"py(import pycircuit as ac
 @ac.struct
@@ -327,16 +342,30 @@ def Top(seed: ac.u8) -> Packet:
         compiler::SourceHeaderRegistry::create(&context, {}, error());
     ASSERT_TRUE(succeeded(headers));
     source::SourceMemoryBindingsAnalysis bindings(captured->getOperation());
-    auto initialized =
-        bindings.initialize(owner("ordered_plan.py"), *headers, writes);
+    auto sourceOwner = owner("ordered_plan.py");
+    diagnostics.clear();
+    ASSERT_TRUE(succeeded(bindings.initialize(sourceOwner, *headers, writes)))
+        << diagnostics;
+    auto lowered = bindings.lower(sourceOwner, *headers);
+    ASSERT_TRUE(succeeded(lowered)) << diagnostics;
     if (!forged) {
-      ASSERT_TRUE(succeeded(initialized)) << diagnostics;
-      EXPECT_TRUE(succeeded(bindings.lower(owner("ordered_plan.py"), *headers)))
-          << diagnostics;
+      auto check = findRule(**lowered, "check");
+      auto other = findRule(**lowered, "other");
+      ASSERT_TRUE(check && other);
+      ASSERT_FALSE(check.getCaptures().empty());
+      ASSERT_FALSE(other.getCaptures().empty());
+      auto checkOwner =
+          check.getCaptures().front().getDefiningOp<acir::ac::SourceStateOp>();
+      auto otherOwner =
+          other.getCaptures().front().getDefiningOp<acir::ac::SourceStateOp>();
+      ASSERT_TRUE(checkOwner && otherOwner);
+      EXPECT_EQ(checkOwner.getSymName(), "count");
+      EXPECT_EQ(otherOwner.getSymName(), "other_count");
+      baseline = std::move(*lowered);
     } else {
-      EXPECT_TRUE(failed(initialized) ||
-                  failed(bindings.lower(owner("ordered_plan.py"), *headers)));
-      EXPECT_FALSE(diagnostics.empty());
+      EXPECT_TRUE(OperationEquivalence::isEquivalentTo(
+          baseline->getOperation(), (*lowered)->getOperation(),
+          OperationEquivalence::IgnoreLocations));
     }
   }
 }
@@ -398,7 +427,8 @@ def Top(delta: ac.u8) -> tuple[ac.u8, ac.u8]:
 
 TEST_F(SourceBindingPlanTest,
        AutonomousPreparedPlanCannotSubstituteDeclarationOrDefaultBinding) {
-  for (unsigned mutation = 0; mutation != 4; ++mutation) {
+  OwningOpRef<ModuleOp> baseline;
+  for (unsigned mutation = 0; mutation != 5; ++mutation) {
     SCOPED_TRACE(mutation);
     auto captured = capture("automatic_plan_mutation.py", R"py(import pycircuit as ac
 @ac.module
@@ -427,20 +457,46 @@ def Top(delta: ac.u8) -> ac.u8:
     ASSERT_NE(*located, nullptr);
     auto *plan = const_cast<source::SourceRuleCallPlan *>(*located);
     ASSERT_EQ(plan->bindings.size(), 2u);
-    if (mutation == 0) plan->rule = other;
-    if (mutation == 1) plan->occurrence = other;
+    if (mutation == 1)
+      plan->rule = other;
     if (mutation == 2)
+      plan->occurrence = other;
+    if (mutation == 3)
       plan->bindings[0].expression = other.child("args").item("defaults", 0);
-    if (mutation == 3) plan->bindings[0].ordinal = 1;
+    if (mutation == 4)
+      plan->bindings[0].ordinal = 1;
     auto headers = compiler::SourceHeaderRegistry::create(&context, {}, error());
     ASSERT_TRUE(succeeded(headers));
     source::SourceMemoryBindingsAnalysis bindings(captured->getOperation());
+    auto sourceOwner = owner("automatic_plan_mutation.py");
     diagnostics.clear();
-    auto initialized = bindings.initialize(
-        owner("automatic_plan_mutation.py"), *headers, writes);
-    EXPECT_TRUE(failed(initialized) || failed(bindings.lower(
-        owner("automatic_plan_mutation.py"), *headers)));
-    EXPECT_FALSE(diagnostics.empty());
+    ASSERT_TRUE(succeeded(bindings.initialize(sourceOwner, *headers, writes)))
+        << diagnostics;
+    auto lowered = bindings.lower(sourceOwner, *headers);
+    ASSERT_TRUE(succeeded(lowered)) << diagnostics;
+    if (mutation == 0) {
+      auto rule = findRule(**lowered, "update");
+      ASSERT_TRUE(rule);
+      ASSERT_GE(rule.getCaptures().size(), 2u);
+      auto state = rule.getCaptures()[0].getDefiningOp<acir::ac::SourceStateOp>();
+      ASSERT_TRUE(state);
+      EXPECT_EQ(state.getSymName(), "count");
+      auto delta = dyn_cast<BlockArgument>(rule.getCaptures()[1]);
+      ASSERT_TRUE(delta);
+      EXPECT_EQ(delta.getOwner()->getParentOp(), rule->getParentOp());
+      EXPECT_EQ(delta.getArgNumber(), 0u);
+      auto stores = rule.getBody().front().getOps<acir::ac::SourceStoreOp>();
+      ASSERT_FALSE(stores.empty());
+      EXPECT_EQ((*stores.begin()).getState(),
+                rule.getBody().front().getArgument(0));
+      baseline = std::move(*lowered);
+    } else {
+      // Source ACIR takes autonomous declarations and defaults from the captured AST.
+      // An edit to the separate write analysis must not affect any emitted IR.
+      EXPECT_TRUE(OperationEquivalence::isEquivalentTo(
+          baseline->getOperation(), (*lowered)->getOperation(),
+          OperationEquivalence::IgnoreLocations));
+    }
   }
 }
 

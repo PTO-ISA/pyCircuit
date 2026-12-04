@@ -19,7 +19,6 @@ int main(int argc, char **argv) {
   dut.system().Build();
   dut.system().Reset();
   auto root = dut.root_->pyc_implementation;
-  auto bank = root->@REMOTE@->@BANK@;
   auto snapshot = [&]() {
     std::vector<std::uint64_t> values;
     auto add = [&](const auto &storage) {
@@ -30,11 +29,11 @@ int main(int argc, char **argv) {
             current.clock});
       }
     };
-    add(bank->@PACKET@_state);
-    add(bank->@ENTRIES@_state);
-    add(root->@LEFT@->@WORKER@->@PROGRESS@_state);
-    add(root->@RIGHT@->@WORKER@->@PROGRESS@_state);
-    add(root->@RIGHT@->@DISABLED@->@PROGRESS@_state);
+    add(root->@PACKET@_state);
+    add(root->@ENTRIES@_state);
+    add(root->@LEFT_PROGRESS@_state);
+    add(root->@RIGHT_PROGRESS@_state);
+    add(root->@DISABLED_PROGRESS@_state);
     add(root->@PHASE@_state);
     add(root->@DISABLED_GATE@_state);
     require(values.size() == 40, "ten physical state lanes required");

@@ -440,6 +440,14 @@ TEST_F(SourceIdentityContractsTest,
   EXPECT_FALSE(detail::isVerifiedStaticExpressionGrammar(changed));
   EXPECT_TRUE(verifyTree(changed).passed);
   EXPECT_TRUE(detail::isVerifiedStaticExpressionGrammar(changed));
+
+  mlir::NamedAttrList withoutLocation(original);
+  withoutLocation.erase("location");
+  auto compactLiteral = withoutLocation.getDictionary(&context);
+  EXPECT_FALSE(detail::isVerifiedStaticExpressionGrammar(compactLiteral));
+  EXPECT_TRUE(verifyTree(compactLiteral).passed);
+  EXPECT_TRUE(detail::isVerifiedStaticExpressionGrammar(compactLiteral));
+
   for (unsigned mutation = 0; mutation < 3; ++mutation) {
     SCOPED_TRACE(mutation);
     mlir::NamedAttrList fields(original);
@@ -449,7 +457,7 @@ TEST_F(SourceIdentityContractsTest,
     else if (mutation == 1)
       fields.set("extra", mlir::TypeAttr::get(builder.getI1Type()));
     else
-      fields.erase("location");
+      fields.set("location", builder.getStringAttr("literal.py"));
     auto malformed = fields.getDictionary(&context);
     expectRejected(verifyTree(malformed));
     EXPECT_FALSE(detail::isVerifiedStaticExpressionGrammar(malformed));

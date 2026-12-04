@@ -4,11 +4,8 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
-#include "mlir/Pass/Pass.h"
-#include "mlir/Pass/PassManager.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
-#include "pycircuit/Transforms/Passes.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
@@ -47,7 +44,7 @@ struct Row {
   std::vector<Endpoint> inputs;
 };
 
-class TableDependencySummaryTest : public ::testing::Test {
+class TableHardwareAnalysisTest : public ::testing::Test {
 protected:
   MLIRContext context;
   std::string diagnostics;
@@ -107,13 +104,10 @@ protected:
     }
     declaration->setAttr("dependency_summary", b.getArrayAttr(entries));
   }
-  void expectRows(mlir::ModuleOp unit, ac::ModuleImportOp declaration,
+  void expectRows(ArrayRef<ac::OutputDependency> rows,
                   const std::vector<Row> &expected) {
-    ac::HardwareAnalysis analysis(unit);
-    auto rows = analysis.getImportDependencies(declaration);
-    ASSERT_TRUE(succeeded(rows)) << diagnostics;
-    ASSERT_EQ(rows->size(), expected.size());
-    for (auto [i, row] : llvm::enumerate(*rows)) {
+    ASSERT_EQ(rows.size(), expected.size());
+    for (auto [i, row] : llvm::enumerate(rows)) {
       EXPECT_EQ(row.output.port, expected[i].output.port);
       EXPECT_EQ(ArrayAttr::get(&context,
                                SmallVector<Attribute>(row.output.path.begin(),
@@ -129,69 +123,25 @@ protected:
       }
     }
   }
-  DictionaryAttr owner(StringRef source) {
-    Builder b(&context);
-    return b.getDictionaryAttr(
-        {b.getNamedAttr("package", b.getStringAttr("")),
-         b.getNamedAttr("path", b.getStringAttr(source))});
+  void expectImportRows(mlir::ModuleOp unit, ac::ModuleImportOp declaration,
+                        const std::vector<Row> &expected) {
+    ac::HardwareAnalysis analysis(unit);
+    auto rows = analysis.getImportDependencies(declaration);
+    ASSERT_TRUE(succeeded(rows)) << diagnostics;
+    expectRows(*rows, expected);
   }
-  DictionaryAttr origin(StringRef symbol) {
-    Builder b(&context);
-    return b.getDictionaryAttr(
-        {b.getNamedAttr(
-             "site", b.getDictionaryAttr(
-                         {b.getNamedAttr("definition", FlatSymbolRefAttr::get(
-                                                           &context, symbol)),
-                          b.getNamedAttr("ast_path", b.getArrayAttr({}))})),
-         b.getNamedAttr("expansion", b.getArrayAttr({}))});
-  }
-  LogicalResult extract(mlir::ModuleOp unit) {
-    Builder b(&context);
-    unit->setAttr("ac.stage", b.getStringAttr("source"));
-    unit->setAttr("ac.unit_kind", b.getStringAttr("implementation"));
-    unit->setAttr("ac.source_owner", owner("unit.py"));
-    unit->setAttr("ac.interfaces",
-                  b.getArrayAttr({owner("unit.py"), owner("types.py")}));
-    unit->setAttr("ac.import_bindings", b.getArrayAttr({}));
-    SmallVector<Attribute> exports;
-    for (Operation &op : unit.getBody()->getOperations()) {
-      auto symbol = SymbolTable::getSymbolName(&op);
-      op.setAttr("ac.origin", origin(symbol.getValue()));
-      if (isa<ac::StructOp>(op)) {
-        op.setAttr("ac.source_owner", owner("types.py"));
-        op.setAttr("ac.declaration_role", b.getStringAttr("import_snapshot"));
-      } else if (isa<ac::ModuleOp>(op)) {
-        op.setAttr("ac.declaration_role", b.getStringAttr("definition"));
-        NamedAttrList location;
-        location.append("path", b.getStringAttr("unit.py"));
-        for (StringRef key : {"line", "column", "end_line", "end_column"})
-          location.append(key,
-                          b.getI64IntegerAttr(key == "end_column" ? 2 : 1));
-        exports.push_back(b.getDictionaryAttr(
-            {b.getNamedAttr(
-                 "name", b.getStringAttr(symbol.getValue().rsplit('.').second)),
-             b.getNamedAttr(
-                 "target", FlatSymbolRefAttr::get(&context, symbol.getValue())),
-             b.getNamedAttr(
-                 "site", b.getDictionaryAttr(
-                             {b.getNamedAttr("ast_path", b.getArrayAttr({})),
-                              b.getNamedAttr("location", location.getDictionary(
-                                                             &context))}))}));
-      }
-    }
-    unit->setAttr("ac.exports", b.getArrayAttr(exports));
-    ScopedDiagnosticHandler handler(&context, [&](Diagnostic &d) {
-      llvm::raw_string_ostream out(diagnostics);
-      d.print(out);
-      return success();
-    });
-    PassManager pm(&context);
-    pm.addPass(acir::createExtractSourceInterfacePass());
-    return pm.run(unit);
+  void expectModuleRows(mlir::ModuleOp unit, StringRef name,
+                        const std::vector<Row> &expected) {
+    ac::HardwareAnalysis analysis(unit);
+    auto definition = dyn_cast_or_null<ac::ModuleOp>(analysis.lookupDefinition(name));
+    ASSERT_TRUE(definition);
+    auto facts = analysis.analyzeModule(definition);
+    ASSERT_TRUE(succeeded(facts)) << diagnostics;
+    expectRows(facts->dependencies, expected);
   }
 };
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        BitsPayloadRelationsKeepOriginalTableEndpoints) {
   for (StringRef signature : {"(!t3) -> !b8", "(!b8) -> !t3", "(!t2) -> !t3"}) {
     SCOPED_TRACE(signature.str());
@@ -200,11 +150,11 @@ TEST_F(TableDependencySummaryTest,
     const std::vector<Row> expected{{{0, {}}, {{0, {}}}}};
     setSummary(imported(*unit), expected);
     ASSERT_TRUE(succeeded(mlir::verify(*unit)));
-    expectRows(*unit, imported(*unit), expected);
+    expectImportRows(*unit, imported(*unit), expected);
   }
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        NominalAggregatePrefixesExpandOnlyCorrespondingFields) {
   for (StringRef signature :
        {"(!pair3) -> !ac.struct<\"types.Pair\">",
@@ -214,13 +164,13 @@ TEST_F(TableDependencySummaryTest,
     ASSERT_TRUE(unit);
     setSummary(imported(*unit), {{{0, {}}, {{0, {}}}}});
     ASSERT_TRUE(succeeded(mlir::verify(*unit)));
-    expectRows(
+    expectImportRows(
         *unit, imported(*unit),
         {{{0, {"left"}}, {{0, {"left"}}}}, {{0, {"right"}}, {{0, {"right"}}}}});
   }
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        OpaqueFormalIdentityRemainsStrictAfterTablePeeling) {
   for (bool matching : {true, false}) {
     auto unit = parse(declaration(
@@ -237,7 +187,7 @@ TEST_F(TableDependencySummaryTest,
   }
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        InvalidLogicalAggregateRelationsAndCoverageStayRejected) {
   for (unsigned mutation = 0; mutation != 6; ++mutation) {
     SCOPED_TRACE(mutation);
@@ -263,8 +213,8 @@ TEST_F(TableDependencySummaryTest,
   }
 }
 
-TEST_F(TableDependencySummaryTest,
-       ShapeChangingViewExtractsTruthfulCompactSummary) {
+TEST_F(TableHardwareAnalysisTest,
+       ShapeChangingViewKeepsItsWholeInputDependency) {
   auto unit = parse(R"mlir(
     "ac.module"() ({
     ^bb0(%input: !t3):
@@ -273,17 +223,10 @@ TEST_F(TableDependencySummaryTest,
     }) {sym_name = "unit.View", source_owner = {package = "", path = "unit.py"}, parameters = [], type_parameters = [], function_type = (!t3) -> !t2, input_names = ["input"], output_names = ["out"]} : () -> ()
   )mlir");
   ASSERT_TRUE(unit);
-  auto module =
-      cast<ac::ModuleOp>(SymbolTable::lookupSymbolIn(*unit, "unit.View"));
-  auto signature = module.getFunctionTypeAttr();
-  ASSERT_TRUE(succeeded(extract(*unit))) << diagnostics;
-  auto result =
-      cast<ac::ModuleImportOp>(SymbolTable::lookupSymbolIn(*unit, "unit.View"));
-  EXPECT_EQ(result.getFunctionTypeAttr(), signature);
-  expectRows(*unit, result, {{{0, {}}, {{0, {}}}}});
+  expectModuleRows(*unit, "unit.View", {{{0, {}}, {{0, {}}}}});
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        TableStructGetHasExactFieldAndIndexDependencies) {
   auto unit = parse(R"mlir(
     "ac.module"() ({
@@ -294,14 +237,11 @@ TEST_F(TableDependencySummaryTest,
     }) {sym_name = "unit.Project", source_owner = {package = "", path = "unit.py"}, parameters = [], type_parameters = [], function_type = (!pair3, !b8) -> (!b8, !b1), input_names = ["input", "index"], output_names = ["left", "valid"]} : () -> ()
   )mlir");
   ASSERT_TRUE(unit);
-  ASSERT_TRUE(succeeded(extract(*unit))) << diagnostics;
-  auto result = cast<ac::ModuleImportOp>(
-      SymbolTable::lookupSymbolIn(*unit, "unit.Project"));
-  expectRows(*unit, result,
-             {{{0, {}}, {{0, {"left"}}, {1, {}}}}, {{1, {}}, {{1, {}}}}});
+  expectModuleRows(*unit, "unit.Project",
+                   {{{0, {}}, {{0, {"left"}}, {1, {}}}}, {{1, {}}, {{1, {}}}}});
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        ViewAndInstanceShapeRulesRemainIndependentAndStrict) {
   auto unit = parse(declaration("(!t2) -> !t2") + R"mlir(
     "ac.module"() ({
@@ -339,7 +279,7 @@ TEST_F(TableDependencySummaryTest,
       badView.getOperation(), {}, /*requireResolved=*/true)));
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        NestedTablesKeepCompactLeavesAndMostSignificantFieldOrder) {
   auto unit = parse(R"mlir(
     "ac.enum"() {sym_name = "types.Mode", width = #ac.math_int<3>, encoding = "explicit", members = [{name = "IDLE", code = #ac.math_int<0>}, {name = "RUN", code = #ac.math_int<5>}]} : () -> ()
@@ -377,7 +317,7 @@ TEST_F(TableDependencySummaryTest,
   EXPECT_EQ(*modes, 9u);
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        AlternatingStructTablePathsRetainExactDependencyLeaves) {
   auto unit = parse(R"mlir(
     ac.struct "types.Cell" fields [{name = "header", type = !b1}, {name = "lanes", type = !t3}]
@@ -386,7 +326,7 @@ TEST_F(TableDependencySummaryTest,
   ASSERT_TRUE(unit);
   setSummary(imported(*unit), {{{0, {}}, {{0, {}}}}});
   ASSERT_TRUE(succeeded(mlir::verify(*unit)));
-  expectRows(*unit, imported(*unit),
+  expectImportRows(*unit, imported(*unit),
              {{{0, {"prefix"}}, {{0, {"prefix"}}}},
               {{0, {"cells", "header"}}, {{0, {"cells", "header"}}}},
               {{0, {"cells", "lanes"}}, {{0, {"cells", "lanes"}}}},
@@ -403,7 +343,7 @@ TEST_F(TableDependencySummaryTest,
   EXPECT_EQ(leaves->front().width, 168u);
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        CyclesThroughTablesAndUnresolvedNominalsFailLayout) {
   for (StringRef fields : {
            "ac.struct \"types.Cycle\" fields [{name = \"entries\", type = !ac.table<[#w3], !ac.struct<\"types.Cycle\">>}]",
@@ -419,8 +359,6 @@ TEST_F(TableDependencySummaryTest,
       return success();
     });
     ac::HardwareAnalysis analysis(*unit);
-    EXPECT_TRUE(failed(analysis.verifyDefinitionSourceChecks(
-        cast<ac::ModuleOp>(*unit->getBody()->getOperations().begin()))));
     EXPECT_TRUE(failed(analysis.getPackedWidth(
         record("types.Cycle"), {}, *unit)));
     EXPECT_TRUE(failed(analysis.getLeaves(
@@ -433,7 +371,7 @@ TEST_F(TableDependencySummaryTest,
   }
 }
 
-TEST_F(TableDependencySummaryTest,
+TEST_F(TableHardwareAnalysisTest,
        InvalidNestedExtentsAndCheckedLayoutArithmeticRejectBeforeEmission) {
   Builder b(&context);
   auto byte = ac::BitsType::get(&context, integer("8"));

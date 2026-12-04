@@ -1,0 +1,2 @@
+# Rule/Method decorator options are read fail-closed.
+# RUN: %python %S/Inputs/importer-decorator-options.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

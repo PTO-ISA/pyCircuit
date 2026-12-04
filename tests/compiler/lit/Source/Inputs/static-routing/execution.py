@@ -88,26 +88,22 @@ def expected_logs(name):
     return expected
 
 
-def instance_names(cpp, partial=False, source_names=None, state_names=None):
+def instance_names(cpp, source_paths):
     text = "\n".join(path.read_text() for path in cpp.rglob("*.hpp"))
-    declared = set(re.findall(r"\b(pyc_instance_\w+)\b", text))
     # Native storage has a declared collection_storage pointer named <base>_state;
     # RTL instantiates <base> directly. Do not infer a base from clk/d/q tokens.
     storage = set(re.findall(
         r"^\s*std::shared_ptr<gfsim::collection_storage<[^;\n]+>\s+"
         r"(pyc_instance_\w+)_state;\s*$", text, re.MULTILINE))
-    if state_names is None:
-        state_names = ({"packet", "entries", "progress", "phase", "disabled_gate"}
-                       if partial else {"count", "progress", "sibling"})
     names = {}
-    if source_names is None:
-        source_names = (("remote", "bank", "packet", "entries", "left", "right", "disabled", "worker", "progress", "phase", "disabled_gate")
-                        if partial else ("peer", "worker", "count", "progress", "sibling"))
-    for name in source_names:
+    for key, path in source_paths.items():
+        # Structured lowering flattens child-owned storage into the root family.
+        # Authenticate each full logical path against an actual storage member.
+        name = "__acir_instance." + path if "." in path else path
         choices = {"pyc_instance_" + name, "pyc_instance_pyc_" + name.encode().hex()}
-        found = choices & (storage if name in state_names else declared)
+        found = choices & storage
         assert len(found) == 1, (name, found)
-        names[name.upper()] = found.pop()
+        names[key] = found.pop()
     return names
 
 
@@ -204,21 +200,25 @@ def execute(args, repo, fixture_dir, case, final, name, cli, run, tree):
     source_failure_message = ("memory_routed_late_failure" if memory_failure else
                               "partial_late_failure" if partial else "routed_late_failure")
     if failure:
-        names = (instance_names(cpp, source_names=(
-                    "remote", "store", "branch", "worker", "memory", "progress", "held", "other_memory"),
-                    state_names={"memory", "progress", "held", "other_memory"})
-                 if memory_failure else instance_names(cpp, partial))
+        source_paths = ({"MEMORY": "remote.store.memory", "OTHER_MEMORY": "other_memory",
+                         "PROGRESS": "branch.worker.progress", "HELD": "branch.worker.held"}
+                        if memory_failure else
+                        {"PACKET": "remote.bank.packet", "ENTRIES": "remote.bank.entries",
+                         "LEFT_PROGRESS": "left.worker.progress", "RIGHT_PROGRESS": "right.worker.progress",
+                         "DISABLED_PROGRESS": "right.disabled.progress", "PHASE": "phase",
+                         "DISABLED_GATE": "disabled_gate"}
+                        if partial else
+                        {"COUNT": "peer.count", "PROGRESS": "worker.progress", "SIBLING": "sibling"})
+        names = instance_names(cpp, source_paths)
         names["FAILED_CHECK"], attribution = failure_check_endpoint(
             cpp, rtl, final, source_failure_message)
         names["FAILED_MESSAGE"] = attribution["message"]
         if partial:
-            bank = "`R." + names["REMOTE"] + "." + names["BANK"]
-            paths = [bank + "." + names["PACKET"]]
+            paths = ["`R." + names["PACKET"]]
             collection = "pyc_instances_" + names["ENTRIES"].removeprefix("pyc_instance_")
-            paths.extend(f"{bank}.{collection}[{lane}].{names['ENTRIES']}" for lane in range(4))
-            paths.extend("`R." + names[branch] + "." + names["WORKER"] + "." + names["PROGRESS"]
-                         for branch in ("LEFT", "RIGHT"))
-            paths.append("`R." + names["RIGHT"] + "." + names["DISABLED"] + "." + names["PROGRESS"])
+            paths.extend(f"`R.{collection}[{lane}].{names['ENTRIES']}" for lane in range(4))
+            paths.extend("`R." + names[key] for key in
+                         ("LEFT_PROGRESS", "RIGHT_PROGRESS", "DISABLED_PROGRESS"))
             paths.append("`R." + names["PHASE"])
             paths.append("`R." + names["DISABLED_GATE"])
             names["STATE_VALUES"] = ", ".join(path + ".q_current" for path in paths)

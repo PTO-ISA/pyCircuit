@@ -1,0 +1,2 @@
+# Mathematical output boundaries require known Integer kinds.
+# RUN: %python %S/Inputs/importer-boundary-kinds.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

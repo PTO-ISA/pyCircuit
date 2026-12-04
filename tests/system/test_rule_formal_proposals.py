@@ -76,12 +76,25 @@ endmodule
         encoding="utf-8",
     )
     build = tmp_path / "verilated"
-    _ok(_run([
-        "verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-BLKANDNBLK", "--top-module",
-        "address_grants_rtl", "--Mdir", str(build),
-        str(_install() / "include/verilog/dffe.v"), str(rtl / "design_top.sv"),
-        *map(str, sorted((rtl / "sources").rglob("*.v"))), str(testbench),
-    ]))
+    _ok(
+        _run(
+            [
+                "verilator",
+                "--binary",
+                "--timing",
+                "-Wno-fatal",
+                "-Wno-BLKANDNBLK",
+                "--top-module",
+                "address_grants_rtl",
+                "--Mdir",
+                str(build),
+                str(_install() / "include/verilog/dffe.v"),
+                str(rtl / "design_top.sv"),
+                *map(str, sorted((rtl / "sources").rglob("*.v"))),
+                str(testbench),
+            ]
+        )
+    )
     assert "ADDRESS_GRANTS_RTL_OK" in _ok(_run([str(build / "Vaddress_grants_rtl")]))
 
 
@@ -101,17 +114,30 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     assert "ac.sampled_admission" not in assembly and "ac.table.map" not in assembly
     effects = [line for line in assembly.splitlines() if "gfir.effect assert" in line]
     assert len(effects) == 2
-    assert all("source_site = array<i32:" in line and "location =" not in line
-               for line in effects)
+    assert all(
+        "source_site = array<i32:" in line and "location =" not in line
+        for line in effects
+    )
     forged_site = tmp_path / "wrong-source-site.mlir"
-    bad_effect = re.sub(r"source_site = array<i32:[^>]+>",
-                        "source_site = array<i32: 200, 0, 0>", effects[0])
-    forged_site.write_text(assembly.replace(effects[0], bad_effect, 1), encoding="utf-8")
-    invalid_site = _run([
-        str(_install() / "bin/pycircuit-opt"), str(forged_site), "--gfir-verify",
-    ])
+    bad_effect = re.sub(
+        r"source_site = array<i32:[^>]+>",
+        "source_site = array<i32: 200, 0, 0>",
+        effects[0],
+    )
+    forged_site.write_text(
+        assembly.replace(effects[0], bad_effect, 1), encoding="utf-8"
+    )
+    invalid_site = _run(
+        [
+            str(_install() / "bin/pycircuit-opt"),
+            str(forged_site),
+            "--gfir-verify",
+        ]
+    )
     assert invalid_site.returncode != 0
-    assert "source_site must resolve to an authored effect location" in invalid_site.stderr
+    assert (
+        "source_site must resolve to an authored effect location" in invalid_site.stderr
+    )
 
     final = tmp_path / "final.ac"
     _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
@@ -122,9 +148,14 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     assert assembly.count(field_a) == assembly.count(field_b) == 2
     forged = tmp_path / "wrong-field.ac"
     forged.write_text(assembly.replace(field_a, field_b, 1), encoding="utf-8")
-    validation = _run([str(install / "bin/pycircuit-opt"), str(forged), "--ac-verify-hardware"])
+    validation = _run(
+        [str(install / "bin/pycircuit-opt"), str(forged), "--ac-verify-hardware"]
+    )
     assert validation.returncode != 0
-    assert "selected-write data/mask does not share the exact address and selected field" in validation.stderr
+    assert (
+        "selected-write data/mask does not share the exact address and selected field"
+        in validation.stderr
+    )
 
     rtl = tmp_path / "rtl"
     _ok(_cli("emit", str(final), "--target", "verilog", "-o", str(rtl)))
@@ -135,17 +166,34 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     sources = [part for part in sources if part.name != "simulation_main.cpp"]
     assert sources
     runner = tmp_path / "address-oracle"
-    _ok(_run([
-        os.environ.get("CXX", "c++"), "-std=c++20", "-O0", "-pthread", "-DT3_CASE=6",
-        f"-I{install / 'include'}", f"-I{emitted}",
-        str(test_inputs / "source-check-execution.cpp"), *map(str, sources),
-        str(install / "lib/libpyc6_runtime.a"), "-o", str(runner),
-    ]))
+    _ok(
+        _run(
+            [
+                os.environ.get("CXX", "c++"),
+                "-std=c++20",
+                "-O0",
+                "-pthread",
+                "-DT3_CASE=6",
+                f"-I{install / 'include'}",
+                f"-I{emitted}",
+                str(test_inputs / "source-check-execution.cpp"),
+                *map(str, sources),
+                str(install / "lib/libpyc6_runtime.a"),
+                "-o",
+                str(runner),
+            ]
+        )
+    )
     traces = [_ok(_run([str(runner), workers])) for workers in ("1", "2")]
     assert traces[0] == traces[1]
-    assert "DIRECT address-domains-owner-check-suffix-discard-clock-rollback" in traces[0]
-    rows = {fields[1]: fields[2:] for fields in map(str.split, traces[0].splitlines())
-            if fields[:1] == ["ROW"]}
+    assert (
+        "DIRECT address-domains-owner-check-suffix-discard-clock-rollback" in traces[0]
+    )
+    rows = {
+        fields[1]: fields[2:]
+        for fields in map(str.split, traces[0].splitlines())
+        if fields[:1] == ["ROW"]
+    }
     expected = {
         "address-low": (1, 0x1122),
         "address-rise": (2, 0x1122),
@@ -158,8 +206,12 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
         assert row[:4] == ["1", str(epoch), "0", "-"]
         assert row[8:] == ["1", f"{value:064b}"]
     assertion = min(
-        (node for node in ast.walk(ast.parse(fixture.read_text(encoding="utf-8")))
-         if isinstance(node, ast.Assert)), key=lambda node: node.lineno,
+        (
+            node
+            for node in ast.walk(ast.parse(fixture.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Assert)
+        ),
+        key=lambda node: node.lineno,
     )
     for label in ("address-failure", "address-terminal"):
         row = rows[label]
@@ -181,7 +233,8 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
 
     original = final.read_bytes()
     invalid = fixture.read_text(encoding="utf-8").replace(
-        "grant_b = req_b & (~grant_a | (i != j))", "grant_b = req_b",
+        "grant_b = req_b & (~grant_a | (i != j))",
+        "grant_b = req_b",
     )
     assert invalid != source.read_text(encoding="utf-8")
     source.write_text(invalid, encoding="utf-8")
@@ -189,7 +242,9 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     _ok(_compile(tmp_path, source.name, bad_unit))
     rejected = _cli("link", str(bad_unit), "--top", top, "-o", str(final), "--replace")
     assert rejected.returncode != 0
-    assert "unordered writers have a possible field/address collision" in rejected.stderr
+    assert (
+        "unordered writers have a possible field/address collision" in rejected.stderr
+    )
     assert final.read_bytes() == original
 
 
@@ -198,11 +253,23 @@ def _verified_generic_final(tmp_path, text):
     source.write_text(text, encoding="utf-8")
     unit, graph, final = (tmp_path / name for name in ("unit", "gfir", "final.ac"))
     _ok(_compile(tmp_path, source.name, unit))
-    _ok(_cli("link", str(unit), "--top", "checks.design.Top",
-             "--target", "gfir", "-o", str(graph)))
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            "checks.design.Top",
+            "--target",
+            "gfir",
+            "-o",
+            str(graph),
+        )
+    )
     _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     optimizer = str(_install() / "bin/pycircuit-opt")
-    return _ok(_run([optimizer, str(final), "--ac-verify-hardware", "--mlir-print-op-generic"]))
+    return _ok(
+        _run([optimizer, str(final), "--ac-verify-hardware", "--mlir-print-op-generic"])
+    )
 
 
 def _native_operands(line):
@@ -244,7 +311,8 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
     actual = _verified_generic_final(tmp_path, source)
     lines = actual.splitlines()
     selected, following, *_ = [
-        i for i, line in enumerate(lines)
+        i
+        for i, line in enumerate(lines)
         if '"ac.table.map"(' in line and "array<i32: 4, 0>" in line
     ]
     _, _, address, payload, _ = re.findall(r"(%arg\d+):", lines[selected + 1])
@@ -259,33 +327,79 @@ def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
     assert _native_operands(next_write)[0] == first_data
     before_first_write = _native_operands(lines[selected])[0]
     storage = next(
-        line for line in lines
+        line
+        for line in lines
         if '"ac.collection"(' in line and 'instance_name = "entries"' in line
     )
     committed = re.search(r"(%\d+) =", storage)[1]
     initial = _native_operands(storage)[4]
     composition = next(
-        line for line in lines
-        if '"ac.table.map"(' in line and "array<i32: 5, 0>" in line
+        line
+        for line in lines
+        if '"ac.table.map"(' in line
+        and "array<i32: 5, 0>" in line
         and _native_operands(line)[0] == committed
     )
+    selector = 'selectors = [{index = 0 : i64}, {field = "a"}]'
+    domains = next(
+        line for line in lines if "write_domains = [" in line and selector in line
+    )
+    grant = next(
+        line
+        for line in lines
+        if '"ac.bits.compare"(' in line and 'predicate = "ne"' in line
+    )
     for name, operation, changed, diagnostic in (
-        ("rhs-as-address", extract, _replace_native_operand(extract, 0, payload),
-         "selected-write equality changes its full address operand"),
-        ("address-as-rhs", merge, _replace_native_operand(merge, 2, address),
-         "selected-write data/mask does not share the exact address and selected field"),
-        ("case-equality", equality, equality.replace('predicate = "eq"', 'predicate = "case_eq"'),
-         "selected-write address requires ordinary four-state equality"),
-        ("initial-instead-of-table-q", composition, _replace_native_operand(composition, 0, initial),
-         "write-domain unordered old-Q origin differs"),
-        ("stale-candidate", next_write, _replace_native_operand(next_write, 0, before_first_write),
-         "indexed write candidate drops a selected Table predecessor"),
+        (
+            "different-field",
+            domains,
+            domains.replace(selector, selector.replace('"a"', '"b"'), 1),
+            "selected field",
+        ),
+        (
+            "inverted-address-grant",
+            grant,
+            grant.replace('predicate = "ne"', 'predicate = "eq"'),
+            "unordered writers have a possible field/address collision",
+        ),
+        (
+            "rhs-as-address",
+            extract,
+            _replace_native_operand(extract, 0, payload),
+            "selected-write equality changes its full address operand",
+        ),
+        (
+            "address-as-rhs",
+            merge,
+            _replace_native_operand(merge, 2, address),
+            "selected-write data/mask does not share the exact address and selected field",
+        ),
+        (
+            "case-equality",
+            equality,
+            equality.replace('predicate = "eq"', 'predicate = "case_eq"'),
+            "selected-write address requires ordinary four-state equality",
+        ),
+        (
+            "initial-instead-of-table-q",
+            composition,
+            _replace_native_operand(composition, 0, initial),
+            "write-domain unordered old-Q origin differs",
+        ),
+        (
+            "stale-candidate",
+            next_write,
+            _replace_native_operand(next_write, 0, before_first_write),
+            "indexed write candidate drops a selected Table predecessor",
+        ),
     ):
         _reject_forged_final(tmp_path, actual, name, operation, changed, diagnostic)
 
 
 def test_cross_instance_commit_proof_binds_actual_owner_and_old_q(tmp_path):
-    actual = _verified_generic_final(tmp_path, """\
+    actual = _verified_generic_final(
+        tmp_path,
+        """\
 import pycircuit as ac
 
 @ac.struct
@@ -314,10 +428,12 @@ def Top(a: ac.u8, b: ac.u8) -> Pair:
         left.write(a)
         right.write(b)
     return Pair(left=left.value, right=right.value)
-""")
+""",
+    )
     allocations = {
         name: next(
-            line for line in actual.splitlines()
+            line
+            for line in actual.splitlines()
             if '"ac.instance"(' in line and f'instance_name = "{name}"' in line
         )
         for name in ("state", "left", "right")
@@ -326,18 +442,25 @@ def Top(a: ac.u8, b: ac.u8) -> Pair:
     for index, role in ((2, "data"), (3, "enable")):
         left = allocations["left"]
         _reject_forged_final(
-            tmp_path, actual, f"foreign-owner-{role}", left,
+            tmp_path,
+            actual,
+            f"foreign-owner-{role}",
+            left,
             _replace_native_operand(left, index, sibling_inputs[index]),
             f"write-domain single whole-owner {role} origin differs",
         )
     storage = allocations["state"]
     committed = re.search(r"(%\d+) =", storage)[1]
     incoming = next(
-        line for line in actual.splitlines()
+        line
+        for line in actual.splitlines()
         if '"ac.value.merge"(' in line and _native_operands(line)[0] == committed
     )
     _reject_forged_final(
-        tmp_path, actual, "initial-instead-of-owner-q", incoming,
+        tmp_path,
+        actual,
+        "initial-instead-of-owner-q",
+        incoming,
         _replace_native_operand(incoming, 0, _native_operands(storage)[4]),
         "write-domain incoming old-Q origin differs",
     )
@@ -397,8 +520,14 @@ def Exercise():
     gfir = tmp_path / "gfir"
     _ok(
         _cli(
-            "link", str(unit), "--top",
-            "checks.formal_table.Exercise", "--target", "gfir", "-o", str(gfir)
+            "link",
+            str(unit),
+            "--top",
+            "checks.formal_table.Exercise",
+            "--target",
+            "gfir",
+            "-o",
+            str(gfir),
         )
     )
     assembly = (gfir / "design.gfir.mlir").read_text(encoding="utf-8")

@@ -381,35 +381,87 @@ hard_alias = protection / "hard-body-alias.acir"
 os.link(unit / "design.acir", hard_alias)
 protected_unit = snapshot(unit)
 protected_final = final.read_bytes()
+# Every rejection is pinned to its exact native diagnostic. The native final
+# link now publishes one GFIR directory, so the old stage-output
+# pair is gone: its retired options are usage errors, and the remaining
+# output-protection scenarios apply to the single structured output.
+fresh_directory = "structured output must be a fresh directory: "
 stage_cases = [
-    ("body-input-alias", body_alias),
-    ("header-input-alias", unit / "design.interface.acir"),
-    ("hard-link-input-alias", hard_alias),
-    ("existing-final", sentinel),
-    ("missing-parent", protection / "absent" / "final.ac"),
-    ("empty-output", ""),
+    ("body-input-alias", body_alias, fresh_directory + "File exists"),
+    (
+        "header-input-alias",
+        unit / "design.interface.acir",
+        fresh_directory + "File exists",
+    ),
+    ("hard-link-input-alias", hard_alias, fresh_directory + "File exists"),
+    ("existing-final", sentinel, fresh_directory + "File exists"),
+    (
+        "missing-parent",
+        protection / "absent" / "final.ac",
+        fresh_directory + "No such file or directory",
+    ),
+    ("empty-output", "", fresh_directory + "No such file or directory"),
 ]
 stage_rejections = []
-for name, output in stage_cases:
-    run([*replay_base, "--output", output], accepted=False)
+for name, output, message in stage_cases:
+    rejected = run([*replay_base, "--output", output], accepted=False)
+    assert rejected.stderr.strip() == "error: " + message, rejected.stderr
     assert snapshot(unit) == protected_unit, name
     assert final.read_bytes() == protected_final and snapshot(package) == before_package
     assert sentinel.read_bytes() == b"existing output bytes\n"
     stage_rejections.append(name)
-run(
-    [
-        *replay_base,
-        "--output",
-        protection / "retired.ac",
-        "--transaction-input-out",
-        protection / "retired-source.ac",
-    ],
-    accepted=False,
-    expected_exit=2,
-)
-assert not (protection / "retired.ac").exists()
-assert not (protection / "retired-source.ac").exists()
-stage_rejections.append("retired-stage-option")
+usage_cases = [
+    (
+        "retired-stage-option",
+        (
+            "--output",
+            protection / "retired.ac",
+            "--transaction-input-out",
+            protection / "retired-source.ac",
+        ),
+        "unknown option '--transaction-input-out'",
+    ),
+    (
+        "retired-stage-option-pair",
+        (
+            "--output",
+            protection / "retired.ac",
+            "--transaction-input-out",
+            protection / "retired-source.ac",
+            "--transaction-output-out",
+            protection / "retired-source.ac",
+        ),
+        "unknown option '--transaction-input-out'",
+    ),
+    (
+        "verify-mode",
+        ("--verify-only", "--output", protection / "verified.ac"),
+        "--verify-only requires either --design with an optional entry-owner "
+        "report, or exactly one --body/--header pair with an optional unit-owner report",
+    ),
+    (
+        "duplicate-output",
+        ("--output", protection / "first.ac", "--output", protection / "second.ac"),
+        "duplicate --output",
+    ),
+]
+for name, options, message in usage_cases:
+    rejected = run([*replay_base, *options], accepted=False, expected_exit=2)
+    assert rejected.stderr.strip() == "error: " + message, rejected.stderr
+    assert (
+        snapshot(unit) == protected_unit and snapshot(package) == before_package
+    ), name
+    assert not any(
+        (protection / filename).exists()
+        for filename in (
+            "retired.ac",
+            "retired-source.ac",
+            "verified.ac",
+            "first.ac",
+            "second.ac",
+        )
+    ), name
+    stage_rejections.append(name)
 
 # A child-only size limit proves that a regular-file stream failure cannot
 # leave a new final artifact or replace an existing published final.
@@ -424,13 +476,17 @@ else:
     else:
         limit = max(1, min(len(protected_final), gfir.stat().st_size) // 2)
         failed_output = protection / "partial.ac"
-        run(
+        rejected = run(
             [*replay_base, "--output", failed_output],
             accepted=False,
             file_size_limit=limit,
         )
+        assert (
+            "error: failed writing output '" + str(failed_output) in rejected.stderr
+        ), rejected.stderr
+        assert rejected.stderr.rstrip().endswith(": File too large"), rejected.stderr
         assert not failed_output.exists()
-        run(
+        rejected = run(
             [
                 sys.executable,
                 "-m",
@@ -447,6 +503,9 @@ else:
             accepted=False,
             file_size_limit=limit,
         )
+        assert (
+            rejected.stderr.strip() == "pycircuit link: [Errno 27] File too large"
+        ), rejected.stderr
         assert final.read_bytes() == protected_final
         assert snapshot(unit) == protected_unit and snapshot(package) == before_package
         stage_rejections.append("final-stream-error")
@@ -571,23 +630,32 @@ assert [
 protected_unit = snapshot(unit)
 protected_final = final.read_bytes()
 protected_products = {target: snapshot(build / target) for target in ("cpp", "verilog")}
+# Each rejection is pinned to its exact source-kind diagnostic (unchanged text
+# and location from the pre-refactor source compiler).
 cases = {
-    "original-boolean-alias-arithmetic": original.replace(
-        "arithmetic=box.bit + 1", "arithmetic=original_alias + 1"
+    "original-boolean-alias-arithmetic": (
+        original.replace("arithmetic=box.bit + 1", "arithmetic=original_alias + 1"),
+        'loc("design.py":64:45): error: mathematical arithmetic requires known '
+        "Integer kind and finite interval",
     ),
-    "original-boolean-alias-helper": original.replace(
-        "helper=ac.popcount(box.bit)", "helper=ac.popcount(original_alias)"
+    "original-boolean-alias-helper": (
+        original.replace(
+            "helper=ac.popcount(box.bit)", "helper=ac.popcount(original_alias)"
+        ),
+        'loc("design.py":65:38): error: popcount operand requires explicitly '
+        "unsigned fixed bits",
     ),
 }
-for name, invalid in cases.items():
+for name, (invalid, diagnostic) in cases.items():
+    assert invalid != original, name
     design.write_text(invalid)
     (build / (name + ".py")).write_text(invalid)
     for output, replace in ((build / ("invalid-" + name), False), (unit, True)):
         rejected = compile_source(output, accepted=False, replace=replace)
-        assert any(
-            word in rejected.stderr.lower()
-            for word in ("boolean", "integer", "kind", "fixed", "arithmetic")
-        ), commands[-1]
+        assert rejected.stderr.strip() == (
+            "pycircuit compile: native source compiler rejected the source: "
+            + diagnostic
+        ), rejected.stderr
         if not replace:
             assert not output.exists(), name
         assert snapshot(unit) == protected_unit, name

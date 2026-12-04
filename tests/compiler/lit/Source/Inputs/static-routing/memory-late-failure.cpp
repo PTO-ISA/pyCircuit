@@ -39,9 +39,8 @@ int main(int argc, char **argv) {
   dut.system().Build();
   dut.system().Reset();
   auto root = dut.root_->pyc_implementation;
-  auto ram = root->@REMOTE@->@STORE@->@MEMORY@_state;
+  auto ram = root->@MEMORY@_state;
   auto other = root->@OTHER_MEMORY@_state;
-  auto worker = root->@BRANCH@->@WORKER@;
   auto snapshot = [&]() {
     std::vector<std::uint64_t> values;
     for (const auto &storage : {ram, other}) {
@@ -55,8 +54,8 @@ int main(int argc, char **argv) {
           current.q.packed().knownMask().value(), current.q.packed().zMask().value(),
           current.clock});
     };
-    add(worker->@PROGRESS@_state);
-    add(worker->@HELD@_state);
+    add(root->@PROGRESS@_state);
+    add(root->@HELD@_state);
     return values;
   };
   auto initial = snapshot();

@@ -1,0 +1,2 @@
+# Rule Memory access requires a transaction declaration.
+# RUN: %python %S/Inputs/importer-memory-transaction.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

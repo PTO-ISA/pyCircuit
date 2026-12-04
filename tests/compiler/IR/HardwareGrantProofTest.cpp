@@ -143,4 +143,20 @@ TEST_F(HardwareGrantProofTest, WidthAndConstantAuthorityRemainExact) {
   auto exhausted = proof(1);
   EXPECT_TRUE(mlir::failed(exhausted->disjoint(a, b)));
 }
+TEST_F(HardwareGrantProofTest, BoundsDistinctQueriesIndependentlyOfWork) {
+  auto p = proof(1'000'000);
+  Node disabled = constant(0);
+  Node first = raw();
+  // One cached query for the disabled grant and 4095 distinct peers.
+  for (unsigned index = 0; index < 4095; ++index) {
+    auto result = p->disjoint(index == 0 ? first : raw(), disabled);
+    ASSERT_TRUE(mlir::succeeded(result)) << p->failureReason().str();
+    EXPECT_TRUE(*result);
+  }
+  auto cached = p->disjoint(first, disabled);
+  ASSERT_TRUE(mlir::succeeded(cached));
+  EXPECT_TRUE(*cached);
+  EXPECT_TRUE(mlir::failed(p->disjoint(raw(), disabled)));
+  EXPECT_EQ(p->failureReason(), "owner-enable proof query budget exhausted");
+}
 } // namespace

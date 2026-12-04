@@ -196,7 +196,7 @@ invalid_source = (
 (source / "bad_width.py").write_text(invalid_source)
 bad = units / "bad_width"
 rejected = run(compile_unit("bad_width.py", bad, [child]), accepted=False)
-boundary = "expected '!ac.bits<9>', got '!ac.bits<10>'"
+boundary = "integer interval is not proven within destination bounds"
 assert boundary in rejected.stderr, rejected.stderr
 assert not bad.exists()
 # Failed replacement must preserve the previous same-owner publication.

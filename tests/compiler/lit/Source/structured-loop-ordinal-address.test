@@ -1,3 +1,19 @@
-# A loop ordinal used as a memory address compiles; a loop without carried
-# values ends in `ac.source.step() : ()`, which must round-trip through verification.
-# RUN: %python %S/Inputs/structured-loop-ordinal-address.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t
+// RUN: %python %S/Inputs/structured-loop-ordinal-address.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t
+// RUN: %pycircuit_opt %s | %FileCheck %s
+
+// Exercise the empty carried list independently of Source lowering.
+module {
+  ac.source.module @EmptyCarry() -> () attributes {input_names = [], output_names = [], domains = ["default"]} {
+    ac.source.rule @tick() -> () {
+      %done = ac.source.loop range 2 init() : () -> (!ac.bits<1>) {
+      ^bb0(%index: i64):
+        ac.source.step() : ()
+      }
+      ac.source.yield
+    }
+    ac.source.yield
+  }
+}
+
+// CHECK: ac.source.loop range 2
+// CHECK: ac.source.step() : ()

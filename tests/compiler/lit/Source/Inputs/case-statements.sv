@@ -21,6 +21,8 @@ module tb;
   `include "case-statements-vectors.svh"
   pyc_root dut(.*);
   initial begin
+    // Let initialized controls propagate before the first managed phase edge.
+    #1;
     host_reset();
     for(integer row=0;row<row_count;row=row+1)begin
 `ifndef CASE_STATEMENTS_FOUR_STATE
@@ -35,6 +37,8 @@ module tb;
         $display("WORK %0d %b",row,result);
 `ifdef CASE_STATEMENTS_STATE
         pyc_7079635f636c6b=next_clock;
+        // Prepare samples the new clock after its combinational propagation.
+        #1;
         managed_commit();
 `endif
 

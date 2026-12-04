@@ -279,11 +279,11 @@ def NegativeIndex() -> {"out": ac.u1}:
         "nominal": (nominal, ("struct", "type", "nominal", "record")),
         "clock": (
             text.replace("def Scatter(enable:", "def Scatter(pyc_clk: ac.u1, enable:"),
-            ("reserved", "pyc_clk", "collision"),
+            ("reserved", "pyc_clk", "collision", "physical clock and reset ports"),
         ),
         "reset": (
             text.replace("def Scatter(enable:", "def Scatter(pyc_rst: ac.u1, enable:"),
-            ("reserved", "pyc_rst", "collision"),
+            ("reserved", "pyc_rst", "collision", "physical clock and reset ports"),
         ),
         "input-initializer": (
             text.replace("cursor: ac.u3 = 3", "cursor: ac.u3 = index"),
@@ -293,7 +293,7 @@ def NegativeIndex() -> {"out": ac.u1}:
             text.replace(
                 "    saved = cursor", "    copied: ac.u3 = cursor\n    saved = cursor"
             ),
-            ("initializer", "static"),
+            ("initializer", "static", "unknown hardware value"),
         ),
         "recursive-struct": (
             text.replace("payload: ac.bits[7]", "payload: Parcel"),
@@ -301,14 +301,14 @@ def NegativeIndex() -> {"out": ac.u1}:
         ),
         "boolean-field": (
             text.replace("active: ac.u1", "active: bool"),
-            ("unsigned", "struct", "bits"),
+            ("unsigned", "struct", "bits", "declared boolean source kind"),
         ),
         "annotated-field": (
             text.replace(
                 "import pycircuit as ac",
                 "from typing import Annotated\nimport pycircuit as ac",
             ).replace("payload: ac.bits[7]", "payload: Annotated[int, range(128)]"),
-            ("unsigned", "struct", "bits"),
+            ("unsigned", "struct", "bits", "declared integer source kind"),
         ),
         "shadowed-constructor": (
             text.replace(

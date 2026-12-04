@@ -1278,9 +1278,9 @@ SOURCE_GUARDS = {
     "huge-overflow": "match Integer key is outside the selector's unsigned width",
     "arm-return": "return in a Method/Rule branch is unsupported",
     "arm-allocation": "unsupported hardware expression 'Call'",
-    "arm-module-call": "direct module calls are only admitted at module scope",
-    "arm-local-rule-call": "nested Rule/Method declaration is unsupported",
-    "arm-external-effect": "Rule/Method expression requires a direct Method call",
+    "arm-module-call": "Module calls must bind in the Module graph scope",
+    "arm-local-rule-call": "unsupported Source ACIR Rule statement 'FunctionDef'",
+    "arm-external-effect": "structured Rule if arms support call effects only",
     "partial-known-exhaustive": "unknown hardware value 'value'",
     "partial-arm": "unknown hardware value 'value'",
     "overlapping_writers": "overlapping state writes across rule registrations",
@@ -1315,15 +1315,40 @@ for name, text in controls.items():
             "remark: match covers" not in compiled.stderr and compiled.stdout == ""
         ), commands[-1]
     final = directory / "control.ac"
-    cli(
+    link_arguments = [
         "link",
         *source_imports,
         unit,
         "--top",
         "cases." + filename.removesuffix(".py") + ".Top",
         "-o",
-        final,
-    )
+    ]
+    if name == "capacity":
+        # GFIR now rejects an oversized leaf before HWIR emission.
+        # Preserve link publication checks as well as the independent emitter
+        # rejection tests below; neither route may replace valid artifacts.
+        diagnostic = "structured value has an unsupported packed leaf"
+        failed = cli(*link_arguments, final, code=1, diagnostic=diagnostic)
+        assert failed.stdout == "" and not final.exists(), commands[-1]
+        replacement = control_units["scalar"]["final"]
+        protected_link = {
+            str(path): managed_snapshot(path)
+            for path in (*source_imports, unit, replacement)
+        }
+        failed = cli(
+            *link_arguments, replacement, "--replace", code=1, diagnostic=diagnostic
+        )
+        assert failed.stdout == "" and protected_link == {
+            str(path): managed_snapshot(path)
+            for path in (*source_imports, unit, replacement)
+        }, commands[-1]
+        # Feed both emitters an independently oversized final artifact, instead
+        # of requiring the linker to publish an invalid runtime payload layout.
+        valid_final = replacement.read_text()
+        assert "!ac.bits<2>" in valid_final
+        final.write_text(valid_final.replace("!ac.bits<2>", "!ac.bits<4294967296>"))
+    else:
+        cli(*link_arguments, final)
     control_units[name] = {"unit": unit, "final": final, "filename": filename}
     source_control_receipts.append(
         {
@@ -1397,7 +1422,7 @@ for name, case in cases.items():
         # Overlapping outer writers are admitted at capture and rejected by the
         # lowered transaction proof at link time.
         compile_unit(control["filename"], absent, source_imports)
-        link_diagnostic = "multiple outer writers require proved disjoint write domains or mutually exclusive controls"
+        link_diagnostic = "unordered writers have a possible field/address collision"
         cli(
             "link",
             absent,

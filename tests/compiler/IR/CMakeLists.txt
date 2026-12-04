@@ -106,6 +106,22 @@ target_link_libraries(ACIRQueueContractProof PRIVATE ACIRCodegen HWIRValidation 
 add_test(NAME ACIRQueueContractProof COMMAND ACIRQueueContractProof
   "${PYCIRCUIT_REPO_ROOT}/tests/system/fixtures/source_system/queue_geometry_final.mlir")
 set_tests_properties(ACIRQueueContractProof PROPERTIES LABELS "api;gate;nightly")
+# Structured-chain contracts. The retired-chain tests (QueueContractsTest,
+# RoutedAnchorTest, HardwareWriteDomainsTest, ...) were their only pinning.
+add_acir_api_test(ACIRAdmissionContractsTests StructuredAdmissionContractsTest.cpp)
+add_acir_api_test(ACIRAvailabilityContractsTests StructuredAvailabilityContractsTest.cpp)
+add_acir_api_test(ACIRQueueContractsTests StructuredQueueContractsTest.cpp)
+target_compile_definitions(ACIRQueueContractsTests PRIVATE
+  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
+add_acir_api_test(ACIRPrimitiveContractsTests StructuredPrimitiveContractsTest.cpp)
+target_compile_definitions(ACIRPrimitiveContractsTests PRIVATE
+  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
+add_acir_api_test(ACIRClockContractsTests StructuredClockContractsTest.cpp)
+target_link_libraries(ACIRClockContractsTests PRIVATE GFIRToHWIR)
+target_compile_definitions(ACIRClockContractsTests PRIVATE
+  PYCIRCUIT_TEST_REPO_ROOT="${PYCIRCUIT_REPO_ROOT}")
+add_acir_api_test(ACIRWidthContractsTests StructuredWidthContractsTest.cpp)
+target_link_libraries(ACIRWidthContractsTests PRIVATE GFIRToHWIR)
 add_acir_api_test(ACIRHardwareSourceChecksTests
   GUARD "${CMAKE_CURRENT_SOURCE_DIR}/run_source_checks_guarded.py"
   FILTER "-HardwareSourceChecksExecution.*"
@@ -134,7 +150,8 @@ add_test(NAME ACIRHardwareSourceChecksExecution
 set_tests_properties(ACIRHardwareSourceChecksExecution PROPERTIES
   LABELS "api;nightly" TIMEOUT 930)
 
-add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp)
+add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp
+  TableHardwareAnalysisTest.cpp)
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
@@ -231,6 +248,9 @@ add_custom_target(check-pycircuit
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
     HWIRValidationStandaloneTests
+    ACIRAdmissionContractsTests ACIRAvailabilityContractsTests
+    ACIRQueueContractsTests ACIRPrimitiveContractsTests
+    ACIRClockContractsTests ACIRWidthContractsTests
     ACIRSourceSymbolicBoundaryTests
   USES_TERMINAL VERBATIM)
 if(TARGET pyc6_runtime)

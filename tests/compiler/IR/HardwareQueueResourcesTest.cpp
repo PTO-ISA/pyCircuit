@@ -985,6 +985,26 @@ TEST_F(HardwareQueueResourcesTest,
   EXPECT_FALSE(diagnostics.empty());
 }
 
+TEST_F(HardwareQueueResourcesTest, SampledQueueRequiresItsOwningWiring) {
+  build();
+  ASSERT_TRUE(succeeded(capture([&] { return wiring(); }))) << diagnostics;
+  module->removeAttr("ac.queue_wiring");
+  ASSERT_TRUE(succeeded(capture([&] { return parsed(); }))) << diagnostics;
+  EXPECT_TRUE(failed(capture([&] { return wiring(); })));
+  EXPECT_NE(diagnostics.find("sampled queue metadata requires owning module queue wiring"),
+            std::string::npos) << diagnostics;
+}
+
+TEST_F(HardwareQueueResourcesTest, IdleQueueCannotUseAnotherAllocationEnable) {
+  build();
+  ASSERT_TRUE(succeeded(capture([&] { return wiring(); }))) << diagnostics;
+  otherQueue->setOperand(2, queue.getOperand(2));
+  ASSERT_TRUE(succeeded(capture([&] { return parsed(); }))) << diagnostics;
+  EXPECT_TRUE(failed(capture([&] { return wiring(); })));
+  EXPECT_NE(diagnostics.find("undriven transactional queue direction requires zero enable"),
+            std::string::npos) << diagnostics;
+}
+
 TEST_F(HardwareQueueResourcesTest, QueueEnableMustUseExactProposalRoute) {
   build();
   ASSERT_TRUE(succeeded(capture([&] { return wiring(); }))) << diagnostics;

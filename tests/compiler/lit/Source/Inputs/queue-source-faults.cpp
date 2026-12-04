@@ -1,11 +1,16 @@
 #include "pycircuit_system.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <source_location>
 #include <sstream>
 #include <string>
 
-void require(bool condition) {
-  if (!condition) { std::cerr << "queue fault oracle failed\n"; std::abort(); }
+void require(bool condition,
+             std::source_location at = std::source_location::current()) {
+  if (!condition) {
+    std::cerr << "queue fault oracle failed at line " << at.line() << '\n';
+    std::abort();
+  }
 }
 template <class Sibling>
 void checkPreparedWrite(const Sibling &sibling, unsigned edge) {
@@ -58,9 +63,7 @@ int main() {
         for (bool clock : {false, true}) {
           dut.drive({bit(clock), bit(false)});
           require(dut.system().Step() == gfsim::SimStepResult::Running);
-          std::ostringstream observed;
-          wire(observed, @RESULT@);
-          require(observed.str() == expected[epoch * 2 + unsigned(clock)]);
+          @CHECK_PREFIX@
           require(dut.observations().Events().empty());
         }
       }
