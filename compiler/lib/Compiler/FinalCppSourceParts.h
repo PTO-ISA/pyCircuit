@@ -13,6 +13,7 @@ struct FinalCppSourceGroup {
 };
 struct FinalCppSourceParts {
   std::string supportHeader, systemHeader, rootCppName, rootHeaderPath;
+  std::string dutDeclarations;
   std::vector<FinalCppSourceGroup> sourceGroups;
   std::string simulationMain, simulationConfig, portMap;
   uint64_t sourceCheckCount = 0;
@@ -22,7 +23,9 @@ mlir::LogicalResult emitCppRecords(HardwareEmitContext &context,
 void appendCppDutHeader(FinalCppSourceParts &parts,
                         llvm::ArrayRef<std::string> inputs,
                         llvm::ArrayRef<std::string> outputs,
-                        llvm::StringRef configure, bool hasChecks, bool observes);
+                        llvm::StringRef configure, bool hasChecks, bool observes,
+                        llvm::StringRef windowClock = {},
+                        llvm::StringRef windowReset = {});
 void addCppSystemDriver(FinalCppSourceParts &parts, llvm::StringRef clock,
                         llvm::StringRef reset, mlir::ArrayAttr samples,
                         bool resetIfOne,

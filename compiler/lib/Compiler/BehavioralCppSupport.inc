@@ -42,19 +42,6 @@ FourState<Out> slice(const FourState<In> &value, unsigned low) noexcept {
   }
 }
 
-template <unsigned... Width>
-auto concatenate(const FourState<Width> &...fields) noexcept {
-  constexpr unsigned total = (Width + ...);
-  if constexpr (sizeof...(Width) == 2 && total <= 64) {
-    return gfsim::concat(fields...);
-  } else {
-    auto result = FourState<total>::unknown();
-    unsigned low = total;
-    (result.assignSlice(low -= Width, fields), ...);
-    return result;
-  }
-}
-
 template <class T> const auto &pack(const wire<T> &value) noexcept {
   return value.packed();
 }
@@ -115,6 +102,23 @@ auto concatenateKnown(Scalar... fields) noexcept {
   unsigned low = total;
   (writeKnownBits<Width>(image, low -= Width, fields), ...);
   return FourState<total>::known(image);
+}
+
+template <unsigned... Width>
+auto concatenate(const FourState<Width> &...fields) noexcept {
+  constexpr unsigned total = (Width + ...);
+  if constexpr (sizeof...(Width) == 2 && total <= 64) {
+    return gfsim::concat(fields...);
+  } else {
+    if constexpr (total > 64 && ((Width <= 64) && ...)) {
+      if ((fields.isFullyKnown() && ...))
+        return concatenateKnown<Width...>(fields.value().value()...);
+    }
+    auto result = FourState<total>::unknown();
+    unsigned low = total;
+    (result.assignSlice(low -= Width, fields), ...);
+    return result;
+  }
 }
 
 template <unsigned Width>
@@ -210,6 +214,19 @@ class Fifo {
   using Kernel = gfsim::fifo_kernel<T, Depth, Policy, Latency>;
 
 public:
+  std::uint64_t windowLimit(std::uint64_t requested) const noexcept {
+    return Kernel::windowLimit(current_, pending_, requested);
+  }
+
+  auto consumerWindow(std::uint64_t cycles) const {
+    return Kernel::consumerWindow(current_, pending_, cycles);
+  }
+
+  template <class Recipient>
+  bool visitConsumerWindow(std::uint64_t cycles, Recipient &&recipient) const {
+    return Kernel::visitConsumerWindow(current_, pending_, cycles, recipient);
+  }
+
   Level ready(const Level &recipient) const noexcept {
     return Kernel::readReady(current_, recipient);
   }

@@ -27,6 +27,7 @@ void BehavioralEmitter::planPrivatePreparation() {
   configuresBatches.resize(count);
   preparationWork.resize(count);
   queriesEdgeWork.resize(count);
+  queriesMemoWork.resize(count);
   preparationBatches.resize(count);
   totalGetterWires.reserve(count);
   // Instance layout owns all state, outputs, FIFOs, and memo storage unless a
@@ -71,6 +72,65 @@ bool isTotalBitOperation(Operation *op) {
   return isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op, ac::BitsUnaryOp,
                          ac::BitsBinaryOp, ac::BitsCompareOp, ac::BitsSelectOp,
                          ac::BitsConcatOp, ac::BitsExtractOp, ac::BitsResizeOp>(op);
+}
+
+unsigned BehavioralEmitter::estimateMemoPreview(
+    const gfir::StructuredDefinition &definition, ArrayRef<unsigned> outputs) const {
+  using Demand = std::pair<unsigned, SmallVector<unsigned>>;
+  std::map<Demand, unsigned> costs;
+  auto estimate = [&](auto &self, unsigned module, ArrayRef<unsigned> roots) -> unsigned {
+    Demand demand{module, {roots.begin(), roots.end()}};
+    llvm::sort(demand.second);
+    demand.second.erase(std::unique(demand.second.begin(), demand.second.end()),
+                        demand.second.end());
+    if (auto cached = costs.find(demand); cached != costs.end())
+      return cached->second;
+    const auto &current = program.definitions[module];
+    const auto needed = wireClosure(current, demand.second, [&](unsigned index, unsigned input) {
+      if (index >= current.wires.size())
+        return false;
+      auto forwarded = forwardedBits(current, index);
+      return forwarded && *forwarded != input;
+    });
+    llvm::MapVector<Operation *, SmallVector<unsigned>> callees;
+    llvm::SmallDenseSet<Operation *> counted;
+    uint64_t words = 0;
+    for (unsigned index : needed.set_bits()) {
+      if (index >= current.wires.size())
+        continue;
+      const auto &wire = current.wires[index];
+      if (const auto &call = wire.call) {
+        if (!isClocked(program.definitions[call->definition]))
+          callees[call->receiver].push_back(index);
+        continue;
+      }
+      Operation *op = wire.endpoint.value.getDefiningOp();
+      if (!isa_and_nonnull<ac::BitsBinaryOp, ac::BitsUnaryOp, ac::BitsCompareOp>(op) ||
+          bitRegionMemos.contains(op) || !counted.insert(op).second)
+        continue;
+      // Wide arithmetic can return early when either operand has X/Z.
+      if (auto binary = dyn_cast<ac::BitsBinaryOp>(op); binary &&
+          binary.getOpcode() != "and" && binary.getOpcode() != "or" &&
+          binary.getOpcode() != "xor")
+        ++words;
+      else
+        words += wire.width / 64 + (wire.width % 64 != 0);
+    }
+    // Count the union of projections once per instance, and reuse the cost
+    // for other instances with the same output demand.
+    for (const auto &entry : callees) {
+      const unsigned callee = current.wires[entry.second.front()].call->definition;
+      const auto &child = program.definitions[callee];
+      SmallVector<unsigned> childRoots;
+      for (unsigned index : entry.second)
+        childRoots.push_back(child.outputs[current.wires[index].call->output].wire);
+      words += self(self, callee, childRoots);
+    }
+    const auto bounded = std::min<uint64_t>(words, std::numeric_limits<unsigned>::max());
+    costs.emplace(std::move(demand), bounded);
+    return bounded;
+  };
+  return estimate(estimate, &definition - program.definitions.data(), outputs);
 }
 
 PreparationWork BehavioralEmitter::estimatePreparationWork(
@@ -312,7 +372,7 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
       const auto &child = program.definitions[call.definition];
       const auto &work = preparationWork[call.definition];
       bool independent = !call.domainInputs && privatePreparation.test(call.definition) &&
-                         (work.always || work.edge) && !wholeInput(child);
+                         (work.always || work.edge || work.memoMiss) && !wholeInput(child);
       // Each task captures its receiver, two scalar Levels, and a borrowed
       // work descriptor. Charge a read and write for each of those words.
       unsigned coordinatorWords = 2 * (1 + 2 * 3 + 2);
@@ -362,6 +422,7 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
         batch.calls.push_back(node);
         batch.coordinatorWords += coordinatorWords;
         batch.edgeDomains += work.edgeDomains;
+        batch.memoOwners += work.memoMiss != 0;
         afterCall.set(node);
         continue;
       }
@@ -378,13 +439,11 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
 LogicalResult BehavioralEmitter::emitPreparationBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     const PreparationBatch &batch, unsigned ordinal) {
-  out << "    if (";
-  if (batch.edgeDomains)
-    out << '(';
-  out << "pyc_dispatch_" << ordinal;
+  const auto id = std::to_string(ordinal);
+  SmallVector<std::string> flags{"pyc_dispatch_" + id};
+  SmallVector<std::string> conditions{flags.front()};
   if (batch.edgeDomains) {
-    out << " || pyc_dispatch_edge_" << ordinal << ") && !pyc_executor->isWorkerThread()"
-        << " && (pyc_dispatch_" << ordinal << " || (";
+    flags.push_back("pyc_dispatch_edge_" + id);
     SmallVector<std::string> samples;
     for (unsigned node : batch.calls) {
       const auto &call = definition.clockedCalls[node - definition.firstClockedCallNode()];
@@ -396,10 +455,31 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
       queriesEdgeWork.set(call.definition);
       samples.push_back(*member + ".pyc_has_edge_work(pyc_clock, pyc_reset)");
     }
-    out << join(samples, " && ") << "))";
-  } else {
-    out << " && !pyc_executor->isWorkerThread()";
+    conditions.push_back("(" + flags.back() + " && " + join(samples, " && ") + ")");
   }
+  if (batch.memoOwners) {
+    flags.push_back("pyc_dispatch_memo_" + id);
+    SmallVector<std::string> misses;
+    for (unsigned node : batch.calls) {
+      const auto &call = definition.clockedCalls[node - definition.firstClockedCallNode()];
+      if (!preparationWork[call.definition].memoMiss)
+        continue;
+      auto member = instanceName(call.receiver);
+      if (failed(member))
+        return failure();
+      queriesMemoWork.set(call.definition);
+      misses.push_back(*member + ".pyc_has_memo_work()");
+    }
+    conditions.push_back("(" + flags.back() + " && " + join(misses, " && ") + ")");
+  }
+  out << "    if (";
+  if (flags.size() == 1)
+    out << flags.front();
+  else
+    out << '(' << join(flags, " || ") << ')';
+  out << " && !pyc_executor->isWorkerThread()";
+  if (flags.size() != 1)
+    out << " && (" << join(conditions, " || ") << ')';
   out << ") {\n";
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
@@ -447,25 +527,26 @@ LogicalResult BehavioralEmitter::emitBatchConfiguration(raw_ostream &out, unsign
   if (!batches.empty())
     out << "  pyc_executor = executor;\n";
   for (auto [ordinal, batch] : llvm::enumerate(batches)) {
-    auto emitEstimate = [&](StringRef suffix, bool includeEdge) {
+    auto emitEstimate = [&](StringRef suffix, unsigned PreparationWork::*extra,
+                            uint64_t queryWords) {
       out << "  static constexpr std::size_t work_" << suffix << ordinal << "[] = {";
       llvm::interleaveComma(batch.calls, out, [&](unsigned node) {
         const auto &call = definition.clockedCalls[node - definition.firstClockedCallNode()];
         const auto &work = preparationWork[call.definition];
-        out << uint64_t(work.always) + (includeEdge ? work.edge : 0);
+        out << uint64_t(work.always) + (extra ? work.*extra : 0);
       });
       out << "};\n  pyc_dispatch_" << suffix << ordinal << " = executor && ";
-      if (includeEdge)
+      if (extra)
         out << "!pyc_dispatch_" << ordinal << " && ";
-      // The active path additionally reads the committed history and the
-      // clock/reset controls of every contributing domain.
-      const uint64_t sampleWords = includeEdge ? 3 * batch.edgeDomains : 0;
       out << "executor->shouldDispatch(work_" << suffix << ordinal << ", "
-          << batch.coordinatorWords + sampleWords << ");\n";
+          << batch.coordinatorWords + queryWords << ");\n";
     };
-    emitEstimate("", false);
+    emitEstimate("", nullptr, 0);
+    // An edge test reads clock, reset and committed domain history.
     if (batch.edgeDomains)
-      emitEstimate("edge_", true);
+      emitEstimate("edge_", &PreparationWork::edge, 3 * batch.edgeDomains);
+    if (batch.memoOwners)
+      emitEstimate("memo_", &PreparationWork::memoMiss, batch.memoOwners);
   }
   for (const auto &call : definition.clockedCalls) {
     if (!configuresBatches.test(call.definition))

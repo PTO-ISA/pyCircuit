@@ -1,0 +1,11 @@
+# RUN: %pycircuit_opt %inputs/structured-gfir-fifo-window.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-fifo-window.cpp @%t.cpp/sources.rsp -o %t.exe
+# RUN: %t.exe
+# RUN: sed 's/local_occupancy/downstream_pop/' %inputs/structured-gfir-fifo-window.mlir > %t.backpressure.mlir
+# RUN: %pycircuit_emit %t.backpressure.mlir --input-stage gfir --target cpp --format source > %t.backpressure.cpp
+# RUN: %FileCheck --input-file=%t.backpressure.cpp --implicit-check-not=fifoWindowLimit %s
+# RUN: %pycircuit_emit %inputs/structured-gfir-fifo-forward.mlir --input-stage gfir --target cpp --format source > %t.forward.cpp
+# RUN: %FileCheck --input-file=%t.forward.cpp --implicit-check-not=fifoWindowLimit %s
+# CHECK: class Queue final : public gfsim::SimModule

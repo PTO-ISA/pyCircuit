@@ -5,13 +5,51 @@
 static constexpr llvm::StringLiteral nativeTableSupport = R"cpp(
 #include <variant>
 namespace pyc_behavior {
-template <class UInt, unsigned Low, unsigned Width, std::size_t Count, bool IsTable>
+// Both copies of a row are committed together. This makes the logical history
+// contiguous at every cursor position, including for a non-power-of-two depth.
+template <class UInt, std::size_t Count> class HistoryRows {
+public:
+  struct Edit { std::size_t rotation; std::uint64_t index; UInt value; };
+  HistoryRows() = default;
+  HistoryRows(const std::array<UInt, Count> &rows) noexcept {
+    std::copy(rows.begin(), rows.end(), rows_.begin());
+    std::copy(rows.begin(), rows.end(), rows_.begin() + Count);
+  }
+  const UInt *begin() const noexcept { return rows_.data() + first_; }
+  const UInt *end() const noexcept { return begin() + Count; }
+  UInt operator[](std::size_t i) const noexcept { return begin()[i]; }
+  void store(std::size_t index, UInt value) noexcept {
+    const auto physical = wrap(first_ + index);
+    rows_[physical] = rows_[physical + Count] = value;
+  }
+  void apply(const Edit &edit) noexcept {
+    first_ = wrap(first_ + edit.rotation);
+    if (edit.index < Count) store(edit.index, edit.value);
+  }
+private:
+  static std::size_t wrap(std::size_t i) noexcept { return i < Count ? i : i - Count; }
+  std::array<UInt, Count * 2> rows_;
+  std::size_t first_ = 0;
+};
+
+template <class UInt, unsigned Low, unsigned Width, std::size_t Count, bool IsTable,
+          bool History = false>
 struct NativeField {
-  using Type = std::conditional_t<IsTable, std::array<UInt, Count>, UInt>;
+  static constexpr bool history = History;
+  using Rows = HistoryRows<UInt, Count>;
+  using Type = std::conditional_t<History, Rows, std::conditional_t<IsTable, std::array<UInt, Count>, UInt>>;
+  using Edit = std::conditional_t<History, typename Rows::Edit, Type>;
+  static void apply(Type &target, const Edit &edit) noexcept {
+    if constexpr (History) target.apply(edit);
+    else target = edit;
+  }
   template <unsigned N> static void decode(Type &dst, const Bits<N> &image) noexcept {
     if constexpr (IsTable) {
-      for (std::size_t i = 0; i < Count; ++i)
-        dst[i] = sliceWords<Width>(image, Low + (Count - 1 - i) * Width).value();
+      for (std::size_t i = 0; i < Count; ++i) {
+        auto value = sliceWords<Width>(image, Low + (Count - 1 - i) * Width).value();
+        if constexpr (History) dst.store(i, value);
+        else dst[i] = value;
+      }
     } else {
       dst = sliceWords<Width>(image, Low).value();
     }
@@ -53,8 +91,13 @@ public:
     return slice<Width>(pack(std::get<Wire>(slots_[current_])), Low+(Count-1-index)*Width);
   }
   void prepareKnown(const Native &value) {
+    hold();
     slots_[!current_] = value;
     scheduled_ = true;
+  }
+  void prepareEdits(typename Field::Edit... values) {
+    edits_.emplace(values...);
+    scheduled_ = false;
   }
   void prepare(const Level &enabled, const std::optional<Wire> &proposed) {
     if (!enabled.isFullyKnown())
@@ -63,11 +106,25 @@ public:
     else hold();
   }
   void reset(const Wire &initial) {
+    hold();
     slots_[!current_] = initial;
     scheduled_ = true;
   }
-  void hold() noexcept { scheduled_ = false; }
+  void hold() noexcept {
+    if constexpr (hasHistory) edits_.reset();
+    scheduled_ = false;
+  }
   void commit() noexcept {
+    if constexpr (hasHistory) {
+      if (edits_) {
+        auto &current = std::get<Native>(slots_[current_]);
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+          (Field::apply(std::get<I>(current), std::get<I>(*edits_)), ...);
+        }(std::index_sequence_for<Field...>{});
+        edits_.reset();
+        return;
+      }
+    }
     if (!scheduled_) return;
     current_ = !current_;
     scheduled_ = false;
@@ -90,10 +147,82 @@ private:
     (Field::decode(std::get<I>(n), bits), ...);
   }
   std::array<std::variant<Wire, Native>, 2> slots_;
+  static constexpr bool hasHistory = (Field::history || ...);
+  using Edits = std::tuple<typename Field::Edit...>;
+  [[no_unique_address]] std::conditional_t<hasHistory, std::optional<Edits>, std::monostate> edits_;
   bool current_ = false, scheduled_ = false;
 };
 } // namespace pyc_behavior
 )cpp";
+
+struct NativeHistoryEdit {
+  unsigned field;
+  uint64_t rotation;
+  Value index, replacement;
+};
+
+// A whole proposal may keep one logical Table as its own old rows, rotated
+// once and patched at one ordinal. Every other field is a scalar candidate.
+static std::optional<NativeHistoryEdit> matchNativeHistory(
+    Value next, gfir::VarOp variable, ArrayRef<ac::PackedLeaf> leaves,
+    ac::HardwareAnalysis &analysis) {
+  auto create = next.getDefiningOp<ac::StructCreateOp>();
+  if (!create || create->getNumOperands() != leaves.size() ||
+      llvm::count_if(leaves, [](const auto &leaf) { return isa<ac::TableType>(leaf.type); }) != 1)
+    return std::nullopt;
+  for (auto [field, leaf] : llvm::enumerate(leaves)) {
+    auto table = dyn_cast<ac::TableType>(leaf.type);
+    if (!table)
+      continue;
+    auto map = create->getOperand(field).getDefiningOp<ac::TableMapOp>();
+    if (!map || map->getNumResults() != 1 || leaf.path.size() != 1)
+      return std::nullopt;
+    gfir::detail::TableMapRow row(map, 0);
+    auto select = row.getValue().getDefiningOp<ac::BitsSelectOp>();
+    if (!select) return std::nullopt;
+    auto old = row.tableOperand(select.getFalseValue());
+    auto replacement = row.uniform(select.getTrueValue());
+    if (!old || !replacement) return std::nullopt;
+    auto view = map.getTables()[*old].getDefiningOp<ac::TableViewOp>();
+    if (!view || view.getKind() != "rotate" || view.getInput().getType() != table)
+      return std::nullopt;
+    auto get = view.getInput().getDefiningOp<ac::StructGetOp>();
+    auto read = get ? get.getValue().getDefiningOp<gfir::ReadOp>() : gfir::ReadOp{};
+    if (!read || read->getParentOp() != variable->getParentOp() ||
+        read.getState() != variable.getSymName() || get.getField() != leaf.path.front().getValue())
+      return std::nullopt;
+    auto compare = select.getCondition().getDefiningOp<ac::BitsCompareOp>();
+    if (!compare || compare.getPredicate() != "eq") return std::nullopt;
+    auto ordinal = map.getBody().front().getArgument(0);
+    Value index;
+    if (auto uniform = row.matchingIndex(select.getCondition())) {
+      index = uniform->value;
+    } else {
+      // Constants defined in the isolated row region are also uniform.
+      if (compare.getLhs() == ordinal) index = compare.getRhs();
+      if (compare.getRhs() == ordinal) index = compare.getLhs();
+      if (!index || !isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(index.getDefiningOp()))
+        return std::nullopt;
+    }
+    auto size = analysis.getTableSize(table, {}, map);
+    auto ordinalWidth = analysis.getPackedWidth(ordinal.getType(), {}, map);
+    auto keyWidth = analysis.getPackedWidth(index.getType(), {}, map);
+    auto rotation = analysis.getViewSourceOrdinal(view, 0, {});
+    if (failed(size) || failed(ordinalWidth) || failed(keyWidth) || failed(rotation) ||
+        std::bit_width(*size - 1) > std::min(*ordinalWidth, *keyWidth) ||
+        *keyWidth > 64)
+      return std::nullopt;
+    // A small fixed replacement is cheaper as a contiguous copy. A cursor
+    // would maintain two copies and add addressing to every history read.
+    constexpr std::uint64_t smallHistoryBytes = 128;
+    const auto rowBits = std::bit_ceil(std::max<std::uint64_t>(8, leaf.width / *size));
+    if (isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(index.getDefiningOp()) &&
+        *size <= smallHistoryBytes / (rowBits / 8))
+      return std::nullopt;
+    return NativeHistoryEdit{static_cast<unsigned>(field), *rotation, index, replacement->value};
+  }
+  return std::nullopt;
+}
 
 void BehavioralEmitter::planNativeTables() {
   for (const auto &definition : program.definitions)
@@ -147,11 +276,9 @@ std::optional<BehavioralEmitter::NativeTablePlan> BehavioralEmitter::nativeTable
     plan.stateFields.try_emplace(leaf.low, index);
     fields.push_back("pyc_behavior::NativeField<" + nativeInteger(*width).str() + ", " +
         std::to_string(leaf.low) + ", " + std::to_string(*width) + ", " +
-        std::to_string(leaf.width / *width) + ", " + (table ? "true>" : "false>"));
+        std::to_string(leaf.width / *width) + ", " + (table ? "true" : "false"));
   }
   if (!hasTable) return std::nullopt;
-  plan.declaration = "  pyc_behavior::NativeTableState<" + *wireType + ", " +
-                     join(fields, ", ") + "> " + stateName(0) + ";\n";
 
   // The source Rule must only choose a proposed whole value or the committed
   // one. More involved transactions retain their existing candidate frames.
@@ -187,6 +314,12 @@ std::optional<BehavioralEmitter::NativeTablePlan> BehavioralEmitter::nativeTable
   for (Operation &o : body)
     if (isa<gfir::IfOp>(o) && &o != write.getValue().getDefiningOp())
       return std::nullopt;
+
+  auto history = matchNativeHistory(next, variable, *leaves, analysis);
+  for (auto [i, field] : llvm::enumerate(fields))
+    field += history && history->field == i ? ", true>" : ">";
+  plan.declaration = "  pyc_behavior::NativeTableState<" + *wireType + ", " +
+                     join(fields, ", ") + "> " + stateName(0) + ";\n";
 
   llvm::DenseMap<Value, std::string> names;
   unsigned temp = 0;
@@ -246,8 +379,12 @@ std::optional<BehavioralEmitter::NativeTablePlan> BehavioralEmitter::nativeTable
           }
         } else if (auto rotation = dyn_cast<ac::TableViewOp>(node)) {
           auto offset = analysis.getViewSourceOrdinal(rotation, 0, {});
-          if (failed(offset)) return {};
-          expr = "[&] { std::decay_t<decltype(" + args[0] + ")> rows; std::rotate_copy(" +
+          auto table = rotation.getInput().getType();
+          auto count = analysis.getTableSize(table, {}, node);
+          auto width = analysis.getPackedWidth(table.getElementType(), {}, node);
+          if (failed(offset) || failed(count) || failed(width)) return {};
+          expr = "[&] { std::array<" + nativeInteger(*width).str() + ", " + std::to_string(*count) +
+                 "> rows; std::rotate_copy(" +
                  args[0] + ".begin(), " + args[0] + ".begin() + " + std::to_string(*offset) +
                  ", " + args[0] + ".end(), rows.begin()); return rows; }()";
         } else if (auto map = dyn_cast<ac::TableMapOp>(node)) {
@@ -295,12 +432,33 @@ std::optional<BehavioralEmitter::NativeTablePlan> BehavioralEmitter::nativeTable
     os << "      if (" << (reversed ? "" : "!") << guard << ") { pyc_state_0.hold(); return true; }\n";
   }
   if (inputGuard) bindCurrent();
-  auto proposed = emit(emit, next, 0);
-  if (proposed.empty()) return std::nullopt;
-  os << "      pyc_state_0.prepareKnown(" << proposed << ");\n      return true;\n";
+  if (history) {
+    auto create = next.getDefiningOp<ac::StructCreateOp>();
+    SmallVector<std::string> edits;
+    for (auto [i, value] : llvm::enumerate(create->getOperands())) {
+      if (i == history->field) {
+        auto index = emit(emit, history->index, 0);
+        auto replacement = emit(emit, history->replacement, 0);
+        auto width = analysis.getPackedWidth(history->replacement.getType(), {}, create);
+        if (index.empty() || replacement.empty() || failed(width)) return std::nullopt;
+        edits.push_back("{" + std::to_string(history->rotation) + ", " + index +
+                        ", static_cast<" + nativeInteger(*width).str() + ">(" + replacement + ")}");
+      } else {
+        auto scalar = emit(emit, value, 0);
+        if (scalar.empty()) return std::nullopt;
+        edits.push_back(std::move(scalar));
+      }
+    }
+    os << "      pyc_state_0.prepareEdits(" << join(edits, ", ") << ");\n";
+  } else {
+    auto proposed = emit(emit, next, 0);
+    if (proposed.empty()) return std::nullopt;
+    os << "      pyc_state_0.prepareKnown(" << proposed << ");\n";
+  }
+  os << "      return true;\n";
   plan.preparation =
       "    if (!pyc_active) {\n      pyc_domain.prepare(pyc_sample);\n"
-      "      if (pyc_sample.rising && pyc_sample.resetActive) pyc_reset_state();\n      return;\n    }\n"
+      "      if (pyc_sample.rising && pyc_sample.resetActive) pyc_reset_state<true>();\n      return;\n    }\n"
       "    if ([&]() {\n" + os.str() + "    }()) { pyc_domain.prepare(pyc_sample); return; }\n";
   return plan;
 }

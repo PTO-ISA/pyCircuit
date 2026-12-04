@@ -139,6 +139,13 @@ bool needsDomain(const gfir::StructuredClocked &clocked) {
       [](const gfir::StructuredRule &rule) { return rule.sampled; });
 }
 
+bool hasInactiveRuleGate(const gfir::StructuredClocked &clocked,
+                         const gfir::StructuredRule &rule) {
+  return needsDomain(clocked) && rule.resultUses.empty() &&
+         !rule.readsByteMemory && rule.assertions.empty() &&
+         rule.observations.empty();
+}
+
 constexpr StringLiteral activeSample =
     "pyc_sample.rising && !pyc_sample.resetActive && "
     "pyc_sample.fault == gfsim::SampledClockFault::None";
@@ -385,12 +392,14 @@ struct PreparationWork {
   unsigned edge = 0;
   unsigned edgeDomains = 0;
   bool localEdge = false;
+  unsigned memoMiss = 0;
 };
 
 struct PreparationBatch {
   SmallVector<unsigned> calls;
   unsigned coordinatorWords = 0;
   uint64_t edgeDomains = 0;
+  unsigned memoOwners = 0;
 };
 
 struct PreparationSchedule {
@@ -588,6 +597,11 @@ struct WholeOutput {
   bool state;
 };
 
+struct SnapshotField {
+  unsigned port;
+  unsigned wire;
+};
+
 struct WholeInput {
   BlockArgument argument;
   std::string type;
@@ -719,8 +733,10 @@ void pureAvailabilitySignature(raw_ostream &out, const gfir::StructuredDefinitio
 
 class BehavioralEmitter {
 public:
-  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry)
-      : program(program), knownPureEntry(knownPureEntry), analysis(package), common(package, analysis) {}
+  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program,
+                    bool knownPureEntry, bool observedReplay)
+      : program(program), knownPureEntry(knownPureEntry), observedReplay(observedReplay),
+        analysis(package), common(package, analysis) {}
   // Pure entries can be linked from independently generated root packages.
   std::string moduleName(unsigned index) const {
     auto name = "pyc_gfir_module_" + std::to_string(index);
@@ -733,6 +749,19 @@ public:
   FailureOr<FinalCppSourceParts> emit();
 
 private:
+  struct WindowPartition {
+    SmallVector<unsigned> results;
+    SmallVector<unsigned> consumers;
+  };
+  bool fifoWindowQueries = false;
+  SmallVector<WindowPartition> fifoWindowPartitions;
+  bool hasFifoReplay(const gfir::StructuredDefinition &definition) const {
+    return definition.module == program.definitions[program.rootIndex].module &&
+           !fifoWindowPartitions.empty();
+  }
+  LogicalResult declareFifoReplay(raw_ostream &out,
+                                  const gfir::StructuredDefinition &definition);
+  LogicalResult emitFifoReplay(raw_ostream &out, unsigned index);
   FailureOr<std::string> bitExpression(Operation *op, unsigned width,
                                         ArrayRef<std::string> args);
   FailureOr<std::string> expression(const gfir::StructuredWire &wire,
@@ -745,7 +774,8 @@ private:
                           bool groupSelects = false,
                           SmallVectorImpl<CaptureGraphStep> *schedule = nullptr,
                           bool emitAvailability = true,
-                          std::optional<unsigned> preparingModule = std::nullopt);
+                          std::optional<unsigned> preparingModule = std::nullopt,
+                          const llvm::DenseMap<unsigned, std::string> *windowReads = nullptr);
   FailureOr<std::optional<unsigned>> internOutputGroup(
       unsigned definition, ArrayRef<unsigned> outputs, bool reuseKnownness);
   FailureOr<bool> emitOutputGroup(raw_ostream &out,
@@ -753,7 +783,8 @@ private:
                                   unsigned first, ArrayRef<unsigned> candidates,
                                   llvm::BitVector &emitted, StringRef instancePrefix,
                                   GroupKnownness *knownness,
-                                  SmallVectorImpl<CaptureGraphStep> *schedule);
+                                  SmallVectorImpl<CaptureGraphStep> *schedule,
+                                  bool useWindow = false);
   FailureOr<bool> emitKnownOutputGroup(raw_ostream &out,
                                       const gfir::StructuredDefinition &definition,
                                       const OutputGroup &group, ArrayRef<unsigned> roots,
@@ -801,6 +832,8 @@ private:
   FailureOr<std::string> ruleInputType(BlockArgument argument, gfir::RuleOp rule);
   void planEvaluationMemoization();
   LogicalResult declareModule(raw_ostream &out, unsigned index);
+  bool planFifoWindow(const gfir::StructuredDefinition &definition,
+                      SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
   LogicalResult emitModule(raw_ostream &out, unsigned index, raw_ostream *header);
   LogicalResult emitRoot(FinalCppSourceGroup &group, bool inlineWork);
@@ -860,7 +893,9 @@ private:
                                     const gfir::StructuredFifo &fifo,
                                     std::optional<unsigned> rule = {}, bool ownPop = false);
   LogicalResult emitGrant(raw_ostream &out, const gfir::StructuredDefinition &definition,
-                          unsigned grant, StringRef instancePrefix);
+                          unsigned grant, StringRef instancePrefix,
+                          StringRef deferredCaptures = {},
+                          std::optional<unsigned> leadingGuard = std::nullopt);
   FailureOr<SmallVector<std::string>>
   captureExpressions(const gfir::StructuredDefinition &definition,
                      const gfir::StructuredRule &rule);
@@ -878,6 +913,8 @@ private:
                    StringRef instancePrefix);
   void planPrivatePreparation();
   PreparationWork estimatePreparationWork(unsigned module, const llvm::BitVector &needed);
+  unsigned estimateMemoPreview(const gfir::StructuredDefinition &definition,
+                               ArrayRef<unsigned> outputs) const;
   LogicalResult declareEdgeWork(raw_ostream &out, unsigned module);
   bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
                                 unsigned index) const;
@@ -897,6 +934,7 @@ private:
 
   const gfir::StructuredProgram &program;
   bool knownPureEntry;
+  bool observedReplay;
   ac::HardwareAnalysis analysis;
   HardwareEmitContext common;
   TableWireTypes tableWireTypes;
@@ -907,6 +945,7 @@ private:
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
+  SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
   llvm::BitVector memoizedRules;
   llvm::DenseMap<Operation *, unsigned> bitRegionMemos;
@@ -915,6 +954,7 @@ private:
   SmallVector<llvm::BitVector> totalGetterWires;
   SmallVector<PreparationWork> preparationWork;
   llvm::BitVector queriesEdgeWork;
+  llvm::BitVector queriesMemoWork;
   SmallVector<SmallVector<PreparationBatch>> preparationBatches;
   llvm::BitVector configuresBatches;
   SmallVector<uint64_t> groupWorkRemaining;
@@ -932,6 +972,7 @@ private:
 
 LogicalResult BehavioralEmitter::planWholeOutputs() {
   wholeOutputs.resize(program.definitions.size());
+  snapshotFields.resize(program.definitions.size());
   for (auto [index, definition] : llvm::enumerate(program.definitions)) {
     auto module = definition.module;
     auto yield = cast<gfir::YieldOp>(module.getBody().front().getTerminator());
@@ -990,6 +1031,37 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
       wholeOutputs[index].try_emplace(port, WholeOutput{std::move(*type),
                                                        std::move(source), snapshot, first.state.has_value()});
     }
+    llvm::DenseMap<unsigned, unsigned> snapshots;
+    for (const auto &output : definition.outputs) {
+      auto wide = wholeOutputs[index].find(output.port.port);
+      if (wide != wholeOutputs[index].end() && wide->second.snapshot)
+        snapshots.try_emplace(output.wire, output.port.port);
+    }
+    if (snapshots.empty())
+      continue;
+    for (auto [result, output] : llvm::enumerate(definition.outputs)) {
+      if (!output.requiresPreparation || !output.port.path.empty() ||
+          wholeOutputs[index].contains(output.port.port) ||
+          !isa<ac::BitsType>(definition.wires[output.wire].type) ||
+          definition.wires[output.wire].width > 64)
+        continue;
+      unsigned source = output.wire;
+      // A Struct construction/projection forwards exactly one typed leaf.
+      // Stop before any computation or change of availability.
+      while (isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp>(
+          definition.wires[source].endpoint.value.getDefiningOp())) {
+        auto next = forwardedBits(definition, source);
+        if (!next)
+          break;
+        source = *next;
+      }
+      auto owner = snapshots.find(source);
+      if (owner == snapshots.end() ||
+          (!definition.wireAvailability.empty() &&
+           definition.wireAvailability[source] != definition.wireAvailability[output.wire]))
+        continue;
+      snapshotFields[index].try_emplace(result, SnapshotField{owner->second, source});
+    }
   }
   return success();
 }
@@ -1012,8 +1084,10 @@ void BehavioralEmitter::planEvaluationMemoization() {
         !rule.observations.empty())
       continue;
     // Other outputs may read committed state via the ordinary getters.
-    if (llvm::any_of(definition.outputs, [&](const gfir::StructuredOutput &output) {
-          return output.requiresPreparation && !wholeOutputs[index].contains(output.port.port);
+    if (llvm::any_of(llvm::enumerate(definition.outputs), [&](const auto &entry) {
+          const auto &[result, output] = entry;
+          return output.requiresPreparation && !wholeOutputs[index].contains(output.port.port) &&
+                 !snapshotFields[index].contains(result);
         }))
       continue;
 
@@ -1100,7 +1174,14 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
       continue;
     out << "  ";
     signature(out, definition, tableWireTypes, result);
-    out << ";\n";
+    auto field = snapshotFields[index].find(result);
+    if (field == snapshotFields[index].end()) {
+      out << ";\n";
+    } else {
+      const auto &source = field->second;
+      out << " { return " << graphLeaf(definition.wires[source.wire],
+                                       wholeOutputName(source.port) + "()") << "; }\n";
+    }
     if (!isClocked(definition) && !definition.wireAvailability.empty() &&
         !definition.wireAvailability[definition.outputs[result].wire].empty()) {
       out << "  ";
@@ -1179,10 +1260,14 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
       out << "  bool pyc_dispatch_" << ordinal << " = false;\n";
       if (batch.edgeDomains)
         out << "  bool pyc_dispatch_edge_" << ordinal << " = false;\n";
+      if (batch.memoOwners)
+        out << "  bool pyc_dispatch_memo_" << ordinal << " = false;\n";
     }
   }
   if (queriesEdgeWork.test(index) && failed(declareEdgeWork(out, index)))
     return failure();
+  if (queriesMemoWork.test(index))
+    out << "  bool pyc_has_memo_work() const noexcept { return !pyc_memo_key; }\n";
   if (definition.hasChecks())
     out << "  void configure_checks(std::string instance);\n"
            "  bool validate_sampling(gfsim::SimFailureInfo &failure) const noexcept;\n"
@@ -1207,6 +1292,37 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     out << "  " << moduleName(call.definition) << ' ' << *member << ";\n";
   }
   if (definition.clocked && failed(declareClocked(out, definition)))
+    return failure();
+  if (index == program.rootIndex && fifoWindowQueries) {
+    const auto &fifos = definition.clocked->fifos;
+    SmallVector<unsigned> previewRoots;
+    for (const auto &part : fifoWindowPartitions) {
+      previewRoots.append(part.results);
+      for (unsigned fifo : part.consumers) {
+        auto endpoint = fifos[fifo].rawOutput;
+        previewRoots.append(definition.valueWires.find(endpoint.getInputs().front())->second);
+      }
+    }
+    llvm::BitVector readFifos(fifos.size());
+    const auto previewWires = wireClosure(definition, previewRoots);
+    for (unsigned wire : previewWires.set_bits())
+      if (const auto &query = definition.wires[wire].fifoQuery)
+        readFifos.set(query->first);
+    out << "  template<bool PreviewOnly = false>\n"
+           "  std::uint64_t fifoWindowLimit(std::uint64_t limit) const noexcept {\n";
+    for (const auto &[index, fifo] : llvm::enumerate(fifos)) {
+      auto member = instanceName(fifo.instance);
+      if (failed(member))
+        return failure();
+      // The coordinator still executes every FIFO. Only FIFO views read by a
+      // preview can require its workers to join early.
+      if (!readFifos.test(index) && !fifoWindowPartitions.empty())
+        out << "    if constexpr (!PreviewOnly)\n  ";
+      out << "    limit = " << *member << ".windowLimit(limit);\n";
+    }
+    out << "    return limit;\n  }\n";
+  }
+  if (hasFifoReplay(definition) && failed(declareFifoReplay(out, definition)))
     return failure();
   const auto &wide = wholeOutputs[index];
   auto module = definition.module;
@@ -1269,7 +1385,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
           out << "  bool " << assertionName(ruleIndex,
               definition.clocked->checkOffsets.lookup(assertion)) << " = false;\n";
     for (auto [result, output] : llvm::enumerate(definition.outputs)) {
-      if (!output.requiresPreparation || wide.contains(output.port.port))
+      if (!output.requiresPreparation || wide.contains(output.port.port) ||
+          snapshotFields[index].contains(result))
         continue;
       auto type = graphType(definition.wires[output.wire], tableWireTypes);
       out << "  " << type << ' ' << preparedName(result) << " = " << type
@@ -1288,6 +1405,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
 
 LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
                                            unsigned result) {
+  if (snapshotFields[index].contains(result))
+    return success();
   const auto &definition = program.definitions[index];
   const auto &wide = wholeOutputs[index];
   const auto &output = definition.outputs[result];
@@ -1300,6 +1419,14 @@ LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
   } else if (output.requiresPreparation) {
     out << "    return " << preparedName(result) << ";\n}\n";
   } else {
+    if (!isClocked(definition) && !definition.hasChecks() &&
+        definition.inputAvailability.empty() &&
+        (definition.wireAvailability.empty() || definition.wireAvailability[output.wire].empty())) {
+      OutputGroup single;
+      single.inputs = output.inputs;
+      if (failed(emitKnownOutputGroup(out, definition, single, {output.wire})))
+        return failure();
+    }
     if (failed(emitWires(out, definition, {output.wire}, {}, false, nullptr,
                          isClocked(definition))))
       return failure();
@@ -1320,6 +1447,8 @@ LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
 LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
                                             raw_ostream *header) {
   const auto &definition = program.definitions[index];
+  if (hasFifoReplay(definition) && failed(emitFifoReplay(out, index)))
+    return failure();
   if (isClocked(definition)) {
     auto &prepare = header ? *header : out;
     if (header)
@@ -1774,6 +1903,15 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   });
   auto root = program.root;
   bool system = root.getKind() == "system";
+  fifoWindowQueries = planFifoWindow(program.definitions[program.rootIndex],
+                                    fifoWindowPartitions);
+  if (!fifoWindowQueries)
+    fifoWindowPartitions.clear();
+  if (!fifoWindowPartitions.empty())
+    parts.supportHeader += "#include <span>\n#include <vector>\nclass pyc_dut;\n";
+  if (observedReplay)
+    parts.supportHeader += "#include <algorithm>\n#include <bitset>\n#include <functional>\n"
+                           "#include <span>\nclass pyc_dut;\n";
   if (usesModelSupport || system)
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)
@@ -1825,8 +1963,9 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
 } // namespace
 
 FailureOr<FinalCppSourceParts>
-emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry) {
-  return BehavioralEmitter(package, program, knownPureEntry).emit();
+emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program,
+                  bool knownPureEntry, bool observedReplay) {
+  return BehavioralEmitter(package, program, knownPureEntry, observedReplay).emit();
 }
 
 } // namespace acir::compiler

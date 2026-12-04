@@ -11,7 +11,7 @@ namespace acir::compiler {
 
 mlir::FailureOr<FinalCppSourceParts>
 emitBehavioralCpp(mlir::ModuleOp package, const gfir::StructuredProgram &program,
-                  bool knownPureEntry = false);
+                  bool knownPureEntry = false, bool observedReplay = false);
 
 } // namespace acir::compiler
 #endif
