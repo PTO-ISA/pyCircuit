@@ -25,6 +25,7 @@ nightly_python_tests=(
   tests/system/test_functional_float_source.py
   tests/system/test_functional_numeric_source.py
   tests/system/test_runtime_install.py
+  tests/system/test_resource_runtime.py
   tests/system/test_public_emit.py
   tests/system/test_driver_compile_link.py
   tests/system/test_source_compile_publication.py
@@ -93,6 +94,7 @@ nightly_python_tests=(
   tests/system/test_final_record_declarations.py
   tests/system/test_final_value_declarations.py
   tests/system/test_source_unit_pair_verification.py
+  tests/system/test_source_interface_public.py
   tests/system/test_source_unit_cmake_build.py
   tests/system/test_example_build.py
   tests/system/test_register_pipeline_example.py
