@@ -16,6 +16,7 @@ int main() {
     root.index=bits<4>(index,15);root.Work();
     expect(root.row0,index==0?0xa5:0xa0,255);
     expect(root.row1,index==1?0xa5:0xa0,255);
+    expect(root.next_row,index==1?0xa5:0xa0,255);
     expect(root.row2,index==2?0xa5:0xa0,255);
     expect(root.selected,index<3?0xa5:0,index<3?255:0);
     expect(root.in_range,index<3,1);
@@ -24,6 +25,7 @@ int main() {
     // 000X / 000Z can match rows 0 and 1, but cannot match row 2.
     root.index=bits<4>(0,14,z);root.Work();
     expect(root.row0,0xa0,0xfa);expect(root.row1,0xa0,0xfa);
+    expect(root.next_row,0xa0,0xfa);
     expect(root.row2,0xa0,255);expect(root.selected,0,0);expect(root.in_range,0,0);
   }
   // One condition selects the whole Table; an unknown condition merges each row.
@@ -35,5 +37,6 @@ int main() {
   }
   // Equal all-Z branches preserve Z through unknown selection.
   root.base=bits<8>(0,0,255);root.data=bits<8>(0,0,255);root.Work();
+  expect(root.next_row,0,0,255);
   expect(root.row0,0,0,255);expect(root.row1,0,0,255);expect(root.row2,0,0,255);
 }

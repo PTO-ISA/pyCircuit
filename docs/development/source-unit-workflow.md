@@ -112,6 +112,12 @@ with frozen inputs and disjoint instance storage. Workers join before checks
 and commit. Faults retain the serial preparation order. With one worker or
 insufficient independent work, preparation runs on the calling thread.
 
+For eligible combinational roots, `--cpp-entry known-pure` emits a native
+scalar evaluation entry. The ordinary interface can also use native scalar
+and Table evaluation when its inputs are known, with four-state evaluation
+for other inputs. The emitter can reuse the verified indexed-row recovery
+and committed-field projection passes on its working package.
+
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
 example, admitting a Table-valued Struct field requires a matching declaration,

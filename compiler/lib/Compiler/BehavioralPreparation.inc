@@ -117,6 +117,8 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
           }))
         out << "    const bool pyc_active = " << activeSample << ";\n";
     }
+    if (auto found = nativeTables.find(definition.module); found != nativeTables.end())
+      out << found->second.preparation;
     for (unsigned index = 0; index < plan.rules.size(); ++index)
       needed.push_back(definition.wires.size() + index);
     auto needInputs = [&](gfir::CallOp call) {

@@ -211,7 +211,7 @@ void BehavioralEmitter::emitRecordWrite(
 
 void BehavioralEmitter::declareRecordState(raw_ostream &out, const RecordStateLayout &layout,
                                            StringRef payload, unsigned state,
-                                           const KnownRecordPlan *known, bool deferMirror) {
+                                           const KnownRecordPlan *known, bool deferMirror, bool sharedMirror) {
   const auto name = recordLayoutName(state);
   out << "  struct " << name << " {\n"
       << "    using Wire = gfsim::wire<" << payload << ">;\n"
@@ -275,6 +275,7 @@ void BehavioralEmitter::declareRecordState(raw_ostream &out, const RecordStateLa
   }
   out << "    }\n  };\n"
       << "  pyc_behavior::" << (known ? "KnownRecordState" : "RecordState") << '<'
-      << name << "::Wire, " << name << (deferMirror ? ", true> " : "> ")
+      << name << "::Wire, " << name
+      << (sharedMirror ? ", true, true> " : deferMirror ? ", true> " : "> ")
       << stateName(state) << ";\n";
 }

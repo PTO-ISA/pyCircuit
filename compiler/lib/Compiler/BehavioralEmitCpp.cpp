@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -26,7 +27,6 @@ namespace {
 #include "BehavioralCppSupport.inc"
 
 std::string wireName(unsigned index) { return "value_" + std::to_string(index); }
-std::string moduleName(unsigned index) { return "pyc_gfir_module_" + std::to_string(index); }
 std::string functionName(unsigned index) { return "output_" + std::to_string(index); }
 std::string carrier(unsigned width) { return "gfsim::FourState<" + std::to_string(width) + ">"; }
 std::string stateName(unsigned index) { return "pyc_state_" + std::to_string(index); }
@@ -585,6 +585,7 @@ struct WholeOutput {
   // prepared output already have the lifetime of this Work invocation.
   std::string source;
   bool snapshot;
+  bool state;
 };
 
 struct WholeInput {
@@ -718,8 +719,17 @@ void pureAvailabilitySignature(raw_ostream &out, const gfir::StructuredDefinitio
 
 class BehavioralEmitter {
 public:
-  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program)
-      : program(program), analysis(package), common(package, analysis) {}
+  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry)
+      : program(program), knownPureEntry(knownPureEntry), analysis(package), common(package, analysis) {}
+  // Pure entries can be linked from independently generated root packages.
+  std::string moduleName(unsigned index) const {
+    auto name = "pyc_gfir_module_" + std::to_string(index);
+    if (knownPureEntry) {
+      auto module = program.definitions[program.rootIndex].module;
+      name += "_" + llvm::toHex(module.getSymName());
+    }
+    return name;
+  }
   FailureOr<FinalCppSourceParts> emit();
 
 private:
@@ -749,7 +759,8 @@ private:
                                       const OutputGroup &group, ArrayRef<unsigned> roots,
                                       SmallVectorImpl<unsigned> *checkedInputs = nullptr,
                                       SmallVectorImpl<unsigned> *nativeTables = nullptr,
-                                      bool scalarResult = false);
+                                      bool scalarResult = false,
+                                      std::optional<ArrayRef<std::string>> portNames = std::nullopt);
   FailureOr<bool> emitNativeCaptures(raw_ostream &out,
                                      const gfir::StructuredDefinition &definition,
                                      const gfir::StructuredRule &rule,
@@ -766,6 +777,14 @@ private:
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
   LogicalResult planRecordStates();
+  bool sharedRecordMirror(const gfir::StructuredDefinition &definition) const;
+  void planNativeTables();
+  struct NativeTablePlan {
+    std::string declaration, preparation;
+    llvm::DenseMap<unsigned, unsigned> stateFields;
+  };
+  std::optional<NativeTablePlan> nativeTablePlan(const gfir::StructuredDefinition &definition);
+  llvm::DenseMap<Operation *, NativeTablePlan> nativeTables;
   const RecordStateLayout *recordLayout(
       const gfir::StructuredDefinition &definition, unsigned state) const;
   const RecordFieldLayout *recordFieldLayout(
@@ -775,7 +794,7 @@ private:
       StringRef instancePrefix) const;
   void declareRecordState(raw_ostream &out, const RecordStateLayout &layout,
                           StringRef payload, unsigned state, const KnownRecordPlan *known,
-                          bool deferMirror);
+                          bool deferMirror, bool sharedMirror);
   void emitRecordWrite(raw_ostream &out, const RecordStateLayout &layout,
                        gfir::WriteOp write, const gfir::StructuredWritePath &path,
                        StringRef frame, const llvm::DenseMap<Value, std::string> &values);
@@ -785,6 +804,8 @@ private:
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
   LogicalResult emitModule(raw_ostream &out, unsigned index, raw_ostream *header);
   LogicalResult emitRoot(FinalCppSourceGroup &group, bool inlineWork);
+  LogicalResult emitKnownPureRoot(raw_ostream &header, raw_ostream &work,
+                                  ArrayRef<std::string> inputs, ArrayRef<std::string> outputs);
   FailureOr<std::string> emitObservationMetadata(
       const gfir::StructuredDefinition &definition);
   FailureOr<FinalCppSourceGroup *> getGroup(gfir::ModuleOp module);
@@ -875,6 +896,7 @@ private:
                               StringRef name, bool memoized, raw_ostream *header);
 
   const gfir::StructuredProgram &program;
+  bool knownPureEntry;
   ac::HardwareAnalysis analysis;
   HardwareEmitContext common;
   TableWireTypes tableWireTypes;
@@ -902,6 +924,7 @@ private:
 };
 
 #include "BehavioralRecordState.inc"
+#include "BehavioralNativeTableState.inc"
 #include "BehavioralKnownRecord.inc"
 
 #include "BehavioralBatches.inc"
@@ -965,7 +988,7 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
       if (failed(type))
         return failure();
       wholeOutputs[index].try_emplace(port, WholeOutput{std::move(*type),
-                                                       std::move(source), snapshot});
+                                                       std::move(source), snapshot, first.state.has_value()});
     }
   }
   return success();
@@ -1193,8 +1216,11 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     if (whole == wide.end())
       continue;
     const auto &value = whole->second;
-    out << "  const " << value.type << " &" << wholeOutputName(port)
-        << "() const noexcept { return "
+    if (value.state && sharedRecordMirror(definition))
+      out << "  " << value.type << " ";
+    else
+      out << "  const " << value.type << " &";
+    out << wholeOutputName(port) << "() const noexcept { return "
         << (value.snapshot ? wholeSnapshotName(port) : value.source) << "; }\n";
   }
   if (isClocked(definition)) {
@@ -1472,6 +1498,15 @@ BehavioralEmitter::valueExpression(Value result, ArrayRef<std::string> args) {
       return failure();
     return "pyc_behavior::splat<" + std::to_string(*size) + ">(" + args.front() + ")";
   }
+  if (auto view = dyn_cast<ac::TableViewOp>(op)) {
+    // A rank-one rotation maps dst[i] to src[(i + offset) % size].
+    auto offset = analysis.getViewSourceOrdinal(view, 0, {});
+    if (failed(offset))
+      return failure();
+    if (*offset == 0)
+      return args.front();
+    return "pyc_behavior::rotate<" + std::to_string(*offset) + ">(" + args.front() + ")";
+  }
   if (auto map = dyn_cast<ac::TableMapOp>(op))
     return tableMapExpression(map, cast<OpResult>(result).getResultNumber(), args);
   if (isa<ac::TableGetOp>(op)) {
@@ -1709,6 +1744,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   for (const auto &definition : program.definitions)
     usedOutputs.emplace_back(definition.outputs.size());
   groupWorkRemaining.resize(program.definitions.size());
+  planNativeTables();
   planPrivatePreparation();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
@@ -1732,7 +1768,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   bool usesModelSupport = llvm::any_of(program.definitions, [](const auto &definition) {
     return isClocked(definition) || llvm::any_of(definition.wires,
         [](const gfir::StructuredWire &wire) {
-          return isa_and_nonnull<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp>(
+          return isa_and_nonnull<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp, ac::TableViewOp>(
               wire.endpoint.value.getDefiningOp());
         });
   });
@@ -1742,6 +1778,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)
     parts.supportHeader += behavioralCppSupport.str();
+  if (!nativeTables.empty())
+    parts.supportHeader += nativeTableSupport.str();
   if (!recordLayouts.empty())
     parts.supportHeader += behavioralRecordSupport.str();
   if (system)
@@ -1787,8 +1825,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
 } // namespace
 
 FailureOr<FinalCppSourceParts>
-emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program) {
-  return BehavioralEmitter(package, program).emit();
+emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry) {
+  return BehavioralEmitter(package, program, knownPureEntry).emit();
 }
 
 } // namespace acir::compiler
