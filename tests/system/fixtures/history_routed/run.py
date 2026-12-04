@@ -49,7 +49,11 @@ def authored_assertions(fixture):
         source = fixture / (name + ".py")
         for node in ast.walk(ast.parse(source.read_text())):
             if isinstance(node, ast.Assert):
-                location = f'loc("{source.name}":{node.lineno}:{node.col_offset + 1})'
+                end_line = "" if node.end_lineno == node.lineno else str(node.end_lineno)
+                location = (
+                    f'loc("{source.name}":{node.lineno}:{node.col_offset + 1}'
+                    f" to {end_line}:{node.end_col_offset + 1})"
+                )
                 assertions[location] = ast.literal_eval(node.msg)
     assert len(assertions) == 46
     return assertions

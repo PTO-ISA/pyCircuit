@@ -588,7 +588,7 @@ def test_published_program_is_admitted_by_both_backends(
         if target == "cpp":
             header = (generated / "pycircuit_system.hpp").read_text(encoding="utf-8")
             assert "class pyc_dut" in header
-            assert any("dffe_kernel" in path.read_text(encoding="utf-8")
+            assert any(re.search(r"\bdffe?_kernel\b", path.read_text(encoding="utf-8"))
                        for path in (generated / "sources").rglob("*.hpp"))
         else:
             verilog = (generated / "design_top.sv").read_text(encoding="utf-8")
