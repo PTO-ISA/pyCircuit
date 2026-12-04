@@ -95,6 +95,11 @@ add_acir_api_test(ACIRTransactionEffectsTests TransactionEffectsTest.cpp)
 target_link_libraries(ACIRTransactionEffectsTests PRIVATE
   ACIRSourceCompiler MLIRPass)
 add_acir_api_test(ACIRSourceSymbolicBoundaryTests SourceSymbolicBoundaryTest.cpp)
+add_executable(ACIRCDCComponentProof HardwareCDCComponentProof.cpp)
+target_link_libraries(ACIRCDCComponentProof PRIVATE GFIRToHWIR HWIRValidation MLIRParser)
+add_test(NAME ACIRCDCComponentProof COMMAND ACIRCDCComponentProof
+  "${PYCIRCUIT_REPO_ROOT}/tests/system/fixtures/state_reset/async_fifo_structured.mlir")
+set_tests_properties(ACIRCDCComponentProof PROPERTIES LABELS "api;gate;nightly")
 add_acir_api_test(ACIRHardwareSourceChecksTests
   GUARD "${CMAKE_CURRENT_SOURCE_DIR}/run_source_checks_guarded.py"
   FILTER "-HardwareSourceChecksExecution.*"
@@ -212,7 +217,7 @@ add_custom_target(check-pycircuit
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests
     ACIRSourceContractsTests ACIRTransactionEffectsTests
-    ACIRHardwareSourceChecksTests
+    ACIRHardwareSourceChecksTests ACIRCDCComponentProof
     ACIREnumHardwareAnalysisTests
     ACIRFinalSourceUnitsTests
     ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
