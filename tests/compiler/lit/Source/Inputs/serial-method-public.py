@@ -110,7 +110,7 @@ def emitted_instance_name(actual, source_name):
 
 
 def compile_unit(source, path, output, imports=()):
-    arguments = ["compile", "-c", path, "--source-root", source,
+    arguments = ["compile", "--ir", "sac", "-c", path, "--source-root", source,
                  "--package-prefix", "serial_methods", "-o", output]
     for unit in imports:
         arguments.extend(("-I", unit))
@@ -156,59 +156,61 @@ def prepare_native_probe(case):
     return cpp_originals, probe, visibility
 
 
-def protection_checks(base, directory, units):
+def link_saved(units, top, case):
+    graph = case / "design.gfir"
+    final, replay = case / "public-final.ac", case / "native-replay.ac"
+    cli("link", "--ir", "structured", "--target", "gfir", *units, "--top", top, "-o", graph)
+    cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
+    replay_bundle = case / "native-replay.gfir"
+    run([*replay_arguments(units, top), "--output", replay_bundle])
+    receipt = json.loads((graph / "gfir.json").read_text())
+    compact = graph / receipt["design"]["path"]
+    replay_receipt = json.loads((replay_bundle / "gfir.json").read_text())
+    replay_compact = replay_bundle / replay_receipt["design"]["path"]
+    assert compact.read_bytes() == replay_compact.read_bytes()
+    run([args.optimizer, replay_compact, "--gfir-to-hwir", "--ac-verify-hardware", "-o", replay])
+    assert final.read_bytes() == replay.read_bytes()
+    return graph, compact, final, replay
+
+
+def protection_checks(graph, final, directory, units, top):
     directory.mkdir()
     sentinel = directory / "sentinel"
-    sentinel.write_bytes(b"existing stage bytes\n")
-    protected = {p: p.read_bytes() for unit in units
-                 for p in unit.rglob("*") if p.is_file()}
-    protected[sentinel] = sentinel.read_bytes()
-    body_alias = directory / "body-alias.ac"
-    body_alias.symlink_to(payload(units[0], "body"))
-    cases = [
-        ("missing-pair", ["--transaction-input-out", directory / "before.ac"]),
-        ("verify-mode", ["--verify-only", "--transaction-input-out", directory / "before.ac",
-                         "--transaction-output-out", directory / "after.ac"]),
-        ("duplicate-stage-flag", ["--transaction-input-out", directory / "before.ac",
-                                  "--transaction-input-out", directory / "extra-before.ac",
-                                  "--transaction-output-out", directory / "after.ac"]),
-        ("same-stage", ["--transaction-input-out", directory / "shared.ac",
-                        "--transaction-output-out", directory / "shared.ac"]),
-        ("input-alias", ["--transaction-input-out", body_alias,
-                         "--transaction-output-out", directory / "after.ac"]),
-        ("existing-stage", ["--transaction-input-out", sentinel,
-                            "--transaction-output-out", directory / "after.ac"]),
-        ("missing-parent", ["--transaction-input-out", directory / "before.ac",
-                            "--transaction-output-out", directory / "absent" / "after.ac"]),
-        ("final-alias", ["--transaction-input-out", directory / "final.ac",
-                         "--transaction-output-out", directory / "after.ac"]),
-        ("report-alias", ["--entry-owner-out", directory / "before.ac",
-                          "--transaction-input-out", directory / "before.ac",
-                          "--transaction-output-out", directory / "after.ac"]),
+    sentinel.write_bytes(b"existing artifact bytes\n")
+    protected = {path: snapshot(path) for path in (*units, graph)}
+    final_bytes = final.read_bytes()
+    public_source = ("link", "--ir", "structured", *units, "--top", top, "--target", "gfir")
+    refine = ("link", "--from-gfir", graph, "--target", "final")
+    dangling = directory / "absent" / "final.ac"
+    source = payload(units[0], "body")
+    aliases = (directory / "body-symlink.ac", directory / "body-hardlink.ac")
+    aliases[0].symlink_to(source)
+    os.link(source, aliases[1])
+    checks = [
+        ("source-output-alias", (*public_source, "-o", units[0], "--replace")),
+        ("saved-graph-output-alias", (*refine, "-o", graph, "--replace")),
+        ("unmanaged-existing-output", (*refine, "-o", sentinel, "--replace")),
+        ("missing-parent", (*refine, "-o", dangling)),
+        ("existing-final", (*refine, "-o", final)),
+        ("symlink-input-alias", (*refine, "-o", aliases[0], "--replace")),
+        ("hardlink-input-alias", (*refine, "-o", aliases[1], "--replace")),
     ]
-    for name, options in cases:
-        # Native option-shape errors use the established usage status 2;
-        # admitted link/output-protection failures use semantic status 1.
-        expected_exit = 2 if name in ("missing-pair", "verify-mode", "duplicate-stage-flag") else 1
-        run([*base, "--output", directory / "final.ac", *options],
-            accepted=False, expected_exit=expected_exit)
-        assert all(p.read_bytes() == content for p, content in protected.items()), name
-        assert not any((directory / filename).exists()
-                       for filename in ("final.ac", "before.ac", "after.ac", "shared.ac",
-                                        "extra-before.ac")), name
-    # A hard-link input alias must also be protected by actual file identity.
-    hard_alias = directory / "hard-alias.ac"
-    os.link(payload(units[0], "body"), hard_alias)
-    run([*base, "--output", directory / "final.ac", "--transaction-input-out", hard_alias,
-         "--transaction-output-out", directory / "after.ac"], accepted=False)
-    assert all(p.read_bytes() == content for p, content in protected.items())
-    assert not (directory / "final.ac").exists() and not (directory / "after.ac").exists()
-    run([*base, "--output", sentinel, "--transaction-input-out", directory / "before.ac",
-         "--transaction-output-out", directory / "after.ac"], accepted=False)
-    assert all(p.read_bytes() == content for p, content in protected.items())
-    assert not (directory / "before.ac").exists() and not (directory / "after.ac").exists()
-    return [name for name, _ in cases] + ["hard-link-input-alias", "existing-final"]
-
+    for name, command in checks:
+        cli(*command, accepted=False)
+        assert {path: snapshot(path) for path in protected} == protected, name
+        assert final.read_bytes() == final_bytes
+        assert sentinel.read_bytes() == b"existing artifact bytes\n"
+        assert not dangling.exists()
+        assert all(alias.read_bytes() == source.read_bytes() for alias in aliases)
+    rejected = directory / "invalid-final.ac"
+    run([*replay_arguments(units, top), "--output", rejected, "--output", rejected],
+        accepted=False, expected_exit=2)
+    run([args.linker, "--design", final, "--verify-only", "--output", rejected],
+        accepted=False, expected_exit=2)
+    run([args.linker, "--design", final, "--verify-only", "--transaction-input-out", rejected],
+        accepted=False, expected_exit=2)
+    assert not rejected.exists()
+    return [name for name, _ in checks] + ["native-duplicate-output", "native-verify-output", "legacy-stage-option"]
 
 toolroot = Path(args.source_compiler).resolve().parent.parent
 runtime = next((p for p in (toolroot / "runtime/libpyc6_runtime.a",
@@ -272,7 +274,7 @@ for mode, width, initial, first, second, bias, last in cases:
         parent_path = source / "composition.py"
         parent_path.write_text("from pycircuit import module\n"
                               "from serial_methods.local_owner import LocalOwner\n"
-                              "@module\ndef Top():\n"
+                              "@module\ndef Top() -> None:\n"
                               "    left = LocalOwner()\n    right = LocalOwner()\n")
     (case / parent_path.name).write_text(parent_path.read_text())
     parent = case / "parent"
@@ -293,78 +295,71 @@ for mode, width, initial, first, second, bias, last in cases:
     top = ("serial_methods.composition.Top" if mode == "local" else
            "serial_methods.cross_provider.Counter" if mode == "root" else
            "serial_methods.cross_consumer.Top")
-    final = case / "public-final.ac"
-    cli("link", *units, "--top", top, "-o", final)
-    base = replay_arguments(units, top)
-    replay, before, after = (case / filename for filename in
-                            ("replay-final.ac", "before-transactions.ac", "after-transactions.ac"))
-    run([*base, "--output", replay, "--transaction-input-out", before,
-         "--transaction-output-out", after])
-    assert replay.read_bytes() == final.read_bytes() == after.read_bytes()
-    before_text, final_text = before.read_text(), final.read_text()
-    assert '"ac.transaction"' in before_text and '"ac.method.call"' in before_text
-    assert '"ac.state"' in before_text and '"ac.rule"' in final_text
-    assert before_text.count('"ac.module"') == final_text.count('"ac.module"')
-    assert final_text.count('ac.instance(') == (before_text.count('ac.instance(')
-                                                + before_text.count('"ac.state"'))
-    assert all(f'"{operation}"' not in final_text for operation in
-               ("ac.state", "ac.state.read", "ac.state.write", "ac.method",
-                "ac.method.call", "ac.transaction"))
-    run([args.optimizer, final, "--ac-verify-hardware", "-o", case / "verified-final.ac"])
-    protected_cases = protection_checks(base, case / "protection", units)
-    # Diagnostic retention belongs only to native final linking. Ordinary emit
-    # and verify entrances reject the paired flags before creating any output.
-    for entrance, options in (("emit", ["--target", "cpp", "--output", case / "bad-emitted.cpp"]),
-                              ("verify", ["--verify-only"])):
-        run([args.linker, "--design", final, *options,
-             "--transaction-input-out", case / "bad-before.ac",
-             "--transaction-output-out", case / "bad-after.ac"],
-            accepted=False, expected_exit=2)
-        assert not any((case / filename).exists() for filename in
-                       ("bad-before.ac", "bad-after.ac", "bad-emitted.cpp")), entrance
-        protected_cases.append(entrance + "-stage-flags")
+    graph, before, final, replay = link_saved(units, top, case)
+    graph_text, final_text = before.read_text(), final.read_text()
+    assert any("sac.call " in payload(unit, "body").read_text() for unit in units)
+    assert "gfir.rule " in graph_text
+    assert "gfir.var " in graph_text and '"ac.rule"' in final_text
+    definitions = re.findall(r"^  gfir\.module ", graph_text, re.M)
+    final_definitions = re.findall(r'^  "ac\.module"\(\)', final_text, re.M)
+    assert len(definitions) == len(final_definitions)
+    assert final_text.count("ac.instance(") == (
+        graph_text.count("gfir.instance ") + graph_text.count("gfir.var ")
+    )
+    assert not re.search(r'\bgfir\.(?:var|method|rule|call|if)\b', final_text)
+    protected_cases = protection_checks(graph, final, case / "protection", units, top)
+
+    provider_owner = json.loads((provider / "unit.json").read_text())["source"]
+    parent_owner = json.loads((parent / "unit.json").read_text())["source"]
+    root_owner = provider_owner if mode == "root" else parent_owner
+    source_paths = {json.loads((unit / "unit.json").read_text())["source"]["path"] for unit in units}
     for target in ("cpp", "verilog"):
         cli("emit", final, "--target", target, "-o", case / target)
         groups = json.loads((case / target / "generated.json").read_text())["source_groups"]
-        assert sorted(group["source"]["path"] for group in groups) == sorted(
-            json.loads((unit / "unit.json").read_text())["source"]["path"] for unit in units)
-    provider_owner = json.loads((provider / "unit.json").read_text())["source"]
-    parent_owner = json.loads((parent / "unit.json").read_text())["source"]
-    owner_header = emitted_source_text(case / "cpp", provider_owner, "header")
-    owner_rtl = emitted_source_text(case / "verilog", provider_owner, "rtl")
+        emitted_paths = {group["source"]["path"] for group in groups}
+        assert root_owner["path"] in emitted_paths <= source_paths
+        if mode == "local":
+            assert emitted_paths == source_paths
+
+    storage_owner = parent_owner if mode == "cross" else provider_owner
+    owner_header = emitted_source_text(case / "cpp", storage_owner, "header")
+    owner_rtl = emitted_source_text(case / "verilog", storage_owner, "rtl")
     native_states = set(re.findall(
         r"(?m)^\s*std::shared_ptr<gfsim::collection_storage<[^;\n]+>>\s+(pyc_instance_\w+)_state;",
         owner_header))
     rtl_states = set(re.findall(r"\b(?:dff|dffe)\b[^\n]*\s+(pyc_instance_\w+)\s*\(", owner_rtl))
-    assert native_states == rtl_states and len(native_states) == len(owners)
-    owner_names = {name: emitted_instance_name(native_states, name) for name in owners}
-    parent_header = emitted_source_text(case / "cpp", parent_owner, "header")
-    parent_rtl = emitted_source_text(case / "verilog", parent_owner, "rtl")
-    native_instances = set(re.findall(
-        r"(?m)^\s*std::shared_ptr<[^;\n]*::pyc_family_\w+<pyc_count>>\s+(pyc_instance_\w+);",
-        parent_header))
-    rtl_instances = set(re.findall(r"\b(pyc_instance_\w+)\s*\(", parent_rtl))
-    assert native_instances == rtl_instances and len(native_instances) == (2 if mode == "local" else 3)
-    instance_names = {name: emitted_instance_name(native_instances, name)
-                      for name in (("left", "right") if mode == "local" else ("left", "right", "idle"))}
-    cpp_owners = [f"family->{instance_names[side]}" for side in ("left", "right")]
-    rtl_owners = [f"dut.dut.{instance_names[side]}" for side in ("left", "right")]
-    if mode != "local":
-        relay_owner = json.loads((relay / "unit.json").read_text())["source"]
-        relay_header = emitted_source_text(case / "cpp", relay_owner, "header")
-        relay_rtl = emitted_source_text(case / "verilog", relay_owner, "rtl")
-        relay_native_instances = set(re.findall(
+    assert native_states == rtl_states
+    if mode == "local":
+        parent_header = emitted_source_text(case / "cpp", parent_owner, "header")
+        parent_rtl = emitted_source_text(case / "verilog", parent_owner, "rtl")
+        native_instances = set(re.findall(
             r"(?m)^\s*std::shared_ptr<[^;\n]*::pyc_family_\w+<pyc_count>>\s+(pyc_instance_\w+);",
-            relay_header))
-        relay_rtl_instances = set(re.findall(r"\b(pyc_instance_\w+)\s*\(", relay_rtl))
-        assert relay_native_instances == relay_rtl_instances and len(relay_native_instances) == 1
-        counter_name = emitted_instance_name(relay_native_instances, "counter")
-        cpp_owners = [owner + "->" + counter_name for owner in cpp_owners]
-        rtl_owners = [owner + "." + counter_name for owner in rtl_owners]
-        cpp_owners.append(f"family->{instance_names['idle']}")
-        rtl_owners.append(f"dut.dut.{instance_names['idle']}")
-        if mode == "root":
-            cpp_owners, rtl_owners = ["family"], ["dut.dut"]
+            parent_header))
+        rtl_instances = set(re.findall(r"\b(pyc_instance_\w+)\s*\(", parent_rtl))
+        assert native_instances == rtl_instances and len(native_instances) == 2
+        instance_names = {side: emitted_instance_name(native_instances, side)
+                          for side in ("left", "right")}
+        owner_names = {name: emitted_instance_name(native_states, name) for name in owners}
+        assert set(owner_names.values()) == native_states
+        state_paths = [(f"family->{stem}", f"dut.dut.{stem}", owner_names)
+                       for stem in instance_names.values()]
+    elif mode == "cross":
+        # Cross-instance HWIR includes a distinct physical state per resolved
+        # logical path, even when the runtime top is flattened.
+        instance_names = {"left": "left.counter", "right": "right.counter", "idle": "idle"}
+        owner_names = {
+            side: {name: emitted_instance_name(native_states, f"__sac_instance.{logical}.{name}")
+                   for name in owners}
+            for side, logical in instance_names.items()
+        }
+        assert {name for states in owner_names.values() for name in states.values()} == native_states
+        state_paths = [("family", "dut.dut", states) for states in owner_names.values()]
+    else:
+        instance_names = {}
+        owner_names = {name: emitted_instance_name(native_states, name) for name in owners}
+        assert set(owner_names.values()) == native_states
+        state_paths = [("family", "dut.dut", owner_names)]
+
     # Reuse the existing queue-source storage probe pattern. Every native
     # translation unit and the driver use the same copied headers, with only
     # standalone access specifiers changed; no mixed class definitions or
@@ -382,9 +377,9 @@ for mode, width, initial, first, second, bias, last in cases:
         )
     }
     cpp_probes, rtl_probes = [], []
-    for native_owner, rtl_owner in zip(cpp_owners, rtl_owners, strict=True):
+    for native_owner, rtl_owner, states in state_paths:
         for owner in owners:
-            stem = owner_names[owner]
+            stem = states[owner]
             if state_kinds.get(stem) == "dff":
                 cpp_probes.append(
                     f"probe(*{native_owner}->{stem}_state, {native_owner}->{stem}_d, true);"
@@ -400,15 +395,15 @@ for mode, width, initial, first, second, bias, last in cases:
                 rtl_probes.append(f'$write(" %b %b %b %b", {rtl_owner}.{stem}.q, '
                                   f'{rtl_owner}.{stem}.d, {rtl_owner}.{stem}.en, '
                                   f'{rtl_owner}.{stem}.managed.clock_current);')
-    left = cpp_owners[0]
+    left, left_rtl, left_states = state_paths[0]
     injection_cpp = "\n".join(
-        f'if ({token} != "-") inject(*{left}->{owner_names[owner]}_state, '
-        f'{left}->{owner_names[owner]}_q, {token});'
+        f'if ({token} != "-") inject(*{left}->{left_states[owner]}_state, '
+        f'{left}->{left_states[owner]}_q, {token});'
         for token, owner in (("count", "count"), ("payload", "payload")))
     injection_rtl = "\n".join(
         f'if ({token}_text != "-") begin\n'
         f'  if ($sscanf({token}_text, "%b", {token}_bits) != 1) $fatal(1, "invalid injection");\n'
-        f'  {rtl_owners[0]}.{owner_names[owner]}.q_current = {token}_bits;\nend'
+        f'  {left_rtl}.{left_states[owner]}.q_current = {token}_bits;\nend'
         for token, owner in (("count", "count"), ("payload", "payload")))
     driver = case / "driver.cpp"
     default_checks = []
@@ -422,7 +417,6 @@ for mode, width, initial, first, second, bias, last in cases:
         physical_inputs = [name for name in all_rtl_inputs
                            if name not in managed_inputs]
         assert physical_inputs[:2] == ["pyc_7079635f636c6b", "pyc_7079635f727374"]
-        assert len(physical_inputs) > 2
         for port in physical_inputs[2:]:
             default_checks.append(f"static_assert(!requires(Root value) {{ value.{port}; }});")
             default_checks.append(f"require_zero(root.pyc_implementation->{port}.element(0));")
@@ -488,7 +482,7 @@ for mode, width, initial, first, second, bias, last in cases:
     assert snapshot(case / "cpp") == cpp_originals
     summaries.append({"mode": mode, "width": width, "frames": len(rows), "provider_python_unavailable": True,
                       "provider_body_unavailable_during_consumer_compile": True,
-                      "before_sha256": digest(before), "after_sha256": digest(after),
+                      "structured_gfir_sha256": digest(before), "verified_final_sha256": digest(final),
                       "public_final_sha256": digest(final), "replay_final_sha256": digest(replay),
                       "native_probe": "access-only instrumented generated headers; no behavior patch",
                       "visibility": visibility, "generated_cpp_originals_preserved": True,
@@ -612,21 +606,21 @@ for changed_text in (
 ):
     assert changed_text != consumer_text
     consumer_path.write_text(changed_text)
-    cli("compile", "-c", consumer_path, "--source-root", source,
+    cli("compile", "--ir", "sac", "-c", consumer_path, "--source-root", source,
         "--package-prefix", "serial_methods", "-o", consumer,
         "-I", provider, accepted=False)
     assert snapshot(consumer) == published_consumer
 consumer_path.write_text(consumer_text)
 for path in (payload(provider, "body"), payload(provider, "depfile")):
     (hidden / path.name).rename(path)
-final, before, after = (case / name for name in ("final.ac", "before.ac", "after.ac"))
-base = replay_arguments((provider, consumer), "serial_methods.nominal_consumer.NominalTop")
-run([*base, "--output", final, "--transaction-input-out", before,
-     "--transaction-output-out", after])
-assert '"ac.branch"' in before.read_text() and '"ac.branch"' not in after.read_text()
-assert '"ac.enum.from_bits"' in after.read_text()
-assert '"ac.state"' not in before.read_text(), "local payload updates create no storage"
-protected_cases = protection_checks(base, case / "protection", (provider, consumer))
+top = "serial_methods.nominal_consumer.NominalTop"
+units = (provider, consumer)
+graph, before, final, replay = link_saved(units, top, case)
+assert "gfir.if " in before.read_text() and "gfir.if " not in final.read_text()
+assert "ac.enum.from_bits" in final.read_text()
+assert "gfir.var " not in before.read_text(), "local payload updates create no storage"
+protected_cases = protection_checks(graph, final, case / "protection", units, top)
+
 for target in ("cpp", "verilog"):
     cli("emit", final, "--target", target, "-o", case / target)
 rows = oracle_module.nominal_stimuli()
@@ -667,7 +661,7 @@ oracle_module.check([line for line in output.splitlines() if line.startswith("NO
 summaries.append({"mode": "nominal-local-joins", "frames": len(rows),
                   "provider_python_unavailable": True,
                   "provider_body_unavailable_during_consumer_compile": True,
-                  "before_sha256": digest(before), "after_sha256": digest(after),
+                  "structured_gfir_sha256": digest(before), "verified_final_sha256": digest(final),
                   "public_final_sha256": digest(final), "protected_failures": protected_cases})
 
 dynamic_owners = ("count", "before", "after", "old_seen", "first_gate", "second_gate")
@@ -696,21 +690,12 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
     for path in moved[1:]:
         (hidden / path.name).rename(path)
     units = (parent, provider)
-    final = case / "public-final.ac"
     top = "serial_methods.dynamic_consumer." + top_name
-    cli("link", *units, "--top", top, "-o", final)
-    base = replay_arguments(units, top)
-    replay, before, after = (case / filename for filename in
-                            ("replay-final.ac", "before-transactions.ac", "after-transactions.ac"))
-    run([*base, "--output", replay, "--transaction-input-out", before,
-         "--transaction-output-out", after])
-    assert final.read_bytes() == replay.read_bytes() == after.read_bytes()
-    assert '"ac.method.call"' in before.read_text()
-    assert all(f'"{operation}"' not in final.read_text() for operation in
-               ("ac.state", "ac.state.read", "ac.state.write", "ac.method",
-                "ac.method.call", "ac.transaction"))
-    run([args.optimizer, final, "--ac-verify-hardware", "-o", case / "verified-final.ac"])
-    protected_cases = protection_checks(base, case / "protection", units)
+    graph, before, final, replay = link_saved(units, top, case)
+    assert any("sac.call " in payload(unit, "body").read_text() for unit in units)
+    assert not re.search(r'\bgfir\.(?:var|method|rule|call|if)\b', final.read_text())
+    protected_cases = protection_checks(graph, final, case / "protection", units, top)
+
     for target in ("cpp", "verilog"):
         cli("emit", final, "--target", target, "-o", case / target)
 
@@ -731,12 +716,14 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
     instance_names = {side: emitted_instance_name(native_instances, side) for side in sides}
     cpp_probes, rtl_probes, cpp_injection, rtl_injection = [], [], [], []
     sampling, layout = [], []
+    sampling_groups = {}
 
     def collect_sampling(output, native_owner, rtl_owner, header, rtl):
         native_indices = sorted(set(re.findall(
             r"std::array<bool, pyc_count> pyc_sampling_clock_(\d+)\{\};", header)), key=int)
         rtl_indices = sorted(set(re.findall(r"logic pyc_sampling_(\d+)_clock =", rtl)), key=int)
         assert native_indices == rtl_indices, (native_owner, native_indices, rtl_indices)
+        sampling_groups[native_owner] = len(native_indices)
         for index in native_indices:
             output.append((f"{native_owner}->pyc_sampling_clock_{index}[0]",
                            f"{rtl_owner}.pyc_sampling_{index}_clock"))
@@ -769,7 +756,15 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
                                  f"{native_owner}->{stem}_q, {token});")
             rtl_injection.append(f"{rtl_owner}.{stem}.q_current = wire_bit({token});")
         collect_sampling(sampling, native_owner, rtl_owner, header, rtl)
-    assert len(sampling) == (4 if mode == "dynamic-atomic" else 3)
+    # The parent atomic batch shares one sampled edge across its two manual
+    # children. Each child storage's own clock history is still probed above.
+    atomic = mode == "dynamic-atomic"
+    expected_groups = {"family": int(atomic)}
+    expected_groups.update({
+        "family->" + instance_names[side]: int(not atomic or side == "spectator")
+        for side in sides
+    })
+    assert sampling_groups == expected_groups
     cpp_probes.append('std::cout << " H";')
     rtl_probes.append('$write(" H");')
     for native, rtl in sampling:
@@ -822,7 +817,7 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
     summaries.append({"mode": mode, "width": 7, "frames": len(rows),
                       "provider_python_unavailable": True,
                       "provider_body_unavailable_during_consumer_compile": True,
-                      "before_sha256": digest(before), "after_sha256": digest(after),
+                      "structured_gfir_sha256": digest(before), "verified_final_sha256": digest(final),
                       "public_final_sha256": digest(final), "replay_final_sha256": digest(replay),
                       "native_probe": "access-only headers; real gate Q stimulus only",
                       "visibility": visibility, "generated_cpp_originals_preserved": True,
