@@ -197,6 +197,85 @@ struct BindingBoundary {
   // can mutate a declaration inherited through shared storage.
   Port &unsharedContract() { return std::get<Port>(descriptor); }
 };
+struct SourceWalkSummary {
+  uint64_t nodes = 0, depth = 0;
+};
+struct ValueHelperDecl {
+  AstNode node;
+  FlatSymbolRefAttr symbol, lexicalOwner;
+  func::FuncOp function;
+  SmallVector<Port> inputs, results;
+  SmallVector<std::pair<std::string, Value>> captures;
+  unsigned state = 0;
+  llvm::StringSet<> localNames;
+};
+bool pureCheckedAdd(uint64_t &value, uint64_t amount) {
+  if (amount > std::numeric_limits<uint64_t>::max() - value)
+    return false;
+  value += amount;
+  return true;
+}
+bool pureCheckedProduct(uint64_t a, uint64_t c, uint64_t &result) {
+  if (c && a > std::numeric_limits<uint64_t>::max() / c)
+    return false;
+  result = a * c;
+  return true;
+}
+struct AddressWitness {
+  size_t ownerIndex, pathIndex;
+  std::string formal;
+  AstNode assignment, occurrence;
+  Type maskType;
+  Value index, mask;
+};
+struct BranchEnvironment {
+  llvm::StringMap<Value> values;
+  llvm::StringMap<Value> writes;
+  llvm::StringMap<BindingBoundary> boundaries;
+  Value ambient, continuation;
+};
+// Ordinary locals retain inferred boundaries. Transaction assignments
+// introduce boundaries for annotations and seed inferred captures at branches.
+enum class LocalBindingPolicy { Ordinary, Transaction };
+struct PreparedLocalBinding {
+  StringRef name;
+  std::optional<BindingBoundary> boundary;
+};
+struct LocalAssignmentBinding {
+  PreparedLocalBinding destination;
+  std::optional<Type> expected;
+};
+// Resolve the typed access before evaluating its indexes at the use site.
+struct TypedAccessStep {
+  DictionaryAttr node;
+  size_t depth;
+  Type parentType, type;
+  DictionaryAttr field;
+  Value index, parent;
+};
+struct TypedAccessPath {
+  // All sites share the target path followed by zero or more `value` steps.
+  // Keep one reserved source cursor; accessSite references are transient.
+  AstNode cursor;
+  DictionaryAttr root;
+  size_t baseDepth;
+  Type rootType;
+  SmallVector<TypedAccessStep, 2> steps;
+  StringRef name() const { return AstNode{root, {}}.string("id"); }
+};
+// Borrowed while lowering an ordinary Module statement.
+struct ModuleStatementContext {
+  llvm::StringMap<Instance *> &instances;
+  const llvm::StringMap<Value> &values;
+  const llvm::StringSet<> &protectedNames;
+  llvm::StringSet<> &assignedNames;
+};
+struct BranchStatementContext {
+  FlatSymbolRefAttr symbol;
+  llvm::StringMap<Instance *> &instances;
+  ModuleStatementContext *module = nullptr;
+};
+
 struct RuleEvaluation {
   SmallVector<AddressWitness, 0> domains;
   llvm::StringMap<Instance *> *instances = nullptr;
@@ -710,9 +789,7 @@ private:
   LogicalResult validateModuleStatement(const AstNode &statement,
                                         const ModuleStatementContext &context);
   // Validate one `log`/`report` call and build its closed static spec together
-  // with its ordered hardware value operands. Shared by the pure-module
-  // instrumentation pass and the behavioral rule-body capture so both accept
-  // exactly the same source forms and emit the same diagnostics.
+  // with its ordered hardware value operands.
   LogicalResult buildObservation(const AstNode &statement,
                                  SmallVectorImpl<AstNode> &valueItems,
                                  DictionaryAttr &spec, StringRef &intrinsic);
@@ -888,7 +965,6 @@ private:
   llvm::StringMap<CapturedEnumSyntax> enums;
   llvm::StringMap<ArrayAttr> structFields;
   llvm::StringMap<SmallVector<AstNode>> structDefaults;
-  SmallVector<OwnerProposal> ownerProposals;
   std::unique_ptr<OwnerEnableProof> grantProof;
   TableQueryBudget queryBudget;
   // Nominal declarations are frozen before body emission. Successful
