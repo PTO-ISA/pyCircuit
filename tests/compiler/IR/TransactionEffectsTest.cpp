@@ -1,8 +1,6 @@
-#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Parser/Parser.h"
@@ -11,80 +9,27 @@
 #include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
-#include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
-#include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
 
-#include <array>
-#include <optional>
 #include <string>
 
 namespace acir::ac {
 namespace {
 
-// Native intermediate-IR contracts only: no source support or execution claim.
-const char *counterAndTwoInstances = R"ir(
-#w1 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<1>}, origin = {site = {definition = @Counter, ast_path = []}, expansion = []}, location = {path = "transactions.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
-#w2 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}, origin = {site = {definition = @Counter, ast_path = []}, expansion = []}, location = {path = "transactions.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
-#w8 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = {site = {definition = @Counter, ast_path = []}, expansion = []}, location = {path = "transactions.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
-!b1 = !ac.bits<#w1>
-!b8 = !ac.bits<#w8>
-!lanes = !ac.table<[#w2], !b8>
-#counter = {site = {definition = @Counter, ast_path = []}, expansion = []}
-#left_instance = {site = {definition = @Root, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
-#right_instance = {site = {definition = @Root, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
-#root = {site = {definition = @Root, ast_path = []}, expansion = []}
-#span = {path = "transactions.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
-#byte_constraint = {kind = "hardware", type = !b8, source_kind = "fixed_bits"}
+constexpr llvm::StringLiteral methods = R"sac(
 module {
-  ac.struct "Packet" fields [{name = "lanes", type = !lanes}]
-  "ac.module"() ({
-  ^bb0(%clk: !b1, %rst: !b1, %seed: !b8, %packet: !ac.struct<"Packet">):
-    "ac.method"(%rst) ({
-    ^bb0(%delta: !b8, %path: !b1):
-      "ac.yield"(%path) : (!b1) -> ()
-    }, {
-    ^bb0(%delta: !b8, %path: !b1):
-      %next = "ac.bits.binary"(%delta, %delta) {opcode = "add"} : (!b8, !b8) -> !b8
-      %pair = "ac.table.splat"(%next) {shape = [#w2]} : (!b8) -> !lanes
-      %mapped = "ac.table.map"(%pair) ({
-      ^bb0(%ordinal: !b1, %entry: !b8):
-        %twice = "ac.bits.binary"(%entry, %entry) {opcode = "add"} : (!b8, !b8) -> !b8
-        "ac.yield"(%twice) : (!b8) -> ()
-      }) {shape = [#w2], operandSegmentSizes = array<i32: 1, 0>} : (!lanes) -> !lanes
-      "ac.yield"(%delta) : (!b8) -> ()
-    }) {sym_name = "add", function_type = (!b8) -> !b8, argument_names = ["delta"], ac.parameters = [{name = "delta", binding = "positional_or_keyword", constraint = #byte_constraint, default = {present = false}, origin = #counter, location = #span}], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #counter} : (!b1) -> ()
-    "ac.method"(%rst) ({
-    ^bb0(%delta: !b8, %path: !b1):
-      "ac.yield"(%path) : (!b1) -> ()
-    }, {
-    ^bb0(%delta: !b8, %path: !b1):
-      %result = "ac.method.call"(%path, %delta) {callee = @Counter::@add, instance_path = [], occurrence = #counter} : (!b1, !b8) -> !b8
-      "ac.yield"(%result) : (!b8) -> ()
-    }) {sym_name = "relay", function_type = (!b8) -> !b8, argument_names = ["delta"], ac.parameters = [{name = "delta", binding = "positional_or_keyword", constraint = #byte_constraint, default = {present = false}, origin = #counter, location = #span}], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #counter} : (!b1) -> ()
-    "ac.yield"(%seed) : (!b8) -> ()
-  }) {sym_name = "Counter", source_owner = {package = "", path = "transactions.py"}, parameters = [], type_parameters = [], function_type = (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8, input_names = ["clk", "rst", "seed", "packet"], output_names = ["count"]} : () -> ()
-  "ac.module"() ({
-  ^bb0(%clk: !b1, %rst: !b1, %seed: !b8, %packet: !ac.struct<"Packet">):
-    %left = "ac.instance"(%clk, %rst, %seed, %packet) {instance_name = "left", callee = @Counter, parameters = [], type_arguments = [], occurrence = #left_instance} : (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8
-    %right = "ac.instance"(%clk, %rst, %seed, %packet) {instance_name = "right", callee = @Counter, parameters = [], type_arguments = [], occurrence = #right_instance} : (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8
-    "ac.method"(%rst, %seed) ({
-    ^bb0(%path: !b1, %value: !b8):
-      "ac.yield"(%path) : (!b1) -> ()
-    }, {
-    ^bb0(%path: !b1, %value: !b8):
-      %a = "ac.method.call"(%path, %value) {callee = @Counter::@relay, instance_path = ["left"], occurrence = #root} : (!b1, !b8) -> !b8
-      %again = "ac.method.call"(%path, %value) {callee = @Counter::@add, instance_path = ["left"], occurrence = #root} : (!b1, !b8) -> !b8
-      %b = "ac.method.call"(%path, %value) {callee = @Counter::@add, instance_path = ["right"], occurrence = #root} : (!b1, !b8) -> !b8
-      "ac.yield"(%b) : (!b8) -> ()
-    }) {sym_name = "relay_children", function_type = () -> !b8, argument_names = [], ac.parameters = [], ac.result_constraints = [#byte_constraint], ac.return_form = "single", ac.guard_location = #span, occurrence = #root} : (!b1, !b8) -> ()
-    "ac.yield"(%seed) : (!b8) -> ()
-  }) {sym_name = "Root", source_owner = {package = "", path = "transactions.py"}, parameters = [], type_parameters = [], function_type = (!b1, !b1, !b8, !ac.struct<"Packet">) -> !b8, input_names = ["clk", "rst", "seed", "packet"], output_names = ["answer"]} : () -> ()
-  "ac.system"() {entry = {callee = @Root, parameters = [], type_arguments = []}, domain = "default"} : () -> ()
+  sac.module @surface.design.Counter(%enable: !ac.bits<1>) -> () attributes {domains = ["default"], input_names = ["enable"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+    sac.method @combine(%left: !ac.bits<8>, %right: !ac.bits<8>)[%ready = %enable : !ac.bits<1>] attributes {argument_names = ["left", "right"]} guard {
+      sac.yield %ready : !ac.bits<1>
+    } -> (!ac.bits<8>) {
+      sac.yield %left : !ac.bits<8>
+    }
+    sac.yield
+  }
 }
-)ir";
+)sac";
 
 class TransactionEffectsTest : public ::testing::Test {
 protected:
@@ -92,56 +37,12 @@ protected:
   mlir::OpBuilder builder{&context};
   std::string diagnostics;
 
-  void SetUp() override { context.loadDialect<ACIRDialect>(); }
-  mlir::OwningOpRef<mlir::ModuleOp> parse() {
-    auto file = mlir::parseSourceString<mlir::ModuleOp>(
-        counterAndTwoInstances,
-        mlir::ParserConfig(&context, /*verifyAfterParse=*/false));
-    EXPECT_TRUE(file);
-    return file;
+  void SetUp() override { context.loadDialect<ACIRDialect, sac::SACDialect>(); }
+
+  mlir::OwningOpRef<mlir::ModuleOp> parseMethods() {
+    return mlir::parseSourceString<mlir::ModuleOp>(methods, &context);
   }
-  template <typename Function> auto capture(Function function) {
-    diagnostics.clear();
-    mlir::ScopedDiagnosticHandler handler(
-        &context, [&](mlir::Diagnostic &error) {
-          llvm::raw_string_ostream stream(diagnostics);
-          error.print(stream);
-          return mlir::success();
-        });
-    return function();
-  }
-  // The effect-family rejections moved to the staged side (r3 rows); the
-  // migrated pins run the staged module declaration entry over the file's
-  // expect/observe effects.
-  mlir::LogicalResult stagedEffects(mlir::ModuleOp file) {
-    ac::HardwareAnalysis analysis(file);
-    mlir::LogicalResult result = mlir::success();
-    file.walk([&](mlir::Operation *op) {
-      if (isa<ac::SourceExpectOp, ac::SourceObserveOp>(op)) {
-        result = analysis.verifyModuleDeclaration(op, {}, true);
-        return failed(result) ? mlir::WalkResult::interrupt()
-                              : mlir::WalkResult::advance();
-      }
-      return mlir::WalkResult::advance();
-    });
-    return result;
-  }
-  // The transaction-surface rejections moved to the staged side (r2 §5
-  // ACIRTransactionOps rows); the migrated pins run the staged transaction
-  // entry over the file's transaction-surface operations.
-  mlir::LogicalResult stagedTransactions(mlir::ModuleOp file) {
-    ac::HardwareAnalysis analysis(file);
-    mlir::LogicalResult result = mlir::success();
-    file.walk([&](mlir::Operation *op) {
-      if (isa<ac::SourceMethodOp, ac::SourceMethodCallOp>(op)) {
-        result = analysis.verifyTransactionSurfaceOperation(op, {}, true);
-        return failed(result) ? mlir::WalkResult::interrupt()
-                              : mlir::WalkResult::advance();
-      }
-      return mlir::WalkResult::advance();
-    });
-    return result;
-  }
+
   mlir::Operation *find(mlir::ModuleOp file, llvm::StringRef name,
                         unsigned ordinal = 0) {
     mlir::Operation *result = nullptr;
@@ -152,38 +53,17 @@ protected:
     EXPECT_NE(result, nullptr) << name.str();
     return result;
   }
+
   void reject(mlir::ModuleOp file, llvm::StringRef reason) {
-    EXPECT_TRUE(mlir::failed(capture([&] { return mlir::verify(file); })));
+    mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &error) {
+      llvm::raw_string_ostream stream(diagnostics);
+      error.print(stream);
+      return mlir::success();
+    });
+    ASSERT_TRUE(mlir::failed(mlir::verify(file)));
     EXPECT_NE(diagnostics.find(reason.str()), std::string::npos) << diagnostics;
   }
-  void rejectStaged(mlir::ModuleOp file, llvm::StringRef reason) {
-    EXPECT_TRUE(mlir::failed(capture([&] { return stagedTransactions(file); })));
-    EXPECT_NE(diagnostics.find(reason.str()), std::string::npos) << diagnostics;
-  }
-  mlir::DictionaryAttr changed(mlir::DictionaryAttr dictionary,
-                               llvm::StringRef name, mlir::Attribute value) {
-    mlir::NamedAttrList fields(dictionary);
-    if (value)
-      fields.set(name, value);
-    else
-      fields.erase(name);
-    return fields.getDictionary(&context);
-  }
-  mlir::DictionaryAttr parameter(mlir::Operation *method) {
-    return mlir::cast<mlir::DictionaryAttr>(
-        method->getAttrOfType<mlir::ArrayAttr>("ac.parameters")[0]);
-  }
-  void setParameter(mlir::Operation *method, mlir::DictionaryAttr value) {
-    method->setAttr("ac.parameters", builder.getArrayAttr({value}));
-  }
-  void rejectsContract(mlir::ModuleOp file) {
-    EXPECT_TRUE(mlir::failed(capture([&] { return mlir::verify(file); })));
-    EXPECT_FALSE(diagnostics.empty());
-  }
-  void rejectsStagedContract(mlir::ModuleOp file) {
-    EXPECT_TRUE(mlir::failed(capture([&] { return stagedTransactions(file); })));
-    EXPECT_FALSE(diagnostics.empty());
-  }
+
   template <typename Effect>
   bool hasEffect(mlir::Operation *op, llvm::StringRef resource) {
     auto effects = mlir::getEffectsRecursively(op);
@@ -199,24 +79,6 @@ protected:
     EXPECT_FALSE(mlir::isOpTriviallyDead(op));
   }
 };
-
-TEST_F(TransactionEffectsTest,
-       NativeTypesResolveLocalAndDistinctInstanceOwners) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  EXPECT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  auto local = find(*file, "ac.method.call");
-  EXPECT_TRUE(local->getAttrOfType<mlir::ArrayAttr>("instance_path").empty());
-  auto left = find(*file, "ac.method.call", 1);
-  auto again = find(*file, "ac.method.call", 2);
-  EXPECT_EQ(left->getAttr("instance_path"), again->getAttr("instance_path"));
-  auto right = find(*file, "ac.method.call", 3);
-  EXPECT_NE(left->getAttr("instance_path"), right->getAttr("instance_path"));
-  EXPECT_EQ(left->getOperand(1).getType(), right->getOperand(1).getType());
-  EXPECT_NE(find(*file, "ac.instance")->getAttr("occurrence"),
-            find(*file, "ac.instance", 1)->getAttr("occurrence"));
-}
 
 TEST_F(TransactionEffectsTest, StateEffectsAreDistinctFromCheckEffects) {
   context.loadDialect<sac::SACDialect>();
@@ -287,563 +149,43 @@ module {
   }
 }
 
-TEST_F(TransactionEffectsTest,
-       NativeVerificationDoesNotAuthorizeFinalHardware) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  EXPECT_TRUE(
-      mlir::failed(capture([&] { return verifyHardwarePackage(*file); })));
-  EXPECT_NE(diagnostics.find("retired Source ACIR"), std::string::npos) << diagnostics;
-}
-
-TEST_F(TransactionEffectsTest, ReceiverMustResolveToTheDeclaredMethodOwner) {
-  for (llvm::StringRef path : {"missing", "left", "left/missing"}) {
-    auto file = parse();
+TEST_F(TransactionEffectsTest, MethodParameterNamesMatchTheDeclaredABI) {
+  for (auto names : {builder.getStrArrayAttr({"left"}),
+                     builder.getStrArrayAttr({"left", "left"}),
+                     builder.getArrayAttr({builder.getStringAttr("left"),
+                                           builder.getUnitAttr()})}) {
+    auto file = parseMethods();
     ASSERT_TRUE(file);
-    auto *call = find(*file, "ac.method.call");
-    call->setAttr("instance_path",
-                  builder.getArrayAttr({builder.getStringAttr(path)}));
-    // The receiver resolution is the staged transaction entry.
-    rejectStaged(*file, "instance");
+    find(*file, "sac.method")->setAttr("argument_names", names);
+    diagnostics.clear();
+    reject(*file, "Method argument names");
   }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  find(*file, "ac.method.call")
-      ->setAttr("callee",
-                mlir::SymbolRefAttr::get(
-                    &context, "Root",
-                    {mlir::FlatSymbolRefAttr::get(&context, "step")}));
-  rejectStaged(*file, "callee");
 }
 
-TEST_F(TransactionEffectsTest, RegionsRespectCaptureAndReturnTypes) {
+TEST_F(TransactionEffectsTest, GuardAndBodyMustMatchExplicitArgumentsAndCaptures) {
   for (unsigned region : {0u, 1u}) {
-    auto file = parse();
+    auto file = parseMethods();
     ASSERT_TRUE(file);
-    auto *method = find(*file, "ac.method");
-    method->getRegion(region).front().addArgument(
-        method->getOperand(0).getType(), method->getLoc());
-    reject(*file, "argument");
+    auto *method = find(*file, "sac.method");
+    auto &entry = method->getRegion(region).front();
+    entry.addArgument(entry.getArgument(0).getType(), method->getLoc());
+    diagnostics.clear();
+    reject(*file, region == 0 ? "body arguments must be"
+                              : "guard entry arguments must match");
   }
-  auto file = parse();
+}
+
+TEST_F(TransactionEffectsTest, MethodCannotOverrideRuleOrdering) {
+  auto file = parseMethods();
   ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  auto &guard = method->getRegion(0).front();
-  guard.getTerminator()->setOperand(0, guard.getArgument(0));
-  rejectStaged(*file, "guard");
+  find(*file, "sac.method")->setAttr("ac.after", builder.getUnitAttr());
+  reject(*file, "determined by the calling Rule");
 }
 
-TEST_F(TransactionEffectsTest, GuardCannotPerformMethodCalls) {
-  auto file = parse();
+TEST_F(TransactionEffectsTest, NativeStructuredIRCannotEnterTheHardwareEmitter) {
+  auto file = parseMethods();
   ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method", 1);
-  auto *copy = find(*file, "ac.method.call")->clone();
-  auto &guard = method->getRegion(0).front();
-  copy->setOperands({guard.getArgument(1), guard.getArgument(0)});
-  guard.getOperations().insert(guard.getTerminator()->getIterator(), copy);
-  reject(*file, "guard");
-}
-
-TEST_F(TransactionEffectsTest, DeclarationAndOccurrenceMetadataAreVerified) {
-  for (llvm::StringRef name : {"ac.method", "ac.method.call"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    find(*file, name)->setAttr("occurrence", builder.getDictionaryAttr({}));
-    reject(*file, "Occurrence");
-  }
-}
-
-TEST_F(TransactionEffectsTest,
-       GuardLocationsAreMandatoryClosedSpansOwnedByTheLexicalSource) {
-  for (llvm::StringRef operation : {"ac.method"}) {
-    for (unsigned mutation = 0; mutation != 4; ++mutation) {
-      SCOPED_TRACE(operation.str());
-      SCOPED_TRACE(mutation);
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto *callable = find(*file, operation);
-      auto location =
-          callable->getAttrOfType<mlir::DictionaryAttr>("ac.guard_location");
-      ASSERT_TRUE(location);
-      if (mutation == 0)
-        callable->removeAttr("ac.guard_location");
-      if (mutation == 1)
-        callable->setAttr("ac.guard_location", builder.getUnitAttr());
-      if (mutation == 2)
-        callable->setAttr("ac.guard_location",
-                          changed(location, "end_column", {}));
-      if (mutation == 3)
-        callable->setAttr(
-            "ac.guard_location",
-            changed(location, "path", builder.getStringAttr("foreign.py")));
-      rejectsContract(*file);
-    }
-  }
-}
-
-TEST_F(TransactionEffectsTest, TransactionControlPredicatesRequireOneBit) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *call = find(*file, "ac.method.call");
-  call->setOperand(0, call->getBlock()->getArgument(0));
-  rejectStaged(*file, "width-one Bits");
-}
-
-TEST_F(TransactionEffectsTest, CallsAndOrdinaryReturnsKeepExactSignature) {
-  for (bool arity : {false, true}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *call = find(*file, "ac.method.call");
-    if (arity)
-      call->eraseOperand(1);
-    else
-      call->setOperand(1, call->getOperand(0));
-    // The bound-signature arity and payload agreement are the staged
-    // transaction entry.
-    rejectStaged(*file, arity ? "arity" : "payload type");
-  }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto &body = find(*file, "ac.method")->getRegion(1).front();
-  body.getTerminator()->setOperand(0, body.getArgument(1));
-  reject(*file, "body yield types");
-}
-
-TEST_F(TransactionEffectsTest,
-       EffectsAndUnknownOperationsCannotHideInPayloads) {
-  for (llvm::StringRef name : {"test.unknown"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    context.allowUnregisteredDialects();
-    auto *method = find(*file, "ac.method");
-    auto &body = method->getRegion(1).front();
-    builder.setInsertionPoint(body.getTerminator());
-    mlir::OperationState effect(method->getLoc(), name);
-    builder.create(effect);
-    EXPECT_TRUE(mlir::failed(capture([&] { return mlir::verify(*file); })));
-    EXPECT_FALSE(diagnostics.empty());
-  }
-}
-
-TEST_F(TransactionEffectsTest,
-       SourceChecksAndObservationsAreOrderedBodyEffects) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  auto &body = method->getRegion(1).front();
-  auto path = body.getArgument(1);
-  auto occurrence = method->getAttr("occurrence");
-  auto location = method->getAttr("ac.guard_location");
-  builder.setInsertionPoint(body.getTerminator());
-
-  mlir::OperationState check(method->getLoc(), "ac.expect");
-  check.addOperands({path, path});
-  check.addAttribute("kind", builder.getStringAttr("assert"));
-  check.addAttribute("location", location);
-  check.addAttribute("occurrence", occurrence);
-  check.addAttribute("ac.message", builder.getStringAttr(""));
-  auto *checkOp = builder.create(check);
-
-  mlir::OperationState observe(method->getLoc(), "ac.observe");
-  observe.addOperands({path, body.getArgument(0)});
-  observe.addAttribute("kind", builder.getStringAttr("report"));
-  observe.addAttribute("spec", builder.getDictionaryAttr({builder.getNamedAttr(
-                                   "name", builder.getStringAttr("value"))}));
-  observe.addAttribute("occurrence", occurrence);
-  observe.addAttribute("ac.location", location);
-  auto *observeOp = builder.create(observe);
-
-  EXPECT_TRUE(checkOp->isBeforeInBlock(observeOp));
-  EXPECT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-      << diagnostics;
-  EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(checkOp, "source.check")));
-  EXPECT_TRUE(
-      (hasEffect<mlir::MemoryEffects::Write>(observeOp, "source.observation")));
-  retained(checkOp);
-  retained(observeOp);
-}
-
-TEST_F(TransactionEffectsTest,
-       SourceEffectsRejectGuardPlacementFinalIdentityAndWrongKinds) {
-  for (llvm::StringRef mutation : {"guard", "check-id", "observation-id",
-                                   "check-kind", "observation-kind"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *method = find(*file, "ac.method");
-    auto &region = method->getRegion(mutation == "guard" ? 0 : 1).front();
-    auto path = region.getArgument(1);
-    auto occurrence = method->getAttr("occurrence");
-    auto location = method->getAttr("ac.guard_location");
-    builder.setInsertionPoint(region.getTerminator());
-    bool observation = mutation.starts_with("observation");
-    mlir::OperationState effect(method->getLoc(),
-                                observation ? "ac.observe" : "ac.expect");
-    if (observation) {
-      effect.addOperands({path, region.getArgument(0)});
-      effect.addAttribute(
-          "kind", builder.getStringAttr(
-                      mutation == "observation-kind" ? "trace" : "report"));
-      effect.addAttribute("spec",
-                          builder.getDictionaryAttr({builder.getNamedAttr(
-                              "name", builder.getStringAttr("value"))}));
-      effect.addAttribute("ac.location", location);
-      if (mutation == "observation-id")
-        effect.addAttribute("ac.observation_id", occurrence);
-    } else {
-      effect.addOperands({path, path});
-      effect.addAttribute(
-          "kind",
-          builder.getStringAttr(mutation == "check-kind" ? "range" : "assert"));
-      effect.addAttribute("location", location);
-      if (mutation == "check-id")
-        effect.addAttribute("ac.check_id", occurrence);
-    }
-    effect.addAttribute("occurrence", occurrence);
-    builder.create(effect);
-    EXPECT_TRUE(mlir::failed(capture([&] { return stagedEffects(*file); })))
-        << mutation.str();
-    EXPECT_FALSE(diagnostics.empty());
-  }
-
-  for (llvm::StringRef mutation :
-       {"sampling", "path-type", "foreign-location", "missing-occurrence"}) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *method = find(*file, "ac.method");
-    auto &body = method->getRegion(1).front();
-    auto path = body.getArgument(1);
-    mlir::OperationState effect(method->getLoc(), "ac.expect");
-    effect.addOperands(
-        {path, mutation == "path-type" ? body.getArgument(0) : path});
-    if (mutation == "sampling")
-      effect.addOperands(path);
-    effect.addAttribute("kind", builder.getStringAttr("assert"));
-    auto location =
-        method->getAttrOfType<mlir::DictionaryAttr>("ac.guard_location");
-    if (mutation == "foreign-location")
-      location = changed(location, "path", builder.getStringAttr("other.py"));
-    effect.addAttribute("location", location);
-    if (mutation != "missing-occurrence")
-      effect.addAttribute("occurrence", method->getAttr("occurrence"));
-    builder.setInsertionPoint(body.getTerminator());
-    builder.create(effect);
-    EXPECT_TRUE(mlir::failed(capture([&] { return stagedEffects(*file); })))
-        << mutation.str();
-    EXPECT_FALSE(diagnostics.empty());
-  }
-}
-
-TEST_F(TransactionEffectsTest,
-       NestedDeclarationsCannotCreateAnotherOwnerScope) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  auto *nested = method->clone();
-  auto &body = method->getRegion(1).front();
-  nested->setOperand(0, body.getArgument(1));
-  body.getOperations().insert(body.getTerminator()->getIterator(), nested);
-  reject(*file, "SymbolTable");
-}
-
-TEST_F(TransactionEffectsTest, PureCollectionRegionsDoNotAdmitHiddenEffects) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto &map = find(*file, "ac.table.map")->getRegion(0).front();
-  context.allowUnregisteredDialects();
-  builder.setInsertionPoint(map.getTerminator());
-  mlir::OperationState unknown(map.getTerminator()->getLoc(), "test.unknown");
-  builder.create(unknown);
-  reject(*file, "region");
-}
-
-TEST_F(TransactionEffectsTest,
-       ReceiverIdentityCannotCollapseDistinctInstances) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  find(*file, "ac.instance", 1)
-      ->setAttr("occurrence",
-                find(*file, "ac.instance")->getAttr("occurrence"));
-  // The receiver inventory identity is the staged transaction entry.
-  rejectStaged(*file, "occurrence");
-}
-
-TEST_F(TransactionEffectsTest, ReceiverOccurrenceMustNameItsActualParent) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  find(*file, "ac.instance")
-      ->setAttr("occurrence", find(*file, "ac.method")->getAttr("occurrence"));
-  rejectStaged(*file, "definition");
-}
-
-TEST_F(TransactionEffectsTest, SourceIdentityMustNameItsActualModuleOwner) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  method->setAttr("occurrence", find(*file, "ac.method", 2)->getAttr("occurrence"));
-  reject(*file, "definition");
-}
-
-TEST_F(TransactionEffectsTest,
-       MalformedAttributesDiagnoseBeforeTypedAccessors) {
-  for (unsigned mutation = 0; mutation != 7; ++mutation) {
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *call = find(*file, "ac.method.call", 1);
-    auto *method = find(*file, "ac.method", 1);
-    auto *instance = find(*file, "ac.instance");
-    switch (mutation) {
-    case 0:
-      call->setAttr("instance_path",
-                    builder.getArrayAttr({builder.getI64IntegerAttr(1)}));
-      break;
-    case 1:
-      call->removeAttr("callee");
-      break;
-    case 2:
-      method->removeAttr("function_type");
-      break;
-    case 3:
-      method->setAttr("function_type",
-                      mlir::TypeAttr::get(builder.getI64Type()));
-      break;
-    case 4:
-      instance->removeAttr("callee");
-      break;
-    case 5:
-      instance->removeAttr("instance_name");
-      break;
-    case 6:
-      instance->setAttr("parameters", builder.getStringAttr("invalid"));
-      break;
-    }
-    EXPECT_TRUE(mlir::failed(capture([&] { return mlir::verify(*file); })));
-    EXPECT_FALSE(diagnostics.empty()) << mutation;
-  }
-}
-
-TEST_F(TransactionEffectsTest, MethodCallAuthorityIsMandatoryAndTyped) {
-  for (llvm::StringRef name :
-       {"ac.parameters", "ac.result_constraints", "ac.return_form"}) {
-    for (bool missing : {false, true}) {
-      SCOPED_TRACE(name.str() + (missing ? " missing" : " wrong type"));
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto *method = find(*file, "ac.method");
-      if (missing)
-        method->removeAttr(name);
-      else
-        method->setAttr(name, builder.getI64IntegerAttr(0));
-      rejectsContract(*file);
-    }
-  }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  method->removeAttr("ac.parameters");
-  method->removeAttr("ac.result_constraints");
-  method->removeAttr("ac.return_form");
-  rejectsContract(*file);
-}
-
-TEST_F(TransactionEffectsTest, MethodParameterRowsHaveAnExactClosedSchema) {
-  for (llvm::StringRef name :
-       {"name", "binding", "constraint", "default", "origin", "location"}) {
-    for (bool missing : {false, true}) {
-      SCOPED_TRACE(name.str() + (missing ? " missing" : " wrong type"));
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto *method = find(*file, "ac.method");
-      setParameter(method, changed(parameter(method), name,
-                                   missing ? mlir::Attribute()
-                                           : builder.getI64IntegerAttr(0)));
-      // The constraint row's hardware authority is the staged transaction
-      // entry; the remaining row schema stays a native parameter check.
-      if (name == "constraint")
-        rejectsStagedContract(*file);
-      else
-        rejectsContract(*file);
-    }
-  }
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *method = find(*file, "ac.method");
-  setParameter(method,
-               changed(parameter(method), "extra", builder.getUnitAttr()));
-  rejectsContract(*file);
-}
-
-TEST_F(TransactionEffectsTest,
-       MethodParameterIdentityBindingAndDefaultAreChecked) {
-  const std::pair<const char *, const char *> mutations[] = {
-      {"name", R"attr("other")attr"},
-      {"binding", R"attr("keyword_only")attr"},
-      {"default",
-       R"attr({present = true, value = {kind = "integer", value = #ac.math_int<0>}})attr"},
-      {"default", R"attr({present = false, extra = true})attr"},
-      {"origin",
-       R"attr({site = {definition = @Root, ast_path = []}, expansion = []})attr"},
-      {"origin",
-       R"attr({site = {definition = @Counter::@add, ast_path = []}, expansion = []})attr"},
-      {"location",
-       R"attr({path = "foreign.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64})attr"},
-      {"location",
-       R"attr({path = "transactions.py", line = 0 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64})attr"}};
-  for (auto [name, spelling] : mutations) {
-    SCOPED_TRACE(spelling);
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *method = find(*file, "ac.method");
-    auto value = mlir::parseAttribute(spelling, &context);
-    ASSERT_TRUE(value);
-    setParameter(method, changed(parameter(method), name, value));
-    rejectsContract(*file);
-  }
-}
-
-TEST_F(TransactionEffectsTest, MethodMetadataArityAndReturnFormAreExact) {
-  for (unsigned mutation = 0; mutation != 7; ++mutation) {
-    SCOPED_TRACE(mutation);
-    auto file = parse();
-    ASSERT_TRUE(file);
-    auto *method = find(*file, "ac.method");
-    auto row = parameter(method);
-    switch (mutation) {
-    case 0:
-      method->setAttr("ac.parameters", builder.getArrayAttr({}));
-      break;
-    case 1:
-      method->setAttr("ac.parameters", builder.getArrayAttr({row, row}));
-      break;
-    case 2:
-      method->setAttr("ac.parameters",
-                      builder.getArrayAttr({builder.getUnitAttr()}));
-      break;
-    case 3:
-      method->setAttr("ac.result_constraints", builder.getArrayAttr({}));
-      break;
-    case 4: {
-      auto results =
-          method->getAttrOfType<mlir::ArrayAttr>("ac.result_constraints");
-      method->setAttr("ac.result_constraints",
-                      builder.getArrayAttr({results[0], results[0]}));
-      break;
-    }
-    case 5:
-      method->setAttr("ac.return_form", builder.getStringAttr("none"));
-      break;
-    case 6:
-      method->setAttr("ac.return_form", builder.getStringAttr("unknown"));
-      break;
-    }
-    rejectsContract(*file);
-  }
-}
-
-TEST_F(TransactionEffectsTest, MethodConstraintsCannotInventLogicalAuthority) {
-  const char *mutations[] = {
-      R"attr({kind = "logical", type = TYPE, source_kind = "fixed_bits"})attr",
-      R"attr({kind = "hardware", type = i8, source_kind = "fixed_bits"})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "nominal"})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "table"})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "unknown"})attr",
-      R"attr({kind = "hardware", type = TYPE})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "fixed_bits", domain = #ac.source_domain<{kind = "bool"}>})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "fixed_bits", extra = true})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "boolean", domain = #ac.source_domain<{kind = "bool"}>})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "integer"})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "integer", domain = #ac.source_domain<{kind = "bool"}>})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "integer", domain = #ac.source_domain<{kind = "integer", lower = #ac.math_int<1>, upper = #ac.math_int<256>}>})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "integer", domain = #ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, upper = #ac.math_int<128>}>})attr",
-      R"attr({kind = "hardware", type = TYPE, source_kind = "integer", domain = #ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, upper = #ac.math_int<255>}>})attr"};
-  for (bool result : {false, true}) {
-    for (const char *mutation : mutations) {
-      SCOPED_TRACE(mutation);
-      SCOPED_TRACE(result ? "result" : "parameter");
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto *method = find(*file, "ac.method");
-      std::string type;
-      llvm::raw_string_ostream stream(type);
-      mlir::cast<mlir::FunctionType>(
-          mlir::cast<mlir::TypeAttr>(method->getAttr("function_type"))
-              .getValue())
-          .getInput(0)
-          .print(stream);
-      std::string spelling(mutation);
-      if (auto offset = spelling.find("TYPE"); offset != std::string::npos)
-        spelling.replace(offset, 4, type);
-      auto value = mlir::parseAttribute(spelling, &context);
-      ASSERT_TRUE(value);
-      if (result)
-        method->setAttr("ac.result_constraints", builder.getArrayAttr({value}));
-      else
-        setParameter(method, changed(parameter(method), "constraint", value));
-      // The hardware call constraints are the staged transaction entry.
-      rejectsStagedContract(*file);
-    }
-  }
-}
-
-TEST_F(TransactionEffectsTest, MalformedCalleeMetadataRejectsDuringSymbolUse) {
-  for (llvm::StringRef name :
-       {"ac.parameters", "ac.result_constraints", "ac.return_form"}) {
-    for (bool missing : {false, true}) {
-      SCOPED_TRACE(name.str());
-      auto file = parse();
-      ASSERT_TRUE(file);
-      auto *method = find(*file, "ac.method");
-      if (missing)
-        method->removeAttr(name);
-      else
-        method->setAttr(name, builder.getUnitAttr());
-      auto call = mlir::cast<SourceMethodCallOp>(find(*file, "ac.method.call"));
-      // The callee/receiver resolution moved to the staged transaction
-      // entry; native symbol uses keep the operand/region grammar.
-      EXPECT_TRUE(mlir::failed(capture([&] {
-        return ac::HardwareAnalysis(*file)
-            .verifyTransactionSurfaceOperation(call, {}, true);
-      })));
-      EXPECT_FALSE(diagnostics.empty());
-    }
-  }
-}
-
-TEST_F(TransactionEffectsTest,
-       RetiredAfterAttributesRejectAtEveryNativeCallableEntry) {
-  for (llvm::StringRef operation : {"ac.method"}) {
-    for (llvm::StringRef field : {"ac.after", "ac.callable_after"}) {
-      for (unsigned shape = 0; shape != 3; ++shape) {
-        SCOPED_TRACE(operation.str() + "/" + field.str());
-        SCOPED_TRACE(shape);
-        auto file = parse();
-        ASSERT_TRUE(file);
-        ASSERT_TRUE(mlir::succeeded(capture([&] { return mlir::verify(*file); })))
-            << diagnostics;
-        auto *target = find(*file, operation);
-        auto occurrence = target->getAttr("occurrence");
-        target->setAttr(field, shape == 0 ? mlir::Attribute(builder.getArrayAttr({}))
-                              : shape == 1 ? mlir::Attribute(builder.getArrayAttr({occurrence}))
-                                           : mlir::Attribute(builder.getUnitAttr()));
-        reject(*file, "after ordering is retired");
-      }
-    }
-  }
-}
-
-TEST_F(TransactionEffectsTest,
-       NativeReceiverCannotAcquireAncestorAuthorityFromPhysicalReachability) {
-  auto file = parse();
-  ASSERT_TRUE(file);
-  auto *call = find(*file, "ac.method.call");
-  call->setAttr("receiver_kind", builder.getStringAttr("reference"));
-  call->setAttr("ancestor_depth", builder.getI64IntegerAttr(1));
-  call->setAttr("instance_path",
-                builder.getArrayAttr({builder.getStringAttr("right")}));
-  // Both actual Counter instances have Root as their parent, and Root owns
-  // right: Counter. That physical route does not grant lexical sibling access.
-  rejectsContract(*file);
+  EXPECT_TRUE(mlir::failed(verifyHardwarePackage(*file)));
 }
 
 } // namespace

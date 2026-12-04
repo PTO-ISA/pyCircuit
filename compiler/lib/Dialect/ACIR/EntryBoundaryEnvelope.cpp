@@ -179,8 +179,7 @@ LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis,
   for (Operation &op : body) {
     if (failed(debit(8, &op))) return failure();
     if (auto instance = dyn_cast<InstanceOp>(op)) { child = instance; ++children; }
-    if (isa<SourceMethodOp, CollectionOp>(
-            op) ||
+    if (isa<CollectionOp>(op) ||
         isa<acir::LogicalStateOpInterface, acir::LogicalStateUpdateOpInterface>(
             op))
       return error() << "entry boundary cannot own storage, collections or source declarations";

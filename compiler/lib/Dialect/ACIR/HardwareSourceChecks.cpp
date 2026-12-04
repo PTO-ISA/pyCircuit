@@ -381,9 +381,6 @@ LogicalResult payEffectMetadata(
   }
   return success();
 }
-// Only statement arms extend a callable body; the shared placement walk is
-// detail::sourceEffectCallable, defined with the observation grammar in the
-// operations layer.
 int compareCheckWithinRegistration(DictionaryAttr lhs, DictionaryAttr rhs) {
   for (StringRef key : {"check", "obligation"})
     if (int order =
@@ -392,19 +389,6 @@ int compareCheckWithinRegistration(DictionaryAttr lhs, DictionaryAttr rhs) {
   return 0;
 }
 } // namespace
-// The observation grammar (structure, spec and module identity duplicates)
-// lives in the operations layer (ACIRModuleOps.cpp) so the native verifiers
-// keep it; this tier keeps the source-placement path-width predicate the
-// native verifier used to run with empty bindings, now under the caller's
-// actual bindings (B2 step-2 design r7 diagnostic-site move).
-LogicalResult detail::verifySourceObservationWidths(
-    const HardwareAnalysis &analysis, SourceObserveOp observe,
-    const HardwareBindings &bindings) {
-  if (!detail::sourceEffectCallable(observe))
-    return success();
-  return predicate(analysis, observe->getOperand(0), bindings, observe);
-}
-
 #include "HardwareTransactionReturns.inc"
 
 LogicalResult detail::verifyRoutedRegistration(
@@ -1066,32 +1050,14 @@ LogicalResult verifySourceExpectOperation(const HardwareAnalysis &analysis,
                                           SourceExpectOp expect,
                                           const HardwareBindings &bindings) {
   auto error = [&] { return expect.emitOpError(); };
-  auto *parent = detail::sourceEffectCallable(expect);
-  bool source = parent != nullptr;
-  if (!source)
-    parent = expect->getParentOp();
-  if (source) {
-    if (expect.getKind() != "assert" || expect->hasAttr("ac.check_id") ||
-        expect->hasAttr("ac.observation_id") || !expect.getSampling().empty())
-      return error()
-             << "source assertion requires statement Method/transaction "
-                "body placement, assert kind, no sampling and no final "
-                "identity";
-    if (failed(verifySourceEffectMetadata(
-            expect->getAttrOfType<DictionaryAttr>("occurrence"),
-            expect.getLocationAttr(), parent->getParentOp(), error)))
-      return failure();
-  } else {
-    if (!isa<ModuleOp>(parent) ||
-        !llvm::is_contained(
-            ArrayRef<StringRef>{"assert", "range", "guard_known"},
-            expect.getKind()))
-      return error() << "check requires module placement and known kind";
-    if (failed(verifyCheckID(
-            expect->getAttrOfType<DictionaryAttr>("ac.check_id"), error)) ||
-        failed(verifySourceSpan(expect.getLocationAttr(), error)))
-      return failure();
-  }
+  if (!isa_and_nonnull<ModuleOp>(expect->getParentOp()) ||
+      !llvm::is_contained(
+          ArrayRef<StringRef>{"assert", "range", "guard_known"}, expect.getKind()))
+    return error() << "check requires module placement and known kind";
+  if (failed(verifyCheckID(
+          expect->getAttrOfType<DictionaryAttr>("ac.check_id"), error)) ||
+      failed(verifySourceSpan(expect.getLocationAttr(), error)))
+    return failure();
   if (expect->hasAttr("ac.message") &&
       !expect->getAttrOfType<StringAttr>("ac.message"))
     return error() << "source check message must be a static string";

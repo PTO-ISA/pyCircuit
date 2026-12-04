@@ -8,13 +8,6 @@
 namespace acir::ac::detail {
 class SourceCheckBudget;
 class SampledAdmissionValidation;
-// The observation grammar (structure/spec/identity duplicates) and the
-// source-effect placement walk are declared in ACIRSourceContracts.h and
-// defined in the operations layer; this tier owns the bound-width hook and
-// the check-plan entries.
-mlir::LogicalResult verifySourceObservationWidths(
-    const HardwareAnalysis &analysis, SourceObserveOp observe,
-    const HardwareBindings &bindings);
 /// Authenticate the physical route and lexical invocation prefixes in the
 /// declared control, body-check and observation identity carriers. This does
 /// not admit their complete metadata schemas: sampled admission's owning

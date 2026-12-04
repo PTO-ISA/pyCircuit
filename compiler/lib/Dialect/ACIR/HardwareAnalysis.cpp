@@ -337,11 +337,6 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
       if (auto rule = dyn_cast<RuleOp>(owner)) {
         if (argument.getOwner()->getNumArguments() != rule.getCaptures().size() || ordinal >= rule.getCaptures().size()) return failure();
         next = rule.getCaptures()[ordinal];
-      } else if (auto method = dyn_cast<SourceMethodOp>(owner)) {
-        auto signature = method.getFunctionType();
-        if (argument.getOwner()->getNumArguments() != signature.getNumInputs() + method.getCaptures().size()) return failure();
-        if (ordinal >= signature.getNumInputs())
-          next = method.getCaptures()[ordinal - signature.getNumInputs()];
       } else if (additionalCapture) {
         next = additionalCapture(argument);
       }
@@ -600,13 +595,6 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
     return failure();
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
-    return failure();
-  if (isa<SourceMethodOp, SourceMethodCallOp>(op) &&
-      failed(verifyTransactionSurfaceOperation(op, bindings, true)))
-    return failure();
-  if (auto observe = dyn_cast<SourceObserveOp>(op);
-      observe && failed(detail::verifySourceObservationWidths(*this, observe,
-                                                              bindings)))
     return failure();
   SmallVector<uint64_t> inputs, outputs;
   for (Type type : op->getOperandTypes()) {

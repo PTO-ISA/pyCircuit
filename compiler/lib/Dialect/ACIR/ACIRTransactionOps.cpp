@@ -1,256 +1,18 @@
 #include "ACIRSourceContracts.h"
-#include "IR/StateDeclarationContracts.h"
-#include "mlir/IR/SymbolTable.h"
-#include "mlir/IR/Verifier.h"
 #include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
 
 namespace acir::ac {
-namespace {
-
-LogicalResult moduleOccurrence(Operation *operation, DictionaryAttr identity,
-                               StringRef description) {
-  auto error = [&] { return operation->emitOpError(); };
-  if (failed(detail::verifyOccurrence(identity, error)))
-    return failure();
-  auto owner = operation->getParentOfType<ModuleOp>();
-  auto symbol =
-      owner ? owner->getAttrOfType<StringAttr>("sym_name") : StringAttr();
-  if (!symbol)
-    return error() << description << " requires a named owning module";
-  return detail::verifyOriginDefinition(
-      identity,
-      FlatSymbolRefAttr::get(operation->getContext(), symbol.getValue()),
-      description, error);
-}
-
-LogicalResult occurrence(Operation *operation) {
-  return moduleOccurrence(
-      operation, operation->getAttrOfType<DictionaryAttr>("occurrence"),
-      "typed source operation");
-}
-
-LogicalResult namedDeclaration(Operation *operation, StringAttr name) {
-  // Single shared leaf implementation for source and routed declarations.
-  return verifyNamedLogicalDeclaration(operation, name);
-}
-
-bool equivalentTypes(TypeRange left, TypeRange right) {
-  if (left.size() != right.size())
-    return false;
-  for (auto [lhs, rhs] : llvm::zip(left, right))
-    if (!areEquivalentHardwareTypes(lhs, rhs))
-      return false;
-  return true;
-}
-
-LogicalResult transactionPlacement(Operation *operation) {
-  Operation *parent = operation->getParentOp();
-  if (!isa_and_nonnull<SourceMethodOp>(parent))
-    return operation->emitOpError()
-           << "requires direct Method region placement";
-  if (operation->getParentRegion() != &parent->getRegion(1))
-    return operation->emitOpError()
-           << "state writes and method calls are forbidden in guards";
-  return occurrence(operation);
-}
-
-LogicalResult region(Operation *operation, unsigned ordinal, TypeRange inputs,
-                     TypeRange outputs) {
-  auto &region = operation->getRegion(ordinal);
-  bool guard = ordinal == 0;
-  if (!region.hasOneBlock() || region.front().empty() ||
-      !equivalentTypes(region.front().getArgumentTypes(), inputs) ||
-      !isa<YieldOp>(region.front().back()))
-    return operation->emitOpError()
-           << "guard/body requires one block, matching arguments and final "
-              "ac.yield";
-  auto &block = region.front();
-  auto &yield = block.back();
-  if (guard) {
-    if (yield.getNumOperands() != 1)
-      return yield.emitOpError() << "guard must yield exactly one predicate";
-  } else if (!equivalentTypes(yield.getOperandTypes(), outputs)) {
-    return yield.emitOpError() << "body yield types do not match results";
-  }
-  for (Operation &nested : block.without_terminator()) {
-    if (!guard &&
-        isa<SourceMethodCallOp, SourceExpectOp, SourceObserveOp>(nested))
-      continue;
-    if (!detail::isCombinationalHardwareOperation(&nested))
-      return nested.emitOpError()
-             << (guard ? "guard accepts only closed pure payload operations "
-                         "and state reads"
-                       : "body accepts only closed payload operations, state "
-                         "accesses, method calls, checks and observations");
-    // Pure nested collection regions do not open another effect placement.
-    auto walk =
-        nested.walk([&](Operation *child) {
-          if (child == &nested ||
-              detail::isCombinationalHardwareOperation(child) ||
-              isa<YieldOp>(child))
-            return WalkResult::advance();
-          child->emitOpError()
-              << "nested payload region cannot contain transaction "
-                 "effects or declarations";
-          return WalkResult::interrupt();
-        });
-    if (walk.wasInterrupted())
-      return failure();
-  }
-  return success();
-}
-
-} // namespace
-
-LogicalResult SourceMethodOp::verify() {
-  if (failed(namedDeclaration(*this, getSymNameAttr())))
-    return failure();
-  if (Attribute raw = (*this)->getAttr("sym_visibility")) {
-    auto visibility = dyn_cast<StringAttr>(raw);
-    if (!visibility || visibility.getValue() != "private")
-      return emitOpError()
-             << "source Method visibility must be absent or private";
-  }
-  if ((*this)->hasAttr("ac.callable_after") || (*this)->hasAttr("ac.after"))
-    return emitOpError() << "source after ordering is retired; independent Rules read current state";
-  auto signature = getFunctionType();
-  if (getArgumentNames().size() != signature.getNumInputs())
-    return emitOpError() << "argument name count must match method signature";
-  llvm::StringSet<> names;
-  for (Attribute raw : getArgumentNames()) {
-    auto name = cast<StringAttr>(raw);
-    if (failed(detail::verifyPythonAstIdentifier(
-            name.getValue(), true, [&] { return emitOpError(); })))
-      return failure();
-    if (!names.insert(name.getValue()).second)
-      return emitOpError() << "method argument names must be unique";
-  }
-  auto form = (*this)->getAttrOfType<StringAttr>("ac.return_form");
-  auto parameters = (*this)->getAttrOfType<ArrayAttr>("ac.parameters");
-  auto results = (*this)->getAttrOfType<ArrayAttr>("ac.result_constraints");
-  if (!form || !parameters || !results ||
-      parameters.size() != signature.getNumInputs() ||
-      results.size() != signature.getNumResults())
-    return emitOpError()
-           << "method source contract requires ac.parameters, "
-              "ac.result_constraints and matching none/single/nonempty tuple "
-              "ac.return_form";
-  auto lexicalModule = (*this)->getParentOp();
-  auto error = [&] { return emitOpError(); };
-  auto sourceOwner =
-      lexicalModule->getAttrOfType<DictionaryAttr>("source_owner");
-  if (failed(detail::verifySourceGuardLocation(
-          (*this)->getAttrOfType<DictionaryAttr>("ac.guard_location"),
-          sourceOwner, error)))
-    return failure();
-  for (TypeRange types : {signature.getInputs(), signature.getResults()})
-    for (Type type : types) {
-      if (!isa<BitsType, StructType, EnumType, TypeParamType, TableType>(type))
-        return emitOpError()
-               << "method signature requires hardware payload types";
-      if (failed(detail::verifyHardwareTypeScope(type, lexicalModule)))
-        return failure();
-    }
-  for (auto [index, raw] : llvm::enumerate(parameters)) {
-    if (failed(detail::verifyRequiredSourceParameter(
-            raw, cast<StringAttr>(getArgumentNames()[index]), lexicalModule,
-            *this, "source method")))
-      return failure();
-  }
-  // The hardware call constraints, the writable-formal proposal contract
-  // and the guard-yield predicate are the staged transaction-surface entry.
-  SourceMethodView contract{lexicalModule, *this, {}};
-  unsigned publicCount = contract.getNumPublicResults();
-  if (!((form.getValue() == "none" && publicCount == 0) ||
-        (form.getValue() == "single" && publicCount == 1) ||
-        (form.getValue() == "tuple" && publicCount != 0)))
-    return emitOpError()
-           << "method ac.return_form must match its public result count";
-  return success();
-}
-
-LogicalResult SourceMethodOp::verifyRegions() {
-  SmallVector<Type> arguments(getFunctionType().getInputs());
-  llvm::append_range(arguments, getCaptures().getTypes());
-  if (failed(region(*this, 0, arguments, {})))
-    return failure();
-  return region(*this, 1, arguments, getFunctionType().getResults());
-}
-
-LogicalResult SourceMethodCallOp::verify() {
-  if ((*this)->hasAttr("receiver_kind") || (*this)->hasAttr("ancestor_depth")) {
-    if ((*this)->hasAttr("ac.reference"))
-      return emitOpError() << "relative Method receiver cannot also name a Module reference formal";
-    NamedAttrList receiver;
-    for (StringRef name : {"receiver_kind", "ancestor_depth", "instance_path"})
-      if (Attribute value = (*this)->getAttr(name)) receiver.append(name, value);
-    if (failed(verifySourceRelativeReceiver(receiver.getDictionary(getContext()), *this)))
-      return failure();
-  }
-  if (failed(transactionPlacement(*this)))
-    return failure();
-  if (Attribute raw = (*this)->getAttr("ac.reference")) {
-    auto reference = dyn_cast<StringAttr>(raw);
-    if (!reference || failed(detail::verifyPythonAstIdentifier(reference.getValue(), true,
-                                      [&] { return emitOpError(); })))
-      return emitOpError() << "ac.reference requires a Module reference formal name";
-  }
-  auto callee = getCalleeAttr();
-  bool nativeQueue =
-      callee.getRootReference().getValue() ==
-          "pycircuit.__builtins__.fifo_local" ||
-      callee.getRootReference().getValue() ==
-          "pycircuit.__builtins__.fifo_downstream_pop" ||
-      callee.getRootReference().getValue() == "pycircuit.__builtins__.sync_mem" ||
-      callee.getRootReference().getValue() == "pycircuit.__builtins__.sync_mem_dp" ||
-      callee.getRootReference().getValue() == "pycircuit.__builtins__.byte_mem";
-  auto owner = (*this)->getParentOfType<ModuleOp>();
-  Attribute rawLocation = (*this)->getAttr("ac.location");
-  auto location = dyn_cast_or_null<DictionaryAttr>(rawLocation);
-  if (rawLocation && !location)
-    return emitOpError() << "method call ac.location requires a SourceSpan";
-  if (nativeQueue && !location)
-    return emitOpError()
-           << "native FIFO calls require ac.location as a SourceSpan";
-  if (location &&
-      failed(detail::verifySourceEffectMetadata(
-          getOccurrence(), location, owner, [&] { return emitOpError(); })))
-      return failure();
-  // The control predicate is the staged transaction-surface entry.
-  if (callee.getNestedReferences().size() != 1)
-    return emitOpError() << "method callee must be @Module::@method";
-  for (Attribute raw : getInstancePath()) {
-    auto name = dyn_cast<StringAttr>(raw);
-    if (!name || name.getValue().empty() || name.getValue().contains('\0'))
-      return emitOpError() << "method instance path requires nonempty names";
-  }
-  return success();
-}
-
-LogicalResult SourceMethodCallOp::verifySymbolUses(SymbolTableCollection &) {
-  if ((*this)->getNumOperands() == 0 || (*this)->getNumRegions() != 0)
-    return emitOpError() << "method call requires path operand and no regions";
-  if (failed(verifyInvariantsImpl()))
-    return failure();
-  // The callee/receiver resolution, arity and bound-signature payload
-  // agreement, and the formal-owner binding contract are the staged
-  // transaction-surface entry.
-  return success();
-}
-
 Operation *detail::findUnloweredTransaction(Operation *root) {
   SmallVector<Operation *> pending;
   if (root)
     pending.push_back(root);
   while (!pending.empty()) {
     Operation *operation = pending.pop_back_val();
-    if (isa<SourceMethodOp, SourceMethodCallOp>(operation) ||
-        (isa<InstanceOp>(operation) &&
+    if ((isa<InstanceOp>(operation) &&
          (operation->hasAttr("ac.source_unbound_push") ||
           operation->hasAttr("ac.source_unbound_pop") ||
           operation->hasAttr("ac.payload_constraint") ||
@@ -274,12 +36,9 @@ LogicalResult detail::verifyNoUnloweredTransactions(Operation *root) {
   return success();
 }
 
-// Relative receiver grammar (declared in SourceMethodAnalysis.h; the native
-// SourceMethodCallOp verifier and the staged method analysis share it;
-// defined here so the operations archive stays self-sufficient).
+// Validate the declaration-relative selector in historical import metadata.
 LogicalResult verifySourceRelativeReceiver(DictionaryAttr receiver,
-                                          Operation *site,
-                                          const SourceReceiverProofFees *fees) {
+                                          Operation *site) {
   auto kind = receiver ? receiver.getAs<StringAttr>("receiver_kind") : StringAttr();
   auto depth = receiver ? receiver.getAs<IntegerAttr>("ancestor_depth") : IntegerAttr();
   auto path = receiver ? receiver.getAs<ArrayAttr>("instance_path") : ArrayAttr();
@@ -291,18 +50,15 @@ LogicalResult verifySourceRelativeReceiver(DictionaryAttr receiver,
     return site->emitOpError() << "relative receiver requires exactly receiver_kind = reference, nonnegative i64 ancestor_depth and a bounded child-name instance_path";
   if (depth.getInt() != 0 || path.size() > 1)
     return site->emitOpError() << "static instance reference cannot bypass lexical scope through ancestors, siblings or descendants";
-  if (fees && failed(fees->workStorage(site, 3 + path.size(), 0))) return failure();
   for (Attribute raw : path) {
     auto name = dyn_cast<StringAttr>(raw);
     if (!name)
       return site->emitOpError() << "relative receiver child path requires Python identifiers";
-    if (fees && failed(fees->workStorage(site, name.getValue().size(), 0))) return failure();
     if (failed(detail::verifyPythonAstIdentifier(
             name.getValue(), true, [&] { return site->emitOpError(); })))
       return failure();
   }
   return success();
 }
-
 
 } // namespace acir::ac

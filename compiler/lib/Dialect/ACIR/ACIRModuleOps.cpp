@@ -211,9 +211,9 @@ LogicalResult YieldOp::verify() {
   if (isTransactionalPackage(*this)) return verifyTransactionalOperation(*this);
   for (Type type : getOperandTypes())
     if (!hardware(type)) return emitOpError("legacy yield requires hardware payloads");
-  if (!isa_and_nonnull<ModuleOp, RuleOp, TableMapOp, TableMatchOp, SourceMethodOp>(
+  if (!isa_and_nonnull<ModuleOp, RuleOp, TableMapOp, TableMatchOp>(
           (*this)->getParentOp()))
-    return emitOpError() << "must terminate a module, rule, table region or Method";
+    return emitOpError() << "must terminate a module, rule or table region";
   return success();
 }
 LogicalResult ModuleImportOp::verify() {
@@ -308,56 +308,23 @@ DictionaryAttr declarationSourceOwner(Operation *operation) {
 // from the staged dispatcher row and the check-plan tier after the ops
 // archive stopped referencing the analysis target.
 namespace detail {
-Operation *sourceEffectCallable(Operation *operation) {
-  Region *region = operation->getParentRegion();
-  Operation *parent = operation->getParentOp();
-  return isa_and_nonnull<SourceMethodOp>(parent) &&
-                 parent->getNumRegions() == 2 && region == &parent->getRegion(1)
-             ? parent
-             : nullptr;
-}
 LogicalResult
 verifySourceObservationStructure(SourceObserveOp observe) {
   auto error = [&] { return observe.emitOpError(); };
   auto kind = observe->getAttrOfType<StringAttr>("kind");
   auto spec = observe->getAttrOfType<DictionaryAttr>("spec");
-  auto *parent = detail::sourceEffectCallable(observe);
-  bool source = parent != nullptr;
-  if (!source)
-    parent = observe->getParentOp();
-  if (source) {
-    if (!kind ||
-        !llvm::is_contained(ArrayRef<StringRef>{"log", "report"},
-                            kind.getValue()) ||
-        observe->hasAttr("ac.observation_id") ||
-        observe->hasAttr("ac.check_id"))
-      return error()
-             << "source observation requires statement Method/transaction "
-                "body placement, log/report kind and no final identity";
-    if (failed(verifySourceEffectMetadata(
-            observe->getAttrOfType<DictionaryAttr>("occurrence"),
-            observe->getAttrOfType<DictionaryAttr>("ac.location"),
-            parent->getParentOp(), error)))
-      return failure();
-  } else {
-    if (!isa<ModuleOp>(parent) || !kind ||
-        !llvm::is_contained(ArrayRef<StringRef>{"print", "log", "report"},
-                            kind.getValue()))
-      return error() << "observation requires module placement and known kind";
-    if (failed(verifyObservationID(
-            observe->getAttrOfType<DictionaryAttr>("ac.observation_id"),
-            error)) ||
-        failed(verifySourceSpan(
-            observe->getAttrOfType<DictionaryAttr>("ac.location"), error)))
-      return failure();
-  }
+  if (!isa_and_nonnull<ModuleOp>(observe->getParentOp()) || !kind ||
+      !llvm::is_contained(ArrayRef<StringRef>{"print", "log", "report"},
+                         kind.getValue()))
+    return error() << "observation requires module placement and known kind";
+  if (failed(verifyObservationID(
+          observe->getAttrOfType<DictionaryAttr>("ac.observation_id"), error)) ||
+      failed(verifySourceSpan(
+          observe->getAttrOfType<DictionaryAttr>("ac.location"), error)))
+    return failure();
   if (observe->getNumOperands() == 0 ||
       !isa<BitsType, TypeParamType>(observe->getOperand(0).getType()))
     return error() << "observation path requires scalar Bits";
-  // The source-placement path width predicate runs from the staged
-  // dispatcher row (verifySourceObservationWidths) under the caller's
-  // actual bindings; module-placement observations keep no width check,
-  // exactly as the native verifier before the split.
   for (auto operand : observe->getOperands().drop_front())
     if (!isa<BitsType, EnumType, TypeParamType>(operand.getType()))
       return error() << "observation value requires a scalar hardware payload";

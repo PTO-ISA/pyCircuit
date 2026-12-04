@@ -390,53 +390,11 @@ def ACIR_CDCRefinementOp : ACIR_Op<"cdc.refinement", [
   let hasVerifier = 1;
 }
 
-def ACIR_SourceMethodOp : ACIR_Op<"method", [Symbol, IsolatedFromAbove,
-    SingleBlock, RecursiveMemoryEffects]> {
-  let summary = "Define an instance operation with entry guard and ordered body";
-  let description = [{
-    Both regions take the explicit function inputs followed by captures.
-    The guard yields one four-state predicate. The body yields the ordinary
-    function results. State access remains explicit and belongs to the calling
-    transaction; this definition does not introduce a commit boundary.
-    Required ac.parameters, ac.result_constraints and ac.return_form metadata
-    preserve source-call type authority independently of physical payload types.
-    Captures are not explicit source parameters.
-    Mandatory ac.guard_location is a provider-owned SourceSpan: the entire
-    explicit guard Lambda, or the entire callable declaration for a bare guard.
-    It is not reconstructed from the MLIR location or a caller's span.
-  }];
-  let arguments = (ins Variadic<ACIR_HardwareType>:$captures,
-      StrAttr:$sym_name, TypeAttrOf<FunctionType>:$function_type,
-      StrArrayAttr:$argument_names, DictionaryAttr:$occurrence);
-  let regions = (region AnyRegion:$guard, AnyRegion:$body);
-  let hasVerifier = 1;
-  let hasRegionVerifier = 1;
-}
-
-def ACIR_SourceMethodCallOp : ACIR_Op<"method.call", [
-    DeclareOpInterfaceMethods<SymbolUserOpInterface>,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Invoke a Method on a statically identified instance path";
-  let arguments = (ins ACIR_BitsType:$path,
-      Variadic<ACIR_HardwareType>:$arguments, SymbolRefAttr:$callee,
-      StrArrayAttr:$instance_path, DictionaryAttr:$occurrence);
-  let results = (outs Variadic<ACIR_HardwareType>:$results);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::ArrayAttr getFormalOwnerBindings() {
-      return (*this)->getAttrOfType<::mlir::ArrayAttr>(
-          "ac.formal_owner_bindings");
-    }
-  }];
-}
-
 def ACIR_SourceObserveOp : ACIR_Op<"observe", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Retain one source observation for managed publication";
   let description = [{
-    Module-level observations carry their final ObservationID. A direct source
-    Method or transaction body may contain log/report with an original statement
-    occurrence and source span, before invocation identity is materialized.
+    Module-level observations carry their final ObservationID and source span.
     Observations retain effects and cannot appear in guards or pure regions.
   }];
   let arguments = (ins ACIR_BitsType:$path, Variadic<AnyType>:$values, StrAttr:$kind,

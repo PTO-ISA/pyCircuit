@@ -688,7 +688,7 @@ private:
               declaration, "transaction summary method", detail::SourceCallWidthMode::SymbolicFixedBits)))
         return failure();
     }
-    SourceMethodView contract{declaration, {}, row};
+    SourceMethodView contract{declaration, row};
     if (failed(verifySourceMethodFormalProposals(contract, declaration)))
       return failure();
     unsigned publicCount = contract.getNumPublicResults();
@@ -750,7 +750,7 @@ private:
       if (!areEquivalentHardwareTypes(
               cast<DictionaryAttr>(capture).getAs<TypeAttr>("type").getValue(), input))
         return error("registration_entry capture types must match Method inputs");
-    SourceMethodView contract{declaration, {}, method};
+    SourceMethodView contract{declaration, method};
     auto results = row.getAs<ArrayAttr>("result_types");
     if (results.size() != contract.getNumPublicResults())
       return error("registration_entry exposes only the Method public prefix");

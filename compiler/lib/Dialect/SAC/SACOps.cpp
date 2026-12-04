@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
+#include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/OpImplementation.h"
@@ -368,6 +369,25 @@ void ModuleImportOp::print(OpAsmPrinter &printer) {
       (*this)->getAttrs(), {"sym_name", "function_type"});
 }
 
+static LogicalResult verifyMethodArgumentNames(Operation *op, Attribute raw,
+                                               FunctionType type) {
+  auto names = dyn_cast_or_null<ArrayAttr>(raw);
+  if (!names || names.size() != type.getNumInputs())
+    return op->emitOpError("Method argument names must match its signature");
+  llvm::StringSet<> seen;
+  for (Attribute argument : names) {
+    auto name = dyn_cast<StringAttr>(argument);
+    if (!name)
+      return op->emitOpError("Method argument names must be strings");
+    if (failed(ac::detail::verifyPythonAstIdentifier(
+            name.getValue(), true, [&] { return op->emitOpError(); })))
+      return failure();
+    if (!seen.insert(name.getValue()).second)
+      return op->emitOpError("Method argument names must be unique");
+  }
+  return success();
+}
+
 LogicalResult ModuleImportOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
@@ -414,8 +434,9 @@ LogicalResult ModuleImportOp::verify() {
       return emitOpError("methods entries need name, function type, "
                          "argument_names and guard");
     auto methodType = cast<FunctionType>(type.getValue());
-    if (methodType.getNumInputs() != argumentNames.size())
-      return emitOpError("method argument_names must match the method type");
+    if (failed(verifyMethodArgumentNames(getOperation(), argumentNames,
+                                         methodType)))
+      return failure();
     if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
                                       methodType.getResults())))
       return failure();
@@ -1708,7 +1729,12 @@ void MethodOp::print(OpAsmPrinter &printer) {
 LogicalResult MethodOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct sac.module placement");
+  if ((*this)->hasAttr("ac.after") || (*this)->hasAttr("ac.callable_after"))
+    return emitOpError("Method ordering is determined by the calling Rule");
   FunctionType signature = getFunctionType();
+  if (Attribute names = (*this)->getAttr("argument_names");
+      names && failed(verifyMethodArgumentNames(getOperation(), names, signature)))
+    return failure();
   if (failed(verifyMethodResultKinds(getOperation(),
                                     (*this)->getAttr("result_kinds"),
                                     signature.getResults())))

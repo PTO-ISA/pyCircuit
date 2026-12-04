@@ -1,4 +1,4 @@
-// Scoped branch-result type verification and retained callable bound checks.
+// Scope and budget verification for a source result type.
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "ACIRSourceContracts.h"
@@ -15,57 +15,6 @@
 using namespace mlir;
 
 namespace acir::ac {
-namespace {
-
-// Single-implementation delegates to the shared logical-state validation
-// helpers; call sites keep their historical names.
-HardwareBindings scope(Operation *operation) {
-  return stateOwnerScope(operation);
-}
-
-LogicalResult predicate(const HardwareAnalysis &analysis, Value value,
-                        const HardwareBindings &bindings, Operation *site,
-                        StringRef description, bool requireResolved) {
-  // A legal-but-unbound integer parameter defers only the width-dependent
-  // part of this check; the Bits-carrier grammar stays with the native
-  // verifier (r8 review batch 1: the caller's bindings and resolution
-  // discipline actually reach the moved checks).
-  // The carrier grammar — including the canonical width-one rejection
-  // text — stays with stateControlPredicate; only the width-dependence on
-  // a legal unbound parameter defers here.
-  if (auto bits = dyn_cast<BitsType>(value.getType())) {
-    if (!analysis.isStaticEvaluable(bits.getWidthSpec(), bindings)) {
-      if (!requireResolved && site->getParentOfType<ModuleOp>())
-        return success();
-      return site->emitOpError()
-             << description << " requires a resolved finite width";
-    }
-  }
-  return stateControlPredicate(analysis, value, bindings, site, description);
-}
-
-// The guard branch of the moved region() helper: the guard yield must be a
-// single control predicate under the operation's owner scope. The region
-// shape and yield-type grammar stay with the native region verifier; this
-// re-check keeps direct staged calls safe on partially mutated IR.
-LogicalResult guardYieldPredicate(const HardwareAnalysis &analysis,
-                                  const HardwareBindings &bindings,
-                                  Operation *operation, bool requireResolved) {
-  auto &region = operation->getRegion(0);
-  if (!region.hasOneBlock() || region.front().empty() ||
-      !isa<YieldOp>(region.front().back()))
-    return operation->emitOpError()
-           << "guard/body requires one block, matching arguments and final "
-              "ac.yield";
-  auto &yield = region.front().back();
-  if (yield.getNumOperands() != 1)
-    return yield.emitOpError() << "guard must yield exactly one predicate";
-  return predicate(analysis, yield.getOperand(0), bindings, &yield,
-                   "guard yield", requireResolved);
-}
-
-} // namespace
-
 FailureOr<Type> detail::resolveSourceBranchResultType(
     Type actualType, const HardwareAnalysis &analysis,
     const HardwareBindings &lexicalBindings, Operation *diagnosticSite,
@@ -474,109 +423,6 @@ FailureOr<Type> detail::resolveSourceBranchResultType(
   if (failed(detail::verifySourceTemplateType(
           analysis, actualType, lexicalBindings, diagnosticSite))) return failure();
   return analysis.resolveType(actualType, lexicalBindings, diagnosticSite);
-}
-
-} // namespace acir::ac
-
-namespace acir::ac {
-
-LogicalResult HardwareAnalysis::verifyTransactionSurfaceOperation(
-    Operation *operation, const HardwareBindings &bindings,
-    bool requireResolved) const {
-  // The caller's bindings and resolution discipline reach every moved
-  // check (r8 review batch 1): the source stage passes the lexical module
-  // scope with requireResolved=false (definite facts only, legal unbound
-  // parameters defer their width-dependent parts), and the binding tier
-  // passes the actual bindings with requireResolved=true. A direct staged
-  // call may carry no caller scope at all; the rows then keep the
-  // pre-split native shape and bind the enclosing module themselves,
-  // because the template-type, receiver and payload selections below
-  // reject an absent owner scope silently instead of diagnosing.
-  HardwareBindings scope = bindings;
-  if (!scope.owner)
-    scope.owner = operation->getParentOfType<ModuleOp>();
-  if (auto method = dyn_cast<SourceMethodOp>(operation)) {
-    auto lexicalModule = method->getParentOp();
-    auto signature = method.getFunctionType();
-    auto parameters = method->getAttrOfType<ArrayAttr>("ac.parameters");
-    auto results = method->getAttrOfType<ArrayAttr>("ac.result_constraints");
-    // The contract-presence and count grammar stays native; re-check it so
-    // the rows below enumerate and index safely on directly staged calls.
-    if (!parameters || !results ||
-        parameters.size() != signature.getNumInputs() ||
-        results.size() != signature.getNumResults())
-      return method.emitOpError()
-             << "method source contract requires ac.parameters, "
-                "ac.result_constraints and matching none/single/nonempty tuple "
-                "ac.return_form";
-    for (auto [index, raw] : llvm::enumerate(parameters)) {
-      auto parameter = cast<DictionaryAttr>(raw);
-      if (failed(detail::verifySourceCallHardwareConstraint(
-              parameter.get("constraint"), signature.getInput(index), *this,
-              lexicalModule, method, "source method",
-              detail::SourceCallWidthMode::SymbolicFixedBits)))
-        return failure();
-    }
-    for (auto [index, raw] : llvm::enumerate(results))
-      if (failed(detail::verifySourceCallHardwareConstraint(
-              raw, signature.getResult(index), *this, lexicalModule, method,
-              "source method", detail::SourceCallWidthMode::SymbolicFixedBits)))
-        return failure();
-    SourceMethodView contract{lexicalModule, method, {}};
-    if (failed(verifySourceMethodFormalProposals(contract, method)))
-      return failure();
-    return guardYieldPredicate(*this, scope, method, requireResolved);
-  }
-  if (auto call = dyn_cast<SourceMethodCallOp>(operation)) {
-    if (failed(predicate(*this, call.getPath(), scope, call,
-                         "method call path", requireResolved)))
-      return failure();
-    // The caller's bindings resolve the actuals; the resolver derives the
-    // receiver's bindings from this call site (r8 review batch 1).
-    auto resolved = resolveSourceMethodCall(
-        call, scope,
-        [&](FlatSymbolRefAttr symbol) {
-          return lookupDefinition(symbol.getValue());
-        });
-    if (failed(resolved))
-      return failure();
-    auto calleeBindings = resolved->bindings;
-    auto signature = resolved->method.getFunctionType();
-    if (call.getArguments().size() != signature.getNumInputs() ||
-        call.getResults().size() != signature.getNumResults())
-      return call.emitOpError() << "method call arity must match signature";
-    auto check = [&](Type actual, Type formal) -> LogicalResult {
-      auto expected = resolveType(formal, calleeBindings, call);
-      auto supplied = resolveType(actual, scope, call);
-      if (failed(expected) || failed(supplied))
-        return failure();
-      if (!areEquivalentHardwareTypes(*expected, *supplied))
-        return call.emitOpError() << "method call payload type must match bound "
-                                    "receiver signature";
-      return success();
-    };
-    for (auto [actual, formal] :
-         llvm::zip(call.getArguments().getTypes(), signature.getInputs()))
-      if (failed(check(actual, formal)))
-        return failure();
-    for (auto [actual, formal] :
-         llvm::zip(call.getResultTypes(), signature.getResults()))
-      if (failed(check(actual, formal)))
-        return failure();
-    auto caller = call->getParentOfType<SourceMethodOp>();
-    return verifySourceFormalOwnerBindings(
-        call->getAttr("ac.formal_owner_bindings"), call.getArguments().size(),
-        resolved->method.getFormalProposals(),
-        caller ? caller.getFunctionType() : FunctionType(),
-        caller ? caller->getAttrOfType<ArrayAttr>("ac.formal_proposals")
-               : ArrayAttr(),
-        // State identities in retained historical summaries still have their
-        // own inventory. No legacy allocation operation can provide one here.
-        {},
-        call);
-  }
-  return operation->emitOpError()
-         << "operation is not a source Method or call";
 }
 
 } // namespace acir::ac
