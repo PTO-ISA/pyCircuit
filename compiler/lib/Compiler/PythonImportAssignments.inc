@@ -568,25 +568,6 @@ FailureOr<Value> Importer::replaceField(Value value, StringRef name,
                   TypeRange{type}, {})
       ->getResult(0);
 }
-FailureOr<std::optional<size_t>> Importer::addressDomainSlot(
-    StringRef formal, const AstNode &assignment, const AstNode &index) {
-  if (!activeRule)
-    return std::optional<size_t>();
-  std::optional<size_t> slot;
-  for (auto [i, witness] : llvm::enumerate(activeRule->domains)) {
-    if (!grantProof->charge(1 + assignment.path.size() + index.path.size()))
-      return error() << grantProof->failureReason();
-    if (witness.formal != formal ||
-        !sameSourceSite(witness.assignment, assignment) ||
-        !sameSourceSite(witness.occurrence, index))
-      continue;
-    if (slot)
-      return error() << "duplicate assignment-time address witness slot";
-    slot = i;
-  }
-  return slot;
-}
-
 LogicalResult Importer::validateAssignmentRoot(const AstNode &target,
                                                 const AstNode &node,
                                                 OpBuilder &at) {
@@ -611,8 +592,7 @@ LogicalResult Importer::validateAssignmentRoot(const AstNode &target,
 
 LogicalResult Importer::updateAssignment(
     TypedAccessPath &path, Value replacement, const AstNode &node, OpBuilder &at,
-    FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
-    SmallVectorImpl<Value> *boundIndices) {
+    FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values) {
   auto target = accessSite(path, 0);
   if (failed(target) || failed(validateAssignmentRoot(**target, node, at)))
     return failure();
@@ -666,9 +646,6 @@ LogicalResult Importer::updateAssignment(
   auto root = accessSite(path, path.steps.size());
   if (failed(root) || failed(validateAssignmentRoot(**root, node, at)))
     return failure();
-  if (boundIndices)
-    for (const auto &step : path.steps)
-      if (!step.field) boundIndices->push_back(step.index);
   return bindLocalValues({{path.name(), std::nullopt}}, {replacement}, node,
                          at, symbol, values);
 }

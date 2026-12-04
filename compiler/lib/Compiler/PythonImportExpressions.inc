@@ -320,13 +320,6 @@ if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
     return error() << "Rule value registration requires one ordinary result";
   return results->front();
 }
-if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
-    local.contains(node.child("func").string("id"))) {
-  if (activeValueHelper)
-    return error() << "pure helper cannot instantiate a module";
-  else
-    return directModuleCall(node, at, ownerSymbol, values, instances);
-}
 if (node.kind() == "Subscript") {
   auto base = expression(node.child("value"), at, ownerSymbol, values,
                          instances, {}, captures);

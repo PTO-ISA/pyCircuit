@@ -2096,20 +2096,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
   return success();
 }
 
-bool Importer::isModuleInstanceHandle(Value value) const {
-  auto instance =
-      value ? value.getDefiningOp<ac::InstanceOp>() : ac::InstanceOp();
-  if (!instance)
-    return false;
-  auto site = directCallSites.find(instance.getOccurrence());
-  // Tuple elements are independent ordinary data bindings. A whole scalar or
-  // Struct call result retains its instance identity, including direct aliases.
-  return site != directCallSites.end() &&
-         site->second.op == instance.getOperation() && site->second.bound &&
-         site->second.callee &&
-         site->second.callee->returnShape != ReturnShape::Tuple;
-}
-
 LogicalResult
 Importer::validateModuleStatement(const AstNode &statement,
                                   const ModuleStatementContext &context) {
@@ -2144,8 +2130,8 @@ Importer::validateModuleStatement(const AstNode &statement,
       return forEachAssignmentLeaf(
           lhs, [&](const AstNode &leaf) -> LogicalResult {
             StringRef name = assignmentRoot(leaf);
-            bool boundInstance =
-                isModuleInstanceHandle(context.values.lookup(name));
+            Value value = context.values.lookup(name);
+            bool boundInstance = value && isa<ac::ModuleRefType>(value.getType());
             if (name.empty() || boundInstance ||
                 context.protectedNames.contains(name) ||
                 context.instances.contains(name) || names.contains(name) ||

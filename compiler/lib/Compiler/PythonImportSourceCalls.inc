@@ -52,81 +52,6 @@ FailureOr<DictionaryAttr> Importer::sourceConstraint(const Port &port) {
     fields.push_back(b.getNamedAttr("domain", domain));
   return b.getDictionaryAttr(fields);
 }
-FailureOr<CallableDecl> Importer::callable(const AstNode &function) {
-  auto binding = lookupBinding(function);
-  if (!binding || binding->category != BindingCategory::Module)
-    return error() << "direct call requires an unshadowed module declaration";
-  if (auto found = local.find(function.string("id"));
-      found != local.end() && modules[found->second].system)
-    return error() << "@system is root-only and cannot be called as a child";
-  if (binding->declaration &&
-      binding->declaration->getAttrOfType<StringAttr>("ac.root_kind"))
-    return error() << "@system is root-only and cannot be called as a child";
-  CallableDecl result;
-  result.symbol = binding->symbol;
-  ArrayAttr parameters, constraints;
-  DictionaryAttr domain;
-  if (auto found = local.find(function.string("id")); found != local.end()) {
-    const ModuleDecl &decl = modules[found->second];
-    if (!llvm::any_of(decl.sourceCallAttrs, [](NamedAttribute attr) {
-          return attr.getName() == "ac.return_form";
-        }))
-      return error() << "direct module value calls require a typed scalar, "
-                        "Struct or tuple return";
-    auto signature = moduleSignatureAttrs(decl);
-    if (failed(signature))
-      return failure();
-    result.signature = *signature;
-    result.returnShape = decl.returnShape;
-    for (auto attr : decl.sourceCallAttrs) {
-      if (attr.getName() == "ac.parameters")
-        parameters = cast<ArrayAttr>(attr.getValue());
-      if (attr.getName() == "ac.result_constraints")
-        constraints = cast<ArrayAttr>(attr.getValue());
-      if (attr.getName() == "ac.domain_inputs")
-        domain = cast<DictionaryAttr>(attr.getValue());
-    }
-  } else {
-    return error() << "direct module call requires complete validated "
-                      "source-call metadata";
-  }
-  for (Attribute raw : parameters) {
-    auto parameter = cast<DictionaryAttr>(raw);
-    result.inputs.push_back(
-        sourceCallPort(parameter.getAs<DictionaryAttr>("constraint"),
-                       parameter.getAs<StringAttr>("name").getValue(),
-                       function));
-  }
-  for (Attribute raw : constraints)
-    result.results.push_back(
-        sourceCallPort(cast<DictionaryAttr>(raw), "", function));
-  result.needsDomain = !domain.empty();
-  return result;
-}
-
-FailureOr<CallableDecl> Importer::resolveModuleCall(
-    const AstNode &call, FlatSymbolRefAttr parent) {
-  auto result = callable(call.child("func"));
-  if (failed(result))
-    return failure();
-  auto parameters = bindParameters(result->signature, call, parent,
-                                    /*directCall=*/true);
-  auto types = bindTypeArguments(result->signature, call, parent);
-  if (failed(parameters) || failed(types))
-    return failure();
-  result->parameters = std::move(*parameters);
-  result->typeArguments = std::move(*types);
-  for (auto *ports : {&result->inputs, &result->results})
-    for (Port &port : *ports) {
-      auto resolved = substitute(port.type, result->signature,
-                                  result->parameters, result->typeArguments);
-      if (failed(resolved))
-        return failure();
-      port.type = *resolved;
-    }
-  return result;
-}
-
 Port Importer::sourceCallPort(DictionaryAttr constraint, StringRef name,
                              const AstNode &callSite) const {
   StringRef kind = constraint.getAs<StringAttr>("source_kind").getValue();
@@ -240,34 +165,4 @@ FailureOr<SmallVector<AstNode>> Importer::moduleActuals(
       return error() << "missing or unsupported direct module argument for parameter '"
                      << names[index] << "'";
   return actuals;
-}
-FailureOr<ArrayAttr> Importer::bindModuleReferences(
-    DictionaryAttr signature, const AstNode &call,
-    llvm::StringMap<Instance *> &instances) {
-  auto actuals = moduleActuals(signature, call);
-  if (failed(actuals)) return failure();
-  SmallVector<Attribute> bindings;
-  auto refs = signature.getAs<ArrayAttr>("ac.reference_parameters");
-  for (Attribute raw : refs ? refs : b.getArrayAttr({})) {
-    auto row = cast<DictionaryAttr>(raw);
-    auto actual = (*actuals)[row.getAs<IntegerAttr>("position").getInt()];
-    auto found = actual.kind() == "Name" ? instances.find(actual.string("id")) : instances.end();
-    if (found == instances.end())
-      return error() << "module reference actual must name an existing static Module instance";
-    const Instance &instance = *found->second;
-    if (instance.callee != row.getAs<FlatSymbolRefAttr>("callee"))
-      return error() << "module reference actual has the wrong Module declaration";
-    SmallVector<NamedAttribute> receiver;
-    SmallVector<Attribute> path;
-    if (!instance.reference.empty())
-      receiver.push_back(b.getNamedAttr("reference", b.getStringAttr(instance.reference)));
-    else if (instance.op)
-      path.push_back(instance.op->getAttr("occurrence"));
-    else return error() << "module reference actual lacks allocation identity";
-    receiver.push_back(b.getNamedAttr("instance_path", b.getArrayAttr(path)));
-    bindings.push_back(b.getDictionaryAttr({
-        b.getNamedAttr("name", row.getAs<StringAttr>("name")),
-        b.getNamedAttr("receiver", b.getDictionaryAttr(receiver))}));
-  }
-  return b.getArrayAttr(bindings);
 }

@@ -77,7 +77,6 @@ struct ModuleDecl {
   FunctionType type;
   bool persistent = false;
   bool queueDomain = false;
-  SmallVector<NamedAttribute> sourceCallAttrs;
   bool behavioral = false;
   bool needsDomain = false;
   bool system = false;
@@ -117,15 +116,6 @@ struct SourceCallableDecl {
   bool autonomous = false;
   SmallVector<Value> actualFacts;
   SmallVector<DictionaryAttr> specializationAncestry;
-};
-struct CallableDecl {
-  FlatSymbolRefAttr symbol;
-  DictionaryAttr signature;
-  SmallVector<Attribute> parameters, typeArguments;
-  SmallVector<Port> inputs;
-  SmallVector<Port> results;
-  ReturnShape returnShape = ReturnShape::Struct;
-  bool needsDomain = false;
 };
 struct StateOwner {
   std::string name;
@@ -184,12 +174,6 @@ struct FixedCountShape {
 struct DirectCallSite {
   Operation *op;
   bool bound = false;
-  std::optional<CallableDecl> callee;
-};
-struct ForwardCallBinding {
-  DictionaryAttr site;
-  bool eligible = false;
-  unsigned ordinal = 0;
 };
 enum class IntegerBoundaryMode { Inferred, Representation, Range };
 struct BindingBoundary {
@@ -640,8 +624,7 @@ private:
   LogicalResult
   updateAssignment(TypedAccessPath &path, Value value, const AstNode &node,
                    OpBuilder &at, FlatSymbolRefAttr symbol,
-                   llvm::StringMap<Value> &values,
-                   SmallVectorImpl<Value> *boundIndices = nullptr);
+                   llvm::StringMap<Value> &values);
   FailureOr<std::optional<SmallVector<StringRef, 2>>>
   fixedResultTargets(const AstNode &assignment);
   StringRef fixedResultCall(const AstNode &node) const;
@@ -687,9 +670,6 @@ private:
                                    llvm::StringMap<Value> &values,
                                    llvm::StringMap<Instance *> &instances,
                                    SmallVectorImpl<Instance> &instanceStorage);
-  FailureOr<CallableDecl> callable(const AstNode &function);
-  FailureOr<CallableDecl> resolveModuleCall(const AstNode &call,
-                                           FlatSymbolRefAttr parent);
   FailureOr<DictionaryAttr> sourceConstraint(const Port &port);
   Port sourceCallPort(DictionaryAttr constraint, StringRef name,
                       const AstNode &callSite) const;
@@ -721,39 +701,9 @@ private:
                                     SmallVectorImpl<Instance> &instanceStorage);
   Instance *memoryInstance(Instance *instance) const;
   llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
-  FailureOr<Value> forwardModuleValue(StringRef name, FlatSymbolRefAttr symbol);
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
                                    bool allowScalar = false);
-  FailureOr<SmallVector<Value>> bindCallableArguments(
-      const AstNode &call, ArrayRef<Port> inputs, OpBuilder &at,
-      FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances,
-      ArrayRef<unsigned> deferredReferences = {});
-  LogicalResult bindCallableResults(
-      const AstNode &assignment, ValueRange results, OpBuilder &at,
-      FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
-      llvm::StringMap<Instance *> &instances,
-      const llvm::StringSet<> &forbidden,
-      llvm::StringMap<BindingBoundary> *boundaries = nullptr);
-  FailureOr<SmallVector<StringRef>> moduleResultTargets(
-      const AstNode &assignment, size_t arity);
-  FailureOr<bool> bindModuleResults(
-      const AstNode &assignment, OpBuilder &at, FlatSymbolRefAttr symbol,
-      llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances,
-      const llvm::StringSet<> &forbidden);
-  FailureOr<SmallVector<Value>> directModuleResults(
-      const AstNode &call, OpBuilder &at, FlatSymbolRefAttr symbol,
-      llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances);
-  LogicalResult registerDirectModuleHandle(
-      StringRef name, const AstNode &assignment, const CallableDecl &contract,
-      OpBuilder &at, FlatSymbolRefAttr symbol,
-      SmallVectorImpl<Instance> &storage,
-      llvm::StringMap<Instance *> &instances);
-  FailureOr<Value> directModuleCall(const AstNode &call, OpBuilder &at,
-                                    FlatSymbolRefAttr symbol,
-                                    llvm::StringMap<Value> &values,
-                                    llvm::StringMap<Instance *> &instances);
   FailureOr<SmallVector<Value>>
   lowerReturn(const ModuleDecl &decl, const AstNode &node, OpBuilder &at,
               llvm::StringMap<Value> &values,
@@ -876,14 +826,6 @@ private:
       const AstNode &node, const BindingBoundary &binding, OpBuilder &at,
       FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
       llvm::StringMap<Instance *> &instances);
-  FailureOr<Value> tableUpdate(Value table, Value index, Value replacement,
-                               ArrayRef<Attribute> fieldPath,
-                               const AstNode &node, OpBuilder &at,
-                               FlatSymbolRefAttr owner,
-                               std::optional<size_t> domainSlot = std::nullopt);
-  FailureOr<std::optional<size_t>> addressDomainSlot(StringRef formal,
-                                                     const AstNode &assignment,
-                                                     const AstNode &index);
   FailureOr<SourceIndexAdmission> proveIndex(Value table, Value index, const AstNode &node);
   LogicalResult proveIndexExtent(Value index, uint64_t extent,
                                  const AstNode &node, StringRef indexedKind);
@@ -953,7 +895,6 @@ private:
                                 const llvm::StringSet<> &protectedNames);
   LogicalResult validateModuleStatement(const AstNode &statement,
                                         const ModuleStatementContext &context);
-  bool isModuleInstanceHandle(Value value) const;
   // Source assertion sites only. A structural rule publishes its observations
   // through the module-level instrumentation pass, so the rule result suffix it
   // reserves must not include them.
@@ -1058,8 +999,6 @@ private:
   FailureOr<DictionaryAttr> moduleSignatureAttrs(const ModuleDecl &target);
   FailureOr<SmallVector<AstNode>> moduleActuals(DictionaryAttr signature,
                                                 const AstNode &call);
-  FailureOr<ArrayAttr> bindModuleReferences(DictionaryAttr signature,
-      const AstNode &call, llvm::StringMap<Instance *> &instances);
   FailureOr<SmallVector<Attribute>> bindParameters(DictionaryAttr calleeAttrs,
                                                  const AstNode &call,
                                                  FlatSymbolRefAttr parent,
@@ -1189,10 +1128,8 @@ private:
   }
   SmallVector<MemoryCallPlan, 0> memoryPlans;
   llvm::StringSet<> memoryResultNames;
-  unsigned directCallOrdinal = 0;
   llvm::DenseMap<DictionaryAttr, DirectCallSite> directCallSites;
   llvm::DenseSet<DictionaryAttr> structuralCallSites;
-  llvm::StringMap<ForwardCallBinding> forwardCallBindings;
   llvm::StringSet<> queueResultNames;
   llvm::StringMap<unsigned> queueNameWrites;
   ModuleDecl *activeBehavioralDecl = nullptr;
@@ -3049,7 +2986,6 @@ Importer::moduleSignatureAttrs(const ModuleDecl &target) {
       b.getNamedAttr("function_type", TypeAttr::get(target.type)),
       b.getNamedAttr("input_names", portNames(b, target.inputs)),
       b.getNamedAttr("output_names", portNames(b, target.outputs))};
-  llvm::append_range(attrs, target.sourceCallAttrs);
   if (target.executionModel)
     attrs.push_back(b.getNamedAttr("ac.execution_model", target.executionModel));
   if (target.references && !target.references.empty())
@@ -3560,8 +3496,11 @@ FailureOr<Value> Importer::expression(
   if (queueCall(node))
     return error() << "queue allocation requires a direct module-body "
                       "three-name Tuple assignment";
-  if (moduleCall(node))
-    return directModuleCall(node, at, ownerSymbol, values, instances);
+  if (moduleCall(node)) {
+    if (activeValueHelper)
+      return error() << "pure helper cannot instantiate a module";
+    return error() << "Module calls must bind at a Module graph statement";
+  }
 #include "PythonImportExpressions.inc"
   if (staticOnly(staticOnly, node) &&
       (!expected || isa<ac::BitsType>(*expected))) {
@@ -3681,11 +3620,6 @@ FailureOr<Value> Importer::expression(
           return error() << "generated physical domain pin '"
                          << node.string("id") << "' is not a source value";
     auto found = values.find(node.string("id"));
-    if (found == values.end() && activeBehavioralDecl &&
-        activeBehavioralDecl->symbol == ownerSymbol &&
-        isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()) &&
-        forwardCallBindings.contains(node.string("id")))
-      return forwardModuleValue(node.string("id"), ownerSymbol);
     if (found == values.end())
       return error() << "unknown hardware value '" << node.string("id") << "'";
     return found->second;
@@ -4330,14 +4264,6 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
         return state->second.type;
     }
     auto found = values.find(node.string("id"));
-    if (found == values.end() && activeBehavioralDecl &&
-        activeBehavioralDecl->symbol == ownerSymbol &&
-        forwardCallBindings.contains(node.string("id"))) {
-      auto value = forwardModuleValue(node.string("id"), ownerSymbol);
-      if (failed(value))
-        return failure();
-      return value->getType();
-    }
     if (found == values.end())
       return error() << "unknown hardware value '" << node.string("id") << "'";
     return found->second.getType();
