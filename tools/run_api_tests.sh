@@ -34,6 +34,7 @@ nightly_python_tests=(
   tests/system/test_driver_compile_link.py
   tests/system/test_source_compile_publication.py
   tests/system/test_source_assertion_controls.py
+  tests/system/test_sac_authored_checks.py
   tests/system/test_source_numeric_expressions.py
   tests/system/test_source_numeric_next.py
   tests/system/test_masked_next_register.py

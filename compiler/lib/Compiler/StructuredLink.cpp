@@ -116,6 +116,144 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
   return success();
 }
 
+// SAC carries one authored assertion row per source site. A registered
+// template or a private specialization may have several bodies for that site.
+LogicalResult verifyAuthoredAssertions(sac::ModuleOp module, DictionaryAttr owner,
+                                       ArrayAttr group, bool compact,
+                                       ac::detail::SourceCheckBudget &budget) {
+  if (!group && !compact)
+    return success();
+
+  Builder builder(module.getContext());
+  using Sites = llvm::SetVector<Attribute>;
+  struct Callable {
+    Operation *operation;
+    ArrayAttr declaration;
+    StringAttr oldTemplate;
+    Sites present;
+  };
+  SmallVector<Callable> callables;
+  DenseMap<ArrayAttr, Sites> byDeclaration;
+  SmallVector<size_t, 2> depths;
+  for (Operation &op : module.getBody().front()) {
+    if (!isa<sac::MethodOp, sac::RuleOp>(op))
+      continue;
+    if (failed(budget.debit(1, &op)))
+      return failure();
+    ArrayAttr declaration;
+    StringAttr oldTemplate;
+    if (auto row = op.getAttrOfType<DictionaryAttr>("template")) {
+      declaration = row.getAs<ArrayAttr>("declaration_path");
+      if (!declaration)
+        oldTemplate = row.getAs<StringAttr>("callee");
+    } else if (auto occurrence = op.getAttrOfType<DictionaryAttr>("occurrence")) {
+      if (auto site = occurrence.getAs<DictionaryAttr>("site"))
+        declaration = site.getAs<ArrayAttr>("ast_path");
+    }
+    if (declaration) {
+      if (declaration.empty())
+        declaration = {};
+      else if (byDeclaration.try_emplace(declaration).second &&
+               !llvm::is_contained(depths, declaration.size()))
+        depths.push_back(declaration.size());
+    }
+    callables.push_back({&op, declaration, oldTemplate, {}});
+  }
+
+  llvm::sort(depths, std::greater<size_t>());
+  llvm::MapVector<DictionaryAttr, LocationAttr> authored;
+  if (group && failed(ac::detail::readAuthoredSites(
+                   owner, builder.getArrayAttr({group}),
+                   [&](ac::detail::AuthoredSite row) -> LogicalResult {
+      if (failed(budget.debit(1, module)))
+        return failure();
+      if (row.operation.getValue() != "ac.expect")
+        return success();
+      auto site = row.occurrence.getAs<DictionaryAttr>("site");
+      auto path = site.getAs<ArrayAttr>("ast_path");
+      if (!authored.try_emplace(site, row.location).second)
+        return module.emitOpError("duplicate authored SAC assertion");
+      for (size_t depth : depths) {
+        if (depth >= path.size())
+          continue;
+        if (failed(budget.debit(depth, module)))
+          return failure();
+        auto prefix = builder.getArrayAttr(path.getValue().take_front(depth));
+        auto declared = byDeclaration.find(prefix);
+        if (declared != byDeclaration.end()) {
+          declared->second.insert(site);
+          break;
+        }
+      }
+      return success();
+    }, [&] { return module.emitOpError(); })))
+    return failure();
+
+  auto missing = [&](Operation *callable, DictionaryAttr site) -> LogicalResult {
+    Location location = callable->getLoc();
+    if (auto source = authored.lookup(site))
+      location = source;
+    auto error = mlir::emitError(
+        location, "authored assertion is missing from its SAC callable body");
+    error.attachNote(callable->getLoc()) << "SAC callable declared here";
+    return failure();
+  };
+  DenseSet<Attribute> present;
+  DenseMap<StringAttr, const Callable *> oldTemplates;
+  for (auto &callable : callables) {
+    Sites *scope = callable.declaration
+                       ? &byDeclaration.find(callable.declaration)->second
+                       : nullptr;
+    auto walked = callable.operation->walk([&](sac::EffectOp effect) {
+      if (effect.getKind() != "assert")
+        return WalkResult::advance();
+      if (failed(budget.debit(1, effect)))
+        return WalkResult::interrupt();
+      auto site = effect.getSiteAttr();
+      if (!site || !authored.count(site) || (scope && !scope->contains(site))) {
+        effect.emitOpError("assertion has no authored site in its SAC callable");
+        return WalkResult::interrupt();
+      }
+      if (!callable.present.insert(site)) {
+        effect.emitOpError("duplicate authored assertion in its SAC callable");
+        return WalkResult::interrupt();
+      }
+      present.insert(site);
+      return WalkResult::advance();
+    });
+    if (walked.wasInterrupted())
+      return failure();
+    if (scope && scope->size() != callable.present.size()) {
+      for (auto site : *scope)
+        if (!callable.present.contains(site))
+          return missing(callable.operation, cast<DictionaryAttr>(site));
+    }
+    if (callable.oldTemplate) {
+      auto [first, inserted] = oldTemplates.try_emplace(callable.oldTemplate, &callable);
+      if (inserted)
+        continue;
+      const auto &other = *first->second;
+      for (auto site : other.present) {
+        if (failed(budget.debit(1, callable.operation)))
+          return failure();
+        if (!callable.present.contains(site))
+          return missing(callable.operation, cast<DictionaryAttr>(site));
+      }
+      for (auto site : callable.present) {
+        if (failed(budget.debit(1, other.operation)))
+          return failure();
+        if (!other.present.contains(site))
+          return missing(other.operation, cast<DictionaryAttr>(site));
+      }
+    }
+  }
+  if (present.size() != authored.size())
+    for (const auto &entry : authored)
+      if (!present.contains(entry.first))
+        return missing(module, entry.first);
+  return success();
+}
+
 void walkNominalTypes(Operation &op,
                       llvm::function_ref<void(ac::StructType)> onStruct,
                       llvm::function_ref<void(ac::EnumType)> onEnum) {
@@ -844,6 +982,7 @@ private:
           failed(verify(unit.body)) || failed(verify(unit.header)))
         return failure();
       auto owner = unit.body->getAttrOfType<DictionaryAttr>("ac.source_owner");
+      bool compact = unit.body->hasAttr("sac.compact");
       if (!admittedOwners_.insert(owner).second)
         return unit.body.emitOpError("duplicate SAC source owner in link input");
       auto expected = extractStructuredSourceInterface(unit.body);
@@ -893,6 +1032,9 @@ private:
           return op.emitOpError("SAC top-level declaration requires a symbol");
         operationOwners_[&op] = owner;
         if (auto module = dyn_cast<sac::ModuleOp>(op)) {
+          if (failed(verifyAuthoredAssertions(module, owner, sourceSites_.lookup(&op),
+                                             compact, authoredCheckBudget_)))
+            return failure();
           if (!modules_.try_emplace(module.getSymName(), module).second)
             return module.emitOpError("duplicate module definition in link input");
         } else if (auto function = dyn_cast<func::FuncOp>(op)) {
@@ -1420,6 +1562,7 @@ private:
   llvm::StringMap<Operation *> originalModules_;
   DenseMap<std::pair<Operation *, Attribute>, sac::ModuleOp> specializations_;
   DenseSet<Operation *> activeSpecializations_;
+  ac::detail::SourceCheckBudget authoredCheckBudget_{ac::HardwareSourceCheckLimits{}};
   ac::detail::SourceCheckBudget specializationBudget_{ac::HardwareSourceCheckLimits{}};
   unsigned nextIntegerSpecialization_ = 0;
   OwningOpRef<sac::ModuleOp> projectedRoot_;

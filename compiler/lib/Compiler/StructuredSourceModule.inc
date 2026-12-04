@@ -3077,7 +3077,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         "sac.method", handles, {},
         {at.getNamedAttr("sym_name", callableName),
          at.getNamedAttr("sym_visibility", at.getStringAttr("private")),
-         at.getNamedAttr("function_type", TypeAttr::get(bound.type))},
+         at.getNamedAttr("function_type", TypeAttr::get(bound.type)),
+         at.getNamedAttr(
+             "occurrence", sourceOccurrence(at, decl.symbol, callee.declaration))},
         callee.syntax.guard ? 2 : 1);
     if (failed(emitRuleRegion(method->getRegion(0), bound, callee.declaration,
                               false, true, captures, boundStates)) ||
@@ -3185,6 +3187,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  at.getNamedAttr(
                      "callee",
                      at.getStringAttr(calleeName)),
+                 at.getNamedAttr(
+                     "declaration_path",
+                     sourceOccurrence(at, decl.symbol, callable.declaration)
+                         .getAs<DictionaryAttr>("site").get("ast_path")),
                  at.getNamedAttr(
                      "site",
                      sourceOccurrence(at, decl.symbol, call))}))},
