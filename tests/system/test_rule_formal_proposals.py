@@ -193,6 +193,150 @@ def test_table_field_writers_obey_their_address_grants(tmp_path):
     assert final.read_bytes() == original
 
 
+def _verified_generic_final(tmp_path, text):
+    source = tmp_path / "design.py"
+    source.write_text(text, encoding="utf-8")
+    unit, graph, final = (tmp_path / name for name in ("unit", "gfir", "final.ac"))
+    _ok(_compile(tmp_path, source.name, unit, ir="sac"))
+    _ok(_cli("link", "--ir", "structured", str(unit), "--top", "checks.design.Top",
+             "--target", "gfir", "-o", str(graph)))
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
+    optimizer = str(_install() / "bin/pycircuit-opt")
+    return _ok(_run([optimizer, str(final), "--ac-verify-hardware", "--mlir-print-op-generic"]))
+
+
+def _native_operands(line):
+    return re.search(r'"ac\.[\w.]+"\(([^)]*)\)', line)[1].split(", ")
+
+
+def _replace_native_operand(line, index, value):
+    operands = _native_operands(line)
+    updated = list(operands)
+    assert operands[index] != value
+    updated[index] = value
+    return line.replace(f"({', '.join(operands)})", f"({', '.join(updated)})", 1)
+
+
+def _reject_forged_final(tmp_path, original, name, operation, changed, diagnostic):
+    assert changed != operation and original.count(operation) == 1
+    forged = tmp_path / (name + ".ac")
+    forged.write_text(original.replace(operation, changed, 1), encoding="utf-8")
+    optimizer = str(_install() / "bin/pycircuit-opt")
+    _ok(_run([optimizer, str(forged), "--mlir-print-op-generic"]))
+    output = tmp_path / (name + ".out.ac")
+    verified = _run([optimizer, str(forged), "--ac-verify-hardware", "-o", str(output)])
+    assert verified.returncode == 1 and diagnostic in verified.stderr, verified.stderr
+    assert not output.exists()
+
+
+def test_write_domain_proof_binds_exact_address_rhs_and_committed_q(tmp_path):
+    fixture = (
+        FIXTURE.parents[2]
+        / "compiler/lit/Source/Inputs/source_check_execution/address_grants.py"
+    )
+    source = (
+        fixture.read_text(encoding="utf-8")
+        .replace("ac.u8", "ac.u4")
+        .replace("i: ac.u1, j: ac.u1", "i: ac.u4, j: ac.u4")
+        .replace("ac.table[2, Entry]", "ac.table[16, Entry]")
+        .replace("^ 255", "^ 15")
+    )
+    actual = _verified_generic_final(tmp_path, source)
+    lines = actual.splitlines()
+    selected = next(
+        i for i, line in enumerate(lines)
+        if '"ac.table.map"(' in line and "array<i32: 4, 0>" in line
+    )
+    _, _, address, payload, _ = re.findall(r"(%arg\d+):", lines[selected + 1])
+    extract = lines[selected + 2]
+    assert '"ac.bits.extract"(' in extract and _native_operands(extract) == [address]
+    equality = lines[selected + 3]
+    assert '"ac.bits.compare"(' in equality and 'predicate = "eq"' in equality
+    merge = lines[selected + 4]
+    assert '"ac.value.merge"(' in merge and _native_operands(merge)[2] == payload
+    storage = next(
+        line for line in lines
+        if '"ac.collection"(' in line and 'instance_name = "entries"' in line
+    )
+    committed = re.search(r"(%\d+) =", storage)[1]
+    initial = _native_operands(storage)[4]
+    composition = next(
+        line for line in lines
+        if '"ac.table.map"(' in line and "array<i32: 5, 0>" in line
+        and _native_operands(line)[0] == committed
+    )
+    for name, operation, changed, diagnostic in (
+        ("rhs-as-address", extract, _replace_native_operand(extract, 0, payload),
+         "selected-write equality changes its full address operand"),
+        ("address-as-rhs", merge, _replace_native_operand(merge, 2, address),
+         "selected-write data/mask does not share the exact address and selected field"),
+        ("case-equality", equality, equality.replace('predicate = "eq"', 'predicate = "case_eq"'),
+         "selected-write address requires ordinary four-state equality"),
+        ("initial-instead-of-table-q", composition, _replace_native_operand(composition, 0, initial),
+         "write-domain unordered old-Q origin differs"),
+    ):
+        _reject_forged_final(tmp_path, actual, name, operation, changed, diagnostic)
+
+
+def test_cross_instance_commit_proof_binds_actual_owner_and_old_q(tmp_path):
+    actual = _verified_generic_final(tmp_path, """\
+import pycircuit as ac
+
+@ac.struct
+class Word:
+    value: ac.u8
+
+@ac.struct
+class Pair:
+    left: ac.u8
+    right: ac.u8
+
+@ac.module
+def Cell() -> Word:
+    state: ac.u8 = 0
+    @ac.method
+    def write(value: ac.u8) -> None:
+        state = value
+    return Word(value=state)
+
+@ac.module
+def Top(a: ac.u8, b: ac.u8) -> Pair:
+    left = Cell()
+    right = Cell()
+    @ac.rule
+    def drive() -> None:
+        left.write(a)
+        right.write(b)
+    return Pair(left=left.value, right=right.value)
+""")
+    allocations = {
+        name: next(
+            line for line in actual.splitlines()
+            if '"ac.instance"(' in line and f'instance_name = "{name}"' in line
+        )
+        for name in ("state", "left", "right")
+    }
+    sibling_inputs = _native_operands(allocations["right"])
+    for index, role in ((2, "data"), (3, "enable")):
+        left = allocations["left"]
+        _reject_forged_final(
+            tmp_path, actual, f"foreign-owner-{role}", left,
+            _replace_native_operand(left, index, sibling_inputs[index]),
+            f"write-domain single whole-owner {role} origin differs",
+        )
+    storage = allocations["state"]
+    committed = re.search(r"(%\d+) =", storage)[1]
+    incoming = next(
+        line for line in actual.splitlines()
+        if '"ac.value.merge"(' in line and _native_operands(line)[0] == committed
+    )
+    _reject_forged_final(
+        tmp_path, actual, "initial-instead-of-owner-q", incoming,
+        _replace_native_operand(incoming, 0, _native_operands(storage)[4]),
+        "write-domain incoming old-Q origin differs",
+    )
+
+
 def test_partial_table_formals_preserve_rows_and_unknown_payloads(tmp_path):
     source = tmp_path / "table sources"
     source.mkdir()
