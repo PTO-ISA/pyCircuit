@@ -18,7 +18,21 @@
 # RUN: %pycircuit_opt %t.foreign --gfir-verify -o %t.foreign.verified
 # RUN: %pycircuit_opt %t.foreign --gfir-recover-row-write -o %t.foreign.recovered
 # RUN: cmp %t.foreign.verified %t.foreign.recovered
+# Recover both private state owners, including a definition shared by two
+# instances. The wrapper observes the original state plus both other owners.
+# RUN: %python %inputs/structured-gfir-wrap-row-write.py %inputs/structured-gfir-recover-row-write.mlir > %t.nested
+# RUN: %pycircuit_opt %t.nested --gfir-recover-row-write --gfir-verify -o %t.nested.recovered
+# RUN: %FileCheck %s --check-prefix=NESTED --input-file=%t.nested.recovered
+# RUN: %pycircuit_opt %t.nested.recovered --gfir-recover-row-write -o %t.nested.twice
+# RUN: cmp %t.nested.recovered %t.nested.twice
+# RUN: %pycircuit_emit %t.nested --input-stage gfir --target cpp > %t.nested.json
+# RUN: %pycircuit_emit %t.nested.recovered --input-stage gfir --target cpp > %t.nested.explicit.json
+# RUN: cmp %t.nested.json %t.nested.explicit.json
+# RUN: %python %inputs/unpack_bundle.py %t.nested.json %t.nested.cpp
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; %cxx -std=c++20 -pthread -DPYC_TEST_NESTED_OWNERS -I%include -I%t.nested.cpp %inputs/structured-gfir-recover-row-write.cpp @%t.nested.cpp/sources.rsp "$RTLIB" -o %t.nested.exe && %t.nested.exe
 
 # RECOVERED: gfir.write @state["tag"]
 # RECOVERED: gfir.if
 # RECOVERED: gfir.write @state["rows"][%
+# NESTED-COUNT-2: gfir.write @state["rows"][%
+# NESTED-NOT: gfir.write @state["rows"][%

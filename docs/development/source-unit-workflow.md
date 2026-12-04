@@ -73,6 +73,25 @@ DUT uses ordinary `SimSystem::AddModule` registration and the same installed
 Runtime as final C++. The hardware path verifies physical storage and controls in
 HWIR before emitting final C++ or Verilog.
 
+For a combinational root with scalar Bits results, an optional native entry evaluates
+all results in one call. Generate it with `--input-stage gfir --target cpp --cpp-entry
+known-pure`. The generated root exposes `pyc_known_inputs`, `pyc_known_outputs` and
+the static function `pyc_try_evaluate_known(inputs, outputs)`. Fields use the same
+legalized port names and declaration order as the root. Scalar carriers hold up to
+64 bits and are interpreted at the declared GFIR width. A one-dimensional Bits
+Table input borrows its owning gfsim wire for the duration of the call; the caller
+must keep it alive and stable. The native function checks the selected rows and
+publishes every result together on success. A false return preserves the caller's
+output object. For four-state inputs, the ordinary root `Work()` checks scalar
+masks and selects the existing four-state evaluation when needed. The emitter
+diagnoses roots whose result dataflow cannot use this entry.
+
+In the module graph, `ac.table.view` with `kind = "rotate"` reorders the
+rows of a one-dimensional Table of Bits. For length `N` and static offset
+`k`, result row `i` contains source row `(i + k) mod N`, including its X/Z
+bits. A Rule can combine the rotated value with a new sample and write the
+result to a state variable to advance a delay line.
+
 ```mermaid
 flowchart LR
     G["Closed GFIR package"] --> V["Structured verification"]
@@ -107,8 +126,11 @@ With one worker or insufficient work, preparation runs on the calling thread.
 Behavioral C++ generation can recover an indexed `gfir.write` from a whole
 Struct assignment when SSA and verified module bindings prove that the Table
 field performs one indexed update on the same committed Table. The rewrite
-preserves sibling field writes and four-state guard and index semantics. The
-emitter verifies the rewritten package before emission. To inspect it or use
+preserves sibling field writes and four-state guard and index semantics.
+Recovery reaches private state owners through clocked Module calls, including
+definitions instantiated more than once. A pure producer whose signature is
+extended must have a single static instance in the package. The emitter
+verifies the rewritten package before emission. To inspect it or use
 it as input to hardware lowering, run
 `pycircuit-opt verified.gfir.mlir --gfir-recover-row-write -o recovered.gfir.mlir`.
 

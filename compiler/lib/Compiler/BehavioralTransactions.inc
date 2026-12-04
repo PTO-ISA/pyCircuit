@@ -981,6 +981,15 @@ LogicalResult BehavioralEmitter::emitBranch(
 
 #include "BehavioralNativeTransactions.inc"
 
+bool BehavioralEmitter::sharedRecordMirror(
+    const gfir::StructuredDefinition &definition) const {
+  // A child getter can run on another worker. Limit shared deferral to a
+  // local record that cannot be borrowed by an enclosing transaction.
+  return &definition != &program.definitions[program.rootIndex] &&
+         knownRecord(definition) && definition.incomingStates.empty() &&
+         definition.childStates.empty() && definition.clocked->boundVariables.empty();
+}
+
 LogicalResult
 BehavioralEmitter::declareClocked(raw_ostream &out,
                                  const gfir::StructuredDefinition &definition) {
@@ -1018,13 +1027,17 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
           return call.definition == program.rootIndex;
         });
       });
+  const bool sharedMirror = sharedRecordMirror(definition);
   for (unsigned index = 0; index < clocked.variables.size(); ++index) {
     auto variable = clocked.variables[index];
     auto type = common.cppType(variable.getInitial().getType(), variable);
     if (failed(type) || failed(emitInitial(out, variable, index)))
       return failure();
-    if (const auto *layout = recordLayout(definition, index))
-      declareRecordState(out, *layout, *type, index, known, deferMirror);
+    if (auto found = nativeTables.find(definition.module); found != nativeTables.end())
+      out << found->second.declaration;
+    else if (const auto *layout = recordLayout(definition, index))
+      declareRecordState(out, *layout, *type, index, known,
+                         deferMirror || sharedMirror, sharedMirror);
     else
       out << "  pyc_behavior::State<" << *type << "> " << stateName(index) << ";\n";
   }

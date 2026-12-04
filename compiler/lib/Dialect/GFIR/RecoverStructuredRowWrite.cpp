@@ -1,5 +1,7 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "pycircuit/Dialect/GFIR/StructuredTableMap.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -37,11 +39,12 @@ public:
     CallOp call;
   };
 
-  TableTrace(const StructuredProgram &program, const ac::HardwareAnalysis &analysis,
+  TableTrace(const StructuredProgram &program, const StructuredDefinition &owner,
+             const ac::HardwareAnalysis &analysis,
              unsigned state, StringAttr field, ac::TableType table, uint64_t size)
       : program(program), analysis(analysis), state(state), field(field),
         table(table), size(size) {
-    scopes.push_back({&program.definitions[program.rootIndex], {}});
+    scopes.push_back({&owner, {}});
   }
 
   std::optional<RowUpdate> trace(unsigned scope, unsigned index, unsigned depth = 0);
@@ -174,14 +177,14 @@ struct Recovery {
   TableTrace::Scope producer;
 };
 
-std::optional<Recovery> planRecovery(mlir::ModuleOp package,
-                                     const StructuredProgram &program) {
-  auto selected = program.root;
-  const auto &root = program.definitions[program.rootIndex];
-  if (selected.getKind() != "module" || !root.clocked || !root.incomingStates.empty() ||
-      !root.clockedCalls.empty() || root.hasChecks())
+std::optional<Recovery> planRecovery(const StructuredProgram &program,
+                                     const StructuredDefinition &owner,
+                                     const ac::HardwareAnalysis &analysis,
+                                     const llvm::StringMap<unsigned> &instances) {
+  if (!owner.clocked || !owner.incomingStates.empty() ||
+      !owner.clockedCalls.empty() || owner.hasChecks())
     return std::nullopt;
-  const auto &clocked = *root.clocked;
+  const auto &clocked = *owner.clocked;
   if (clocked.rules.size() != 1 || !clocked.fifos.empty() || !clocked.memories.empty())
     return std::nullopt;
   const auto &plan = clocked.rules.front();
@@ -207,7 +210,6 @@ std::optional<Recovery> planRecovery(mlir::ModuleOp package,
       !argument.hasOneUse() || !type)
     return std::nullopt;
 
-  ac::HardwareAnalysis analysis(package);
   auto record = analysis.lookupStruct(type);
   if (!record)
     return std::nullopt;
@@ -231,14 +233,14 @@ std::optional<Recovery> planRecovery(mlir::ModuleOp package,
   if (!table || recovery.otherFields.empty())
     return std::nullopt;
   auto next = rule.getCaptures()[recovery.capture];
-  auto wire = findWire(root, next, ArrayRef{recovery.tableField});
+  auto wire = findWire(owner, next, ArrayRef{recovery.tableField});
   if (!wire)
     return std::nullopt;
   auto size = analysis.getTableSize(table, {}, write);
   if (failed(size))
     return std::nullopt;
-  TableTrace trace(program, analysis, clocked.stateAccesses.lookup(write), recovery.tableField,
-                   table, *size);
+  TableTrace trace(program, owner, analysis, clocked.stateAccesses.lookup(write),
+                   recovery.tableField, table, *size);
   auto update = trace.trace(0, *wire);
   if (!update || !update->index)
     return std::nullopt;
@@ -248,12 +250,8 @@ std::optional<Recovery> planRecovery(mlir::ModuleOp package,
     // Extending a private Module signature requires a matching call for every
     // occurrence in the package. Only extend it when there is one occurrence.
     auto producer = recovery.producer.definition->module;
-    unsigned occurrences = 0;
-    package.walk([&](InstanceOp instance) {
-      if (instance.getCallee() == producer.getSymName())
-        ++occurrences;
-    });
-    if (occurrences != 1)
+    if (producer == program.definitions[program.rootIndex].module ||
+        instances.lookup(producer.getSymName()) != 1)
       return std::nullopt;
   }
   return recovery;
@@ -384,11 +382,32 @@ void applyRecovery(const Recovery &recovery) {
 } // namespace
 
 bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &program) {
-  auto recovery = planRecovery(package, program);
-  if (!recovery)
+  auto selected = program.root;
+  if (selected.getKind() != "module")
     return false;
-  applyRecovery(*recovery);
-  return true;
+
+  ac::HardwareAnalysis analysis(package);
+  llvm::StringMap<unsigned> instances;
+  package.walk([&](InstanceOp instance) { ++instances[instance.getCallee()]; });
+  llvm::BitVector visited(program.definitions.size());
+  SmallVector<unsigned> pending{program.rootIndex};
+  SmallVector<Recovery> recoveries;
+  while (!pending.empty()) {
+    unsigned index = pending.pop_back_val();
+    if (visited.test(index))
+      continue;
+    visited.set(index);
+    const auto &definition = program.definitions[index];
+    for (const auto &call : definition.clockedCalls)
+      pending.push_back(call.definition);
+    if (auto recovery = planRecovery(program, definition, analysis, instances))
+      recoveries.push_back(std::move(*recovery));
+  }
+  // Plans own disjoint Rules and can only extend a pure producer with a
+  // unique instance. Collect them before replacing any call used by analysis.
+  for (const auto &recovery : recoveries)
+    applyRecovery(recovery);
+  return !recoveries.empty();
 }
 
 } // namespace acir::gfir

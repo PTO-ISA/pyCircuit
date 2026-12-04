@@ -76,6 +76,83 @@ FailureOr<std::string> BehavioralEmitter::emitObservationMetadata(
          std::to_string(events) + ")";
 }
 
+// The native entry is an additive ABI for a complete, effect-free scalar
+// result group. Work remains the four-state boundary for ordinary callers.
+LogicalResult BehavioralEmitter::emitKnownPureRoot(raw_ostream &header, raw_ostream &work,
+                                                   ArrayRef<std::string> inputs,
+                                                   ArrayRef<std::string> outputs) {
+  const auto &definition = program.definitions[program.rootIndex];
+  auto module = definition.module;
+  auto type = module.getFunctionType();
+  auto entry = program.root;
+  if (entry.getKind() != "module" || isClocked(definition) || definition.hasChecks() ||
+      !definition.inputAvailability.empty() || !definition.outputAvailability.empty())
+    return module.emitOpError("known-pure requires a combinational root without checks or availability ports");
+  auto scalarWidth = [&](Type type) -> std::optional<unsigned> {
+    if (!isa<ac::BitsType>(type))
+      return std::nullopt;
+    auto width = analysis.getPackedWidth(type, {}, module);
+    if (failed(width) || !*width || *width > 64)
+      return std::nullopt;
+    return unsigned(*width);
+  };
+  auto rejectPort = [&]() -> LogicalResult {
+    return module.emitOpError("known-pure requires scalar Bits ports of up to 64 bits "
+                              "or one-dimensional Bits table inputs");
+  };
+  SmallVector<std::string> known, actuals;
+  OutputGroup group;
+  header << "  struct pyc_known_inputs {\n";
+  for (auto [i, input] : llvm::enumerate(type.getInputs())) {
+    auto name = inputs[i];
+    auto wires = definition.valueWires.find(module.getBody().front().getArgument(i));
+    if (wires == definition.valueWires.end() || wires->second.size() != 1)
+      return rejectPort();
+    group.inputs.push_back(wires->second.front());
+    if (auto table = dyn_cast<ac::TableType>(input)) {
+      if (table.getShape().size() != 1 || !scalarWidth(table.getElementType()))
+        return rejectPort();
+      header << "    const " << tableWireTypes.lookup(table) << " &" << name << ";\n";
+      actuals.push_back(name);
+    } else {
+      auto width = scalarWidth(input);
+      if (!width) return rejectPort();
+      header << "    " << nativeInteger(*width) << ' ' << name << ";\n";
+      known.push_back(name + ".isFullyKnown()");
+      actuals.push_back("static_cast<" + nativeInteger(*width).str() + ">(" +
+                        name + ".packed().value().value())");
+    }
+  }
+  SmallVector<unsigned> roots(type.getNumResults());
+  header << "  };\n  struct pyc_known_outputs {\n";
+  for (auto [i, result] : llvm::enumerate(type.getResults())) {
+    auto width = scalarWidth(result);
+    if (!width) return rejectPort();
+    header << "    " << nativeInteger(*width) << ' ' << outputs[i] << ";\n";
+  }
+  for (const auto &output : definition.outputs)
+    roots[output.port.port] = output.wire;
+  header << "  };\n  static bool pyc_try_evaluate_known(const pyc_known_inputs &pyc_inputs, "
+            "pyc_known_outputs &pyc_results) noexcept {\n";
+  SmallVector<unsigned> scalars, tables;
+  auto emitted = emitKnownOutputGroup(header, definition, group, roots, &scalars, &tables,
+                                      /*scalarResult=*/false, inputs);
+  if (failed(emitted)) return failure();
+  if (!*emitted)
+    return module.emitOpError("known-pure cannot represent the root's complete result dataflow");
+  header << "  }\n";
+  work << "  if (" << (known.empty() ? "true" : join(known, " && ")) << ") {\n"
+       << "    pyc_known_outputs pyc_out;\n"
+       << "    if (pyc_try_evaluate_known({" << join(actuals, ", ") << "}, pyc_out)) {\n";
+  for (auto [i, result] : llvm::enumerate(type.getResults())) {
+    auto name = outputs[i];
+    work << "      " << name << " = decltype(" << name << ")::known(gfsim::Bits<"
+         << *scalarWidth(result) << ">{pyc_out." << name << "});\n";
+  }
+  work << "      return;\n    }\n  }\n";
+  return success();
+}
+
 LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlineWork) {
   const auto &definition = program.definitions[program.rootIndex];
   auto root = definition.module;
@@ -190,6 +267,11 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     }
   }
 
+  std::string knownWork;
+  llvm::raw_string_ostream knownStream(knownWork);
+  if (knownPureEntry && failed(emitKnownPureRoot(header, knownStream, inputs, outputs)))
+    return failure();
+
   header << "private:\n  " << moduleName(program.rootIndex) << " pyc_body;\n";
   if (observes)
     header << "  pyc_observation_sink *pyc_sink_;\n"
@@ -205,7 +287,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   auto &work = inlineWork ? header : source;
   if (inlineWork)
     work << "inline ";
-  work << "void " << scopedName << "::Work() {\n";
+  work << "void " << scopedName << "::Work() {\n" << knownWork;
   if (isClocked(definition)) {
     work << "  try {\n";
     if (!definition.explicitDomains)

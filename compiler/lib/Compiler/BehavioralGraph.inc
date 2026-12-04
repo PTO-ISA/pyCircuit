@@ -56,6 +56,13 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     return graphLeaf(wire, read);
   }
   if (wire.state) {
+    if (auto plan = nativeTables.find(definition.module); plan != nativeTables.end()) {
+      auto field = plan->second.stateFields.find(wire.low);
+      if (field != plan->second.stateFields.end() && isa<ac::BitsType>(wire.type))
+        return instancePrefix.str() + stateName(*wire.state) + ".template scalar<" +
+               std::to_string(field->second) + ", " + std::to_string(wire.width) + ", " +
+               std::to_string(wire.low) + ">()";
+    }
     if (auto field = recordField(definition, wire, instancePrefix))
       return *field;
     return graphLeaf(wire, instancePrefix.str() + stateName(*wire.state) + ".value()");
@@ -69,6 +76,14 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     auto key = graphWire(get.getIndex(), definition, get, wire.dependencies);
     if (failed(key))
       return failure();
+    if (auto plan = nativeTables.find(definition.module); plan != nativeTables.end()) {
+      auto field = plan->second.stateFields.find(packedTable->low);
+      if (field != plan->second.stateFields.end())
+        return instancePrefix.str() + stateName(*packedTable->state) + ".template row<" +
+               std::to_string(field->second) + ", " + std::to_string(wire.width) + ", " +
+               std::to_string(packedTable->width / wire.width) + ", " +
+               std::to_string(packedTable->low) + ">(" + *key + ")";
+    }
     if (auto field = recordField(definition, *packedTable, instancePrefix))
       return graphLeaf(wire, "std::get<0>(pyc_behavior::lookup(" + *field + ", " + *key + "))");
     auto type = graphType(*packedTable, tableWireTypes);
@@ -78,7 +93,7 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
                  *key + "))";
     return graphLeaf(wire, value);
   }
-  if (isa<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp>(op)) {
+  if (isa<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp, ac::TableViewOp>(op)) {
     SmallVector<std::string> operands;
     for (Value value : op->getOperands()) {
       auto operand = graphWire(value, definition, op, wire.dependencies);
@@ -894,7 +909,13 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     const OutputGroup &group, ArrayRef<unsigned> roots,
     SmallVectorImpl<unsigned> *checkedInputs,
-    SmallVectorImpl<unsigned> *nativeTables, bool scalarResult) {
+    SmallVectorImpl<unsigned> *nativeTables, bool scalarResult,
+    std::optional<ArrayRef<std::string>> portNames) {
+  auto inputField = [&](unsigned index) {
+    if (!portNames) return wireName(index);
+    auto arg = cast<BlockArgument>(definition.wires[index].endpoint.value);
+    return (*portNames)[arg.getArgNumber()];
+  };
   auto forwarded = [&](unsigned index) {
     auto bits = forwardedBits(definition, index);
     return bits ? bits : forwardedTable(definition, index);
@@ -926,6 +947,7 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
   };
   struct TableRead {
     unsigned table, key;
+    uint64_t checkedSize;
     bool range;
   };
   llvm::DenseMap<unsigned, TableRead> tableReads;
@@ -964,12 +986,14 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
         auto elementWidth = analysis.getPackedWidth(table.getElementType(), {}, get);
         if (table.getShape().size() != 1 || !isa<ac::BitsType>(table.getElementType()) ||
             !source || !key || !tablePort(*source) || failed(size) ||
-            failed(keyWidth) || *keyWidth == 0 || *keyWidth >= 64 ||
-            (uint64_t{1} << *keyWidth) > *size ||
+            failed(keyWidth) || *keyWidth == 0 || *keyWidth > 64 ||
             failed(elementWidth) || *elementWidth == 0 || *elementWidth > 64)
           return false;
         bool range = cast<OpResult>(wire.endpoint.value).getResultNumber() == 1;
-        tableReads.try_emplace(index, TableRead{*source, *key, range});
+        bool needsBound = *keyWidth == 64 || (uint64_t{1} << *keyWidth) > *size;
+        if (needsBound && !portNames)
+          return false;
+        tableReads.try_emplace(index, TableRead{*source, *key, needsBound ? *size : 0, range});
         readsRows |= !range;
       } else if (!op || !isNativeScalar(*op, /*allowShifts=*/true)) {
         return false;
@@ -981,8 +1005,8 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
   }
   // Small singleton bridges already have a caller-side knownness check.
   // Keep their inlined closure smaller than an ordinary output group.
-  if (scalarResult ? operations.size() > minScalarOperations
-                   : inputs.empty() || operations.size() < minScalarOperations)
+  if (!portNames && (scalarResult ? operations.size() > minScalarOperations
+                                 : inputs.empty() || operations.size() < minScalarOperations))
     return false;
   for (unsigned root : roots)
     ++uses[origins[root]];
@@ -1011,7 +1035,10 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
     }
     expressions[input] = "pyc_native_" + std::to_string(input);
     out << "      const auto " << expressions[input] << " = ";
-    if (nativeTables)
+    if (portNames)
+      out << "pyc_behavior::limitBits<" << definition.wires[input].width
+          << ">(pyc_inputs." << inputField(input) << ')';
+    else if (nativeTables)
       out << "static_cast<std::uint64_t>(pyc_inputs." << wireName(input) << ')';
     else
       out << wireName(input) << ".value().value()";
@@ -1020,14 +1047,19 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
   for (unsigned index : operations) {
     const auto &wire = definition.wires[index];
     if (auto read = tableReads.find(index); read != tableReads.end()) {
+      const auto &key = expressions[origins[read->second.key]];
+      std::string inRange = read->second.checkedSize
+          ? "(" + key + " < " + std::to_string(read->second.checkedSize) + "ULL)" : "1ULL";
       if (read->second.range) {
-        expressions[index] = "1ULL";
+        expressions[index] = inRange;
       } else {
         auto row = "pyc_row_" + std::to_string(index);
+        if (read->second.checkedSize)
+          out << "      if (!" << inRange << ") return false;\n";
         out << "      const auto &" << row << " = ";
         if (nativeTables)
           out << "pyc_inputs.";
-        out << wireName(origins[read->second.table]) << ".element("
+        out << inputField(origins[read->second.table]) << ".element("
             << expressions[origins[read->second.key]] << ");\n"
             << "      if (!" << row << ".isFullyKnown()) "
             << (nativeTables ? "return false" : "break") << ";\n";

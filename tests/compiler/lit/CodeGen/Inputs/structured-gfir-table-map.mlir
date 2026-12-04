@@ -1,3 +1,4 @@
+#zero = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<0>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "table_map.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 #w1 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<1>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "table_map.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 #w2 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "table_map.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 #w3 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<3>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "table_map.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
@@ -32,8 +33,8 @@ module attributes {gfir.contract = 1 : i64} {
     %selected, %in_range = "ac.table.get"(%rows, %index) : (!Rows, !b4) -> (!b8, !b1)
     gfir.yield %row0, %row1, %row2, %selected, %in_range : !b8, !b8, !b8, !b8, !b1
   }
-  gfir.module @Top(%index: !b4, %base: !b8, %data: !b8, %enable: !b1) -> (!b8, !b8, !b8, !b8, !b1)
-      attributes {source_owner = {package = "", path = "table_map.py"}, input_names = ["index", "base", "data", "enable"], output_names = ["row0", "row1", "row2", "selected", "in_range"]} {
+  gfir.module @Top(%index: !b4, %base: !b8, %data: !b8, %enable: !b1) -> (!b8, !b8, !b8, !b8, !b1, !b8)
+      attributes {source_owner = {package = "", path = "table_map.py"}, input_names = ["index", "base", "data", "enable"], output_names = ["row0", "row1", "row2", "selected", "in_range", "next_row"]} {
     %rows = "ac.table.splat"(%base) {shape = [#w3]} : (!b8) -> !Rows
     gfir.instance @update of @Update
     gfir.instance @read of @Read
@@ -45,7 +46,10 @@ module attributes {gfir.contract = 1 : i64} {
       "ac.yield"(%row) : (!b8) -> ()
     }) {shape = [#w3], operandSegmentSizes = array<i32: 3, 0>} : (!Flags, !Rows, !Rows) -> !Rows
     %r0, %r1, %r2, %selected, %range = gfir.call @read(%chosen, %index) : (!Rows, !b4) -> (!b8, !b8, !b8, !b8, !b1)
-    gfir.yield %r0, %r1, %r2, %selected, %range : !b8, !b8, !b8, !b8, !b1
+    %rotated = "ac.table.view"(%chosen) {kind = "rotate", parameters = {axis = #zero, offset = #w4}} : (!Rows) -> !Rows
+    %index0 = "ac.bits.constant4"() {pattern = "00"} : () -> !b2
+    %next, %present = "ac.table.get"(%rotated, %index0) : (!Rows, !b2) -> (!b8, !b1)
+    gfir.yield %r0, %r1, %r2, %selected, %range, %next : !b8, !b8, !b8, !b8, !b1, !b8
   }
   gfir.root @Top kind "module" {domains = []}
 }

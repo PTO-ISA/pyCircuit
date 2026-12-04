@@ -266,8 +266,13 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return failure();
       continue;
     }
-    if (!isCombinational(&op) &&
-        !isa<ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp>(op))
+    if (auto view = dyn_cast<ac::TableViewOp>(op)) {
+      auto input = cast<ac::TableType>(view.getInput().getType());
+      if (view.getKind() != "rotate" || input.getShape().size() != 1 ||
+          !isa<ac::BitsType>(input.getElementType()))
+        return view.emitOpError("structured GFIR supports rank-one rotations of Bits rows");
+    } else if (!isCombinational(&op) &&
+               !isa<ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp>(op))
       return op.emitOpError("operation is unavailable in the structured GFIR graph");
     if (failed(hardware.verifyResolvedOperation(&op, {})))
       return failure();
