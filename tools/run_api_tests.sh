@@ -67,6 +67,8 @@ nightly_python_tests=(
   tests/system/test_rule_formal_proposals.py
   tests/system/test_rule_formal_demands.py
   tests/system/test_rule_writes_budget.py
+  tests/system/test_explicit_leaf_type_contract.py
+  tests/system/test_compact_loop_publication.py
   tests/system/test_rule_scf_control.py
   tests/system/test_saved_anchor.py
   tests/system/test_anchor_state_reset.py

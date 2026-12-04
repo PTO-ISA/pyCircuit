@@ -198,3 +198,46 @@ def Top(data: ac.u8) -> Out:
     assert result.returncode == 1
     assert "structured GFIR combinational cycle in field dependencies" in result.stderr
     assert not final.exists()
+
+
+@pytest.mark.parametrize(
+    "width, owners, modules, physical",
+    ((8, 2, 1, True), (1_000_000, 32, 1, False), (1_000_000, 20, 2, True)),
+    ids=("small", "physical-budget", "selected-owner-only"),
+)
+def test_wide_write_grants_stay_compact_until_physical_refinement(
+    tmp_path: Path, width: int, owners: int, modules: int, physical: bool
+) -> None:
+    source = tmp_path / "wide.py"
+    body = [HEADER, _writer_rules(64, conditional=True)]
+    for ordinal in range(modules):
+        body.append(
+            f"@ac.module\ndef Top{ordinal}(p: ac.bits[{width}], data: ac.u8) -> Out:\n"
+        )
+        for owner in range(owners):
+            body.append(f"    v{owner}: ac.u8 = 0\n")
+            body.append(f"    put{2 * owner}(v{owner}, data, p == 0)\n")
+            body.append(f"    put{2 * owner + 1}(v{owner}, data, p == 1)\n")
+        body.append("    return Out(value=v0)\n")
+    source.write_text("".join(body), encoding="utf-8")
+    unit = tmp_path / "unit"
+    _ok(
+        _cli(
+            "compile", "-c", str(source), "--source-root", str(tmp_path),
+            "--package-prefix", "checks", "-o", str(unit),
+        )
+    )
+    graph = tmp_path / "saved"
+    _ok(_cli("link", str(unit), "--target", "gfir", "--top", "checks.wide.Top0", "-o", str(graph)))
+    graph_before = _files(graph)
+    assert b"gfir.module @checks.wide.Top1" not in b"".join(graph_before.values())
+    final = tmp_path / "final.ac"
+    result = _cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final))
+    assert _files(graph) == graph_before
+    if physical:
+        _ok(result)
+        assert final.is_file()
+    else:
+        assert result.returncode == 1
+        assert "work budget" in result.stderr
+        assert not final.exists()
