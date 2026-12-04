@@ -539,6 +539,44 @@ LogicalResult detail::verifyRoutedRegistration(
   return success();
 }
 
+LogicalResult detail::verifySourceEffectSpan(
+    const HardwareAnalysis &analysis, DictionaryAttr sourceOwner,
+    ArrayAttr invocation, DictionaryAttr location, Operation *site,
+    const std::function<LogicalResult(uint64_t, Operation *)> &debit) {
+  auto error = [&] { return site->emitOpError(); };
+  auto reference = site->getAttr("ac.source_site");
+  if (!reference) {
+    if (location.getAs<StringAttr>("path") != sourceOwner.getAs<StringAttr>("path"))
+      return error() << "source effect span must match logical owner SourceOwner";
+    return success();
+  }
+  StringRef kind;
+  if (auto observation = dyn_cast<SourceObserveOp>(site)) {
+    auto id = observation->getAttrOfType<DictionaryAttr>("ac.observation_id");
+    if (id && id.get("flattened_owner"))
+      kind = "ac.observe";
+  } else if (auto assertion = dyn_cast<SourceExpectOp>(site);
+             assertion && assertion.getKind() == "assert") {
+    kind = "ac.expect";
+  }
+  auto index = dyn_cast<DenseI32ArrayAttr>(reference);
+  if (kind.empty() || !invocation.empty() || !index ||
+      failed(payEffectMetadata(reference, site, debit)))
+    return error() << "authored source reference requires a flattened effect";
+  auto package = analysis.getPackage();
+  auto records = package->getAttrOfType<ArrayAttr>(sourceSitesAttr);
+  auto authored = lookupAuthoredSiteLocation(records, index, kind);
+  if (!authored || authoredSiteSpan(authored) != location)
+    return error() << "flattened effect span must equal its authored source reference";
+  auto lexicalOwner = cast<DictionaryAttr>(cast<ArrayAttr>(records[index[0]])[0]);
+  auto owners = package->getAttrOfType<ArrayAttr>("ac.source_units");
+  if (!owners || (debit && failed(debit(owners.size(), site))) ||
+      !llvm::is_contained(owners, lexicalOwner) ||
+      failed(verifySourceOwner(lexicalOwner, error)))
+    return error() << "flattened effect requires an admitted lexical SourceOwner";
+  return success();
+}
+
 FailureOr<detail::ResolvedSourceEffectOwner> detail::resolveSourceEffectOwner(
     const HardwareAnalysis &analysis, ModuleOp physical,
     const HardwareBindings &physicalBindings, DictionaryAttr registration,
@@ -659,30 +697,9 @@ FailureOr<detail::ResolvedSourceEffectOwner> detail::resolveSourceEffectOwner(
       failed(verifySourceOwner(sourceOwner,
                                [&] { return diagnosticSite->emitOpError(); })))
     return failure();
-  if (auto reference = diagnosticSite->getAttr("ac.source_site")) {
-    auto observation = dyn_cast<SourceObserveOp>(diagnosticSite);
-    auto identity = observation ? observation->getAttrOfType<DictionaryAttr>("ac.observation_id")
-                                : DictionaryAttr();
-    if (!identity || !identity.get("flattened_owner") || !invocation.empty() ||
-        !isa<DenseI32ArrayAttr>(reference) || failed(metadata(reference)))
-      return error() << "authored source reference requires a flattened observation";
-    auto package = analysis.getPackage();
-    auto records = package->getAttrOfType<ArrayAttr>(sourceSitesAttr);
-    auto index = cast<DenseI32ArrayAttr>(reference);
-    auto authored = lookupAuthoredSiteLocation(records, index, "ac.observe");
-    if (!authored || authoredSiteSpan(authored) != location)
-      return error() << "flattened observation span must equal its authored source reference";
-    auto row = cast<ArrayAttr>(records[index[0]]);
-    auto lexicalOwner = cast<DictionaryAttr>(row[0]);
-    auto owners = package->getAttrOfType<ArrayAttr>("ac.source_units");
-    if (!owners || failed(pay(owners.size(), observation)) ||
-        !llvm::is_contained(owners, lexicalOwner) ||
-        failed(verifySourceOwner(lexicalOwner, error)))
-      return error() << "flattened observation requires an admitted lexical SourceOwner";
-  } else if (location.getAs<StringAttr>("path") !=
-             sourceOwner.getAs<StringAttr>("path"))
-    return diagnosticSite->emitOpError()
-           << "source effect span must match logical owner SourceOwner";
+  if (failed(verifySourceEffectSpan(analysis, sourceOwner, invocation, location,
+                                    diagnosticSite, debit)))
+    return failure();
   return std::move(result);
 }
 

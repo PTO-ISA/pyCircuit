@@ -30,6 +30,11 @@ struct ResolvedSourceEffectOwner {
   HardwareBindings bindings;
   llvm::SmallVector<InstanceOp> path;
 };
+mlir::LogicalResult verifySourceEffectSpan(
+    const HardwareAnalysis &analysis, mlir::DictionaryAttr sourceOwner,
+    mlir::ArrayAttr invocation, mlir::DictionaryAttr location,
+    mlir::Operation *site,
+    const std::function<mlir::LogicalResult(uint64_t, mlir::Operation *)> &debit);
 mlir::FailureOr<ResolvedSourceEffectOwner> resolveSourceEffectOwner(
     const HardwareAnalysis &analysis, ModuleOp physical,
     const HardwareBindings &physicalBindings,
