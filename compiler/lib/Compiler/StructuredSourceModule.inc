@@ -991,9 +991,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     auto bindOutput = [&](Value value, const Port &port,
                           const AstNode &site) -> FailureOr<Value> {
       if (port.fixedBits && value.getType() != port.type &&
-          fixedValues.contains(value))
-        return unsignedBoundary(value, port.type, site, at, decl.symbol,
-                                /*allowFixedWidening=*/true);
+          fixedValues.contains(value)) {
+        auto converted = unsignedBoundary(value, port.type, site, at,
+                                          decl.symbol, /*allowFixedWidening=*/true);
+        if (failed(converted))
+          return failure();
+        value = *converted;
+      }
       return exactType(value, port.type, site, at);
     };
     if (decl.returnShape == ReturnShape::None) {
