@@ -10,7 +10,8 @@ struct StructuredProgram;
 namespace acir::compiler {
 
 mlir::FailureOr<FinalCppSourceParts>
-emitBehavioralCpp(mlir::ModuleOp package, const gfir::StructuredProgram &program);
+emitBehavioralCpp(mlir::ModuleOp package, const gfir::StructuredProgram &program,
+                  bool knownPureEntry = false);
 
 } // namespace acir::compiler
 #endif

@@ -178,6 +178,7 @@ constexpr llvm::StringLiteral behavioralCppSupport = R"cpp(#include <gfsim/byte_
 #include <gfsim/fifo.h>
 #include <gfsim/sync_mem.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -405,6 +406,15 @@ wire<table<T, Size>> splat(const wire<T> &element) noexcept {
   return result;
 }
 
+template <std::size_t Offset, class T, std::size_t Size>
+wire<table<T, Size>> rotate(const wire<table<T, Size>> &source) noexcept {
+  static_assert(Offset < Size);
+  wire<table<T, Size>> result;
+  std::rotate_copy(source.data(), source.data() + Offset, source.data() + Size,
+                   result.data());
+  return result;
+}
+
 template <std::size_t Size, unsigned IndexWidth>
 FourState<1> inRange(const wire<Bits<IndexWidth>> &index) noexcept {
   constexpr auto extentWidth = std::bit_width(Size);
@@ -531,7 +541,8 @@ auto bindRow(BoundState<Whole> owner, const Index &index) noexcept {
 
 constexpr llvm::StringLiteral behavioralRecordSupport = R"cpp(namespace pyc_behavior {
 
-template <class Wire, class Layout, bool Deferred = false> class RecordState {
+template <class Wire, class Layout, bool Deferred = false, bool Shared = false>
+class RecordState {
   using Image = Bits<Wire::width>;
   using Packed = typename Wire::packed_type;
 
@@ -551,24 +562,30 @@ public:
   using Candidate = typename Layout::Candidate;
 
   Layout fields;
-  const Wire &value() const noexcept {
-    if constexpr (Deferred) {
-      if (mirror_.dirty) {
-        mirror_.packed.emplace(KnownWire{mirror_.image});
-        mirror_.dirty = false;
-      }
-      return *mirror_.packed;
+  decltype(auto) value() const noexcept {
+    if constexpr (Shared) {
+      if (mirror_.dirty)
+        return Wire::fromPacked(Packed::known(mirror_.image));
+      return Wire(*mirror_.packed);
+    } else if constexpr (Deferred) {
+      materialize();
+      return static_cast<const Wire &>(*mirror_.packed);
     } else {
-      return mirror_;
+      return (mirror_);
     }
   }
 
   template <unsigned Low, unsigned Width, class Field>
   decltype(auto) readField(const Field &field) const noexcept {
-    if constexpr (std::is_integral_v<Field>)
+    if constexpr (Shared && std::is_integral_v<Field>) {
+      if (mirror_.dirty)
+        return FourState<Width>::known(gfsim::extract<Width>(mirror_.image, Low));
+      return slice<Width>(mirror_.packed->packed(), Low);
+    } else if constexpr (std::is_integral_v<Field>) {
       return slice<Width>(value().packed(), Low);
-    else
+    } else {
       return field.packed();
+    }
   }
 
   void prepare(const Level &enabled, const Candidate &candidate) {
@@ -604,7 +621,7 @@ public:
     if (!pending_)
       return false;
     if constexpr (Deferred)
-      value(); // Preserve the committed bits outside the partial edit.
+      materialize(); // Preserve committed bits outside the partial edit.
     fields.apply(packedMirror(), *pending_);
     return true;
   }
@@ -635,6 +652,13 @@ protected:
   }
 
 private:
+  void materialize() const noexcept {
+    if (mirror_.dirty) {
+      mirror_.packed.emplace(KnownWire{mirror_.image});
+      mirror_.dirty = false;
+    }
+  }
+
   Wire &packedMirror() noexcept {
     if constexpr (Deferred)
       return *mirror_.packed;
@@ -647,9 +671,9 @@ private:
   std::optional<Candidate> pending_;
 };
 
-template <class Wire, class Layout, bool Deferred = false>
-class KnownRecordState : public RecordState<Wire, Layout, Deferred> {
-  using Base = RecordState<Wire, Layout, Deferred>;
+template <class Wire, class Layout, bool Deferred = false, bool Shared = false>
+class KnownRecordState : public RecordState<Wire, Layout, Deferred, Shared> {
+  using Base = RecordState<Wire, Layout, Deferred, Shared>;
 
 public:
   void prepare(const Level &enabled, const typename Layout::Candidate &candidate) {

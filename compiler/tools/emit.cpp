@@ -7,6 +7,7 @@
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
@@ -98,7 +99,7 @@ bool structuredNeedsFourState(const acir::gfir::StructuredProgram &program) {
   return false;
 }
 
-LogicalResult emitStructuredCpp(ModuleOp package, StringRef format) {
+LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, bool knownPureEntry) {
   auto program = acir::gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
@@ -109,7 +110,30 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format) {
     if (failed(program))
       return failure();
   }
-  auto parts = acir::compiler::emitBehavioralCpp(package, *program);
+  OwningOpRef<ModuleOp> unprojected;
+  if (llvm::any_of(program->definitions, [](const auto &definition) {
+        return !definition.clockedCalls.empty();
+      })) {
+    unprojected = package.clone();
+    if (acir::gfir::projectStructuredFields(package, *program, /*committedStateOnly=*/true)) {
+      auto projected = [&] {
+        ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
+          return success();
+        });
+        return acir::gfir::analyzeStructured(package);
+      }();
+      if (succeeded(projected)) {
+        program = std::move(projected);
+      } else {
+        // The optional expansion may exceed the structured analysis budget.
+        package = *unprojected;
+        program = acir::gfir::analyzeStructured(package);
+        if (failed(program))
+          return failure();
+      }
+    }
+  }
+  auto parts = acir::compiler::emitBehavioralCpp(package, *program, knownPureEntry);
   if (failed(parts))
     return failure();
   if (format == "source") {
@@ -163,6 +187,8 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format) {
       {"source_check_count", parts->sourceCheckCount}, {"simulation_main", parts->simulationMain},
       {"simulation_config", parts->simulationConfig},
       {"port_availability", std::move(*ports)}, {"source_maps", llvm::json::Array{}}};
+  if (knownPureEntry)
+    bundle["cpp_entry"] = "known-pure";
   llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(bundle)));
   return success();
 }
@@ -188,7 +214,7 @@ int main(int argc, char **argv) {
         "{0}\n", llvm::json::Value(llvm::json::Object{{"path", path}}));
     return 0;
   }
-  StringRef target, format = "json", rtlMode = "managed", inputStage;
+  StringRef target, format = "json", rtlMode = "managed", inputStage, cppEntry;
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
@@ -198,6 +224,8 @@ int main(int argc, char **argv) {
       format = argv[i + 1];
     else if (option == "--rtl-mode")
       rtlMode = argv[i + 1];
+    else if (option == "--cpp-entry" && cppEntry.empty())
+      cppEntry = argv[i + 1];
     else if (option == "--input-stage" && inputStage.empty())
       inputStage = argv[i + 1];
     else
@@ -208,10 +236,11 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
+      (!cppEntry.empty() && (cppEntry != "known-pure" || inputStage != "gfir")) ||
       (inputStage == "gfir" && target != "cpp")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
-                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp\n";
+                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp [--cpp-entry known-pure]\n";
     return 2;
   }
   bool physical = rtlMode == "physical";
@@ -219,7 +248,7 @@ int main(int argc, char **argv) {
   if (!package)
     return 1;
   if (inputStage == "gfir")
-    return failed(emitStructuredCpp(*package, format)) ? 1 : 0;
+    return failed(emitStructuredCpp(*package, format, cppEntry == "known-pure")) ? 1 : 0;
   if (failed(mlir::verify(*package)))
     return 1;
   acir::ac::HardwareAnalysis analysis(*package);

@@ -7,17 +7,21 @@ template <unsigned Width> auto known(unsigned value) {
   return gfsim::wire<Bits>::known(Bits{value});
 }
 
-void expect(const pyc_root &root, unsigned value, unsigned mask, unsigned z = 0) {
+void expectState(const auto &port, unsigned value, unsigned mask, unsigned z = 0) {
   using Wide = gfsim::Bits<128>;
   using Low = gfsim::Bits<24>;
   const Wide sentinel{0xfedcba9876543210ULL, 0x0123456789abcdefULL};
-  const auto &state = root.old.packed();
+  const auto &state = port.packed();
   // Raw unknown bits follow the true candidate, as well as retaining exact
   // known/Z masks. The RTL oracle checks their observable four-state symbols.
   if (state.value() != gfsim::concat(sentinel, Low{value}) ||
       state.knownMask() != gfsim::concat(Wide::ones(), Low{mask}) ||
       state.zMask() != gfsim::concat(Wide{0}, Low{z}))
     std::abort();
+}
+
+void expect(const pyc_root &root, unsigned value, unsigned mask, unsigned z = 0) {
+  expectState(root.old, value, mask, z);
 }
 
 int main() {
@@ -82,4 +86,10 @@ int main() {
   root.pyc_7079635f727374 = known<1>(0);
   root.pyc_7079635f636c6b = known<1>(0);
   root.Work(); expect(root, 0xa0a0a0, 0xffffff); root.Xfer();
+
+#ifdef PYC_TEST_NESTED_OWNERS
+  check(one, one, one, 0xa0a537, 0xffffff);
+  expectState(root.second_old, 0xa037a5, 0xffffff);
+  expectState(root.third_old, 0xa0a5a5, 0xffffff);
+#endif
 }
