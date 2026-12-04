@@ -1045,6 +1045,12 @@ private:
   std::function<FailureOr<std::optional<SmallVector<Value>>>(
       const AstNode &, OpBuilder &, llvm::StringMap<Value> &)>
       structuredCallResolver;
+  // The enclosing graph owns each ordinary Module allocation. Keep this
+  // resolver separate from ordered Rule/Method call evaluation.
+  std::function<FailureOr<Value>(const AstNode &, OpBuilder &,
+                                llvm::StringMap<Value> &,
+                                llvm::StringMap<Instance *> &)>
+      structuredGraphModuleCall;
   bool diagnosticFailed = false;
   std::function<InFlightDiagnostic()> error;
   OpBuilder b;
@@ -3455,7 +3461,9 @@ FailureOr<Value> Importer::expression(
   if (moduleCall(node)) {
     if (activeValueHelper)
       return error() << "pure helper cannot instantiate a module";
-    return error() << "Module calls must bind at a Module graph statement";
+    if (structuredGraphModuleCall && !activeSourceEffects && !activeHelperFrame)
+      return structuredGraphModuleCall(node, at, values, instances);
+    return error() << "Module calls must bind in the Module graph scope";
   }
 #include "PythonImportExpressions.inc"
   if (staticOnly(staticOnly, node) &&

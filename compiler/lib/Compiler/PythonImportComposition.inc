@@ -84,6 +84,8 @@ LogicalResult Importer::inferModuleGraph() {
             decl.behavioral = true;
           }
         }
+        if (controlled && binding && binding->category == BindingCategory::Module)
+          return error() << "direct module calls under runtime control are unsupported";
       }
       for (NamedAttribute field : node.fields()) {
         if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {

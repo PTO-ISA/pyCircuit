@@ -663,6 +663,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values,
+                                  llvm::StringMap<Instance *> &registers,
                                   StringRef bindingName = {})
       -> FailureOr<SmallVector<Value>> {
     AstNode function = call.child("func");
@@ -787,7 +788,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return failure();
     ModuleCallInputs pins;
     if (!explicitPins && bindings->forwardNames.empty()) {
-      auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, instances);
+      auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, registers);
       if (failed(lowered))
         return failure();
       pins = std::move(*lowered);
@@ -878,6 +879,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!explicitPins)
       llvm::append_range(callResults, evaluation->getResults());
     return callResults;
+  };
+
+  Block *graphBlock = at.getInsertionBlock();
+  auto outerGraphModuleCall = std::move(structuredGraphModuleCall);
+  auto restoreGraphModuleCall = llvm::scope_exit([&] {
+    structuredGraphModuleCall = std::move(outerGraphModuleCall);
+  });
+  structuredGraphModuleCall =
+      [&](const AstNode &call, OpBuilder &callAt, llvm::StringMap<Value> &values,
+          llvm::StringMap<Instance *> &registers) -> FailureOr<Value> {
+    if (callAt.getInsertionBlock() != graphBlock)
+      return mlir::emitError(call.location(b.getContext(), source.path))
+             << "Module calls must bind in the Module graph scope";
+    auto outputs = structuredModuleCall(call, values, registers);
+    if (failed(outputs))
+      return failure();
+    if (outputs->size() != 2)
+      return mlir::emitError(call.location(b.getContext(), source.path))
+             << "a Module call in an expression requires exactly one result";
+    return outputs->back();
   };
 
   // A queue allocation declares one sac.queue resource with its raw sides
@@ -1142,7 +1163,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         value = results->front();
       } else if (moduleCall(element)) {
         // A child evaluation whose single output is this Module's output.
-        auto call = structuredModuleCall(element, values);
+        auto call = structuredModuleCall(element, values, instances);
         if (failed(call))
           return failure();
         if (call->size() != 2)
@@ -3689,7 +3710,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       } else if (moduleCall(rhs)) {
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
-        auto call = structuredModuleCall(rhs, values, bindingName);
+        auto call = structuredModuleCall(rhs, values, instances, bindingName);
         if (failed(call))
           return failure();
         results.assign(call->begin(), call->end());
@@ -3751,7 +3772,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // A bare child Module call instantiates the callee and evaluates it;
         // its outputs, if any, stay unused here.
         auto callValues = expressionValues();
-        auto evaluation = structuredModuleCall(call, callValues);
+        auto evaluation = structuredModuleCall(call, callValues, instances);
         if (failed(evaluation))
           return failure();
         continue;
