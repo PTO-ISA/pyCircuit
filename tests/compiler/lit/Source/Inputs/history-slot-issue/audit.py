@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+from run import logged_controls
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--repo", required=True)
 parser.add_argument("--scratch", required=True)
@@ -14,6 +16,18 @@ root = Path(args.repo).resolve()
 gate = Path(args.scratch).resolve()
 fixture = Path(__file__).resolve().parent
 vectors = root / "tests/compiler/oracles/history_slot_issue/vectors.json"
+
+
+def published_interface(name):
+    unit = gate / (name + "-unit")
+    receipt = json.loads((unit / "unit.json").read_text())
+    assert receipt["kind"] == "pycircuit-structured-source-unit", receipt
+    assert receipt["source"] == {
+        "package": "history_slot_issue", "path": name + ".py"
+    }, receipt
+    interface = unit / receipt["files"]["interface"]
+    assert interface.suffix == ".sac", receipt
+    return interface
 
 
 def sha(p):
@@ -48,26 +62,7 @@ for name, case in json.loads(vectors.read_text())["executable"].items():
     for backend in ("workers1", "workers2"):
         path = gate / (name + "-" + backend + ".stdout")
         assert path.is_file(), path
-        logs = [
-            json.loads(line)
-            for line in path.read_text().splitlines()
-            if line.startswith("{")
-        ]
-        logs = [item for item in logs if item["kind"] == "log"]
-        by_epoch = {}
-        for item in logs:
-            epoch = int(item["evaluation_epoch"])
-            event = item["spec"]["event"]
-            value = item["values"]
-            assert len(value) == 1 and value[0]["kind"] in ("bool", "integer"), item
-            assert event not in by_epoch.setdefault(epoch, {}), (
-                name,
-                backend,
-                epoch,
-                event,
-            )
-            by_epoch[epoch][event] = int(value[0]["value"])
-        assert set(by_epoch) == set(range(len(case["rows"]) * 2)), (name, backend)
+        by_epoch, public_logs = logged_controls(path.read_text(), len(case["rows"]))
         for epoch, events in by_epoch.items():
             row = case["rows"][epoch // 2]
             assert events["epoch"] == epoch // 2, (name, backend, epoch)
@@ -86,7 +81,7 @@ for name, case in json.loads(vectors.read_text())["executable"].items():
                 "backend": backend,
                 "epochs": len(case["rows"]),
                 "physical_work_samples": len(by_epoch),
-                "public_logs": len(logs),
+                "public_logs": public_logs,
                 "stdout_sha256": sha(path),
             }
         )
@@ -109,10 +104,12 @@ for name in ("valid_cell", "payload_cell"):
         text,
     )
     assert declarations == ["pyc_instance_q_state"], declarations
-    interface = gate / (name + "-unit") / (name + ".interface.ac")
-    assert (
-        "ac.domain_inputs = {clock = 2 : i64, reset = 3 : i64}" in interface.read_text()
+    interface = published_interface(name)
+    declaration = next(
+        line for line in interface.read_text().splitlines()
+        if f"sac.module.import @history_slot_issue.{name}.{name}(" in line
     )
+    assert 'input_names = ["en", "d"]' in declaration and 'kind = "clocked"' in declaration
     owners[name] = {
         "storage": declarations,
         "header_sha256": sha(path),
@@ -135,20 +132,43 @@ for cell in ("valid_cell", "payload_cell"):
     assert rtl_nested.count("  ac_history_slot_issue_" + cell + "_" + cell) == 1
 for port in ("pyc_7079635f636c6b", "pyc_7079635f727374"):
     assert rtl_nested.count(f".{port}({port})") == 2
-interface = gate / "providers-unit/providers.interface.ac"
+providers_interface = published_interface("providers")
 line = next(
-    s
-    for s in interface.read_text().splitlines()
-    if 'sym_name = "history_slot_issue.providers.nested_mailbox"' in s
-    and 'ac.declaration_role = "definition"' in s
+    text for text in providers_interface.read_text().splitlines()
+    if "sac.module.import @history_slot_issue.providers.nested_mailbox(" in text
+    and 'ac.declaration_role = "definition"' in text
 )
-assert "ac.domain_inputs = {clock = 3 : i64, reset = 4 : i64}" in line
-for child in ("slot_valid", "slot_payload"):
-    for port in ("pyc_7079635f636c6b", "pyc_7079635f727374"):
+assert 'input_names = ["incoming_available", "incoming_head", "outgoing_space"]' in line
+# Use generated ABI pins and active state owners. The SAC contract contains
+# only the authored ports. HWIR supplies and propagates the domain.
+mailbox = gate / "mailbox_original_body"
+ports = json.loads((mailbox / "cpp/ports.json").read_text())
+assert ports["domains"] == {"clock": 0, "reset": 1}, ports
+assert [(item["name"], item["width"]) for item in ports["inputs"]] == [
+    ("pyc_clk", 1), ("pyc_rst", 1)
+], ports
+domain_names = [port["wire"] for port in ports["inputs"]]
+for path, authored in (
+    *((rtl / (name + ".v"), ["en", "d"]) for name in owners),
+    (rtl / "providers.v", ["incoming_available", "incoming_head", "outgoing_space"]),
+):
+    module_source = rtl_nested if path.name == "providers.v" else path.read_text()
+    header = module_source.split(");", 1)[0]
+    actual_inputs = re.findall(r"^ +input wire [^\n]+? (\w+),?$", header, re.MULTILINE)
+    expected_inputs = [*authored, *domain_names]
+    assert actual_inputs[:len(expected_inputs)] == expected_inputs, (
+        path, actual_inputs, expected_inputs
+    )
+system_header = (cpp / "systems.hpp").read_text()
+for suffix, port in zip(("clk", "rst"), ports["inputs"], strict=True):
+    for cell, child in children:
+        actual = f"this->pyc_instance_right->{child}->pyc_instance_q_"
         assert (
-            f"this->pyc_instance_{child}->{port}.element(pyc_pin) = this->{port}.element(pyc_pin)"
-            in nested
-        )
+            f"{actual}{suffix}.element(pyc_pin) = this->{port['wire']}.element(pyc_pin)"
+            in system_header
+        ), (cell, port)
+        assert f"{actual}state->work(" in system_header, cell
+        assert f".{suffix}({port['wire']})" in (rtl / (cell + ".v")).read_text(), cell
 for name in ("payload_types", "valid_cell", "payload_cell", "providers", "systems"):
     file = fixture / (name + ".py")
     assert not re.search(r"\bpyc_(clk|rst)\b", file.read_text()), file
@@ -157,6 +177,11 @@ output = {
     "nested_physical_owners": owners,
     "nested_children": children,
     "compiler_domain_propagation": True,
+    "generated_domain_inputs": ports["inputs"],
+    "nested_interface_sha256": sha(providers_interface),
+    "root_active_cpp_sha256": sha(cpp / "systems.hpp"),
+    "nested_rtl_sha256": sha(rtl / "providers.v"),
+    "structured_gfir_sha256": sha(mailbox / "structured-gfir/design.gfir.mlir"),
     "authored_hidden_pins": False,
     "vectors_sha256": sha(vectors),
     "audit_script_sha256": sha(Path(__file__)),
