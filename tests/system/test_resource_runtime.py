@@ -1,4 +1,4 @@
-"""Fresh source-unit build and finite C ABI runtime evidence for build reliability."""
+"""Fresh source-unit build and finite C++ runtime evidence for build reliability."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -97,115 +96,7 @@ def _run_report(output: Path) -> dict[str, Any]:
     return json.loads(report_path.read_text(encoding="utf-8"))
 
 
-def _compile_fake_table_client(output: Path, library: Path) -> None:
-    compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
-    assert compiler is not None
-    client = output / "fake-api-table-client.c"
-    binary = output / "fake-api-table-client"
-    client.write_text(
-        r"""#define main measurement_resource_consumer_main
-#include "measurement-c-abi-consumer.c"
-#undef main
-
-static PycircuitModelStatusV1 fake_create(PycircuitModelV1 **model) {
-  (void)model;
-  return PYCIRCUIT_MODEL_STATUS_V1_OK;
-}
-static void fake_destroy(PycircuitModelV1 *model) { (void)model; }
-static PycircuitModelStatusV1 fake_configure(PycircuitModelV1 *model,
-                                            const uint8_t *data,
-                                            uint64_t size) {
-  (void)model; (void)data; (void)size;
-  return PYCIRCUIT_MODEL_STATUS_V1_OK;
-}
-static PycircuitModelStatusV1 fake_reset(PycircuitModelV1 *model) {
-  (void)model;
-  return PYCIRCUIT_MODEL_STATUS_V1_OK;
-}
-static PycircuitModelStatusV1 fake_step(PycircuitModelV1 *model,
-                                       PycircuitModelStepResultV1 *result) {
-  (void)model; (void)result;
-  return PYCIRCUIT_MODEL_STATUS_V1_OK;
-}
-static PycircuitModelStatusV1 fake_buffer(PycircuitModelV1 *model,
-                                         PycircuitModelBufferV1 *result) {
-  (void)model; (void)result;
-  return PYCIRCUIT_MODEL_STATUS_V1_OK;
-}
-
-int main(void) {
-  PycircuitModelApiV1 api = {0};
-  if (check_api_table(NULL)) return 1;
-  api.struct_size = sizeof(api);
-  api.abi_version = PYCIRCUIT_MODEL_ABI_V1;
-  api.create = fake_create;
-  api.destroy = fake_destroy;
-  api.configure_json = fake_configure;
-  api.reset = fake_reset;
-  api.step = fake_step;
-  api.statistics_json = fake_buffer;
-  api.last_error = fake_buffer;
-  if (!check_api_table(&api)) return 2;
-
-  api.struct_size--;
-  if (check_api_table(&api)) return 3;
-  api.struct_size++;
-  api.abi_version++;
-  if (check_api_table(&api)) return 4;
-  api.abi_version = PYCIRCUIT_MODEL_ABI_V1;
-
-  api.create = NULL; if (check_api_table(&api)) return 5; api.create = fake_create;
-  api.destroy = NULL; if (check_api_table(&api)) return 6; api.destroy = fake_destroy;
-  api.configure_json = NULL; if (check_api_table(&api)) return 7;
-  api.configure_json = fake_configure;
-  api.reset = NULL; if (check_api_table(&api)) return 8; api.reset = fake_reset;
-  api.step = NULL; if (check_api_table(&api)) return 9; api.step = fake_step;
-  api.statistics_json = NULL; if (check_api_table(&api)) return 10;
-  api.statistics_json = fake_buffer;
-  api.last_error = NULL; if (check_api_table(&api)) return 11;
-  return 0;
-}
-""",
-        encoding="utf-8",
-    )
-    artifacts = output / "build/cpp"
-    command = [
-        compiler,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-I",
-        str(output),
-        "-I",
-        str(artifacts),
-        "-I",
-        str(ROOT / "include"),
-        str(client),
-        str(library),
-        "-Wl,-rpath," + str(library.parent),
-        "-o",
-        str(binary),
-    ]
-    compiled = subprocess.run(
-        command, cwd=output, text=True, capture_output=True, check=False, timeout=120
-    )
-    assert compiled.returncode == 0, (
-        f"fake-table client compile failed: {command!r}\n"
-        f"stdout:\n{compiled.stdout}\nstderr:\n{compiled.stderr}"
-    )
-    result = subprocess.run(
-        [str(binary)],
-        cwd=output,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
+def test_fresh_generated_models_emit_both_backends_and_run_finite_cpp_epochs(
     tmp_path: Path,
 ) -> None:
     output = tmp_path / "resource-run"
@@ -238,9 +129,9 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
     assert len(report["cases"]) == 2
 
     for case in report["cases"]:
-        assert case["case"]["source_units"] == 3
+        assert case["case"]["source_units"] == 2
         assert case["case"]["definitions"] == 2
-        assert len(case["source_inventory"]["source_units"]) == 3
+        assert len(case["source_inventory"]["source_units"]) == 2
         assert Path(case["source_inventory"]["linked_final"]).is_file()
         leaf_source = "leaf.py" if case["case"]["axis"] == "shared" else "leaf_0.py"
         owners = {
@@ -249,13 +140,12 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
             for row in case["backend_inventory"][target]["groups"]
         }
         assert owners == {
-            ("measurement", "types.py"),
             ("measurement", leaf_source),
             ("measurement", "design_top.py"),
         }
         assert case["backend_inventory"]["cpp"]["implementation_file_count"] == 2
         assert case["backend_inventory"]["verilog"]["implementation_file_count"] == 2
-        for target, extension in (("cpp", ".cpp"), ("verilog", ".sv")):
+        for target, extension in (("cpp", ".cpp"), ("verilog", ".v")):
             backend_root = (
                 output
                 / f"{case['case']['axis']}-{case['case']['size']}"
@@ -280,7 +170,7 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
                         for row in groups
                     }
                 )
-                == 3
+                == 2
             )
             assert all(set(row["files"]) <= declared for row in groups)
             audited_files = case["backend_inventory"][target]["receipt_files"]
@@ -296,8 +186,7 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
                 assert audited_path.is_file() and not audited_path.is_symlink()
             for group in groups:
                 owned = [path for path in group["files"] if path.endswith(extension)]
-                expected_count = 0 if group["source"]["path"] == "types.py" else 1
-                assert len(owned) == expected_count
+                assert len(owned) == 1
 
         phases = {phase["name"]: phase for phase in case["phases"]}
         assert {
@@ -305,12 +194,12 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
             "emit_cpp",
             "emit_verilog",
             "build_cpp_model_translation_units",
-            "compile_standalone_c_abi_consumer",
+            "compile_standalone_cpp_driver",
         } <= phases.keys()
         compile_kinds = [
             row["kind"] for row in phases["source_compile_link"]["executed_commands"]
         ]
-        assert compile_kinds.count("pycircuit_compile") == 3
+        assert compile_kinds.count("pycircuit_compile") == 2
         assert "pycircuit_link" in compile_kinds
         compiled_sources = {
             Path(row["source"]).name
@@ -318,7 +207,6 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
             if row["kind"] == "pycircuit_compile"
         }
         assert compiled_sources == {
-            "types.py",
             "design_top.py",
             "leaf.py" if case["case"]["axis"] == "shared" else "leaf_0.py",
         }
@@ -330,12 +218,13 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
             row["kind"] == "pycircuit_emit_verilog"
             for row in phases["emit_verilog"]["executed_commands"]
         )
-        model_kinds = {
+        model_commands = phases["build_cpp_model_translation_units"]["executed_commands"]
+        assert len([row for row in model_commands if row["kind"].startswith("cpp_")]) == 2
+        driver_kinds = {
             row["kind"]
-            for row in phases["build_cpp_model_translation_units"]["executed_commands"]
+            for row in phases["compile_standalone_cpp_driver"]["executed_commands"]
         }
-        assert any(kind.endswith("target_compile") for kind in model_kinds)
-        assert any(kind.endswith("_link") for kind in model_kinds)
+        assert {"cpp_system_target_compile", "cpp_system_link"} <= driver_kinds
 
         for phase in case["phases"]:
             assert phase["exit_status"] == 0
@@ -345,9 +234,9 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
             assert Path(phase["stderr_log"]).is_file()
             _assert_rss_record(phase["rss"])
 
-        oracle = case["three_cycle_event_oracle"]
-        assert oracle["status"] == "TERMINATED"
-        assert oracle["epoch_time"] == "3"
+        oracle = case["three_cycle_sample_oracle"]
+        assert oracle["epochs"] == 3 and oracle["sample_steps"] == 6
+        assert oracle["trace"] == oracle["replay_trace"] == [[0], [1], [1]]
 
     runs = [
         run
@@ -357,20 +246,18 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
     ]
     assert len(runs) == 4
     assert {row["epochs"] for row in runs} == {100, 200}
-    assert all(row["terminal_state"] == "TERMINATED" for row in runs)
-    assert all(row["epoch_time"] == row["epochs"] for row in runs)
-    assert all(row["cycles_gauge"] == row["epochs"] for row in runs)
-    assert all(row["report_gauges_valid"] for row in runs)
-    assert all(row["reset_replay_valid"] for row in runs)
-    assert all(row["last_error_empty"] for row in runs)
+    assert all(row["sample_steps"] == 2 * row["epochs"] for row in runs)
+    assert all(row["first_sample"] == row["replay_first_sample"] == [0] for row in runs)
+    assert all(row["last_sample"] == row["replay_last_sample"] == [1] for row in runs)
+    assert all(row["failure_info_empty"] for row in runs)
     for row in runs:
         _finite_nonnegative(row["setup_ns"])
         _finite_nonnegative(row["step_loop_ns"])
         _finite_nonnegative(row["reset_replay_ns"])
         _finite_nonnegative(row["process_wall_seconds_including_startup"])
         for elapsed_key, rate_key in (
-            ("step_loop_ns", "callback_step_epochs_per_second"),
-            ("reset_replay_ns", "callback_reset_replay_epochs_per_second"),
+            ("step_loop_ns", "step_epochs_per_second"),
+            ("reset_replay_ns", "reset_replay_epochs_per_second"),
             (
                 "process_wall_seconds_including_startup",
                 "amortized_epochs_per_second_including_process_startup",
@@ -386,18 +273,3 @@ def test_fresh_generated_models_emit_both_backends_and_run_finite_c_abi_epochs(
         assert Path(row["argv"][0]).resolve().is_relative_to(output.resolve())
         assert Path(row["stdout_log"]).is_file()
         assert Path(row["stderr_log"]).is_file()
-
-    first_case = report["long_runs"][0]["case"]
-    case_output = output / f"{first_case['axis']}-{first_case['size']}"
-    model_build = case_output / "model-build"
-    libraries = [
-        model_build / name
-        for name in (
-            "libpycircuit_dut.dylib",
-            "libpycircuit_dut.so",
-            "pycircuit_dut.dll",
-        )
-        if (model_build / name).is_file()
-    ]
-    assert len(libraries) == 1
-    _compile_fake_table_client(case_output, libraries[0])

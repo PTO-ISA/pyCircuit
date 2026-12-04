@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Measure selected build reliability build phases, process-group RSS, and finite C ABI runs.
+"""Measure selected build reliability build phases, process-group RSS, and finite generated C++ runs.
 
-All generated fixtures, build products, C consumers, logs, and reports are
+All generated fixtures, build products, C++ drivers, logs, and reports are
 written below the caller's disposable output directory. The RSS result is a
 sampled sum of process RSS in an owned POSIX process group, not an exact or
-exclusive-memory peak. The long-run rate includes the generated DUT's C ABI
-step callbacks and is not a bare-kernel or steady-state guarantee.
+exclusive-memory peak. The long-run rate includes drive and step calls to the generated DUT and is not a bare-kernel or steady-state guarantee.
 """
 
 from __future__ import annotations
@@ -176,7 +175,7 @@ def _validate_source_units(build: Path, stems: list[str]) -> dict[str, Any]:
                 "body": str(body),
                 "interface": str(interface),
                 "receipt": str(receipt),
-                "definition_count": 0 if stem == "types" else 1,
+                "definition_count": 1,
             }
         )
     outputs = sorted((build / "units").glob("*/*.sac"))
@@ -196,7 +195,7 @@ def _validate_backend_inventory(
 ) -> dict[str, Any]:
     inventory: dict[str, Any] = {}
     expected_owners = {("measurement", f"{stem}.py") for stem in stems}
-    executable_count = len(stems) - 1
+    executable_count = len(stems)
     for target in ("cpp", "verilog"):
         root = build / target
         receipt_path = root / "generated.json"
@@ -264,26 +263,16 @@ def _validate_backend_inventory(
             resolved_top_files[relative] = resolved
             top_roles[relative] = role
 
-        required_top_roles = (
-            {
-                "CMakeLists.txt": "cmake",
-                "dut.h": "header",
-                "model_api.cpp": "runtime-glue",
-                "pycircuit_support.hpp": "runtime-glue",
-                "pycircuit_system.hpp": "runtime-glue",
-                "runner_main.cpp": "runtime-glue",
-                "runner_metadata.hpp": "runtime-glue",
-            }
-            if target == "cpp"
-            else {
-                "CMakeLists.txt": "cmake",
-                "design_top.sv": "rtl",
-                "rtl_system.hpp": "runtime-glue",
-                "runner_bridge.sv": "runtime-glue",
-                "runner_main.cpp": "runtime-glue",
-                "runner_metadata.hpp": "runtime-glue",
-            }
-        )
+        required_top_roles = {"CMakeLists.txt": "cmake", "ports.json": "runtime-glue"}
+        if target == "cpp":
+            required_top_roles.update(
+                {
+                    "pycircuit_support.hpp": "runtime-glue",
+                    "pycircuit_system.hpp": "runtime-glue",
+                }
+            )
+        else:
+            required_top_roles["design_top.sv"] = "rtl"
         for relative, role in required_top_roles.items():
             if top_roles.get(relative) != role:
                 raise RuntimeError(
@@ -331,34 +320,19 @@ def _validate_backend_inventory(
             raise RuntimeError(
                 f"{target} source group count/uniqueness mismatch: expected {len(expected_owners)}, got {len(groups)}"
             )
-        implementation_extension = ".cpp" if target == "cpp" else ".sv"
+        implementation_extension = ".cpp" if target == "cpp" else ".v"
         normalized = []
         implementation_files = 0
         for group, owner, resolved_files in source_group_paths:
             files = group["files"]
             stem = Path(owner[1]).stem
-            expected_stem = (
-                {f"sources/measurement/{stem}.source-map.json": "source-map"}
-                if target == "verilog" and stem == "types"
-                else {
-                    f"sources/measurement/{stem}.source-map.json": "source-map",
-                    **(
-                        {f"sources/measurement/{stem}.hpp": "header"}
-                        if target == "cpp"
-                        else {}
-                    ),
-                    **(
-                        {f"sources/measurement/{stem}.cpp": "source"}
-                        if target == "cpp" and stem != "types"
-                        else {}
-                    ),
-                    **(
-                        {f"sources/measurement/{stem}.sv": "rtl"}
-                        if target == "verilog" and stem != "types"
-                        else {}
-                    ),
-                }
-            )
+            implementation = f"sources/measurement/{stem}{implementation_extension}"
+            expected_stem = {
+                f"sources/measurement/{stem}.source-map.json": "source-map",
+                implementation: "source" if target == "cpp" else "rtl",
+            }
+            if target == "cpp":
+                expected_stem[f"sources/measurement/{stem}.hpp"] = "header"
             observed_files = set(files)
             expected_group_files = set(expected_stem)
             if observed_files != expected_group_files:
@@ -373,19 +347,9 @@ def _validate_backend_inventory(
             implementations = [
                 path for path in files if path.endswith(implementation_extension)
             ]
-            expected_path = (
-                f"sources/measurement/{stem}{implementation_extension}"
-                if stem != "types"
-                else None
-            )
-            expected_implementation_count = 0 if owner[1] == "types.py" else 1
-            if len(
-                implementations
-            ) != expected_implementation_count or implementations != (
-                [expected_path] if expected_path else []
-            ):
+            if implementations != [implementation]:
                 raise RuntimeError(
-                    f"{target} source group {owner} has implementation files {implementations}; expected {[expected_path] if expected_path else []}"
+                    f"{target} source group {owner} has implementation files {implementations}; expected {[implementation]}"
                 )
             implementation_files += len(implementations)
             normalized.append(
@@ -419,217 +383,205 @@ def _validate_backend_inventory(
     return inventory
 
 
-def _write_c_consumer(path: Path) -> None:
-    path.write_text(
-        r"""#define _POSIX_C_SOURCE 200809L
-#include "dut.h"
+def _write_cpp_driver(project: Path, generated: Path, instances: int) -> None:
+    ports = json.loads((generated / "ports.json").read_text(encoding="utf-8"))
+    domains = ports["domains"]
+    inputs = ports["inputs"]
+    if len(inputs) != 2 or [domains["clock"], domains["reset"]] != [0, 1]:
+        raise RuntimeError("expected a portless measured module with clock and reset")
+    if any(port["width"] != 1 for port in inputs):
+        raise RuntimeError("clock and reset must be one-bit inputs")
+    outputs = ports["outputs"]
+    if len(outputs) != 1 or outputs[0]["availability"] is not None:
+        raise RuntimeError("expected one unconditionally available measurement result")
+    output = outputs[0]
+    fields = {tuple(field["path"]): field for field in output["fields"]}
+    if len(fields) != instances or output["width"] != instances * 8:
+        raise RuntimeError("measurement result width does not match the instance count")
+    ordered_fields = [fields[(f"out_{index}",)] for index in range(instances)]
+    if any(field["width"] != 8 for field in ordered_fields):
+        raise RuntimeError("measurement result fields must be eight bits")
+    output_wire = output["wire"]
+    if not isinstance(output_wire, str) or not output_wire.isidentifier():
+        raise RuntimeError("measurement result has an invalid C++ wire name")
 
-#include <inttypes.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-static uint64_t now_ns(void) {
-  struct timespec value;
-  if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
-  return (uint64_t)value.tv_sec * UINT64_C(1000000000) +
-         (uint64_t)value.tv_nsec;
-}
-
-static int copy_buffer(const AgenticModelBufferV1 *buffer, char *output,
-                       size_t capacity) {
-  if (buffer->size >= capacity || (buffer->size && !buffer->data)) return 0;
-  if (buffer->size) memcpy(output, buffer->data, (size_t)buffer->size);
-  output[buffer->size] = '\0';
-  return 1;
-}
-
-static int read_json(AgenticModelStatusV1 (*callback)(AgenticModelV1 *,
-                                                       AgenticModelBufferV1 *),
-                     AgenticModelV1 *model, char *output, size_t capacity) {
-  AgenticModelBufferV1 buffer = {0};
-  return callback(model, &buffer) == AGENTIC_MODEL_STATUS_V1_OK &&
-         copy_buffer(&buffer, output, capacity);
-}
-
-static int has_stat(const char *json, const char *name, const char *path,
-                    uint64_t expected) {
-  char identity[256];
-  char value[64];
-  const char *start;
-  const char *end;
-  const char *match;
-  snprintf(identity, sizeof(identity), "\"name\":\"%s\",\"object_path\":\"%s\"",
-           name, path);
-  start = strstr(json, identity);
-  if (!start || !(end = strchr(start, '}'))) return 0;
-  snprintf(value, sizeof(value), "\"value\":%" PRIu64, expected);
-  match = strstr(start, value);
-  return match && match < end &&
-         (match + strlen(value) == end || match[strlen(value)] == ',' ||
-          match[strlen(value)] == ' ' || match[strlen(value)] == '\n');
-}
-
-static int check_gauges(const char *statistics, const char *axis,
-                        uint64_t size, uint64_t epochs) {
-  uint64_t index;
-  for (index = 0; index < size; ++index) {
-    char name[64];
-    char path[128];
-    uint64_t value = epochs == 1 ? 0 : index % 251 + 1;
-    snprintf(name, sizeof(name), "count_%" PRIu64,
-             strcmp(axis, "shared") == 0 ? UINT64_C(0) : index);
-    snprintf(path, sizeof(path), "root.instance_%" PRIu64, index);
-    if (!has_stat(statistics, name, path, value)) return 0;
-  }
-  return 1;
-}
-
-static int check_api_table(const AgenticModelApiV1 *api) {
-  return api != NULL && api->struct_size == sizeof(*api) &&
-         api->abi_version == AGENTIC_MODEL_ABI_V1 && api->create != NULL &&
-         api->destroy != NULL && api->configure_json != NULL &&
-         api->reset != NULL && api->step != NULL &&
-         api->statistics_json != NULL && api->last_error != NULL;
-}
-
-static int run_steps(const AgenticModelApiV1 *api, AgenticModelV1 *model,
-                     uint64_t epochs, uint64_t *elapsed_ns) {
-  uint64_t index;
-  uint64_t started = now_ns();
-  AgenticModelStepResultV1 result = {sizeof(AgenticModelStepResultV1), 0, 0, 0, 0};
-  if (!started) return 10;
-  for (index = 0; index < epochs; ++index) {
-    AgenticModelStatusV1 status = api->step(model, &result);
-    uint64_t epoch = index + 1;
-    AgenticModelStepStateV1 expected_state =
-        epoch == epochs ? AGENTIC_MODEL_STEP_V1_TERMINATED
-                        : AGENTIC_MODEL_STEP_V1_RUNNING;
-    if (status != AGENTIC_MODEL_STATUS_V1_OK || result.struct_size != sizeof(result) ||
-        result.state != expected_state || result.epoch_time != epoch ||
-        result.epoch_delta != 0 || result.reserved != 0)
-      return 11;
-  }
-  *elapsed_ns = now_ns() - started;
-  return 0;
-}
-
-int main(int argc, char **argv) {
-  char config[256];
-  char statistics[65536];
-  char error[8192];
-  char *end = NULL;
-  uint64_t epochs;
-  uint64_t size;
-  uint64_t setup_started;
-  uint64_t setup_ns;
-  uint64_t first_ns = 0;
-  uint64_t replay_ns = 0;
-  AgenticModelV1 *model = NULL;
-  const AgenticModelApiV1 *api = agentic_model_query_v1();
-  int first_result;
-  int replay_result;
-  if (argc != 4 || !check_api_table(api)) return 2;
-  epochs = strtoull(argv[1], &end, 10);
-  if (!end || *end || !epochs) return 3;
-  end = NULL;
-  size = strtoull(argv[3], &end, 10);
-  if (!end || *end || !size) return 4;
-  if (snprintf(config, sizeof(config),
-               "{\"deadlock_window\":null,\"max_domain_cycles\":{},"
-               "\"max_ticks\":%" PRIu64 ",\"schema\":\"agentic-model-config\","
-               "\"version\":\"1\"}", epochs) >= (int)sizeof(config))
-    return 5;
-
-  setup_started = now_ns();
-  if (!setup_started || api->create(&model) != AGENTIC_MODEL_STATUS_V1_OK ||
-      !model || api->configure_json(model, (const uint8_t *)config,
-                                    (uint64_t)strlen(config)) !=
-                    AGENTIC_MODEL_STATUS_V1_OK ||
-      api->reset(model) != AGENTIC_MODEL_STATUS_V1_OK)
-    return 6;
-  setup_ns = now_ns() - setup_started;
-  first_result = run_steps(api, model, epochs, &first_ns);
-  if (first_result) {
-    api->destroy(model);
-    return first_result;
-  }
-  if (!read_json(api->statistics_json, model, statistics, sizeof(statistics)) ||
-      !has_stat(statistics, "cycles", "@runtime", epochs) ||
-      !has_stat(statistics, "stop_reason", "@runtime", 1) ||
-      !check_gauges(statistics, argv[2], size, epochs) ||
-      !read_json(api->last_error, model, error, sizeof(error)) || error[0]) {
-    api->destroy(model);
-    return 12;
-  }
-
-  if (api->reset(model) != AGENTIC_MODEL_STATUS_V1_OK ||
-      !read_json(api->statistics_json, model, statistics, sizeof(statistics)) ||
-      !has_stat(statistics, "cycles", "@runtime", 0) ||
-      !has_stat(statistics, "stop_reason", "@runtime", 0) ||
-      !read_json(api->last_error, model, error, sizeof(error)) || error[0]) {
-    api->destroy(model);
-    return 13;
-  }
-  replay_result = run_steps(api, model, epochs, &replay_ns);
-  if (replay_result ||
-      !read_json(api->statistics_json, model, statistics, sizeof(statistics)) ||
-      !has_stat(statistics, "cycles", "@runtime", epochs) ||
-      !has_stat(statistics, "stop_reason", "@runtime", 1) ||
-      !check_gauges(statistics, argv[2], size, epochs) ||
-      !read_json(api->last_error, model, error, sizeof(error)) || error[0]) {
-    api->destroy(model);
-    return 14;
-  }
-  api->destroy(model);
-  printf("{\"epochs\":%" PRIu64 ",\"setup_ns\":%" PRIu64
-         ",\"step_loop_ns\":%" PRIu64 ",\"reset_replay_ns\":%" PRIu64
-         ",\"terminal_state\":\"TERMINATED\",\"epoch_time\":%" PRIu64
-         ",\"cycles_gauge\":%" PRIu64 ",\"report_gauges_valid\":true,"
-         "\"reset_replay_valid\":true,\"last_error_empty\":true}\n",
-         epochs, setup_ns, first_ns, replay_ns, epochs, epochs);
-  return 0;
-}
+    (project / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.25)
+project(PycircuitResourceDriver LANGUAGES CXX)
+add_subdirectory("${PYC_RESOURCE_CPP_DIR}" generated)
+add_executable(pycircuit_system measure.cpp)
+target_compile_features(pycircuit_system PRIVATE cxx_std_20)
+target_link_libraries(pycircuit_system PRIVATE pycircuit_modules)
 """,
         encoding="utf-8",
     )
+    source = r'''#include "pycircuit_system.hpp"
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Flags = gfsim::wire<gfsim::Bits<1>>;
+constexpr std::array<unsigned, INSTANCE_COUNT> offsets{FIELD_OFFSETS};
+using Sample = std::array<unsigned, offsets.size()>;
+
+Sample sample(const pyc_dut &dut) {
+  const auto packed = dut.sample().RESULT_WIRE.packed();
+  if (!packed.isFullyKnown())
+    throw std::runtime_error("measurement output is not fully known");
+  Sample result{};
+  for (std::size_t index = 0; index < offsets.size(); ++index)
+    for (unsigned bit = 0; bit < 8; ++bit)
+      result[index] |= unsigned(packed.value().bit(offsets[index] + bit)) << bit;
+  return result;
+}
+
+struct Run {
+  std::uint64_t nanoseconds;
+  Sample first;
+  Sample last;
+  std::vector<Sample> trace;
+};
+
+Run execute(pyc_dut &dut, std::uint64_t epochs, bool trace) {
+  auto &system = dut.system();
+  Run result{};
+  const auto start = Clock::now();
+  for (std::uint64_t epoch = 0; epoch < epochs; ++epoch) {
+    for (unsigned level : {0u, 1u}) {
+      dut.drive({Flags::known(gfsim::Bits<1>{level}),
+                 Flags::known(gfsim::Bits<1>{0})});
+      if (system.Step() != gfsim::SimStepResult::Running)
+        throw std::runtime_error("simulation failed to take a sample step");
+    }
+    if (trace || epoch == 0 || epoch + 1 == epochs) {
+      const Sample value = sample(dut);
+      if (epoch == 0) result.first = value;
+      if (epoch + 1 == epochs) result.last = value;
+      if (trace) result.trace.push_back(value);
+    }
+  }
+  result.nanoseconds =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+          .count();
+  if (system.cycle() != 2 * epochs || !system.failureInfo().code.empty())
+    throw std::runtime_error("incorrect sample step count or failure status");
+  return result;
+}
+
+void writeSample(const Sample &sample) {
+  std::cout << '[';
+  for (std::size_t index = 0; index < sample.size(); ++index) {
+    if (index) std::cout << ',';
+    std::cout << sample[index];
+  }
+  std::cout << ']';
+}
+
+void writeTrace(const std::vector<Sample> &trace) {
+  std::cout << '[';
+  for (std::size_t index = 0; index < trace.size(); ++index) {
+    if (index) std::cout << ',';
+    writeSample(trace[index]);
+  }
+  std::cout << ']';
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  const bool trace = argc == 3 && std::string_view(argv[2]) == "--trace";
+  if (argc != 2 && !trace) return 2;
+  const std::string_view input(argv[1]);
+  std::uint64_t epochs = 0;
+  const auto parsed = std::from_chars(input.data(), input.data() + input.size(), epochs);
+  if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() ||
+      epochs == 0 || epochs > std::numeric_limits<std::uint64_t>::max() / 2 ||
+      (trace && epochs != 3))
+    return 2;
+
+  try {
+    const auto start = Clock::now();
+    pyc_dut dut;
+    auto &system = dut.system();
+    const auto low = Flags::known(gfsim::Bits<1>{0});
+    dut.drive({low, low});
+    system.Build();
+    system.Reset();
+    if (system.state() != gfsim::SimSystemState::Ready || system.cycle() != 0)
+      throw std::runtime_error("initial Build/Reset failed");
+    const auto setup =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+            .count();
+    const auto first = execute(dut, epochs, trace);
+    dut.drive({low, low});
+    system.Reset();
+    if (system.state() != gfsim::SimSystemState::Ready || system.cycle() != 0)
+      throw std::runtime_error("same-model Reset failed");
+    const auto replay = execute(dut, epochs, trace);
+
+    std::cout << "{\"epochs\":" << epochs
+              << ",\"sample_steps\":" << system.cycle()
+              << ",\"setup_ns\":" << setup
+              << ",\"step_loop_ns\":" << first.nanoseconds
+              << ",\"reset_replay_ns\":" << replay.nanoseconds
+              << ",\"failure_info_empty\":true,\"first_sample\":";
+    writeSample(first.first);
+    std::cout << ",\"last_sample\":";
+    writeSample(first.last);
+    std::cout << ",\"replay_first_sample\":";
+    writeSample(replay.first);
+    std::cout << ",\"replay_last_sample\":";
+    writeSample(replay.last);
+    if (trace) {
+      std::cout << ",\"trace\":";
+      writeTrace(first.trace);
+      std::cout << ",\"replay_trace\":";
+      writeTrace(replay.trace);
+    }
+    std::cout << "}\n";
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
+'''
+    source = (
+        source.replace("INSTANCE_COUNT", str(instances))
+        .replace("FIELD_OFFSETS", ", ".join(str(field["low"]) for field in ordered_fields))
+        .replace("RESULT_WIRE", output_wire)
+    )
+    (project / "measure.cpp").write_text(source, encoding="utf-8")
 
 
-def _find_library(build: Path) -> Path:
-    names = ("libpycircuit_dut.dylib", "libpycircuit_dut.so", "pycircuit_dut.dll")
-    matches = [build / name for name in names if (build / name).is_file()]
-    if len(matches) != 1:
-        raise RuntimeError(f"expected one generated pycircuit_dut library: {matches}")
-    return matches[0]
+def _validate_cpp_run(
+    phase: dict[str, Any], epochs: int, instances: int, *, trace: bool = False
+) -> dict[str, Any]:
+    stdout = Path(phase["stdout_log"]).read_text(encoding="utf-8")
+    row = json.loads(stdout)
+    initial = [0] * instances
+    driven = [index % 251 + 1 for index in range(instances)]
+    last = initial if epochs == 1 else driven
+    if (
+        row.get("epochs") != epochs
+        or row.get("sample_steps") != 2 * epochs
+        or row.get("failure_info_empty") is not True
+        or row.get("first_sample") != initial
+        or row.get("last_sample") != last
+        or row.get("replay_first_sample") != initial
+        or row.get("replay_last_sample") != last
+    ):
+        raise RuntimeError(f"finite C++ run or same-model reset replay mismatch: {row}")
+    if trace and any(row.get(key) != [initial, driven, driven] for key in ("trace", "replay_trace")):
+        raise RuntimeError(f"three-clock C++ sample oracle mismatch: {row}")
+    return row
 
-
-def _consumer_compile_command(
-    compiler: str,
-    source: Path,
-    artifacts: Path,
-    runtime_include: Path,
-    library: Path,
-    output: Path,
-) -> list[str]:
-    return [
-        compiler,
-        "-std=c11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-I",
-        str(artifacts),
-        "-I",
-        str(runtime_include),
-        str(source),
-        str(library),
-        "-Wl,-rpath," + str(library.parent),
-        "-o",
-        str(output),
-    ]
 
 
 def _run_long_measurements(
@@ -648,13 +600,11 @@ def _run_long_measurements(
     for epoch_count in epochs:
         epoch_rows = []
         for repeat in range(1, repeats + 1):
-            label = f"abi-{epoch_count}-repeat-{repeat}"
+            label = f"cpp-{epoch_count}-repeat-{repeat}"
             phase = _phase(
                 argv=[
                     str(executable),
                     str(epoch_count),
-                    case["axis"],
-                    str(case["size"]),
                 ],
                 cwd=case_root,
                 env=env,
@@ -689,27 +639,8 @@ def _run_long_measurements(
                 ]
                 _json_write(case_root.parent / "report.json", report)
             _must_succeed(phase)
-            stdout = (
-                Path(phase["stdout_log"])
-                .read_text(encoding="utf-8", errors="replace")
-                .strip()
-            )
-            records = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-            if len(records) != 1:
-                raise RuntimeError(
-                    f"C ABI consumer must emit one JSON record: {stdout}"
-                )
-            row = records[0]
-            if row.get("epochs") != epoch_count or not all(
-                row.get(field) is True
-                for field in (
-                    "report_gauges_valid",
-                    "reset_replay_valid",
-                    "last_error_empty",
-                )
-            ):
-                raise RuntimeError(f"C ABI finite-run oracle mismatch: {row}")
-            callback_seconds = row["step_loop_ns"] / 1_000_000_000
+            row = _validate_cpp_run(phase, epoch_count, case["instances"])
+            step_seconds = row["step_loop_ns"] / 1_000_000_000
             replay_seconds = row["reset_replay_ns"] / 1_000_000_000
             epoch_rows.append(
                 {
@@ -717,10 +648,10 @@ def _run_long_measurements(
                     "repeat": repeat,
                     "process_wall_seconds_including_startup": phase["wall_seconds"],
                     "process_rss": phase["rss"],
-                    "callback_step_epochs_per_second": (
-                        epoch_count / callback_seconds if callback_seconds else None
+                    "step_epochs_per_second": (
+                        epoch_count / step_seconds if step_seconds else None
                     ),
-                    "callback_reset_replay_epochs_per_second": (
+                    "reset_replay_epochs_per_second": (
                         epoch_count / replay_seconds if replay_seconds else None
                     ),
                     "amortized_epochs_per_second_including_process_startup": (
@@ -729,8 +660,8 @@ def _run_long_measurements(
                         else None
                     ),
                     "timing_note": (
-                        "step-loop rate includes each C ABI callback, executor work, and runtime polling; "
-                        "process rate includes dynamic-library/process startup and both measured runs; "
+                        "step-loop rate includes clock drives, executor work, and sampled output checks; "
+                        "process rate includes startup and both measured runs; "
                         "neither is bare-kernel or steady-state throughput"
                     ),
                     "argv": phase["argv"],
@@ -758,7 +689,6 @@ def _measure_case(
     output: Path,
     prefix: Path,
     cmake: str,
-    compiler: str,
     env: dict[str, str],
     sample_interval: float,
     timeout: float,
@@ -785,7 +715,7 @@ def _measure_case(
         "phases": [],
         "source_inventory": None,
         "backend_inventory": None,
-        "three_cycle_event_oracle": None,
+        "three_cycle_sample_oracle": None,
     }
     report["cases"].append(case_report)
     phases = case_report["phases"]
@@ -863,10 +793,17 @@ def _measure_case(
     _json_write(output / "report.json", report)
 
     cpp_source = build / "cpp"
+    model_source = case_root / "model-project"
+    model_source.mkdir()
+    _write_cpp_driver(model_source, cpp_source, fixture["instances"])
+
     model_build = case_root / "model-build"
     configured = _phase(
-        argv=_configure_command(cmake, cpp_source, model_build, prefix),
-        cwd=cpp_source,
+        argv=[
+            *_configure_command(cmake, model_source, model_build, prefix),
+            f"-DPYC_RESOURCE_CPP_DIR={cpp_source}",
+        ],
+        cwd=model_source,
         env=env,
         logs=logs,
         label="configure-model-cmake",
@@ -876,8 +813,8 @@ def _measure_case(
     record_phase("configure_generated_cpp_model", configured)
 
     model_compile = _phase(
-        argv=_build_command(cmake, model_build, "all", build_jobs),
-        cwd=cpp_source,
+        argv=_build_command(cmake, model_build, "pycircuit_modules", build_jobs),
+        cwd=model_source,
         env=env,
         logs=logs,
         label="build-model-cmake-tus",
@@ -885,16 +822,6 @@ def _measure_case(
         timeout=timeout,
     )
     model_record = record_phase("build_cpp_model_translation_units", model_compile)
-    command_kinds = {row["kind"] for row in model_record["executed_commands"]}
-    if not any(
-        kind in command_kinds
-        for kind in ("cpp_dut_target_compile", "cpp_system_target_compile")
-    ):
-        raise RuntimeError(
-            "model build did not expose C++ translation-unit compile commands"
-        )
-    if not any(kind in command_kinds for kind in ("cpp_dut_link", "cpp_system_link")):
-        raise RuntimeError("model build did not expose a generated C++ link command")
     expected_tus = {
         str((cpp_source / path).resolve())
         for group in backend_inventory["cpp"]["groups"]
@@ -903,51 +830,34 @@ def _measure_case(
     observed_tus = {
         str(Path(row["source"]).resolve())
         for row in model_record["executed_commands"]
-        if row.get("source")
-        and "/sources/" in row["source"].replace("\\", "/")
-        and row.get("kind") in {"cpp_dut_target_compile", "cpp_system_target_compile"}
+        if row.get("source") and row["kind"].startswith("cpp_")
     }
     if observed_tus != expected_tus:
         raise RuntimeError(
             f"generated C++ source TU compile inventory mismatch: expected {expected_tus}, got {observed_tus}"
         )
 
-    library = _find_library(model_build)
-    consumer_source = case_root / "measurement-c-abi-consumer.c"
-    consumer_binary = case_root / "measurement-c-abi-consumer"
-    _write_c_consumer(consumer_source)
-    consumer_compile = _phase(
-        argv=_consumer_compile_command(
-            compiler,
-            consumer_source,
-            cpp_source,
-            REPO / "include",
-            library,
-            consumer_binary,
-        ),
-        cwd=case_root,
+    driver_compile = _phase(
+        argv=_build_command(cmake, model_build, "pycircuit_system", build_jobs),
+        cwd=model_source,
         env=env,
         logs=logs,
-        label="compile-c-abi-consumer",
+        label="build-standalone-cpp-driver",
         sample_interval=sample_interval,
         timeout=timeout,
     )
-    record_phase("compile_standalone_c_abi_consumer", consumer_compile)
+    driver_record = record_phase("compile_standalone_cpp_driver", driver_compile)
+    kinds = {row["kind"] for row in driver_record["executed_commands"]}
+    if not {"cpp_system_target_compile", "cpp_system_link"} <= kinds:
+        raise RuntimeError("standalone C++ driver did not compile and link")
 
     runner = model_build / (
         "pycircuit_system.exe" if os.name == "nt" else "pycircuit_system"
     )
     if not runner.is_file():
         raise RuntimeError(f"generated C++ runner missing: {runner}")
-    runtime_config = case_root / "runtime-config.json"
-    runtime_config.write_text(
-        '{"deadlock_window":null,"max_domain_cycles":{},"max_ticks":3,'
-        '"schema":"agentic-model-config","version":"1"}\n',
-        encoding="utf-8",
-    )
-    events = case_root / "three-cycle-events.jsonl"
     small_run = _phase(
-        argv=[str(runner), "--config", str(runtime_config), "--events", str(events)],
+        argv=[str(runner), "3", "--trace"],
         cwd=case_root,
         env=env,
         logs=logs,
@@ -956,12 +866,12 @@ def _measure_case(
         timeout=180,
     )
     record_phase("three_cycle_cpp_runner", small_run)
-    oracle = build_measurer._validate_events(events, fixture)
-    case_report["three_cycle_event_oracle"] = oracle
+    oracle = _validate_cpp_run(small_run, 3, fixture["instances"], trace=True)
+    case_report["three_cycle_sample_oracle"] = oracle
     _json_write(output / "report.json", report)
 
     _run_long_measurements(
-        executable=consumer_binary,
+        executable=runner,
         case=current_case,
         case_root=case_root,
         epochs=epochs,
@@ -981,8 +891,8 @@ def _parse_epochs(values: list[str]) -> list[int]:
             parsed = int(value)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"invalid epoch count: {value}") from exc
-        if parsed <= 0 or parsed > (1 << 64) - 1:
-            raise argparse.ArgumentTypeError("epoch counts must be in 1..UINT64_MAX")
+        if parsed <= 0 or parsed > ((1 << 64) - 1) // 2:
+            raise argparse.ArgumentTypeError("epoch counts must be in 1..UINT64_MAX/2")
         epochs.append(parsed)
     if epochs != sorted(set(epochs)):
         raise argparse.ArgumentTypeError("epoch counts must be unique and increasing")
@@ -1035,9 +945,9 @@ def main() -> int:
         parser.error(f"output directory must be empty or absent: {output}")
     cmake = shutil.which("cmake")
     ninja = shutil.which("ninja")
-    compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
     if not cmake or not ninja or not compiler:
-        parser.error("cmake, ninja, and a C compiler must be available on PATH")
+        parser.error("cmake, ninja, and a C++ compiler must be available on PATH")
 
     output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -1122,7 +1032,7 @@ def main() -> int:
             "python": sys.version,
             "cmake": _version([cmake, "--version"], cwd=REPO, env=env),
             "ninja": _version([ninja, "--version"], cwd=REPO, env=env),
-            "c_compiler": _version([compiler, "--version"], cwd=REPO, env=env),
+            "cxx_compiler": _version([compiler, "--version"], cwd=REPO, env=env),
             "cli": str(cli),
             "logical_cpu_count": os.cpu_count(),
             "build_jobs": arguments.build_jobs,
@@ -1142,10 +1052,10 @@ def main() -> int:
                 "non-POSIX platforms and missing ps report RSS unavailable with a reason",
             ],
             "timing_definition": (
-                "phase wall time includes the complete process invocation, startup, and ps sampler overhead; C ABI step-loop timing is measured inside the consumer around step callbacks only; process wall also includes startup and reset replay"
+                "phase wall time includes the complete process invocation, startup, and ps sampler overhead; C++ step-loop timing includes clock drives and the sampled output checks; process wall also includes startup and reset replay"
             ),
             "throughput_boundary": (
-                "callback-amortized finite epochs/s includes C function-pointer callback and executor/runtime work; not a bare kernel, public promise, or steady-state guarantee"
+                "finite epochs/s includes the C++ port driver and executor/runtime work; not a bare kernel, public promise, or steady-state guarantee"
             ),
         },
         "cases": [],
@@ -1169,7 +1079,6 @@ def main() -> int:
                     output=output,
                     prefix=prefix,
                     cmake=cmake,
-                    compiler=compiler,
                     env=env,
                     sample_interval=arguments.rss_interval,
                     timeout=arguments.timeout,
