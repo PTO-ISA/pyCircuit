@@ -189,3 +189,55 @@ def test_final_rejects_bypassed_raw_queue_admission(
     result = _run([str(opt), str(tampered), "--ac-verify-hardware"])
     assert result.returncode != 0
     assert diagnostic in result.stderr
+
+
+def test_final_queue_external_credits_authenticate_inventory_and_actual_ssa(
+    tmp_path: Path,
+) -> None:
+    optimizer = str(_native() / "bin" / "pycircuit-opt")
+    assembly = "\n".join(_resource_fixture_final(tmp_path, "resource_demand")) + "\n"
+    original = tmp_path / "original.mlir"
+    original.write_text(assembly, encoding="utf-8")
+    _ok(_run([optimizer, str(original), "--ac-verify-hardware"]))
+
+    external = re.search(r"external_pops = \[(.*?)\], incoming =", assembly)
+    assert external
+    rows = re.split(r", (?={capture = )", external[1])
+    captures = [int(row.split(" = ", 1)[1].split()[0]) for row in rows]
+    assert len(captures) == 3
+    rule = re.search(r'("ac.rule"\()([^)]*)(\) <{name = "drive")', assembly)
+    assert rule
+    operands = rule[2].split(", ")
+    left, right = captures[:2]
+    assert operands[left] != operands[right]
+    operands[left], operands[right] = operands[right], operands[left]
+    swapped = assembly[: rule.start(2)] + ", ".join(operands) + assembly[rule.end(2) :]
+
+    for name, mutant, diagnostic in (
+        (
+            "missing",
+            assembly.replace("external_pops = [" + external[1] + "], ", "", 1),
+            "external Queue routes differ from complete downstream-pop resource inventory",
+        ),
+        (
+            "empty",
+            assembly.replace(external[1], "", 1),
+            "queue wiring raw layout requires closed queue/incoming/writer rows",
+        ),
+        (
+            "duplicate",
+            assembly.replace(external[1], external[1] + ", " + rows[0], 1),
+            "external Queue routes differ from complete downstream-pop resource inventory",
+        ),
+        (
+            "other-actual-queue",
+            swapped,
+            "prospective Queue union differs from its complete contributor inventory",
+        ),
+    ):
+        assert mutant != assembly
+        path = tmp_path / f"{name}.mlir"
+        path.write_text(mutant, encoding="utf-8")
+        failed = _run([optimizer, str(path), "--ac-verify-hardware"])
+        assert failed.returncode != 0
+        assert diagnostic in failed.stderr
