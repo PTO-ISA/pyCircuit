@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_public_emit import ROOT, _install
+from test_public_emit import ROOT, _install, _native
 
 pytestmark = pytest.mark.system
 
@@ -74,3 +74,15 @@ def test_historical_serial_methods(tmp_path: Path) -> None:
 )
 def test_historical_source_interface(tmp_path: Path, options: tuple[str, ...]) -> None:
     _run_oracle(tmp_path, "source_interface_public", *options)
+
+
+@pytest.mark.parametrize(
+    "name", ["bits-concat", "bits-popcount", "bits-count-zeros", "bits-priority-encoding"]
+)
+def test_historical_fixed_bits(tmp_path: Path, name: str) -> None:
+    dependency_checker = _native() / "bin/pycircuit-test-field-dependencies"
+    assert dependency_checker.is_file(), dependency_checker
+    _run_oracle(
+        tmp_path, name, "--dependency-checker", str(dependency_checker),
+        backends=THREE_BACKENDS,
+    )

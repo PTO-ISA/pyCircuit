@@ -29,6 +29,10 @@ function(add_acir_api_test target)
   set_tests_properties(${target} PROPERTIES LABELS "api;gate;nightly")
 endfunction()
 
+add_executable(pycircuit-test-field-dependencies StructuredFieldDependencies.cpp)
+target_link_libraries(pycircuit-test-field-dependencies PRIVATE
+  GFIRStructured MLIRParser MLIRArithDialect MLIRFuncDialect MLIRSCFDialect)
+
 add_acir_api_test(ACIRSourceValueSemanticsTests SourceValueSemanticsTest.cpp)
 # Containment probes: each links exactly one layer target; no archives
 # above that layer may appear on the resolved link line (verify-layering).
@@ -201,6 +205,7 @@ add_custom_target(check-pycircuit
     -L "^api$" -L "^${PYC_TEST_TIER}$" --output-junit "api-${PYC_TEST_TIER}.xml"
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   DEPENDS pycircuit-opt pycircuit-emit pycircuit-source-unit pycircuit-link
+    pycircuit-test-field-dependencies
     ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests

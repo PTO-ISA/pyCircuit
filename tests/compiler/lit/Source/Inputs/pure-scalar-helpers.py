@@ -12,6 +12,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import runtime_archive
+
 from enum_source_execution import execution_tools
 
 parser = argparse.ArgumentParser()
@@ -221,15 +223,7 @@ if args.prepare_only:
     print(build)
     sys.exit(0)
 
-runtime_root = Path(args.source_compiler).resolve().parent.parent
-runtime = next(
-    p
-    for p in (
-        runtime_root / "runtime/libpyc6_runtime.a",
-        runtime_root / "lib/libpyc6_runtime.a",
-    )
-    if p.is_file()
-)
+runtime = runtime_archive(args.source_compiler)
 _, execute = execution_tools(
     args=args,
     repo=repo,

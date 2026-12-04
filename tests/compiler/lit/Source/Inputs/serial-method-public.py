@@ -13,6 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import runtime_archive
+
 
 def swap_declarations(text, first, second):
     """Permute real callback declarations, retaining the independent oracle."""
@@ -212,10 +214,7 @@ def protection_checks(graph, final, directory, units, top):
     assert not rejected.exists()
     return [name for name, _ in checks] + ["native-duplicate-output", "native-verify-output", "legacy-stage-option"]
 
-toolroot = Path(args.source_compiler).resolve().parent.parent
-runtime = next((p for p in (toolroot / "runtime/libpyc6_runtime.a",
-                           toolroot / "lib/libpyc6_runtime.a") if p.is_file()), None)
-assert runtime is not None, "Runtime archive missing from this checkout's compiler build/install"
+runtime = runtime_archive(args.source_compiler)
 owners = ("count", "before", "middle", "saved", "after", "old_seen", "payload",
           "copied", "held", "identity")
 summaries = []
