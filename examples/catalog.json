@@ -234,19 +234,19 @@
     },
     {
       "name": "mem_rdw_olddata",
-      "owner": "tests/compiler/lit/Source/Inputs/pythonic-memory.py"
+      "owner": "tests/system/test_raw_memory_source.py"
     },
     {
       "name": "memory_busy",
-      "owner": "tests/compiler/lit/Source/Inputs/pythonic-memory.py"
+      "owner": "tests/system/test_raw_memory_source.py"
     },
     {
       "name": "memory_pipeline",
-      "owner": "tests/compiler/lit/Source/Inputs/pythonic-memory.py"
+      "owner": "tests/system/test_raw_memory_source.py"
     },
     {
       "name": "memory_simple",
-      "owner": "tests/compiler/lit/Source/Inputs/pythonic-memory.py"
+      "owner": "tests/system/test_raw_memory_source.py"
     },
     {
       "name": "reorder_pipeline",
@@ -258,7 +258,7 @@
     },
     {
       "name": "sync_mem_init_zero",
-      "owner": "tests/compiler/lit/Source/Inputs/pythonic-memory.py"
+      "owner": "tests/system/test_raw_memory_source.py"
     },
     {
       "name": "typed_integer_operations",
