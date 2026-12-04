@@ -1762,8 +1762,7 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
     fact(item.second);
   slots(activeSourceExpansion.size());
   if (activeRule) {
-    slots(activeRule->domains.size() + activeRule->checks.size() +
-          activeRule->deferredObservations.size() +
+    slots(activeRule->domains.size() +
           activeRule->bindingValues.size() +
           activeRule->structuralTargets.size() + 16);
     path(activeRule->binding);
@@ -1771,14 +1770,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
       text(domain.formal);
       path(domain.assignment);
       path(domain.occurrence);
-    }
-    for (const auto &check : activeRule->checks) {
-      path(check.statement);
-      path(check.observationRule);
-    }
-    for (const auto &entry : activeRule->deferredObservations) {
-      path(entry.first);
-      path(entry.second);
     }
     if (activeRule->instances)
       for (const auto &entry : *activeRule->instances) {
@@ -1986,10 +1977,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
       return !activeRule;
     bool same =
         activeRule->domains.size() == savedEvaluation->domains.size() &&
-        activeRule->checks.size() == savedEvaluation->checks.size() &&
-        activeRule->deferredObservations.size() ==
-            savedEvaluation->deferredObservations.size() &&
-        activeRule->observationEntries == savedEvaluation->observationEntries &&
         activeRule->instances == savedEvaluation->instances &&
         activeRule->outputs == savedEvaluation->outputs &&
         activeRule->target == savedEvaluation->target &&
@@ -2010,23 +1997,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
           !sameSourceSite(current.occurrence, saved.occurrence) ||
           current.maskType != saved.maskType || current.index != saved.index ||
           current.mask != saved.mask)
-        return false;
-    for (auto [current, saved] :
-         llvm::zip(activeRule->checks, savedEvaluation->checks))
-      if (!sameSourceSite(current.statement, saved.statement) ||
-          current.condition != saved.condition || current.path != saved.path ||
-          current.message != saved.message ||
-          current.observationKind != saved.observationKind ||
-          current.observationSpec != saved.observationSpec ||
-          !sameSourceSite(current.observationRule, saved.observationRule) ||
-          current.observationValues != saved.observationValues ||
-          current.observationCarriesValue != saved.observationCarriesValue)
-        return false;
-    for (auto [current, saved] :
-         llvm::zip(activeRule->deferredObservations,
-                   savedEvaluation->deferredObservations))
-      if (!sameSourceSite(current.first, saved.first) ||
-          !sameSourceSite(current.second, saved.second))
         return false;
     if (savedEvaluation->instances) {
       if (savedEvaluation->instances->size() != savedInstances.size())
@@ -2362,11 +2332,8 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
         continue;
       }
     }
-    if (stmt.kind() == "Assert") {
-      if (failed(captureSourceCheck(stmt, at, symbol, environment)))
-        return failure();
-      continue;
-    }
+    if (stmt.kind() == "Assert")
+      return mlir::emitError(loc) << "a pure value helper cannot perform an assertion";
     if (activeRule && activeRule->structural && stmt.kind() == "Expr") {
       auto call = stmt.child("value");
       auto function = call.kind() == "Call" ? call.child("func") : AstNode();
@@ -2377,52 +2344,7 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
           return failure();
         continue;
       }
-      StringRef callee =
-          call.kind() == "Call" && call.child("func").kind() == "Name"
-              ? call.child("func").string("id")
-              : StringRef();
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "log"))
-        callee = "log";
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "report"))
-        callee = "report";
-      if (parent.kind() == "FunctionDef" &&
-          (callee == "log" || callee == "report")) {
-        // A structural rule does not lower its own observations: `ac.observe`
-        // requires module placement, so the module-level instrumentation pass
-        // republishes every site from the same rule body. Record the site so
-        // that pass must prove it published it; a source observation may not
-        // disappear because two readings of one rule body disagreed.
-        activeRule->deferredObservations.push_back({parent, stmt});
-        continue;
-      }
       return error() << "unsupported expression statement in pure rule";
-    }
-    // A `log`/`report` statement in a behavioral rule body. The observation
-    // value is a rule-local SSA value, so it leaves the rule on the existing
-    // result suffix -- the same route a source assertion already takes -- and
-    // Capture the value and path together so they share the same rule
-    // operation exists. An observation carries an unconditional path, so a
-    // branch-nested site stays unsupported and is named here.
-    if (activeRule && !activeRule->structural && stmt.kind() == "Expr") {
-      auto call = stmt.child("value");
-      StringRef callee =
-          call.kind() == "Call" && call.child("func").kind() == "Name"
-              ? call.child("func").string("id")
-              : StringRef();
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "log"))
-        callee = "log";
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "report"))
-        callee = "report";
-      if (callee == "log" || callee == "report") {
-        if (parent.kind() != "FunctionDef")
-          return mlir::emitError(loc)
-                 << callee
-                 << " observation must be an unconditional rule statement";
-        if (failed(
-                captureRuleObservation(parent, stmt, at, symbol, environment)))
-          return failure();
-        continue;
-      }
     }
     if (stmt.kind() == "For") {
       if (failed(structuredForStatement(stmt, at, symbol, environment)))

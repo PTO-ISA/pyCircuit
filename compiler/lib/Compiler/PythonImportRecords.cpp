@@ -197,40 +197,8 @@ struct BindingBoundary {
   // can mutate a declaration inherited through shared storage.
   Port &unsharedContract() { return std::get<Port>(descriptor); }
 };
-// One entry of the rule result suffix that a source instrumentation site
-// contributes. A source assertion contributes exactly one entry; a source
-// observation contributes one entry per hardware value operand, or a single
-// value-less placeholder entry when a `log` carries only literal items. The
-// publisher rebuilds one `ac.observe` per consecutive run of entries that share
-// the same source site.
-struct SourceCheckCapture {
-  AstNode statement;
-  Value condition, path;
-  StringAttr message;
-  // Non-null only for a source observation. `observationKind` is `log` or
-  // `report`, `observationSpec` is the same closed static spec the pure-module
-  // instrumentation pass emits, and `observationRule` is the rule definition
-  // that carries the site so the two paths derive the same observation
-  // identity.
-  StringAttr observationKind;
-  DictionaryAttr observationSpec;
-  AstNode observationRule;
-  unsigned observationValues = 0;
-  bool observationCarriesValue = false;
-};
 struct RuleEvaluation {
   SmallVector<AddressWitness, 0> domains;
-  SmallVector<SourceCheckCapture> checks;
-  // Source observations a structural rule body deferred to the module-level
-  // instrumentation pass. That pass must publish every recorded site, because
-  // docs/reference/language.md:842 forbids silently dropping a source
-  // observation. The entry is an (rule definition, statement) pair.
-  SmallVector<std::pair<AstNode, AstNode>, 0> deferredObservations;
-  // Number of leading `checks` entries that belong to source observations.
-  // Source assertion obligations must occupy the trailing results of the rule
-  // suffix, because `HardwareSourceChecks.cpp` locates them from the end of the
-  // result list, so observation entries are kept in front of them.
-  unsigned observationEntries = 0;
   llvm::StringMap<Instance *> *instances = nullptr;
   llvm::StringMap<SmallVector<Value>> *outputs = nullptr;
   Instance *target = nullptr;
@@ -756,15 +724,6 @@ private:
                                  const AstNode &node, OpBuilder &at,
                                  FlatSymbolRefAttr owner);
   FailureOr<StringAttr> sourceAssertMessage(const AstNode &statement);
-  LogicalResult captureSourceCheck(const AstNode &statement, OpBuilder &at,
-                                   FlatSymbolRefAttr owner,
-                                   BranchEnvironment &environment);
-  // Capture one rule-body `log`/`report` site onto the rule result suffix. The
-  // observation is captured with its value and selected path.
-  LogicalResult captureRuleObservation(const AstNode &rule,
-                                       const AstNode &statement, OpBuilder &at,
-                                       FlatSymbolRefAttr owner,
-                                       BranchEnvironment &environment);
   FailureOr<Value> lowerObservationValue(
       const AstNode &node, OpBuilder &at, FlatSymbolRefAttr symbol,
       llvm::StringMap<Value> &values,
@@ -858,12 +817,6 @@ private:
                                  DictionaryAttr *projectedField = nullptr);
   FailureOr<Value> trueValue(const AstNode &node, OpBuilder &at,
                              FlatSymbolRefAttr owner);
-  LogicalResult emitInstrumentation(const ModuleDecl &module,
-                                    const AstNode &rule,
-                                    const AstNode &statement, unsigned ordinal,
-                                    OpBuilder &at,
-                                    llvm::StringMap<Value> &moduleValues,
-                                    llvm::StringMap<Instance *> &instances);
   DictionaryAttr namespaceSite(const AstNode &node);
   NumericLoweringSite numericSite(const AstNode &node,
                                   FlatSymbolRefAttr ownerSymbol);
@@ -4203,32 +4156,6 @@ LogicalResult Importer::enterCheckBranch(BranchEnvironment &environment,
   return success();
 }
 
-LogicalResult Importer::captureSourceCheck(const AstNode &statement,
-                                           OpBuilder &at,
-                                           FlatSymbolRefAttr symbol,
-                                           BranchEnvironment &environment) {
-  llvm::StringMap<Instance *> noInstances;
-  auto &instances =
-      activeRule->instances ? *activeRule->instances : noInstances;
-  auto condition = expression(statement.child("test"), at, symbol,
-                              environment.values, instances);
-  if (failed(condition) ||
-      failed(predicateView(*condition, statement.child("test"), symbol)))
-    return failure();
-  auto message = sourceAssertMessage(statement);
-  if (failed(message))
-    return failure();
-  auto path = checkAnd(environment.ambient, environment.continuation, statement,
-                       at, symbol);
-  auto continued =
-      checkAnd(environment.continuation, *condition, statement, at, symbol);
-  if (failed(path) || failed(continued))
-    return failure();
-  activeRule->checks.push_back({statement, *condition, *path, *message});
-  environment.continuation = *continued;
-  return success();
-}
-
 FailureOr<StringAttr>
 Importer::sourceAssertMessage(const AstNode &statement) {
   AstNode node = statement.child("msg");
@@ -4252,49 +4179,6 @@ FailureOr<Value> Importer::lowerObservationValue(
   // SAC lowers a state handle to its payload at the reached read. Querying
   // its type in the surface bindings would inspect the handle instead.
   return expression(node, at, symbol, values, instances, {}, captures);
-}
-
-LogicalResult Importer::captureRuleObservation(const AstNode &rule,
-                                               const AstNode &statement,
-                                               OpBuilder &at,
-                                               FlatSymbolRefAttr symbol,
-                                               BranchEnvironment &environment) {
-  SmallVector<AstNode, 4> valueItems;
-  DictionaryAttr spec;
-  StringRef intrinsic;
-  if (failed(buildObservation(statement, valueItems, spec, intrinsic)))
-    return failure();
-  llvm::StringMap<Instance *> noInstances;
-  auto &instances =
-      activeRule->instances ? *activeRule->instances : noInstances;
-  auto path = trueValue(statement, at, symbol);
-  if (failed(path))
-    return failure();
-  // One group per hardware value operand; a `log` whose items are all literal
-  // still needs one placeholder group so the site is published at all.
-  unsigned groups = std::max<size_t>(1, valueItems.size());
-  auto &checks = activeRule->checks;
-  SmallVector<Value> values;
-  for (const AstNode &item : valueItems) {
-    auto value = lowerObservationValue(item, at, symbol, environment.values,
-                                        instances);
-    if (failed(value))
-      return failure();
-    values.push_back(*value);
-  }
-  for (unsigned index = 0; index < groups; ++index) {
-    SourceCheckCapture capture;
-    capture.statement = statement;
-    capture.path = *path;
-    capture.observationKind = b.getStringAttr(intrinsic);
-    capture.observationSpec = spec;
-    capture.observationRule = rule;
-    capture.observationValues = groups;
-    capture.observationCarriesValue = index < values.size();
-    capture.condition = capture.observationCarriesValue ? values[index] : *path;
-    checks.insert(checks.begin() + activeRule->observationEntries++, capture);
-  }
-  return success();
 }
 
 FailureOr<bool> Importer::moduleInstanceBinding(
@@ -4448,98 +4332,6 @@ LogicalResult Importer::buildObservation(const AstNode &statement,
     return error() << "report name must be a nonempty static string";
   valueItems.push_back(call.item("args", 1));
   spec = b.getDictionaryAttr({b.getNamedAttr("name", name)});
-  return success();
-}
-
-LogicalResult Importer::emitInstrumentation(
-    const ModuleDecl &module, const AstNode &rule, const AstNode &statement,
-    unsigned ordinal, OpBuilder &at, llvm::StringMap<Value> &moduleValues,
-    llvm::StringMap<Instance *> &instances) {
-  SmallVector<AstNode, 4> dynamicValues;
-  DictionaryAttr spec;
-  StringRef intrinsic;
-  if (failed(buildObservation(statement, dynamicValues, spec, intrinsic)))
-    return failure();
-
-  SmallVector<Value> captures;
-  for (const auto &entry : moduleValues)
-    captures.push_back(entry.second);
-  for (const auto &entry : instances)
-    for (Value output : entry.second->op->getResults())
-      captures.push_back(output);
-
-  // Reserve the known result arity while building this private Rule. Payload
-  // result types are published from the actual yielded SSA below, never from
-  // the contextual observation prequery.
-  SmallVector<Type> resultTypes(dynamicValues.size() + 1,
-                                internalBits(1, statement, module.symbol));
-
-  std::string name =
-      (Twine(rule.string("name")) + "." + "observe." + Twine(ordinal)).str();
-  Operation *ruleOp = createOp(
-      at, statement.location(b.getContext(), source.path),
-      ac::RuleOp::getOperationName(), captures, resultTypes,
-      {at.getNamedAttr("name", at.getStringAttr(name)),
-       at.getNamedAttr("occurrence",
-                       sourceOccurrence(at, module.symbol, statement))},
-      1);
-  Block *block = new Block();
-  ruleOp->getRegion(0).push_back(block);
-  llvm::StringMap<Value> values;
-  unsigned captureOrdinal = 0;
-  for (const auto &entry : moduleValues)
-    values[entry.first()] =
-        captureValue(block, captures[captureOrdinal++], ruleOp->getLoc());
-  llvm::StringMap<SmallVector<Value>> capturedOutputs;
-  for (const auto &entry : instances)
-    for (const Port &port : entry.second->outputs) {
-      (void)port;
-      capturedOutputs[entry.first()].push_back(
-          captureValue(block, captures[captureOrdinal++], ruleOp->getLoc()));
-    }
-
-  OpBuilder inside = OpBuilder::atBlockEnd(block);
-  SmallVector<Value> yields;
-  {
-    auto path = trueValue(statement, inside, module.symbol);
-    if (failed(path))
-      return failure();
-    yields.push_back(*path);
-    for (const AstNode &valueNode : dynamicValues) {
-      auto value = lowerObservationValue(valueNode, inside, module.symbol,
-                                          values, instances, &capturedOutputs);
-      if (failed(value))
-        return failure();
-      yields.push_back(*value);
-    }
-  }
-  // Type discovery supplies admission hints, while ordinary expression
-  // lowering owns the resolved payload type (for example, literal + u8).
-  // Publish those actual yielded types, as the behavioral check path does.
-  for (auto [result, yielded] : llvm::zip(ruleOp->getResults(), yields))
-    result.setType(yielded.getType());
-  createOp(inside, statement.location(b.getContext(), source.path),
-           ac::YieldOp::getOperationName(), yields, {}, {});
-
-  DictionaryAttr identity = b.getDictionaryAttr(
-      {b.getNamedAttr("registration", sourceOccurrence(b, module.symbol, rule)),
-       b.getNamedAttr("site", sourceOccurrence(b, module.symbol, statement)),
-       b.getNamedAttr("ordinal", b.getI64IntegerAttr(ordinal)),
-       b.getNamedAttr("invocation", b.getArrayAttr({})),
-       b.getNamedAttr("owner", b.getDictionaryAttr({b.getNamedAttr(
-                                   "instance_path", b.getArrayAttr({}))}))});
-  {
-    SmallVector<Value> operands{ruleOp->getResult(0)};
-    for (unsigned i = 1; i < ruleOp->getNumResults(); ++i)
-      operands.push_back(ruleOp->getResult(i));
-    createOp(at, statement.location(b.getContext(), source.path),
-             ac::SourceObserveOp::getOperationName(), operands, {},
-             {at.getNamedAttr("kind", at.getStringAttr(intrinsic)),
-              at.getNamedAttr("spec", spec),
-              at.getNamedAttr("ac.observation_id", identity),
-              at.getNamedAttr("ac.location",
-                              sourceSpan(at, source.path, statement))});
-  }
   return success();
 }
 
