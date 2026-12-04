@@ -59,3 +59,18 @@ def test_historical_record_projection(tmp_path: Path) -> None:
 
 def test_historical_serial_methods(tmp_path: Path) -> None:
     _run_oracle(tmp_path, "serial-method-public", backends=("cxx", "iverilog", "vvp"))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(("--query-checks", "syntax"), id="query-syntax"),
+        pytest.param(("--query-checks", "admission"), id="query-admission"),
+        pytest.param(("--query-checks", "resources"), id="query-resources"),
+        pytest.param(("--method-checks", "publication"), id="method-publication"),
+        pytest.param(("--method-checks", "admission"), id="method-admission"),
+        pytest.param(("--helper-checks",), id="helper-publication"),
+    ],
+)
+def test_historical_source_interface(tmp_path: Path, options: tuple[str, ...]) -> None:
+    _run_oracle(tmp_path, "source_interface_public", *options)

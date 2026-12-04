@@ -21,6 +21,10 @@ pyc_set_public_helpers
 cd "${PYC_ROOT_DIR}"
 # Reconfigure the existing native build; never create a second test toolchain.
 [[ -f "${PYC_BUILD_DIR}/CMakeCache.txt" ]] || pyc_die "build the CompilerDev testing profile first"
+gate_python_tests=(
+  tests/system/test_structured_historical_oracles.py::test_historical_serial_methods
+  tests/system/test_structured_historical_oracles.py::test_historical_source_interface
+)
 nightly_python_tests=(
   tests/system/test_functional_float_source.py
   tests/system/test_functional_numeric_source.py
@@ -62,6 +66,7 @@ nightly_python_tests=(
   tests/system/test_raw_memory_source.py
   tests/system/test_rule_formal_proposals.py
   tests/system/test_rule_formal_demands.py
+  tests/system/test_rule_writes_budget.py
   tests/system/test_rule_scf_control.py
   tests/system/test_saved_anchor.py
   tests/system/test_anchor_state_reset.py
@@ -110,6 +115,8 @@ if ((list_only)); then
   pyc_list_tests api "$tier" "${PYC_BUILD_DIR}"
   if [[ "$tier" == nightly ]]; then
     printf "Nightly Python tests: %s\n" "${nightly_python_tests[*]}" >&2
+  else
+    printf "Gate Python tests: %s\n" "${gate_python_tests[*]}" >&2
   fi
   exit 0
 fi
@@ -126,5 +133,8 @@ fi
 if [[ "$tier" == nightly ]]; then
   "${PYC_PYTHON_EXECUTABLE:-python3}" -m pytest -q "${nightly_python_tests[@]}" \
     --junitxml="${docs_gate_dir}/api-package-nightly.xml"
+else
+  "${PYC_PYTHON_EXECUTABLE:-python3}" -m pytest -q "${gate_python_tests[@]}" \
+    --junitxml="${docs_gate_dir}/api-package-gate.xml"
 fi
 pyc_finish_test_run api "$tier" "common-ir-source-runtime"
