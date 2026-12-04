@@ -197,8 +197,8 @@ def _verified_generic_final(tmp_path, text):
     source = tmp_path / "design.py"
     source.write_text(text, encoding="utf-8")
     unit, graph, final = (tmp_path / name for name in ("unit", "gfir", "final.ac"))
-    _ok(_compile(tmp_path, source.name, unit, ir="sac"))
-    _ok(_cli("link", "--ir", "structured", str(unit), "--top", "checks.design.Top",
+    _ok(_compile(tmp_path, source.name, unit))
+    _ok(_cli("link", str(unit), "--top", "checks.design.Top",
              "--target", "gfir", "-o", str(graph)))
     _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     optimizer = str(_install() / "bin/pycircuit-opt")
@@ -393,11 +393,11 @@ def Exercise():
 """
     )
     unit, final = tmp_path / "unit", tmp_path / "formal-table.ac"
-    _ok(_compile(source, "formal_table.py", unit, ir="sac"))
+    _ok(_compile(source, "formal_table.py", unit))
     gfir = tmp_path / "gfir"
     _ok(
         _cli(
-            "link", "--ir", "structured", str(unit), "--top",
+            "link", str(unit), "--top",
             "checks.formal_table.Exercise", "--target", "gfir", "-o", str(gfir)
         )
     )
@@ -466,22 +466,20 @@ def test_local_writable_templates_and_imported_captured_owner_methods(tmp_path):
     for filename in ("formal_alias_provider.py", "formal_alias_bench.py"):
         shutil.copy2(FIXTURE / filename, source)
     provider, consumer = tmp_path / "provider", tmp_path / "consumer"
-    _ok(_compile(source, "formal_alias_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "formal_alias_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "hidden-provider.ac"
     (source / "formal_alias_provider.py").unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, "formal_alias_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "formal_alias_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     final = tmp_path / "formal-system.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(provider),
             str(consumer),
             "--top",
@@ -578,14 +576,14 @@ def test_unpublished_cross_unit_rule_template_preserves_consumer(tmp_path):
         "@ac.module\ndef Published() -> ac.u8:\n    return 7\n"
     )
     provider = tmp_path / "provider"
-    _ok(_compile(source, "provider.py", provider, ir="sac"))
+    _ok(_compile(source, "provider.py", provider))
     consumer_source = source / "consumer.py"
     consumer_source.write_text(
         "import pycircuit as ac\nfrom checks.provider import Published\n"
         "@ac.module\ndef Consumer() -> ac.u8:\n    return Published()\n"
     )
     consumer = tmp_path / "consumer"
-    _ok(_compile(source, consumer_source.name, consumer, [provider], ir="sac"))
+    _ok(_compile(source, consumer_source.name, consumer, [provider]))
     before = {
         path.relative_to(consumer): path.read_bytes()
         for path in consumer.rglob("*")
@@ -598,8 +596,6 @@ def test_unpublished_cross_unit_rule_template_preserves_consumer(tmp_path):
     )
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(consumer_source),
         "--source-root",

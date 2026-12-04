@@ -1,4 +1,4 @@
-"""Verify SAC namespace bindings across provider, facade and consumer units."""
+"""Verify Source ACIR namespace bindings across provider, facade and consumer units."""
 
 from __future__ import annotations
 
@@ -56,12 +56,12 @@ def _compile_ok(root: Path, output: Path, stem: str, text: str, headers=()):
 
 def _namespace(path: Path) -> tuple[dict[str, str], list[tuple[str, str]]]:
     attrs = path.read_text(encoding="utf-8").splitlines()[0]
-    exports = attrs.split("sac.exports = ", 1)[1].split(", sac.import_bindings = ", 1)[
-        0
-    ]
-    imports = attrs.split("sac.import_bindings = ", 1)[1].split(", sac.imports = ", 1)[
-        0
-    ]
+    exports = attrs.split("ac.source.exports = ", 1)[1].split(
+        ", ac.source.import_bindings = ", 1
+    )[0]
+    imports = attrs.split("ac.source.import_bindings = ", 1)[1].split(
+        ", ac.source.imports = ", 1
+    )[0]
     imported = re.findall(
         r'name = "([^"]+)", site = .*?, source = \{[^}]+\}, target = @([^}, ]+)',
         imports,
@@ -332,7 +332,7 @@ def Root(a: ac.u8, b: ac.u8) -> tuple[ac.u8, ac.u8]:
     assert _namespace(facade.interface)[0]["Channel"] == "demo.provider.Pass"
     assert dict(_namespace(consumer.interface)[1])["Channel"] == "demo.provider.Pass"
     text = consumer.body.read_text(encoding="utf-8")
-    operations = [line for line in text.splitlines() if "sac.instance" in line]
+    operations = [line for line in text.splitlines() if "ac.source.instance" in line]
     assert len(operations) == 2
     assert all("@demo.provider.Pass" in line for line in operations)
     assert any("@left" in line for line in operations)

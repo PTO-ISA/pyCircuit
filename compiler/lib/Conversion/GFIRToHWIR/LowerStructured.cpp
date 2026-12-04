@@ -1,4 +1,4 @@
-// Structured GFIR retains module instances and typed call bindings. This
+// GFIR retains module instances and typed call bindings. This
 // refinement turns those bindings into the common hardware graph directly.
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "LowerStructuredClocked.h"
@@ -536,7 +536,7 @@ public:
   }
   StringRef getArgument() const final { return "gfir-to-hwir"; }
   StringRef getDescription() const final {
-    return "Materialize a verified structured GFIR graph as final hardware";
+    return "Materialize a verified GFIR graph as final hardware";
   }
   void runOnOperation() final {
     auto input = getOperation();

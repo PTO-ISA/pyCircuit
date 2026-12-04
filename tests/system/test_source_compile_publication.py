@@ -105,17 +105,17 @@ def test_declaration_unit_closes_the_four_file_set(tmp_path: Path) -> None:
 
     assert sorted(entry.name for entry in (units / "types").iterdir()) == [
         "types.d",
-        "types.interface.sac",
-        "types.sac",
+        "types.interface.acir",
+        "types.acir",
         "unit.json",
     ]
     loaded = _load_full_source_unit(units / "types", owner=result.owner)
-    assert 'sac.unit_kind = "implementation"' in loaded.body
-    assert 'sac.unit_kind = "interface"' in loaded.interface
+    assert 'ac.source.unit_kind = "implementation"' in loaded.body
+    assert 'ac.source.unit_kind = "interface"' in loaded.interface
     for artifact in (loaded.body, loaded.interface):
         assert '"ac.constant"' in artifact
         assert 'sym_name = "demo.types.INITIAL"' in artifact
-        assert "sac.module" not in artifact
+        assert "ac.source.module" not in artifact
 
 
 def test_parent_compiles_from_a_header_only_provider_with_hidden_child(
@@ -136,8 +136,8 @@ def test_parent_compiles_from_a_header_only_provider_with_hidden_child(
 
     assert sorted(entry.name for entry in (units / "counter").iterdir()) == [
         "counter.d",
-        "counter.interface.sac",
-        "counter.sac",
+        "counter.interface.acir",
+        "counter.acir",
         "unit.json",
     ]
     depfile = (units / "counter" / dependent.depfile).read_text(encoding="utf-8")
@@ -163,9 +163,9 @@ def test_depfile_targets_the_published_artifact_and_excludes_scratch(
     for scratch_marker in (
         "pycircuit-source-compile-",
         ".transport.mlir",
-        "header_0.sac",
+        "header_0.acir",
         "consumed.json",
-        ".sac.tmp",
+        ".acir.tmp",
     ):
         assert scratch_marker not in depfile, scratch_marker
 

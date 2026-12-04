@@ -3,7 +3,7 @@
 A Method, queue or memory call stays legal where a statement may call one,
 and is refused at the call inside a branch test or a conditional
 expression, with a constant test or not. An explicit if/else lowers its two
-calls into the two regions of one sac.if.
+calls into the two regions of one ac.source.if.
 """
 
 from __future__ import annotations
@@ -84,10 +84,8 @@ def compile_case(name, body, accepted):
             str(folder),
             "--package-prefix",
             f"purity_{name}",
-            "--ir",
-            "sac",
             "-o",
-            str(folder / "sac"),
+            str(folder / "acir"),
         ],
         cwd=folder,
         env=env,
@@ -99,7 +97,7 @@ def compile_case(name, body, accepted):
     commands.append({"case": name, "exit_status": result.returncode, "text": text})
     assert result.returncode == (0 if accepted else 1), commands[-1]
     assert "Traceback" not in result.stderr, commands[-1]
-    return text, folder / "sac"
+    return text, folder / "acir"
 
 
 def refused_at(name, body, column):
@@ -109,15 +107,15 @@ def refused_at(name, body, column):
     assert f'loc("picker.py":30:{column}): error: {REFUSED}' in text, commands[-1]
 
 
-def pick_rule(sac):
+def pick_rule(units):
     # The pick Rule is the last operation of its unit.
-    text = sac.joinpath("picker.sac").read_text()
-    return text[text.index("sac.rule @pick") :]
+    text = units.joinpath("picker.acir").read_text()
+    return text[text.index("ac.source.rule @pick") :]
 
 
 # A call nested in an argument is a call of the body.
-_, sac = compile_case("argument", "        out.push(left.pop())\n", accepted=True)
-assert pick_rule(sac).count('["pop"]') == 1
+_, units = compile_case("argument", "        out.push(left.pop())\n", accepted=True)
+assert pick_rule(units).count('["pop"]') == 1
 
 # Both arms of a conditional expression, with a state test and a constant one.
 refused_at(
@@ -141,17 +139,17 @@ refused_at(
 )
 
 # The statement form keeps one call in each region of the branch.
-_, sac = compile_case(
+_, units = compile_case(
     "statement",
     "        if choose_left == 1:\n            x = left.pop()\n"
     "        else:\n            x = right.pop()\n        out.push(x)\n",
     accepted=True,
 )
-branch = pick_rule(sac)
-branch = branch[branch.index("sac.if") :]
+branch = pick_rule(units)
+branch = branch[branch.index("ac.source.if") :]
 then_text, rest = branch.split("} else {", 1)
 else_text = rest[: rest.index("}\n")]
-call = re.compile(r'sac\.call (%\S+)\["pop"\]')
+call = re.compile(r'ac\.source\.call (%\S+)\["pop"\]')
 then_pop, else_pop = call.findall(then_text), call.findall(else_text)
 assert len(then_pop) == 1 and len(else_pop) == 1, commands[-1]
 assert then_pop != else_pop, commands[-1]

@@ -21,7 +21,7 @@ linkStructuredUnits(llvm::ArrayRef<StructuredLinkUnit> units,
                     mlir::DictionaryAttr parameterOverrides = {},
                     llvm::StringRef execution = {});
 
-// Read-only admission of one already published SAC body/interface pair.
+// Read-only admission of one already published Source ACIR body/interface pair.
 mlir::LogicalResult
 verifyStructuredSourceUnit(mlir::ModuleOp body, mlir::ModuleOp header,
                            ac::detail::EmitError emitError);

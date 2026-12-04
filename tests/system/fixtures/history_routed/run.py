@@ -243,8 +243,6 @@ def main():
         cli(
             "compile-" + name,
             "compile",
-            "--ir",
-            "sac",
             "-c",
             fixture / (name + ".py"),
             "--source-root",
@@ -278,8 +276,6 @@ def main():
         cli(
             root + "-link",
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             *closure,

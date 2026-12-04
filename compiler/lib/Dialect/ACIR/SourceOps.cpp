@@ -1,8 +1,8 @@
-#include "pycircuit/Dialect/SAC/SACOps.h"
+#include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "IR/LoopStepAssembly.h"
-#include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
+#include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/OpImplementation.h"
@@ -14,24 +14,24 @@
 
 using namespace mlir;
 
-namespace acir::sac {
+namespace acir::ac {
 
 // ---------------------------------------------------------------------------
-// Structured Source ACIR. One unit per Python source file; the verifiers
+// ACIR. One unit per Python source file; the verifiers
 // below prove local structure only (types, region shapes, names, placement).
 // Cross-unit visibility, interface freshness and acyclic call graphs belong
 // to the unit validator and the link stage.
 // ---------------------------------------------------------------------------
 
-RuleOp findRule(ModuleOp module, FlatSymbolRefAttr name) {
-  for (auto rule : module.getBody().front().getOps<RuleOp>())
+SourceRuleOp findSourceRule(SourceModuleOp module, FlatSymbolRefAttr name) {
+  for (auto rule : module.getBody().front().getOps<SourceRuleOp>())
     if (rule.getSymName() == name.getValue())
       return rule;
   return {};
 }
 
-MethodOp findMethod(ModuleOp module, StringAttr name) {
-  for (auto method : module.getBody().front().getOps<MethodOp>())
+SourceMethodOp findSourceMethod(SourceModuleOp module, StringAttr name) {
+  for (auto method : module.getBody().front().getOps<SourceMethodOp>())
     if (method.getSymName() == name.getValue())
       return method;
   return {};
@@ -40,30 +40,30 @@ MethodOp findMethod(ModuleOp module, StringAttr name) {
 namespace {
 
 bool isOrderedOwner(Operation *op) {
-  return isa<RuleOp, MethodOp, IfOp, LoopOp, MatchOp>(op);
+  return isa<SourceRuleOp, SourceMethodOp, SourceIfOp, SourceLoopOp, SourceMatchOp>(op);
 }
 
 bool isValueOwner(Operation *op) {
-  return isa<ModuleOp>(op) || isOrderedOwner(op);
+  return isa<SourceModuleOp>(op) || isOrderedOwner(op);
 }
 
 // The rule or method whose ordered body (possibly nested through control
 // regions) contains this statement, or null.
 Operation *orderedStatementOwner(Operation *op) {
   Operation *owner = op->getParentOp();
-  while (isa_and_nonnull<IfOp, LoopOp, MatchOp>(owner))
+  while (isa_and_nonnull<SourceIfOp, SourceLoopOp, SourceMatchOp>(owner))
     owner = owner->getParentOp();
-  return isa_and_nonnull<RuleOp, MethodOp>(owner) ? owner : nullptr;
+  return isa_and_nonnull<SourceRuleOp, SourceMethodOp>(owner) ? owner : nullptr;
 }
 
 bool isInGuardRegion(Operation *op) {
   for (Operation *current = op; current; current = current->getParentOp()) {
     Operation *parent = current->getParentOp();
-    if (auto rule = dyn_cast_or_null<RuleOp>(parent)) {
+    if (auto rule = dyn_cast_or_null<SourceRuleOp>(parent)) {
       if (!rule.getGuard().empty() &&
           current->getParentRegion() == &rule.getGuard().front())
         return true;
-    } else if (auto method = dyn_cast_or_null<MethodOp>(parent)) {
+    } else if (auto method = dyn_cast_or_null<SourceMethodOp>(parent)) {
       if (!method.getGuard().empty() &&
           current->getParentRegion() == &method.getGuard().front())
         return true;
@@ -73,14 +73,14 @@ bool isInGuardRegion(Operation *op) {
 }
 
 LogicalResult verifyOrderedTerminator(Operation *op, Region &body) {
-  if (body.front().empty() || !isa<YieldOp>(body.front().back()))
-    return op->emitOpError("ordered body must end with sac.yield");
+  if (body.front().empty() || !isa<SourceYieldOp>(body.front().back()))
+    return op->emitOpError("ordered body must end with ac.source.yield");
   return success();
 }
 
 LogicalResult verifyModuleDeclaration(Operation *op) {
-  if (!isa<ModuleOp>(op->getParentOp()))
-    return op->emitOpError("requires direct sac.module placement");
+  if (!isa<SourceModuleOp>(op->getParentOp()))
+    return op->emitOpError("requires direct ac.source.module placement");
   return success();
 }
 
@@ -187,7 +187,7 @@ static ParseResult parseModuleAttributes(OpAsmParser &parser,
   return success();
 }
 
-ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceModuleOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments;
   SmallVector<Type> resultTypes;
@@ -216,7 +216,7 @@ ParseResult ModuleOp::parse(OpAsmParser &parser, OperationState &result) {
                             /*enableNameShadowing=*/true);
 }
 
-void ModuleOp::print(OpAsmPrinter &printer) {
+void SourceModuleOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << '(';
@@ -270,21 +270,34 @@ static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
   return success();
 }
 
-static LogicalResult verifyMethodResultKinds(Operation *op, Attribute raw,
-                                             TypeRange results) {
+static LogicalResult verifyMethodValueKinds(Operation *op, Attribute raw,
+                                            TypeRange types, StringRef attribute,
+                                            StringRef subject) {
   if (!raw)
     return success();
   auto kinds = dyn_cast<DictionaryAttr>(raw);
   if (!kinds)
-    return op->emitOpError("Method result_kinds must be a dictionary");
+    return op->emitOpError() << "Method " << attribute << " must be a dictionary";
   Builder builder(op->getContext());
   SmallVector<Attribute> ordinals;
-  for (size_t ordinal = 0; ordinal < results.size(); ++ordinal)
+  for (size_t ordinal = 0; ordinal < types.size(); ++ordinal)
     ordinals.push_back(builder.getStringAttr(std::to_string(ordinal)));
-  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), results);
+  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), types,
+                           attribute, subject);
 }
 
-LogicalResult ModuleOp::verify() {
+static LogicalResult verifyModuleReturnForm(Operation *op, FunctionType signature) {
+  Attribute raw = op->getAttr("ac.return_form");
+  if (!raw)
+    return success();
+  auto form = dyn_cast<StringAttr>(raw);
+  if (!form || (form.getValue() != "tuple" && form.getValue() != "mapping") ||
+      signature.getNumResults() == 0)
+    return op->emitOpError("ac.return_form requires a tuple or mapping with outputs");
+  return success();
+}
+
+LogicalResult SourceModuleOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
   if (auto owner = getSourceOwnerAttr())
@@ -292,6 +305,8 @@ LogicalResult ModuleOp::verify() {
                                              [&] { return emitOpError(); })))
       return failure();
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
@@ -332,14 +347,14 @@ LogicalResult ModuleOp::verify() {
   return success();
 }
 
-LogicalResult ModuleOp::verifyRegions() {
+LogicalResult SourceModuleOp::verifyRegions() {
   Block &body = getBody().front();
-  if (body.empty() || !isa<YieldOp>(body.back()))
-    return emitOpError("body must end with sac.yield");
+  if (body.empty() || !isa<SourceYieldOp>(body.back()))
+    return emitOpError("body must end with ac.source.yield");
   return success();
 }
 
-ParseResult ModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<Type> inputTypes, resultTypes;
   // An import has no region, so its inputs print as bare types rather than
@@ -359,7 +374,7 @@ ParseResult ModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void ModuleImportOp::print(OpAsmPrinter &printer) {
+void SourceModuleImportOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << '(';
@@ -374,12 +389,33 @@ void ModuleImportOp::print(OpAsmPrinter &printer) {
       (*this)->getAttrs(), {"sym_name", "function_type"});
 }
 
-LogicalResult ModuleImportOp::verify() {
+static LogicalResult verifyMethodArgumentNames(Operation *op, Attribute raw,
+                                               FunctionType type) {
+  auto names = dyn_cast_or_null<ArrayAttr>(raw);
+  if (!names || names.size() != type.getNumInputs())
+    return op->emitOpError("Method argument names must match its signature");
+  llvm::StringSet<> seen;
+  for (Attribute argument : names) {
+    auto name = dyn_cast<StringAttr>(argument);
+    if (!name)
+      return op->emitOpError("Method argument names must be strings");
+    if (failed(ac::detail::verifyPythonAstIdentifier(
+            name.getValue(), true, [&] { return op->emitOpError(); })))
+      return failure();
+    if (!seen.insert(name.getValue()).second)
+      return op->emitOpError("Method argument names must be unique");
+  }
+  return success();
+}
+
+LogicalResult SourceModuleImportOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
   if (getKind() != "pure" && getKind() != "clocked")
     return emitOpError("kind must be pure or clocked");
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (auto rootKind = getRootKindAttr()) {
     if (rootKind.getValue() != "system")
       return emitOpError("interface root_kind must be system when present");
@@ -422,16 +458,19 @@ LogicalResult ModuleImportOp::verify() {
       return emitOpError("methods entries need name, function type, "
                          "argument_names and guard");
     auto methodType = cast<FunctionType>(type.getValue());
-    if (methodType.getNumInputs() != argumentNames.size())
-      return emitOpError("method argument_names must match the method type");
-    if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
-                                      methodType.getResults())))
+    if (failed(verifyMethodArgumentNames(getOperation(), argumentNames,
+                                         methodType)))
+      return failure();
+    if (failed(verifyMethodValueKinds(getOperation(), method.get("argument_kinds"),
+                                      methodType.getInputs(), "argument_kinds", "argument")) ||
+        failed(verifyMethodValueKinds(getOperation(), method.get("result_kinds"),
+                                      methodType.getResults(), "result_kinds", "result")))
       return failure();
   }
   return success();
 }
 
-ParseResult StateOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceStateOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   OpAsmParser::UnresolvedOperand initial;
   Type initialType;
@@ -445,7 +484,7 @@ ParseResult StateOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void StateOp::print(OpAsmPrinter &printer) {
+void SourceStateOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << " init " << getInitial();
@@ -453,7 +492,7 @@ void StateOp::print(OpAsmPrinter &printer) {
   printer << " : " << getInitial().getType();
 }
 
-LogicalResult StateOp::verify() {
+LogicalResult SourceStateOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
   if (auto sourceKind = getSourceKindAttr())
@@ -465,7 +504,7 @@ LogicalResult StateOp::verify() {
   return verifyUniqueDeclaration(getOperation());
 }
 
-void StateOp::getEffects(
+void SourceStateOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Allocate::get(),
                        ac::SourceStateResource::get());
@@ -473,7 +512,7 @@ void StateOp::getEffects(
                        ac::SourceStateResource::get());
 }
 
-ParseResult QueueOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceQueueOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   TypeAttr element;
   IntegerAttr depth, latency;
@@ -513,7 +552,7 @@ ParseResult QueueOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void QueueOp::print(OpAsmPrinter &printer) {
+void SourceQueueOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << " element ";
@@ -556,7 +595,7 @@ void QueueOp::print(OpAsmPrinter &printer) {
   }
 }
 
-LogicalResult QueueOp::verify() {
+LogicalResult SourceQueueOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
   if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getDepthAttr())))
@@ -576,12 +615,12 @@ LogicalResult QueueOp::verify() {
   return verifyUniqueDeclaration(getOperation());
 }
 
-void QueueOp::getEffects(
+void SourceQueueOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Allocate::get());
 }
 
-ParseResult MemoryOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceMemoryOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name, kind;
   TypeAttr element;
   IntegerAttr depth;
@@ -601,7 +640,7 @@ ParseResult MemoryOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void MemoryOp::print(OpAsmPrinter &printer) {
+void SourceMemoryOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << " element ";
@@ -614,24 +653,26 @@ void MemoryOp::print(OpAsmPrinter &printer) {
       (*this)->getAttrs(), {"sym_name", "element", "kind", "depth"});
 }
 
-LogicalResult MemoryOp::verify() {
+LogicalResult SourceMemoryOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
   StringRef kind = getKind();
   if (kind != "sync_mem" && kind != "sync_mem_dp" && kind != "byte_mem")
     return emitOpError("kind must be sync_mem, sync_mem_dp or byte_mem");
+  if (auto access = getAccessAttr(); access && access.getValue() != "raw")
+    return emitOpError("explicit access must be raw");
   if (getHandle().getType() !=
       ac::PrimitiveType::get(getContext(), getElement()))
     return emitOpError("handle type must be !ac.primitive<element>");
   return verifyUniqueDeclaration(getOperation());
 }
 
-void MemoryOp::getEffects(
+void SourceMemoryOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Allocate::get());
 }
 
-ParseResult InstanceOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceInstanceOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   FlatSymbolRefAttr callee;
   if (parser.parseSymbolName(name, "sym_name", result.attributes) ||
@@ -649,7 +690,7 @@ ParseResult InstanceOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void InstanceOp::print(OpAsmPrinter &printer) {
+void SourceInstanceOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << " of ";
@@ -663,7 +704,7 @@ void InstanceOp::print(OpAsmPrinter &printer) {
   printer.printOptionalAttrDict((*this)->getAttrs(), {"sym_name", "callee"});
 }
 
-LogicalResult InstanceOp::verify() {
+LogicalResult SourceInstanceOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
   if (llvm::any_of(getParams(), [](Value param) {
@@ -684,7 +725,7 @@ LogicalResult InstanceOp::verify() {
   return verifyUniqueDeclaration(getOperation());
 }
 
-ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceCallOp::parse(OpAsmParser &parser, OperationState &result) {
   bool self = succeeded(parser.parseOptionalKeyword("self"));
   if (self)
     result.addAttribute("self", parser.getBuilder().getUnitAttr());
@@ -718,7 +759,7 @@ ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void CallOp::print(OpAsmPrinter &printer) {
+void SourceCallOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   if (getSelfAttr())
     printer << "self";
@@ -738,23 +779,23 @@ void CallOp::print(OpAsmPrinter &printer) {
                               getFunctionType().getResults());
 }
 
-LogicalResult ExplicitMemoryOp::verify() {
-  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+LogicalResult SourceExplicitMemoryOp::verify() {
+  if (!isa_and_nonnull<SourceModuleOp>((*this)->getParentOp()) ||
       getInstanceName().empty())
     return emitOpError("requires a named allocation in the module graph");
   return ac::detail::verifyOccurrence(getOccurrence(),
                                      [&] { return emitOpError(); });
 }
 
-LogicalResult RegisterOp::verify() {
-  if (!isa_and_nonnull<ModuleOp>((*this)->getParentOp()) ||
+LogicalResult SourceRegisterOp::verify() {
+  if (!isa_and_nonnull<SourceModuleOp>((*this)->getParentOp()) ||
       getInstanceName().empty())
     return emitOpError("requires a named allocation in the module graph");
   return ac::detail::verifyOccurrence(getOccurrence(),
                                      [&] { return emitOpError(); });
 }
 
-LogicalResult CallOp::verify() {
+LogicalResult SourceCallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
   if (isInGuardRegion(getOperation()))
@@ -789,10 +830,10 @@ LogicalResult CallOp::verify() {
   if (self) {
     if (!isOrderedOwner((*this)->getParentOp()))
       return emitOpError("self method calls require an ordered body");
-    auto module = (*this)->getParentOfType<ModuleOp>();
+    auto module = (*this)->getParentOfType<SourceModuleOp>();
     if (!module)
-      return emitOpError("self call requires an enclosing sac.module");
-    MethodOp method = findMethod(module, interface);
+      return emitOpError("self call requires an enclosing ac.source.module");
+    SourceMethodOp method = findSourceMethod(module, interface);
     if (!method)
       return emitOpError("self call requires a local Method named by the interface");
     if (method.getFunctionType() != type)
@@ -804,7 +845,7 @@ LogicalResult CallOp::verify() {
     if (interface) {
       if (!isOrderedOwner((*this)->getParentOp()))
         return emitOpError("instance method calls require an ordered body");
-    } else if (!isa<ModuleOp>((*this)->getParentOp())) {
+    } else if (!isa<SourceModuleOp>((*this)->getParentOp())) {
       return emitOpError("module evaluation requires the module graph");
     }
     return success();
@@ -841,6 +882,21 @@ LogicalResult CallOp::verify() {
       return emitOpError("memory access requires an interface");
     StringRef name = interface.getValue();
     Type element = memory.getPayload();
+    if (name == "raw") {
+      auto allocation = getReceiver().getDefiningOp<SourceMemoryOp>();
+      if (!isa<SourceModuleOp>((*this)->getParentOp()) || !allocation ||
+          allocation->getBlock() != (*this)->getBlock() ||
+          !allocation.getAccessAttr() || type.getInput(0) != receiverType)
+        return emitOpError("raw Memory requires a local graph allocation");
+      unsigned reads = allocation.getKind() == "sync_mem_dp" ? 2 : 1;
+      unsigned write = allocation.getKind() == "byte_mem" ? 1 : 2 * reads;
+      if (payloadInputs.size() != write + 4 || type.getNumResults() != reads ||
+          payload(write + 2) != element ||
+          !llvm::all_of(type.getResults(),
+                        [&](Type resultType) { return resultType == element; }))
+        return emitOpError("raw Memory pins and results must match its layout");
+      return success();
+    }
     if (!isOrderedOwner((*this)->getParentOp()))
       return emitOpError("Memory access requires an ordered body");
     if (name == "request") {
@@ -872,7 +928,7 @@ LogicalResult CallOp::verify() {
   return emitOpError("receiver must be a module_ref, queue or memory handle");
 }
 
-void CallOp::getEffects(
+void SourceCallOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   // A call may touch state, resources, checks and observations. The unit
   // validator and the link stage resolve the actual receiver before
@@ -889,11 +945,11 @@ void CallOp::getEffects(
                        ac::SourceObservationResource::get());
 }
 
-LogicalResult ResultOp::verify() {
+LogicalResult SourceResultOp::verify() {
   Operation *owner = (*this)->getParentOp();
-  if (!isa<ModuleOp>(owner))
-    return emitOpError("requires direct sac.module placement");
-  RuleOp rule = findRule(cast<ModuleOp>(owner), getRuleAttr());
+  if (!isa<SourceModuleOp>(owner))
+    return emitOpError("requires direct ac.source.module placement");
+  SourceRuleOp rule = findSourceRule(cast<SourceModuleOp>(owner), getRuleAttr());
   if (!rule)
     return emitOpError("requires a local autonomous Rule");
   int64_t ordinal = getOrdinalAttr().getInt();
@@ -904,7 +960,7 @@ LogicalResult ResultOp::verify() {
   return success();
 }
 
-ParseResult LoadOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceLoadOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand state;
   SmallVector<Attribute> fields;
   SmallVector<OpAsmParser::UnresolvedOperand> indices;
@@ -929,7 +985,7 @@ ParseResult LoadOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void LoadOp::print(OpAsmPrinter &printer) {
+void SourceLoadOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getState();
   printProjection(printer, getFieldsAttr(), getIndices());
   printer.printOptionalAttrDict((*this)->getAttrs(), {"fields"});
@@ -938,7 +994,7 @@ void LoadOp::print(OpAsmPrinter &printer) {
                               llvm::SmallVector<Type, 1>{getValue().getType()});
 }
 
-LogicalResult LoadOp::verify() {
+LogicalResult SourceLoadOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
   if (auto fields = getFieldsAttr())
@@ -953,13 +1009,13 @@ LogicalResult LoadOp::verify() {
   return success();
 }
 
-void LoadOp::getEffects(
+void SourceLoadOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Read::get(),
                        ac::SourceStateResource::get());
 }
 
-ParseResult StoreOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceStoreOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand state, value;
   SmallVector<Attribute> fields;
   SmallVector<OpAsmParser::UnresolvedOperand> indices;
@@ -989,7 +1045,7 @@ ParseResult StoreOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void StoreOp::print(OpAsmPrinter &printer) {
+void SourceStoreOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getState();
   printProjection(printer, getFieldsAttr(), getIndices());
   printer << ", " << getValue();
@@ -1000,7 +1056,7 @@ void StoreOp::print(OpAsmPrinter &printer) {
       llvm::ArrayRef<Type>());
 }
 
-LogicalResult StoreOp::verify() {
+LogicalResult SourceStoreOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()))
     return emitOpError("requires an ordered Rule, Method, If, Match or Loop body");
   if (isInGuardRegion(getOperation()))
@@ -1023,13 +1079,13 @@ LogicalResult StoreOp::verify() {
   return success();
 }
 
-void StoreOp::getEffects(
+void SourceStoreOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Write::get(),
                        ac::SourceStateResource::get());
 }
 
-ParseResult StructSetOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceStructSetOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand record, value;
   SmallVector<std::string> names;
   if (parser.parseOperand(record) || parser.parseLSquare() ||
@@ -1059,7 +1115,7 @@ ParseResult StructSetOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void StructSetOp::print(OpAsmPrinter &printer) {
+void SourceStructSetOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getRecord();
   printer << '[';
   llvm::interleaveComma(getFields(), printer, [&](Attribute field) {
@@ -1073,7 +1129,7 @@ void StructSetOp::print(OpAsmPrinter &printer) {
       llvm::SmallVector<Type, 1>{getResult().getType()});
 }
 
-LogicalResult StructSetOp::verify() {
+LogicalResult SourceStructSetOp::verify() {
   if (getFields().empty() || llvm::any_of(getFields(), [](Attribute field) {
         return cast<StringAttr>(field).getValue().empty();
       }))
@@ -1083,7 +1139,7 @@ LogicalResult StructSetOp::verify() {
   return success();
 }
 
-ParseResult TableSetOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceTableSetOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand table, value;
   SmallVector<OpAsmParser::UnresolvedOperand> indices;
   if (parser.parseOperand(table))
@@ -1117,7 +1173,7 @@ ParseResult TableSetOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void TableSetOp::print(OpAsmPrinter &printer) {
+void SourceTableSetOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getTable();
   for (Value index : getIndices())
     printer << '[' << index << ']';
@@ -1131,7 +1187,7 @@ void TableSetOp::print(OpAsmPrinter &printer) {
   printer.printFunctionalType(inputs, llvm::SmallVector<Type, 1>{getResult().getType()});
 }
 
-LogicalResult TableSetOp::verify() {
+LogicalResult SourceTableSetOp::verify() {
   auto tableType = getTable().getType();
   if (getIndices().size() != tableType.getShape().size())
     return emitOpError("index count must equal the table rank");
@@ -1149,7 +1205,7 @@ LogicalResult TableSetOp::verify() {
   return success();
 }
 
-ParseResult IfOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceIfOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand predicate;
   Type type;
   if (parser.parseOperand(predicate) ||
@@ -1161,7 +1217,7 @@ ParseResult IfOp::parse(OpAsmParser &parser, OperationState &result) {
   return parser.parseRegion(*result.addRegion());
 }
 
-void IfOp::print(OpAsmPrinter &printer) {
+void SourceIfOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getPredicate();
   printer.printOptionalAttrDict((*this)->getAttrs());
   printer << " : " << getPredicate().getType() << " -> (";
@@ -1172,7 +1228,7 @@ void IfOp::print(OpAsmPrinter &printer) {
   printer.printRegion(getElseBody(), false, true);
 }
 
-LogicalResult IfOp::verify() {
+LogicalResult SourceIfOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()) &&
       !isa<mlir::func::FuncOp>((*this)->getParentOp()))
     return emitOpError("requires an ordered body or pure helper");
@@ -1184,13 +1240,13 @@ LogicalResult IfOp::verify() {
   return success();
 }
 
-LogicalResult IfOp::verifyRegions() {
+LogicalResult SourceIfOp::verifyRegions() {
   if (failed(verifyOrderedTerminator(*this, getThenBody())))
     return failure();
   return verifyOrderedTerminator(*this, getElseBody());
 }
 
-ParseResult MatchOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceMatchOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand subject;
   Type subjectType;
   if (parser.parseOperand(subject) ||
@@ -1242,7 +1298,7 @@ ParseResult MatchOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void MatchOp::print(OpAsmPrinter &printer) {
+void SourceMatchOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getSubject();
   printer.printOptionalAttrDict((*this)->getAttrs(), {"case_counts", "keys"});
   printer << " : " << getSubject().getType() << " -> (";
@@ -1265,7 +1321,7 @@ void MatchOp::print(OpAsmPrinter &printer) {
                       /*printBlockTerminators=*/true);
 }
 
-LogicalResult MatchOp::verify() {
+LogicalResult SourceMatchOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()))
     return emitOpError("requires an ordered body");
   if (isInGuardRegion(getOperation()))
@@ -1291,14 +1347,14 @@ LogicalResult MatchOp::verify() {
   return success();
 }
 
-LogicalResult MatchOp::verifyRegions() {
+LogicalResult SourceMatchOp::verifyRegions() {
   for (Region &region : getCaseRegions())
     if (failed(verifyOrderedTerminator(*this, region)))
       return failure();
   return verifyOrderedTerminator(*this, getDefaultRegion());
 }
 
-ParseResult LoopOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceLoopOp::parse(OpAsmParser &parser, OperationState &result) {
   IntegerAttr count;
   SmallVector<OpAsmParser::UnresolvedOperand> initial;
   FunctionType signature;
@@ -1316,7 +1372,7 @@ ParseResult LoopOp::parse(OpAsmParser &parser, OperationState &result) {
   return parser.parseRegion(*result.addRegion());
 }
 
-void LoopOp::print(OpAsmPrinter &printer) {
+void SourceLoopOp::print(OpAsmPrinter &printer) {
   printer << " range ";
   printer.printAttributeWithoutType(getTripCountAttr());
   printer << " init(" << getInitial() << ')';
@@ -1327,7 +1383,7 @@ void LoopOp::print(OpAsmPrinter &printer) {
   printer.printRegion(getBody(), true, true);
 }
 
-LogicalResult LoopOp::verify() {
+LogicalResult SourceLoopOp::verify() {
   if (!isValueOwner((*this)->getParentOp()) &&
       !isa<func::FuncOp>((*this)->getParentOp()))
     return emitOpError("requires a value or ordered body");
@@ -1351,25 +1407,25 @@ LogicalResult LoopOp::verify() {
   return success();
 }
 
-LogicalResult LoopOp::verifyRegions() {
+LogicalResult SourceLoopOp::verifyRegions() {
   auto &body = getBody().front();
-  if (body.empty() || !isa<StepOp>(body.back()))
-    return emitOpError("body must end with sac.step");
+  if (body.empty() || !isa<SourceStepOp>(body.back()))
+    return emitOpError("body must end with ac.source.step");
   return success();
 }
 
-ParseResult StepOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceStepOp::parse(OpAsmParser &parser, OperationState &result) {
   return acir::detail::parseLoopStep(parser, result);
 }
 
-void StepOp::print(OpAsmPrinter &printer) {
+void SourceStepOp::print(OpAsmPrinter &printer) {
   acir::detail::printLoopStep(printer, getOperation(), getValues(), getBreakIf());
 }
 
-LogicalResult StepOp::verify() {
-  auto loop = dyn_cast<LoopOp>((*this)->getParentOp());
+LogicalResult SourceStepOp::verify() {
+  auto loop = dyn_cast<SourceLoopOp>((*this)->getParentOp());
   if (!loop || &(*this)->getBlock()->back() != getOperation())
-    return emitOpError("must terminate a sac.loop body");
+    return emitOpError("must terminate a ac.source.loop body");
   if (!llvm::equal(getValues().getTypes(), loop.getInitial().getTypes()))
     return emitOpError("values must exactly match loop carried types");
   if (getBreakIf() && !isa<ac::BitsType>(getBreakIf().getType()))
@@ -1377,15 +1433,15 @@ LogicalResult StepOp::verify() {
   return success();
 }
 
-LogicalResult OrdinalOp::verify() {
+LogicalResult SourceOrdinalOp::verify() {
   auto argument = dyn_cast<BlockArgument>(getOrdinal());
-  if (!isa<LoopOp>((*this)->getParentOp()) || !argument ||
+  if (!isa<SourceLoopOp>((*this)->getParentOp()) || !argument ||
       argument.getOwner() != (*this)->getBlock() || argument.getArgNumber() != 0)
     return emitOpError("requires the enclosing loop's ordinal argument");
   return success();
 }
 
-LogicalResult GuardOp::verify() {
+LogicalResult SourceGuardOp::verify() {
   if (!orderedStatementOwner(getOperation()))
     return emitOpError("requires a Rule or Method body");
   if (isInGuardRegion(getOperation()))
@@ -1393,14 +1449,14 @@ LogicalResult GuardOp::verify() {
   return success();
 }
 
-void GuardOp::getEffects(
+void SourceGuardOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   // Guard controls whether the enclosing transaction continues. It records no
   // check event, but generic transforms must not erase or freely reorder it.
   effects.emplace_back(MemoryEffects::Write::get());
 }
 
-ParseResult EffectOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceEffectOp::parse(OpAsmParser &parser, OperationState &result) {
   StringRef kind;
   if (parser.parseKeyword(&kind))
     return failure();
@@ -1424,7 +1480,7 @@ ParseResult EffectOp::parse(OpAsmParser &parser, OperationState &result) {
   return parser.resolveOperands(values, types, parser.getCurrentLocation(), result.operands);
 }
 
-void EffectOp::print(OpAsmPrinter &printer) {
+void SourceEffectOp::print(OpAsmPrinter &printer) {
   printer << ' ' << getKind();
   if (getKind() == "assert" && getValues().size() == 1) {
     printer << ' ' << getValues().front();
@@ -1439,7 +1495,7 @@ void EffectOp::print(OpAsmPrinter &printer) {
   printer << ')';
 }
 
-LogicalResult EffectOp::verify() {
+LogicalResult SourceEffectOp::verify() {
   if (!orderedStatementOwner(getOperation()))
     return emitOpError("effect requires a Rule or Method body");
   if (isInGuardRegion(getOperation()))
@@ -1463,7 +1519,7 @@ LogicalResult EffectOp::verify() {
   return success();
 }
 
-void EffectOp::getEffects(
+void SourceEffectOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   SideEffects::Resource *resource = getKind() == "assert"
       ? static_cast<SideEffects::Resource *>(ac::SourceCheckResource::get())
@@ -1471,7 +1527,7 @@ void EffectOp::getEffects(
   effects.emplace_back(MemoryEffects::Write::get(), resource);
 }
 
-LogicalResult YieldOp::verify() {
+LogicalResult SourceYieldOp::verify() {
   auto *owner = (*this)->getParentOp();
   Region *parentRegion = getOperation()->getParentRegion();
   // A yield terminating an optional guard region returns the single guard
@@ -1481,23 +1537,23 @@ LogicalResult YieldOp::verify() {
       return emitOpError("a guard region must yield exactly one Bits predicate");
     return success();
   };
-  if (auto rule = dyn_cast<RuleOp>(owner)) {
+  if (auto rule = dyn_cast<SourceRuleOp>(owner)) {
     if (parentRegion != &rule.getBody())
       return checkGuardYield();
-  } else if (auto method = dyn_cast<MethodOp>(owner)) {
+  } else if (auto method = dyn_cast<SourceMethodOp>(owner)) {
     if (parentRegion != &method.getBody())
       return checkGuardYield();
-  } else if (!isValueOwner(owner) || isa<LoopOp>(owner)) {
+  } else if (!isValueOwner(owner) || isa<SourceLoopOp>(owner)) {
     return emitOpError("requires a module graph or ordered body ending with yield");
   }
   if (&(*this)->getBlock()->back() != getOperation())
     return emitOpError("must terminate its body");
-  if (auto branch = dyn_cast<IfOp>(owner)) {
+  if (auto branch = dyn_cast<SourceIfOp>(owner)) {
     if (!llvm::equal(getValues().getTypes(), branch.getResultTypes()))
       return emitOpError("values must match the conditional results");
     return success();
   }
-  if (auto dispatch = dyn_cast<MatchOp>(owner)) {
+  if (auto dispatch = dyn_cast<SourceMatchOp>(owner)) {
     if (!llvm::equal(getValues().getTypes(), dispatch.getResultTypes()))
       return emitOpError("values must match the dispatch results");
     return success();
@@ -1509,7 +1565,7 @@ LogicalResult YieldOp::verify() {
   return success();
 }
 
-ParseResult RuleOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceRuleOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> captureArguments;
   SmallVector<Type> resultTypes;
@@ -1558,7 +1614,7 @@ ParseResult RuleOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void RuleOp::print(OpAsmPrinter &printer) {
+void SourceRuleOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   printer << '(' << ')';
@@ -1591,15 +1647,15 @@ void RuleOp::print(OpAsmPrinter &printer) {
                       /*printBlockTerminators=*/true);
 }
 
-LogicalResult RuleOp::verify() {
+LogicalResult SourceRuleOp::verify() {
   if (!llvm::equal(getCaptures().getTypes(), getFunctionType().getInputs()))
     return emitOpError("capture types must match the Rule inputs");
   if (llvm::any_of(getCaptures(), [&](Value capture) {
         return capture.getParentBlock() != (*this)->getBlock();
       }))
     return emitOpError("captures must be values in the owning Module graph");
-  if (!isa<ModuleOp>((*this)->getParentOp()))
-    return emitOpError("requires direct sac.module placement");
+  if (!isa<SourceModuleOp>((*this)->getParentOp()))
+    return emitOpError("requires direct ac.source.module placement");
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");
   if (!llvm::equal(getBody().front().getArgumentTypes(),
@@ -1614,7 +1670,7 @@ LogicalResult RuleOp::verify() {
   return success();
 }
 
-LogicalResult RuleOp::verifyRegions() {
+LogicalResult SourceRuleOp::verifyRegions() {
   if (!getGuard().empty()) {
     Region &guard = getGuard().front();
     if (!guard.hasOneBlock() ||
@@ -1627,7 +1683,7 @@ LogicalResult RuleOp::verifyRegions() {
   return verifyOrderedTerminator(*this, getBody());
 }
 
-ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
+ParseResult SourceMethodOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments, captureArguments;
   SmallVector<Type> resultTypes;
@@ -1672,7 +1728,7 @@ ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
   return success();
 }
 
-void MethodOp::print(OpAsmPrinter &printer) {
+void SourceMethodOp::print(OpAsmPrinter &printer) {
   printer << ' ';
   printer.printSymbolName(getSymName());
   auto blockArguments = getBody().front().getArguments();
@@ -1710,13 +1766,19 @@ void MethodOp::print(OpAsmPrinter &printer) {
                       /*printBlockTerminators=*/true);
 }
 
-LogicalResult MethodOp::verify() {
-  if (!isa<ModuleOp>((*this)->getParentOp()))
-    return emitOpError("requires direct sac.module placement");
+LogicalResult SourceMethodOp::verify() {
+  if (!isa<SourceModuleOp>((*this)->getParentOp()))
+    return emitOpError("requires direct ac.source.module placement");
+  if ((*this)->hasAttr("ac.after") || (*this)->hasAttr("ac.callable_after"))
+    return emitOpError("Method ordering is determined by the calling Rule");
   FunctionType signature = getFunctionType();
-  if (failed(verifyMethodResultKinds(getOperation(),
-                                    (*this)->getAttr("result_kinds"),
-                                    signature.getResults())))
+  if (Attribute names = (*this)->getAttr("argument_names");
+      names && failed(verifyMethodArgumentNames(getOperation(), names, signature)))
+    return failure();
+  if (failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("argument_kinds"),
+                                    signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("result_kinds"),
+                                    signature.getResults(), "result_kinds", "result")))
     return failure();
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");
@@ -1739,7 +1801,7 @@ LogicalResult MethodOp::verify() {
   return success();
 }
 
-LogicalResult MethodOp::verifyRegions() {
+LogicalResult SourceMethodOp::verifyRegions() {
   if (!getGuard().empty()) {
     Region &guard = getGuard().front();
     if (!guard.hasOneBlock() ||
@@ -1752,4 +1814,4 @@ LogicalResult MethodOp::verifyRegions() {
   return verifyOrderedTerminator(*this, getBody());
 }
 
-} // namespace acir::sac
+} // namespace acir::ac

@@ -44,9 +44,9 @@ def test_physical_plain_dff_commits_four_state_data_and_freezes_on_failed_epoch(
     source = tmp_path / "source"
     source.mkdir()
     (source / "storage.py").write_text(_SOURCE, encoding="utf-8")
-    unit, gfir = tmp_path / "unit", tmp_path / "structured"
+    unit, gfir = tmp_path / "unit", tmp_path / "gfir"
     final = tmp_path / "final.ac"
-    _ok(_compile(source, "storage.py", unit, ir="sac"))
+    _ok(_compile(source, "storage.py", unit))
     _ok(
         _cli(
             "link",

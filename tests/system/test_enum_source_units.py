@@ -64,8 +64,6 @@ def _compile(
         str(source),
         "--package-prefix",
         PACKAGE,
-        "--ir",
-        "sac",
         "-o",
         str(output or units / Path(name).stem),
     ]
@@ -82,8 +80,6 @@ def _link(units, final, *, replace=False, expected=0):
         *(str(units / Path(name).stem) for name in sorted(OWNERS)),
         "--top",
         PACKAGE + ".main.Top",
-        "--ir",
-        "structured",
         "--target",
         "final",
         "-o",
@@ -225,7 +221,7 @@ def _mutate_nominal(text, symbol, key, value):
 
 
 def _remove_spare_export(text):
-    start, end = _value_span(text, "sac.exports")
+    start, end = _value_span(text, "ac.source.exports")
     value = text[start:end]
     pattern = r'\{name = "Spare", site = \{.*?\}, target = @enum_source_units\.records\.Spare\}'
     matches = list(re.finditer(pattern, value))
@@ -247,10 +243,10 @@ def _assert_failure(result, guard):
 def test_real_units_close_only_actual_provider_interfaces(tmp_path):
     source, units, final = _prepare(tmp_path)
     for name in ("enums", "records", "empty", "facade"):
-        body = (units / name / f"{name}.sac").read_text()
-        assert 'sac.unit_kind = "implementation"' in body
-        assert not re.search(r"(?m)^  sac\.module\s", body)
-    top = (units / "main" / "main.interface.sac").read_text()
+        body = (units / name / f"{name}.acir").read_text()
+        assert 'ac.source.unit_kind = "implementation"' in body
+        assert not re.search(r"(?m)^  ac\.source\.module\s", body)
+    top = (units / "main" / "main.interface.acir").read_text()
     assert '"unrelated.py"' not in top
     for name in ("enums.py", "records.py", "facade.py", "main.py"):
         assert f'"{name}"' in top
@@ -339,9 +335,9 @@ def test_raw_final_metadata_failure_preserves_public_outputs(tmp_path):
 def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path):
     source, units, final = _prepare(tmp_path)
     original = final.read_bytes()
-    bodies = {name: (units / name / f"{name}.sac") for name in ("enums", "records")}
+    bodies = {name: (units / name / f"{name}.acir") for name in ("enums", "records")}
     headers = {
-        name: (units / name / f"{name}.interface.sac") for name in ("enums", "records")
+        name: (units / name / f"{name}.interface.acir") for name in ("enums", "records")
     }
     texts = {
         p: _generic(p, tmp_path / (p.parent.name + "-" + p.name + ".generic"))
@@ -366,7 +362,7 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
         )
         run_bad(
             "foreign-owner",
-            "SAC interface is stale or differs from the body-derived interface",
+            "Source ACIR interface is stale or differs from the body-derived interface",
         )
         bodies["enums"].write_text(texts[bodies["enums"]])
         for label, path in (
@@ -380,7 +376,7 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
             )
             run_bad(
                 label,
-                "SAC interface is stale or differs from the body-derived interface",
+                "Source ACIR interface is stale or differs from the body-derived interface",
             )
             path.write_text(texts[path])
         for path in (bodies["enums"], headers["enums"]):
@@ -398,7 +394,7 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
         bodies["records"].write_text("".join(lines))
         run_bad(
             "missing-definition",
-            "SAC interface is stale or differs from the body-derived interface",
+            "Source ACIR interface is stale or differs from the body-derived interface",
         )
     finally:
         for path, text in texts.items():

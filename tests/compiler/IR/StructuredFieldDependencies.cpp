@@ -13,7 +13,7 @@
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    llvm::errs() << "usage: pycircuit-test-field-dependencies <Structured GFIR>\n";
+    llvm::errs() << "usage: pycircuit-test-field-dependencies <GFIR>\n";
     return 2;
   }
   mlir::DialectRegistry registry;

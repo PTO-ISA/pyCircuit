@@ -87,8 +87,8 @@ bool hasCompactStructuredSource(Operation *operation) {
   auto unit = dyn_cast<mlir::ModuleOp>(operation);
   if (!unit)
     unit = operation->getParentOfType<mlir::ModuleOp>();
-  return unit && unit->getAttrOfType<UnitAttr>("sac.compact") &&
-         unit->getAttrOfType<StringAttr>("sac.unit_kind");
+  return unit && unit->getAttrOfType<UnitAttr>("ac.source.compact") &&
+         unit->getAttrOfType<StringAttr>("ac.source.unit_kind");
 }
 
 LogicalResult verifyDeclarationMetadata(Operation *operation,

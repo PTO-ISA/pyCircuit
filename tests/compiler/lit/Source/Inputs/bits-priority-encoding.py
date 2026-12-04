@@ -773,7 +773,7 @@ def assert_negative_diagnostic(name, diagnostic):
     if case == "chained":
         assert (
             "unpack first" in diagnostic
-            or "unsupported SAC module statement 'Assign'" in diagnostic
+            or "unsupported Source ACIR module statement 'Assign'" in diagnostic
         ), diagnostic
     if case in ("second-boundary", "third-boundary"):
         assert (
@@ -835,7 +835,7 @@ def assert_operand_once(body):
     may directly consume the input; every helper component must share its SSA.
     The source-stage artifact precedes backend optimization and CSE.
     """
-    argument = re.search(r"^\s*sac.module @\S+?\((%[A-Za-z0-9_]+):", body, re.M)
+    argument = re.search(r"^\s*ac.source.module @\S+?\((%[A-Za-z0-9_]+):", body, re.M)
     assert argument, body
     argument = argument.group(1)
     operations = []
@@ -971,9 +971,9 @@ field_dependencies(
     "priority_probe.design.Top",
     build / "field-dependencies",
 )
-(build / "source-body.sac").write_text(body)
-(build / "consumer.interface.sac").write_text(header)
-(build / "provider.interface.sac").write_text(provider_header)
+(build / "source-body.acir").write_text(body)
+(build / "consumer.interface.acir").write_text(header)
+(build / "provider.interface.acir").write_text(provider_header)
 control_paths = []
 once_receipts = {}
 controls["imported-record-fixed-flags"] = (
@@ -1149,7 +1149,7 @@ for helper in HELPERS:
     (source / filename).write_text(text)
     observed = build / name
     compile_source(filename, observed)
-    assert "sac.effect report(" in payload(observed, "body").read_text()
+    assert "ac.source.effect report(" in payload(observed, "body").read_text()
     linked = build / (name + ".ac")
     cli("link", observed, "--top", "priority_probe." + name + ".Top", "-o", linked)
     protected_paths.extend((observed, linked))

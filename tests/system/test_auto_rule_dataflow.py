@@ -426,12 +426,10 @@ def Counter():
     unit = tmp_path / "unit"
     package = tmp_path / "gfir"
     final = tmp_path / "final.ac"
-    _ok(_compile(source, "counter.py", unit, ir="sac"))
+    _ok(_compile(source, "counter.py", unit))
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.counter.Counter",

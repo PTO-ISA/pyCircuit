@@ -49,9 +49,9 @@ def case(tmp_path: Path) -> dict[str, Path]:
     (build / "model.ac").write_text("candidate hardware artifact\n")
     unit = build / "units/model"
     unit.mkdir(parents=True)
-    (unit / "model.sac").write_text("captured source body\n")
-    (unit / "model.interface.sac").write_text("captured source interface\n")
-    package = build / "structured"
+    (unit / "model.acir").write_text("captured source body\n")
+    (unit / "model.interface.acir").write_text("captured source interface\n")
+    package = build / "gfir"
     package.mkdir()
     (package / "gfir.json").write_text("{}\n")
     (package / "design.gfir.mlir").write_text("structured candidate design\n")
@@ -140,8 +140,8 @@ def test_success_preserves_trace_contract_and_uses_configured_timeout(
     assert "source/model.py" in result["inputs"]
     assert "build/cpp/model.cpp" in result["inputs"]
     assert "build/verilog/design_top.sv" in result["inputs"]
-    assert "build/units/model/model.sac" in result["inputs"]
-    assert "build/structured/design.gfir.mlir" in result["inputs"]
+    assert "build/units/model/model.acir" in result["inputs"]
+    assert "build/gfir/design.gfir.mlir" in result["inputs"]
     assert result["execution_sha256"] == helper.digest(case["build"] / "execution.json")
     for record in records(case):
         assert record["exit_status"] == 0 and record["timed_out"] is False
@@ -308,6 +308,7 @@ def system_case(case: dict[str, Path], tmp_path: Path) -> dict[str, Path]:
         "pycircuit",
         "pycircuit-source-unit",
         "pycircuit-link",
+        "pycircuit-opt.exe" if sys.platform == "win32" else "pycircuit-opt",
         "pycircuit-emit",
     ):
         (toolchain / "bin" / name).write_text("candidate native helper\n")
@@ -319,7 +320,12 @@ def system_case(case: dict[str, Path], tmp_path: Path) -> dict[str, Path]:
         (directory / "system.ac").write_text("identical final common hardware IR\n")
         units = directory / "units" / "model"
         units.mkdir(parents=True)
-        (units / "model.ac").write_text("candidate source import\n")
+        (units / "model.acir").write_text("candidate source body\n")
+        (units / "model.interface.acir").write_text("candidate source interface\n")
+        package = directory / "gfir"
+        package.mkdir()
+        (package / "gfir.json").write_text("{}\n")
+        (package / "design.gfir.mlir").write_text("candidate GFIR design\n")
         bundle = directory / target
         bundle.mkdir()
         (bundle / "model.payload").write_text("candidate emitted payload\n")
@@ -419,7 +425,6 @@ def verify_system(helper, case, **kwargs):
         case["toolchain"],
         kwargs.get("cycles", 2),
         kwargs.get("timeout", 1.25),
-        ir=kwargs.get("ir", "acir"),
     )
 
 
@@ -431,6 +436,7 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
     assert receipt["cycles"] == 2 and receipt["sampling_epochs"] == 4
     assert receipt["observations"] == 2 and receipt["source_checks"] == 1
     assert receipt["workers"] == [1, 2] and receipt["rtl"] == "verilator"
+    assert receipt["ir"] == "gfir"
     executed_inputs = {}
     for target in ("cpp", "verilog"):
         executed_inputs.update(
@@ -455,8 +461,6 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
             str(system_case["driver"]),
             "run",
             str(system_case["source"]),
-            "--ir",
-            "acir",
             "--target",
             target,
             "--build-dir",
@@ -474,7 +478,6 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
     for label, path in {
         "source/model.py": system_case["source"] / "model.py",
         "cpp/system.ac": system_case["build"] / "cpp/system.ac",
-        "cpp/units/model/model.ac": system_case["build"] / "cpp/units/model/model.ac",
         "cpp/cpp/model.payload": system_case["build"] / "cpp/cpp/model.payload",
         "verilog/verilog/generated.json": system_case["build"]
         / "verilog/verilog/generated.json",
@@ -482,40 +485,17 @@ def test_system_full_duration_trace_and_input_receipt(helper, system_case, monke
         "toolchain/pycircuit-emit": system_case["toolchain"] / "bin/pycircuit-emit",
     }.items():
         assert receipt["inputs"][label] == helper.digest(path)
-
-
-def test_system_structured_route_binds_source_and_gfir(
-    helper, system_case, monkeypatch
-):
-    calls = system_runs(helper, monkeypatch, [system_records()] * 3)
-    build = system_case["build"]
-    opt = "pycircuit-opt.exe" if sys.platform == "win32" else "pycircuit-opt"
-    (system_case["toolchain"] / "bin" / opt).write_text("structured lowering tool\n")
-    for target in ("cpp", "verilog"):
-        units = build / target / "units/model"
-        (units / "model.ac").rename(units / "model.sac")
-        (units / "model.interface.sac").write_text("SAC interface\n")
-        package = build / target / "structured"
-        package.mkdir()
-        (package / "gfir.json").write_text("{}\n")
-        (package / "design.gfir.mlir").write_text("selected GFIR package\n")
-
-    verify_system(helper, system_case, ir="structured")
-
-    assert all(
-        command[command.index("--ir") + 1] == "structured" for command, _ in calls
-    )
-    receipt = json.loads((build / "verification.json").read_text())
-    assert receipt["ir"] == "structured"
     for target in ("cpp", "verilog"):
         for artifact in (
-            "units/model/model.sac",
-            "units/model/model.interface.sac",
-            "structured/gfir.json",
-            "structured/design.gfir.mlir",
+            "units/model/model.acir",
+            "units/model/model.interface.acir",
+            "gfir/gfir.json",
+            "gfir/design.gfir.mlir",
         ):
             label = f"{target}/{artifact}"
-            assert receipt["inputs"][label] == helper.digest(build / label)
+            assert receipt["inputs"][label] == helper.digest(
+                system_case["build"] / label
+            )
 
 
 def test_assert_only_system_accepts_selected_root_compiler_metadata(
@@ -615,7 +595,7 @@ def test_system_changed_candidate_cannot_publish_success(
         "runtime": system_case["include"] / "verilog/primitive.v",
         "toolchain": system_case["toolchain"] / "bin/pycircuit-emit",
         "cpp_payload": system_case["build"] / "cpp/cpp/model.payload",
-        "cpp_unit": system_case["build"] / "cpp/units/model/model.ac",
+        "cpp_unit": system_case["build"] / "cpp/units/model/model.acir",
     }[component]
 
     def mutate(index):

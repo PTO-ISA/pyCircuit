@@ -904,7 +904,7 @@ public:
         logicalRoot = cast<ModuleOp>(logical->owner);
         if (logicalRoot != plan.root &&
             failed(detail::verifyEntryBoundary(
-                analysis, false, [&](uint64_t units, Operation *site) {
+                analysis, [&](uint64_t units, Operation *site) {
                   return budget.debit(units, site);
                 })))
           return failure();

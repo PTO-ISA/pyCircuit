@@ -1,8 +1,8 @@
 These test-owned fixtures preserve the historical mailbox and resident-only issue
 algorithms through the current source-unit route. The six full original sources
 and strong tests are inert under `baseline/`, with revision and SHA256 identities
-in its manifest. The gate verifies every published SAC interface against its implementation,
-then links each System to saved Structured GFIR and refines that package
+in its manifest. The gate verifies every published Source ACIR interface against its implementation,
+then links each System to saved GFIR and refines that package
 to final HWIR before emitting both simulators.
 
 The mailbox has two independent instances, each with a real depth-one,

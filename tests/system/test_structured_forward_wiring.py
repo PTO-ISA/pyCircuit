@@ -104,8 +104,6 @@ def _compile(root: Path, body: str, *, error: str | None = None) -> Path:
     unit = root / "unit"
     result = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -126,8 +124,6 @@ def _link(unit: Path, *, error: str | None = None) -> Path:
     final = unit.parent / "final.hwir"
     result = _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         str(unit),
@@ -275,8 +271,6 @@ def test_raw_queue_pins_use_call_site_binding(tmp_path: Path, backend: str) -> N
     unit = tmp_path / "unit"
     _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",

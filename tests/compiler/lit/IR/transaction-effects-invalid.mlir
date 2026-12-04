@@ -3,8 +3,8 @@
 // State declarations belong to the graph of their owning Module.
 module {
   %zero = "ac.bits.constant"() <{value = #ac.math_int<0>}> : () -> !ac.bits<8>
-  // expected-error @+1 {{requires direct sac.module placement}}
-  %state = sac.state @count init %zero : !ac.bits<8>
+  // expected-error @+1 {{requires direct ac.source.module placement}}
+  %state = ac.source.state @count init %zero : !ac.bits<8>
 }
 
 // -----
@@ -13,21 +13,21 @@ module {
 !bit = !ac.bits<1>
 !byte = !ac.bits<8>
 !state = !ac.state<!byte>
-module attributes {ac.source_owner = {package = "effects", path = "transaction.py"}, sac.unit_kind = "implementation", sac.stage = "source"} {
-  sac.module @effects.transaction.Counter() -> ()
+module attributes {ac.source_owner = {package = "effects", path = "transaction.py"}, ac.source.unit_kind = "implementation", ac.source.stage = "source"} {
+  ac.source.module @effects.transaction.Counter() -> ()
       attributes {input_names = [], output_names = [], domains = ["default"]} {
     %zero = "ac.bits.constant"() <{value = #ac.math_int<0>}> : () -> !byte
-    %count = sac.state @count init %zero : !byte
-    sac.method @add(%value: !byte, %enabled: !bit) [%state = %count : !state] guard {
+    %count = ac.source.state @count init %zero : !byte
+    ac.source.method @add(%value: !byte, %enabled: !bit) [%state = %count : !state] guard {
       // expected-error @+1 {{state stores are forbidden in guards}}
-      sac.store %state, %value : (!state, !byte) -> ()
-      sac.yield %enabled : !bit
+      ac.source.store %state, %value : (!state, !byte) -> ()
+      ac.source.yield %enabled : !bit
     } -> (!byte) {
-      %old = sac.load %state : (!state) -> !byte
-      sac.store %state, %value : (!state, !byte) -> ()
-      sac.yield %old : !byte
+      %old = ac.source.load %state : (!state) -> !byte
+      ac.source.store %state, %value : (!state, !byte) -> ()
+      ac.source.yield %old : !byte
     }
-    sac.yield
+    ac.source.yield
   }
 }
 
@@ -37,16 +37,16 @@ module attributes {ac.source_owner = {package = "effects", path = "transaction.p
 !bit = !ac.bits<1>
 !byte = !ac.bits<8>
 !state = !ac.state<!byte>
-module attributes {ac.source_owner = {package = "effects", path = "transaction.py"}, sac.unit_kind = "implementation", sac.stage = "source"} {
-  sac.module @effects.transaction.Counter() -> ()
+module attributes {ac.source_owner = {package = "effects", path = "transaction.py"}, ac.source.unit_kind = "implementation", ac.source.stage = "source"} {
+  ac.source.module @effects.transaction.Counter() -> ()
       attributes {input_names = [], output_names = [], domains = ["default"]} {
     %zero = "ac.bits.constant"() <{value = #ac.math_int<0>}> : () -> !byte
-    %count = sac.state @count init %zero : !byte
-    sac.method @add(%value: !byte, %enabled: !bit) [%state = %count : !state] -> (!byte) {
-      sac.store %state, %value : (!state, !byte) -> ()
+    %count = ac.source.state @count init %zero : !byte
+    ac.source.method @add(%value: !byte, %enabled: !bit) [%state = %count : !state] -> (!byte) {
+      ac.source.store %state, %value : (!state, !byte) -> ()
       // expected-error @+1 {{values must match the function results}}
-      sac.yield %enabled : !bit
+      ac.source.yield %enabled : !bit
     }
-    sac.yield
+    ac.source.yield
   }
 }

@@ -3,7 +3,6 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/APSInt.h"
@@ -88,7 +87,7 @@ FailureOr<Value> replaceField(ac::HardwareAnalysis &hardware, Operation *site,
 }
 
 FailureOr<Value> replaceTableRow(ac::HardwareAnalysis &hardware,
-                                sac::TableSetOp update,
+                                ac::SourceTableSetOp update,
                                 OpBuilder &builder) {
   auto table = update.getTable();
   auto type = cast<ac::TableType>(update.getResult().getType());
@@ -263,17 +262,17 @@ LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
   ac::HardwareAnalysis hardware(package);
   SmallVector<Operation *> updates;
   package.walk([&](Operation *op) {
-    if (isa<sac::StructSetOp, sac::TableSetOp>(op))
+    if (isa<ac::SourceStructSetOp, ac::SourceTableSetOp>(op))
       updates.push_back(op);
   });
   for (Operation *op : updates) {
     OpBuilder builder(op);
     FailureOr<Value> replacement = failure();
-    if (auto update = dyn_cast<sac::StructSetOp>(op))
+    if (auto update = dyn_cast<ac::SourceStructSetOp>(op))
       replacement = replaceField(hardware, op, builder, update.getRecord(),
                                  update.getValue(), update.getFields().getValue());
     else
-      replacement = replaceTableRow(hardware, cast<sac::TableSetOp>(op), builder);
+      replacement = replaceTableRow(hardware, cast<ac::SourceTableSetOp>(op), builder);
     if (failed(replacement))
       return failure();
     op->getResult(0).replaceAllUsesWith(*replacement);

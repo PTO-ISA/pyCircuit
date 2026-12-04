@@ -6,7 +6,6 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/SAC/SACOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -31,7 +30,7 @@ public:
 
   FailureOr<SmallVector<Value>> call(func::CallOp call, ValueRange operands,
                                     OpBuilder &builder);
-  LogicalResult lowerMatch(sac::MatchOp match);
+  LogicalResult lowerMatch(ac::SourceMatchOp match);
   LogicalResult graphIf(Operation &branch);
 
 private:
@@ -66,7 +65,7 @@ Operation *HelperInliner::make(OpBuilder &builder, Operation &site,
 FailureOr<SmallVector<Value>>
 HelperInliner::lowerArm(Block &block, OpBuilder &builder, IRMapping mapping) {
   if (block.empty() || !block.getArguments().empty() ||
-      !isa<gfir::YieldOp, sac::YieldOp>(block.getTerminator()))
+      !isa<gfir::YieldOp, ac::SourceYieldOp>(block.getTerminator()))
     return block.getParentOp()->emitOpError("expected a pure helper branch with a yield");
   for (Operation &operation : block.without_terminator())
     if (failed(clone(operation, builder, mapping)))
@@ -108,7 +107,7 @@ LogicalResult HelperInliner::lowerIf(Operation &branch, OpBuilder &builder,
   return success();
 }
 
-LogicalResult HelperInliner::lowerMatch(sac::MatchOp match) {
+LogicalResult HelperInliner::lowerMatch(ac::SourceMatchOp match) {
   ArrayRef<int32_t> counts = match.getCaseCounts();
   ArrayRef<int64_t> keys = match.getKeys();
   if (counts.empty() || counts.size() != match.getCaseRegions().size())
@@ -236,21 +235,21 @@ LogicalResult HelperInliner::clone(Operation &operation, OpBuilder &builder,
       mapping.map(result, value);
     return success();
   }
-  if (isa<gfir::IfOp, sac::IfOp>(operation))
+  if (isa<gfir::IfOp, ac::SourceIfOp>(operation))
     return lowerIf(operation, builder, mapping);
   if (operation.getName().getDialectNamespace() == "scf")
-    return operation.emitOpError("helper control flow must be normalized to SAC");
+    return operation.emitOpError("helper control flow must be normalized to Source ACIR");
   if (!ac::detail::isCombinationalHardwareOperation(&operation) &&
-      !isa<ac::YieldOp, gfir::YieldOp, sac::YieldOp, sac::StructSetOp,
-           sac::TableSetOp, gfir::LoopOp, gfir::StepOp, gfir::OrdinalBitsOp,
-           sac::LoopOp, sac::StepOp, sac::OrdinalOp>(operation))
+      !isa<ac::YieldOp, gfir::YieldOp, ac::SourceYieldOp, ac::SourceStructSetOp,
+           ac::SourceTableSetOp, gfir::LoopOp, gfir::StepOp, gfir::OrdinalBitsOp,
+           ac::SourceLoopOp, ac::SourceStepOp, ac::SourceOrdinalOp>(operation))
     return operation.emitOpError("operation is not a pure structured helper value");
   StringRef target;
-  if (isa<sac::LoopOp>(operation))
+  if (isa<ac::SourceLoopOp>(operation))
     target = gfir::LoopOp::getOperationName();
-  else if (isa<sac::StepOp>(operation))
+  else if (isa<ac::SourceStepOp>(operation))
     target = gfir::StepOp::getOperationName();
-  else if (isa<sac::OrdinalOp>(operation))
+  else if (isa<ac::SourceOrdinalOp>(operation))
     target = gfir::OrdinalBitsOp::getOperationName();
   Operation *copy;
   if (target.empty()) {
@@ -341,16 +340,16 @@ LogicalResult inlineStructuredHelpers(mlir::ModuleOp package) {
   }
   for (auto helper : llvm::make_early_inc_range(package.getOps<func::FuncOp>()))
     helper.erase();
-  SmallVector<sac::MatchOp> matches;
+  SmallVector<ac::SourceMatchOp> matches;
   for (auto module : package.getOps<gfir::ModuleOp>())
-    module.walk([&](sac::MatchOp match) { matches.push_back(match); });
+    module.walk([&](ac::SourceMatchOp match) { matches.push_back(match); });
   for (auto match : matches)
     if (failed(inliner.lowerMatch(match)))
       return failure();
   SmallVector<Operation *> graphBranches;
   for (auto module : package.getOps<gfir::ModuleOp>())
     module.walk<WalkOrder::PostOrder>([&](Operation *operation) {
-      if (isa<gfir::IfOp, sac::IfOp>(operation) &&
+      if (isa<gfir::IfOp, ac::SourceIfOp>(operation) &&
           !operation->getParentOfType<gfir::RuleOp>() &&
           !operation->getParentOfType<gfir::MethodOp>())
         graphBranches.push_back(operation);

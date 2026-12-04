@@ -1,5 +1,6 @@
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "mlir/IR/Builders.h"
 
 #include "llvm/ADT/DenseSet.h"
@@ -628,7 +629,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       }
     } else if (auto effect = dyn_cast<EffectOp>(op)) {
       if ((!isArm && !isLoop && !isa<RuleOp, MethodOp>(owner)) ||
-          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner"})))
+          failed(verifyAttributes(effect, {"kind", "message", "spec", "logical_owner", "source_site"})))
         return effect.emitOpError("effect requires an ordered Rule or Method body");
       ++uses.effects;
       if (effect.getKind() == "assert") {
@@ -661,13 +662,13 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           plan.rules[*rule].observations.push_back({effect, {}, {}});
       }
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
-      if (failed(verifyAttributes(guard, {})))
+      if (failed(verifyAttributes(guard, {"ac.control_site"})))
         return failure();
       if (!isBitOne(hardware, guard.getPredicate().getType(), guard))
         return guard.emitOpError("guard requires one bit");
       ++uses.sampledControls;
     } else if (auto branch = dyn_cast<IfOp>(op)) {
-      if (failed(verifyAttributes(branch, {})))
+      if (failed(verifyAttributes(branch, {"ac.control_site"})))
         return failure();
       if (!isBitOne(hardware, branch.getPredicate().getType(), branch))
         return branch.emitOpError("condition requires one bit");
@@ -1104,12 +1105,31 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
   for (unsigned method : plan.methodOrder)
     methodSizes[method] = assignOffsets(plan.methods[method].getBody().front());
   auto location = [&](Operation *op) {
+    if (auto effect = dyn_cast<EffectOp>(op); effect && effect.getSourceSiteAttr()) {
+      auto package = effect->getParentOfType<mlir::ModuleOp>();
+      auto source = ac::detail::lookupAuthoredSiteLocation(
+          package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+          effect.getSourceSiteAttr(), effect.getKind() == "assert" ? "ac.expect" : "ac.observe");
+      if (auto span = ac::detail::authoredSiteSpan(source))
+        return span;
+    }
+    auto module = op->getParentOfType<ModuleOp>();
+    auto ownerPath = module.getSourceOwner().getAs<StringAttr>("path");
+    if (auto reference = op->getAttrOfType<DenseI32ArrayAttr>("ac.control_site")) {
+      auto package = module->getParentOfType<mlir::ModuleOp>();
+      auto source = ac::detail::lookupAuthoredSiteLocation(
+          package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr),
+          reference, "ac.control");
+      if (auto span = ac::detail::authoredSiteSpan(source);
+          span && span.getAs<StringAttr>("path") == ownerPath)
+        return span;
+    }
     auto loc = dyn_cast<FileLineColLoc>(op->getLoc());
     uint64_t line = loc ? std::max<uint64_t>(loc.getLine(), 1) : 1;
     uint64_t col = loc ? std::max<uint64_t>(loc.getColumn(), 1) : 1;
     return builder.getDictionaryAttr({
         builder.getNamedAttr("path",
-            op->getParentOfType<ModuleOp>().getSourceOwner().getAs<StringAttr>("path")),
+            ownerPath),
         builder.getNamedAttr("line", builder.getI64IntegerAttr(line)),
         builder.getNamedAttr("column", builder.getI64IntegerAttr(col)),
         builder.getNamedAttr("end_line", builder.getI64IntegerAttr(line)),

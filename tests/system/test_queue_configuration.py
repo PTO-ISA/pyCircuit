@@ -70,7 +70,7 @@ def test_queue_latency_passes_both_saved_ir_boundaries(
     unit = _source(directory, 1, f"({latency} + 0)")
     saved = _saved(directory, unit)
     suffix = " : ui64" if latency > MAX_I64 else ""
-    assert f"latency {latency}{suffix} policy" in (unit / "unit.sac").read_text(
+    assert f"latency {latency}{suffix} policy" in (unit / "unit.acir").read_text(
         encoding="utf-8"
     )
     kind = "ui64" if suffix else "i64"
@@ -122,7 +122,7 @@ def test_native_sac_reader_rejects_zero_latency(tmp_path: Path) -> None:
     directory = tmp_path / "source"
     unit = _source(directory, 3, 1)
     _ok(_compile(directory, "unit.py", unit))
-    source = unit / "unit.sac"
+    source = unit / "unit.acir"
     assembly = source.read_text(encoding="utf-8")
     assert assembly.count("latency 1 policy") == 1
     source.write_text(

@@ -18,11 +18,9 @@ struct SourceUnitStructure {
   mlir::ArrayAttr exports;
   mlir::ArrayAttr importBindings;
   llvm::StringMap<mlir::Operation *> declarations;
+  /// Short re-exports that need Module authority from the provider closure.
+  llvm::StringMap<mlir::DictionaryAttr> moduleReexports;
 };
-
-mlir::FailureOr<SourceUnitStructure> verifySourceBodyStructure(
-    mlir::ModuleOp unit,
-    llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
 
 /// Retained provenance only; this does not authenticate original source units.
 /// Declaration pointers borrow the unchanged final package.
@@ -32,9 +30,6 @@ struct FinalSourceUnitView {
 };
 mlir::FailureOr<llvm::SmallVector<FinalSourceUnitView>> collectFinalSourceUnits(
     mlir::ModuleOp package,
-    llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
-mlir::FailureOr<SourceUnitStructure> verifySourceInterfaceStructure(
-    mlir::ModuleOp unit,
     llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
 mlir::FailureOr<SourceUnitStructure> verifyStructuredSourceInterfaceStructure(
     mlir::ModuleOp unit,

@@ -1,6 +1,6 @@
 """Check the shared source observation contract in structural and stateful Rules.
 
-Compile to SAC and refine saved Structured GFIR before checking final operation
+Compile to Source ACIR and refine saved GFIR before checking final operation
 shape. Ordinary Module observations reach the C++ descriptors. RTL emission
 must identify unsupported instrumentation and leave no product.
 """
@@ -360,8 +360,6 @@ def publish_final(cli, unit, top, final):
     graph = final.with_suffix(".gfir")
     cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         unit,
@@ -438,8 +436,6 @@ def main():
         unit = units / (stem_of(name) + "-unit")
         cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             path,
             "--source-root",
@@ -499,7 +495,9 @@ def main():
         _, unit = compile_source("conditional-" + name, text, "conditional")
         receipt = json.loads((unit / "unit.json").read_text())
         source_body = (unit / receipt["files"]["body"]).read_text()
-        source_effects = re.findall(r"^\s*sac\.effect (\w+)\b", source_body, re.M)
+        source_effects = re.findall(
+            r"^\s*ac\.source\.effect (\w+)\b", source_body, re.M
+        )
         assert len(source_effects) == observation_count, source_body
         assert set(source_effects) <= {"log", "report"}, source_body
         final = link(unit, "conditional-" + name, "conditional", "LeafUnit")
@@ -668,8 +666,6 @@ def main():
         target = units / (stem_of("reject-" + name) + "-unit")
         cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             path,
             "--source-root",
@@ -705,8 +701,6 @@ def main():
         target = units / (stem_of("pureonly-" + name) + "-unit")
         result = cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             path,
             "--source-root",
@@ -761,8 +755,6 @@ def main():
         target = units / (stem_of("purebind-" + name) + "-unit")
         cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             path,
             "--source-root",
@@ -862,8 +854,6 @@ def probe(cli, source, units, name, statement, package, behavioral):
     target = units / (stem + "-unit")
     result = cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         path,
         "--source-root",

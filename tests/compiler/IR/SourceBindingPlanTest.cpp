@@ -3,7 +3,6 @@
 #include "Compiler/SourceRuleWrites.h"
 #include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
-#include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Parser/Parser.h"
@@ -65,7 +64,7 @@ protected:
   std::unique_ptr<ScopedDiagnosticHandler> handler;
 
   void SetUp() override {
-    context.loadDialect<acir::ac::ACIRDialect, acir::sac::SACDialect>();
+    context.loadDialect<acir::ac::ACIRDialect>();
     ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("source-binding-plan", directory));
     handler = std::make_unique<ScopedDiagnosticHandler>(&context, [&](Diagnostic &d) {
       llvm::raw_string_ostream out(diagnostics);

@@ -11,13 +11,13 @@ from test_source_system_execution import _bundle, _cli, _compile, _ok, _records,
 pytestmark = pytest.mark.system
 
 
-def _unit(tmp_path: Path, name: str, source: str, *, ir=None) -> Path:
+def _unit(tmp_path: Path, name: str, source: str) -> Path:
     root = tmp_path / (name + "-source")
     root.mkdir()
     path = root / (name + ".py")
     path.write_text(source, encoding="utf-8")
     unit = tmp_path / (name + "-unit")
-    _ok(_compile(root, path.name, unit, ir=ir))
+    _ok(_compile(root, path.name, unit))
     return unit
 
 
@@ -176,16 +176,14 @@ def Exercise():
 def test_module_match_and_literal_for_match_helper_rule_both_backends(
     tmp_path: Path,
 ) -> None:
-    unit = _unit(tmp_path, "loop_match_parity", LOOP_MATCH_PARITY, ir="sac")
+    unit = _unit(tmp_path, "loop_match_parity", LOOP_MATCH_PARITY)
     receipt = json.loads((unit / "unit.json").read_text())
     source = (unit / receipt["files"]["body"]).read_text()
-    assert source.count("sac.loop") == 3
+    assert source.count("ac.source.loop") == 3
     graph = tmp_path / "loop-match-gfir"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(unit),

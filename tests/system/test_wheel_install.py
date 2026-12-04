@@ -249,10 +249,10 @@ def test_wheel_compiler_prefix_runs_outside_venv_and_builds_module_loop(
     for source in SOURCES:
         stem = Path(source).stem
         unit = build / "units" / stem
-        assert (unit / f"{stem}.sac").is_file()
-        assert (unit / f"{stem}.interface.sac").is_file()
+        assert (unit / f"{stem}.acir").is_file()
+        assert (unit / f"{stem}.interface.acir").is_file()
         assert (unit / "unit.json").is_file()
-    saved_gfir = build / "structured"
+    saved_gfir = build / "gfir"
     assert (saved_gfir / "gfir.json").is_file()
     assert (saved_gfir / "design.gfir.mlir").is_file()
     _checked(

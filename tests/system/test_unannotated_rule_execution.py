@@ -29,26 +29,20 @@ def test_unannotated_rules_preserve_owner_aliases_actual_types_and_closed_loops(
     for name in ("unannotated_rules_provider.py", "unannotated_rules_bench.py"):
         shutil.copy2(FIXTURE / name, source)
     provider, consumer = tmp_path / "provider", tmp_path / "consumer"
-    _ok(_compile(source, "unannotated_rules_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "unannotated_rules_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "hidden.sac"
+    hidden = tmp_path / "hidden.acir"
     (source / "unannotated_rules_provider.py").unlink()
     body.rename(hidden)
     try:
-        _ok(
-            _compile(
-                source, "unannotated_rules_bench.py", consumer, [provider], ir="sac"
-            )
-        )
+        _ok(_compile(source, "unannotated_rules_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     final = tmp_path / "unannotated.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             str(provider),

@@ -32,11 +32,11 @@ TOP = "checks.bench.ExerciseSiblings"
 
 
 def _compile(source, filename, output, providers=()):
-    return _compile_source(source, filename, output, providers, ir="sac")
+    return _compile_source(source, filename, output, providers)
 
 
 def _link(*arguments, target="final"):
-    return _cli("link", "--ir", "structured", "--target", target, *arguments)
+    return _cli("link", "--target", target, *arguments)
 
 
 def _units(
@@ -757,7 +757,7 @@ def _bind_probe_storage(probe: str) -> str:
         ("ledger", "balance"),
         ("ledger", "marker"),
     ):
-        allocation = f"__sac_instance.{instance}.{state}"
+        allocation = f"__acir_instance.{instance}.{state}"
         physical_name = "pyc_instance_pyc_" + allocation.encode("utf-8").hex()
         probe = probe.replace("$" + instance + "." + state + "$", physical_name)
     return probe
@@ -1052,8 +1052,6 @@ def Bad(flag: ac.u1):
     path.write_text(declarations + bad)
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(path),
         "--source-root",
@@ -1119,16 +1117,16 @@ def test_native_pair_verifier_rejects_forged_sac_reference_interface(
     )
     report_before = report.read_bytes()
     original = header.read_text()
-    tampered = tmp_path / "tampered.interface.sac"
+    tampered = tmp_path / "tampered.interface.acir"
     writer = re.search(
-        r"(?m)^  sac\.module\.import @checks\.clients\.Writer\(.*$", original
+        r"(?m)^  ac\.source\.module\.import @checks\.clients\.Writer\(.*$", original
     )
     assert writer
     if metadata == "source-stage-missing":
-        changed, count = re.subn(r'sac\.stage = "source", ', "", original)
+        changed, count = re.subn(r'ac\.source\.stage = "source", ', "", original)
     elif metadata == "source-stage-invalid":
         changed, count = re.subn(
-            r'sac\.stage = "source"', 'sac.stage = "routed"', original
+            r'ac\.source\.stage = "source"', 'ac.source.stage = "routed"', original
         )
     else:
         header_line = writer[0]
@@ -1162,7 +1160,7 @@ def test_native_pair_verifier_rejects_forged_sac_reference_interface(
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
     assert report.read_bytes() == report_before
     expected = (
-        "sac.stage=source"
+        "ac.source.stage=source"
         if metadata.startswith("source-stage")
         else "body-derived interface"
     )
@@ -1219,15 +1217,15 @@ def _mutate_final_identity(text, mutation):
     wiring = text[begin:end]
     if mutation == "target-instance":
         original = _operation_occurrence(
-            text, r"ac\.instance", 'instance_name = "__sac_instance.counter.count"'
+            text, r"ac\.instance", 'instance_name = "__acir_instance.counter.count"'
         )
         unrelated = _operation_occurrence(
-            text, r"ac\.instance", 'instance_name = "__sac_instance.held.count"'
+            text, r"ac\.instance", 'instance_name = "__acir_instance.held.count"'
         )
         key = "declaration = "
     else:
         original = _operation_occurrence(
-            text, r'"ac\.rule"', 'name = "__sac_instance.written.write"'
+            text, r'"ac\.rule"', 'name = "__acir_instance.written.write"'
         )
         unrelated, count = re.subn(
             r'(kind = "index", value = )\d+', r"\g<1>99999", original, count=1

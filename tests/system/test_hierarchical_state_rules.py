@@ -224,7 +224,7 @@ def test_sequential_child_methods_forward_one_candidate_and_preserve_old_q(tmp_p
 def _bind_probe_storage(final, text):
     allocations = final.read_text(encoding="utf-8").splitlines()
     for receiver in ("left", "right"):
-        allocation = f"__sac_instance.{receiver}.state"
+        allocation = f"__acir_instance.{receiver}.state"
         matches = [
             line
             for line in allocations
@@ -651,11 +651,11 @@ def test_hierarchical_state_conflicts_reject_without_replacing_output(
             *flags,
         )
         assert result.returncode != 0 and not result.stdout
-        assert "Structured GFIR refinement failed native verification" in result.stderr
+        assert "GFIR refinement failed native verification" in result.stderr
         assert (
             "unordered writers have a possible field/address collision" in result.stderr
         )
-        assert 'instance_name = "__sac_instance.left.state"' in result.stderr
+        assert 'instance_name = "__acir_instance.left.state"' in result.stderr
     assert not fresh.exists()
     assert final.read_bytes() == before
 

@@ -141,8 +141,6 @@ def final(tmp_path: Path) -> Path:
     final = tmp_path / "final.hwir"
     _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -154,8 +152,6 @@ def final(tmp_path: Path) -> Path:
     )
     _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         str(unit),

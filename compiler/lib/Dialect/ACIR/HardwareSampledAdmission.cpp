@@ -4200,10 +4200,10 @@ private:
           return failure();
         auto sourceOwner = proof.owner.terminal->getAttrOfType<DictionaryAttr>(
             "source_owner");
-        if (location.getAs<StringAttr>("path") !=
-            sourceOwner.getAs<StringAttr>("path"))
-          return error()
-                 << "source effect span must match logical owner SourceOwner";
+        if (failed(verifySourceEffectSpan(
+                analysis, sourceOwner, invocation, location, terminal,
+                [&](uint64_t cost, Operation *site) { return budget.debit(cost, site); })))
+          return failure();
       }
       return effectDomain(entry, proof.owner, clock, reset, terminal, rule);
     }

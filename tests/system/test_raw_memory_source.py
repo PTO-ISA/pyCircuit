@@ -52,8 +52,6 @@ def protocol_unit(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _compile(source: Path, output: Path, *, providers=(), replace=False):
     return _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -70,8 +68,6 @@ def _compile(source: Path, output: Path, *, providers=(), replace=False):
 def _link(units: tuple[Path, ...], top: str, graph: Path):
     return _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         *(str(unit) for unit in units),
@@ -223,7 +219,7 @@ def test_header_only_memory_imports_propagate_domains_across_units(
     receipt = ["--verify-only", "--unit-owner-out", str(owner)]
     _ok(_run([*verifier, str(header), *receipt]))
     owner.unlink()
-    broken = tmp_path / "bad.interface.sac"
+    broken = tmp_path / "bad.interface.acir"
     valid_text = header.read_text(encoding="utf-8")
     mutated = valid_text.replace(
         'input_names = ["ren"', 'input_names = ["wrong_ren"', 1

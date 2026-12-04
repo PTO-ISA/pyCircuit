@@ -114,9 +114,7 @@ def _source(
     return source
 
 
-def _compile(
-    source: Path, filename: str, output: Path, providers=(), *, ir: str | None = None
-):
+def _compile(source: Path, filename: str, output: Path, providers=()):
     arguments = [
         "compile",
         "-c",
@@ -130,26 +128,19 @@ def _compile(
     ]
     for provider in providers:
         arguments += ["-I", str(provider)]
-    if ir:
-        arguments += ["--ir", ir]
     return _cli(*arguments)
 
 
-def _program(
-    tmp_path: Path, variant=False, spelling="bits", assertions=True, *, ir=None
-):
+def _program(tmp_path: Path, variant=False, spelling="bits", assertions=True):
     source = _source(tmp_path, variant, spelling, assertions)
     dut, bench = tmp_path / "dut unit", tmp_path / "bench unit"
-    _ok(_compile(source, "dut.py", dut, ir=ir))
-    _ok(_compile(source, "bench.py", bench, [dut], ir=ir))
+    _ok(_compile(source, "dut.py", dut))
+    _ok(_compile(source, "bench.py", bench, [dut]))
     final = tmp_path / "system.ac"
     name = "ExerciseWindowCounter" if variant else "ExerciseAccumulator"
-    link_ir = "structured" if ir == "sac" else ir
-    options = ("--ir", link_ir, "--target", "final") if link_ir else ()
     _ok(
         _cli(
             "link",
-            *options,
             str(dut),
             str(bench),
             "--top",
@@ -245,7 +236,7 @@ def _method_program(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "method provider unit"
     consumer = tmp_path / "method consumer unit"
-    _ok(_compile(source, "method_effects_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "method_effects_provider.py", provider))
     (source / "method_effects_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     provider_body = provider / receipt["files"]["body"]
@@ -253,7 +244,7 @@ def _method_program(tmp_path):
     provider_body.rename(hidden_body)
     try:
         assert not provider_body.exists()
-        _ok(_compile(source, "method_effects_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "method_effects_bench.py", consumer, [provider]))
     finally:
         hidden_body.rename(provider_body)
     assert not (source / "method_effects_provider.py").exists()
@@ -263,8 +254,6 @@ def _method_program(tmp_path):
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(provider),
@@ -298,7 +287,7 @@ def _branch_method_units(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "branch method provider unit"
     consumer = tmp_path / "branch method consumer unit"
-    _ok(_compile(source, "method_branch_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "method_branch_provider.py", provider))
     provider_source = source / "method_branch_provider.py"
     provider_source.unlink()
     receipt = json.loads((provider / "unit.json").read_text())
@@ -307,7 +296,7 @@ def _branch_method_units(tmp_path):
     provider_body.rename(hidden_body)
     try:
         assert not provider_body.exists()
-        _ok(_compile(source, "method_branch_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "method_branch_bench.py", consumer, [provider]))
     finally:
         hidden_body.rename(provider_body)
     assert not provider_source.exists()
@@ -325,7 +314,7 @@ def _conditional_method_program(tmp_path, *, probe=False):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "conditional provider unit"
     consumer = tmp_path / "conditional consumer unit"
-    _ok(_compile(source, provider_name, provider, ir="sac"))
+    _ok(_compile(source, provider_name, provider))
     (source / provider_name).unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
@@ -333,7 +322,7 @@ def _conditional_method_program(tmp_path, *, probe=False):
     body.rename(hidden)
     try:
         assert not body.exists() and not (source / provider_name).exists()
-        _ok(_compile(source, consumer_name, consumer, [provider], ir="sac"))
+        _ok(_compile(source, consumer_name, consumer, [provider]))
     finally:
         hidden.rename(body)
 
@@ -352,8 +341,6 @@ def _refine_method_gfir(tmp_path, name, provider, consumer, top):
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(provider),
@@ -1057,13 +1044,11 @@ def _branch_probe_program(tmp_path, mode):
         f"        {calls[mode]}\n\n"
     )
     consumer = tmp_path / f"branch {mode} consumer unit"
-    _ok(_compile(source, probe.name, consumer, [provider], ir="sac"))
+    _ok(_compile(source, probe.name, consumer, [provider]))
     final = tmp_path / f"branch {mode} probe.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             str(provider),
@@ -2067,24 +2052,22 @@ def test_emitted_verification_metadata_counts_selected_reachable_instances(
     shutil.copy2(FIXTURE / "verification_bench.py", source)
     shutil.copy2(FIXTURE / "verification_dut.py", source)
     provider = tmp_path / "verification provider"
-    _ok(_compile(source, "verification_dut.py", provider, ir="sac"))
+    _ok(_compile(source, "verification_dut.py", provider))
     unit = tmp_path / "verification unit"
-    _ok(_compile(source, "verification_bench.py", unit, [provider], ir="sac"))
-    # The two SAC units retain all authored checks, including the unrelated
+    _ok(_compile(source, "verification_bench.py", unit, [provider]))
+    # The two Source ACIR units retain all authored checks, including the unrelated
     # root and the reusable child that appears twice under the checked root.
-    assert (unit / "verification_bench.sac").read_text().count(
-        "sac.effect assert "
+    assert (unit / "verification_bench.acir").read_text().count(
+        "ac.source.effect assert "
     ) == 1
-    assert (provider / "verification_dut.sac").read_text().count(
-        "sac.effect assert "
+    assert (provider / "verification_dut.acir").read_text().count(
+        "ac.source.effect assert "
     ) == 2
     entry = f"checks.verification_bench.{selected}"
     final = tmp_path / "verification.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             str(provider),
@@ -2208,10 +2191,10 @@ def test_source_builtin_type_requires_pycircuit_binding(tmp_path, binding, annot
     assert not output.exists()
 
 
-def _record_source(tmp_path, *, ir=None):
+def _record_source(tmp_path):
     source = _source(tmp_path)
     provider = tmp_path / "record provider"
-    _ok(_compile(source, "record_types.py", provider, ir=ir))
+    _ok(_compile(source, "record_types.py", provider))
     return source, provider
 
 
@@ -2219,7 +2202,7 @@ def _record_source(tmp_path, *, ir=None):
 def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_result(
     tmp_path, spelling
 ):
-    source, provider = _record_source(tmp_path, ir="sac")
+    source, provider = _record_source(tmp_path)
     providers = [provider]
     bench = source / "record_bench.py"
     if spelling == "alias":
@@ -2237,19 +2220,17 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
             "from checks.record_types import Inner, Packet\n"
         )
         facade = tmp_path / "record facade"
-        _ok(_compile(source, "record_facade.py", facade, [provider], ir="sac"))
+        _ok(_compile(source, "record_facade.py", facade, [provider]))
         providers.append(facade)
         bench.write_text(
             bench.read_text().replace("checks.record_types", "checks.record_facade")
         )
     unit = tmp_path / "record bench"
-    _ok(_compile(source, "record_bench.py", unit, providers, ir="sac"))
+    _ok(_compile(source, "record_bench.py", unit, providers))
     final = tmp_path / "records.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             *map(str, [*providers, unit]),
@@ -2282,17 +2263,17 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
 
 
 def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
-    source, provider = _record_source(tmp_path, ir="sac")
+    source, provider = _record_source(tmp_path)
     (source / "record_facade.py").write_text(
         "from checks.record_types import Inner, Packet\n"
     )
     facade = tmp_path / "record facade"
-    _ok(_compile(source, "record_facade.py", facade, [provider], ir="sac"))
+    _ok(_compile(source, "record_facade.py", facade, [provider]))
     (source / "hidden.py").write_text(
         "from checks.record_facade import ForeignPacket\n"
     )
     output = tmp_path / "unpublished"
-    rejected = _compile(source, "hidden.py", output, [provider, facade], ir="sac")
+    rejected = _compile(source, "hidden.py", output, [provider, facade])
     assert rejected.returncode != 0
     assert "checks.record_facade.ForeignPacket" in rejected.stderr
     assert not output.exists()
@@ -2300,14 +2281,14 @@ def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
     # Removing the import proof from both artifacts preserves pairing, so the
     # namespace verifier must independently reject the unsupported export.
     def drop_import_bindings(text):
-        before, sep, rest = text.partition("sac.import_bindings = ")
-        _, boundary, after = rest.partition(", sac.imports = ")
+        before, sep, rest = text.partition("ac.source.import_bindings = ")
+        _, boundary, after = rest.partition(", ac.source.imports = ")
         assert sep and boundary
         return before + sep + "[]" + boundary + after
 
     corrupted = tmp_path / "forged"
     corrupted.mkdir()
-    for filename in ("record_facade.sac", "record_facade.interface.sac"):
+    for filename in ("record_facade.acir", "record_facade.interface.acir"):
         (corrupted / filename).write_text(
             drop_import_bindings((facade / filename).read_text(encoding="utf-8")),
             encoding="utf-8",
@@ -2320,13 +2301,15 @@ def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
             str(linker),
             "--verify-only",
             "--body",
-            str(corrupted / "record_facade.sac"),
+            str(corrupted / "record_facade.acir"),
             "--header",
-            str(corrupted / "record_facade.interface.sac"),
+            str(corrupted / "record_facade.interface.acir"),
         ]
     )
     assert pair.returncode != 0
-    assert "external SAC export requires an explicit nominal import" in pair.stderr
+    assert (
+        "external Source ACIR export requires an explicit nominal import" in pair.stderr
+    )
 
 
 @pytest.mark.parametrize(
@@ -2345,10 +2328,10 @@ def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
 def test_imported_struct_constructor_refusals_preserve_published_unit(
     tmp_path, mutation, diagnostic
 ):
-    source, provider = _record_source(tmp_path, ir="sac")
+    source, provider = _record_source(tmp_path)
     bench = source / "record_bench.py"
     output = tmp_path / "record bench"
-    _ok(_compile(source, "record_bench.py", output, [provider], ir="sac"))
+    _ok(_compile(source, "record_bench.py", output, [provider]))
     before = {
         path.name: path.read_bytes() for path in output.iterdir() if path.is_file()
     }
@@ -2382,8 +2365,6 @@ def test_imported_struct_constructor_refusals_preserve_published_unit(
     bench.write_text(changed)
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(bench),
         "--source-root",
@@ -2497,14 +2478,14 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
 
     provider = tmp_path / "tuple provider"
     consumer = tmp_path / "tuple consumer"
-    _ok(_compile(source, "multi_output_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "multi_output_provider.py", provider))
     provider_receipt = json.loads((provider / "unit.json").read_text())
     interface = provider / provider_receipt["files"]["interface"]
     contract = next(
         line
         for line in interface.read_text().splitlines()
         if line.strip().startswith(
-            "sac.module.import @checks.multi_output_provider.StatefulTuple("
+            "ac.source.module.import @checks.multi_output_provider.StatefulTuple("
         )
     )
     assert 'output_names = ["result_0", "result_1", "result_2"]' in contract
@@ -2524,7 +2505,7 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     body.rename(hidden_body)
     depfile.rename(hidden_depfile)
     try:
-        _ok(_compile(source, "multi_output_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "multi_output_bench.py", consumer, [provider]))
     finally:
         hidden_body.rename(body)
         hidden_depfile.rename(depfile)
@@ -2543,8 +2524,6 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             str(provider),
@@ -2608,7 +2587,7 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "callable provider"
     consumer = tmp_path / "callable consumer"
-    _ok(_compile(source, "callable_outputs_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "callable_outputs_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     interface = provider / receipt["files"]["interface"]
     text = interface.read_text()
@@ -2630,19 +2609,13 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
     hidden = tmp_path / "unavailable callable body.ac"
     body.rename(hidden)
     try:
-        _ok(
-            _compile(
-                source, "callable_outputs_bench.py", consumer, [provider], ir="sac"
-            )
-        )
+        _ok(_compile(source, "callable_outputs_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     final = tmp_path / "callable-system.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "final",
             str(provider),
@@ -2715,8 +2688,8 @@ def test_finite_state_types_preserve_candidates_hold_and_instance_identity(tmp_p
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "finite state provider"
     consumer = tmp_path / "finite state consumer"
-    _ok(_compile(source, "finite_state_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "finite_state_bench.py", consumer, [provider], ir="sac"))
+    _ok(_compile(source, "finite_state_provider.py", provider))
+    _ok(_compile(source, "finite_state_bench.py", consumer, [provider]))
     final = tmp_path / "finite-state-system.ac"
     _ok(
         _cli(
@@ -2725,8 +2698,6 @@ def test_finite_state_types_preserve_candidates_hold_and_instance_identity(tmp_p
             str(consumer),
             "--top",
             "checks.finite_state_bench.ExerciseFiniteState",
-            "--ir",
-            "structured",
             "--target",
             "final",
             "-o",
@@ -2929,24 +2900,20 @@ def test_compiler_output_validity_gates_only_reached_consumers(tmp_path):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "output validity provider"
     consumer = tmp_path / "output validity consumer"
-    _ok(_compile(source, "output_validity_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "output_validity_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "unavailable validity body.ac"
     (source / "output_validity_provider.py").unlink()
     body.rename(hidden)
     try:
-        _ok(
-            _compile(source, "output_validity_bench.py", consumer, [provider], ir="sac")
-        )
+        _ok(_compile(source, "output_validity_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     final = tmp_path / "output-validity-system.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(provider),
             str(consumer),
             "--top",
@@ -3097,12 +3064,10 @@ def Exercise():
         encoding="utf-8",
     )
     unit, final = tmp_path / "unit", tmp_path / "final.ac"
-    _ok(_compile(tmp_path, filename, unit, ir="sac"))
+    _ok(_compile(tmp_path, filename, unit))
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.whole_argument.Exercise",
@@ -3140,8 +3105,8 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
         provider_source.write_text(text[:start] + text[end:])
     provider = tmp_path / "scf rule provider"
     consumer = tmp_path / "scf rule consumer"
-    _ok(_compile(source, "scf_rule_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "scf_rule_bench.py", consumer, [provider], ir="sac"))
+    _ok(_compile(source, "scf_rule_provider.py", provider))
+    _ok(_compile(source, "scf_rule_bench.py", consumer, [provider]))
     final = tmp_path / "scf-rule-system.ac"
     _ok(
         _cli(
@@ -3150,8 +3115,6 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
             str(consumer),
             "--top",
             "checks.scf_rule_bench.ExerciseScfRules",
-            "--ir",
-            "structured",
             "--target",
             "final",
             "-o",
@@ -3306,7 +3269,7 @@ def Run():
         encoding="utf-8",
     )
     unit = tmp_path / "unit"
-    _ok(_compile(source, "discarded.py", unit, ir="sac"))
+    _ok(_compile(source, "discarded.py", unit))
     gfir = tmp_path / "gfir"
     _ok(
         _cli(
@@ -3372,7 +3335,7 @@ def Top(index: ac.u{index_width}) -> ac.u8:
         encoding="utf-8",
     )
     unit = tmp_path / "unit"
-    compiled = _compile(source, "read.py", unit, ir="sac")
+    compiled = _compile(source, "read.py", unit)
     if index_width == 2:
         assert compiled.returncode != 0
         assert "table index complete width is not proven in range" in compiled.stderr
@@ -3481,14 +3444,14 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "nominal provider"
     consumer = tmp_path / "nominal consumer"
-    _ok(_compile(source, "method_nominal_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "method_nominal_provider.py", provider))
     (source / "method_nominal_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "unavailable nominal body.ac"
     body.rename(hidden)
     try:
-        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     assert not (source / "method_nominal_provider.py").exists()
@@ -3500,8 +3463,6 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(provider),
@@ -3542,8 +3503,6 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
         _ok(
             _cli(
                 "link",
-                "--ir",
-                "structured",
                 "--target",
                 "final",
                 str(provider),
@@ -3850,7 +3809,7 @@ def OrderedBindings():
 """
     )
     unit = tmp_path / "ordered unit"
-    _ok(_compile(source, design.name, unit, ir="sac"))
+    _ok(_compile(source, design.name, unit))
     receipt = json.loads((unit / "unit.json").read_text())
     from pycircuit._source_capture import _capture_source_file
     from pycircuit._source_transport import _emit_source_transport
@@ -3867,8 +3826,6 @@ def OrderedBindings():
         _run(
             [
                 compiler,
-                "--ir",
-                "sac",
                 "--capture",
                 str(capture),
                 "--package",
@@ -3876,40 +3833,38 @@ def OrderedBindings():
                 "--path",
                 design.name,
                 "--body-out",
-                str(stages / "body.sac"),
+                str(stages / "body.acir"),
                 "--interface-out",
-                str(stages / "interface.sac"),
+                str(stages / "interface.acir"),
                 "--deps-out",
                 str(stages / "deps.json"),
             ]
         )
     )
     for kind in ("body", "interface"):
-        assert (stages / (kind + ".sac")).read_bytes() == (
+        assert (stages / (kind + ".acir")).read_bytes() == (
             unit / receipt["files"][kind]
         ).read_bytes()
-    typed = stages / "body.sac"
+    typed = stages / "body.acir"
     assert "func.call" in typed.read_text()
     assert "ac.lexical_owner" in typed.read_text()
-    assert "ac.lexical_owner" not in (stages / "interface.sac").read_text()
+    assert "ac.lexical_owner" not in (stages / "interface.acir").read_text()
     _ok(
         _run(
             [
                 str(_install() / "bin/pycircuit-opt"),
                 str(typed),
                 "-o",
-                str(stages / "verified-source-body.sac"),
+                str(stages / "verified-source-body.acir"),
             ]
         )
     )
-    package = stages / "structured"
+    package = stages / "gfir"
     final = tmp_path / "ordered.ac"
     _ok(
         _cli(
             "link",
             str(unit),
-            "--ir",
-            "structured",
             "--top",
             "checks.ordered.OrderedBindings",
             "--target",
@@ -3926,7 +3881,7 @@ def OrderedBindings():
     artifacts = (
         capture,
         typed,
-        stages / "interface.sac",
+        stages / "interface.acir",
         package / "design.gfir.mlir",
         package / "gfir.json",
         final,
@@ -3981,7 +3936,7 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     parent.write_text(
         "from pycircuit import module\n@module\ndef Parent() -> {}:\n    return {}\n"
     )
-    _ok(_compile(source, filename, output, ir="sac"))
+    _ok(_compile(source, filename, output))
     before = {
         path.name: path.read_bytes() for path in output.iterdir() if path.is_file()
     }
@@ -3990,7 +3945,7 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     if imported:
         (source / "provider.py").write_text(declaration)
         provider = tmp_path / "provider"
-        _ok(_compile(source, "provider.py", provider, ir="sac"))
+        _ok(_compile(source, "provider.py", provider))
         providers = [provider]
         declaration = "from checks.provider import Provider\n"
     parent.write_text(
@@ -3999,8 +3954,6 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
     )
     arguments = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(parent),
         "--source-root",
@@ -4025,8 +3978,8 @@ def test_system_cannot_be_a_structural_child_and_output_is_preserved(
 def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
     tmp_path, artifact
 ):
-    _source_root, dut, bench, final = _program(tmp_path, ir="sac")
-    suffix = ".sac" if artifact == "body" else ".interface.sac"
+    _source_root, dut, bench, final = _program(tmp_path)
+    suffix = ".acir" if artifact == "body" else ".interface.acir"
     tampered = bench / ("bench" + suffix)
     original = tampered.read_text()
     assert 'root_kind = "system"' in original
@@ -4035,8 +3988,6 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
     before = final.read_bytes()
     rejected = _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         str(dut),
@@ -4058,9 +4009,9 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
         [
             str(linker),
             "--body",
-            str(bench / "bench.sac"),
+            str(bench / "bench.acir"),
             "--header",
-            str(bench / "bench.interface.sac"),
+            str(bench / "bench.interface.acir"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
@@ -4075,8 +4026,8 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
 def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
     tmp_path, marker
 ):
-    _source_root, dut, bench, final = _program(tmp_path, ir="sac")
-    for filename in ("bench.sac", "bench.interface.sac"):
+    _source_root, dut, bench, final = _program(tmp_path)
+    for filename in ("bench.acir", "bench.interface.acir"):
         artifact = bench / filename
         original = artifact.read_text()
         assert original.count('root_kind = "system"') == 1
@@ -4093,9 +4044,9 @@ def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
         [
             str(linker),
             "--body",
-            str(bench / "bench.sac"),
+            str(bench / "bench.acir"),
             "--header",
-            str(bench / "bench.interface.sac"),
+            str(bench / "bench.interface.acir"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
@@ -4106,8 +4057,6 @@ def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
     assert report.read_bytes() == b"preserved owner output\n"
     rejected = _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         str(dut),
@@ -4128,8 +4077,6 @@ def test_public_run_builds_and_executes_closed_system(tmp_path, target):
     result = _cli(
         "run",
         str(source),
-        "--ir",
-        "structured",
         "--target",
         target,
         "--toolchain",
@@ -4146,8 +4093,6 @@ def test_public_run_builds_and_executes_closed_system(tmp_path, target):
         failed = _cli(
             "run",
             str(source),
-            "--ir",
-            "structured",
             "--target",
             target,
             "--toolchain",
@@ -4179,8 +4124,6 @@ def test_parallel_public_run_backends_keep_independent_default_builds(tmp_path):
                 "pycircuit.cli",
                 "run",
                 str(source),
-                "--ir",
-                "structured",
                 "--target",
                 target,
                 "--toolchain",
@@ -4226,8 +4169,6 @@ def test_public_run_rejects_a_reusable_module_bundle(tmp_path):
     result = _cli(
         "run",
         str(source),
-        "--ir",
-        "structured",
         "--toolchain",
         str(_install()),
         "--build-dir",

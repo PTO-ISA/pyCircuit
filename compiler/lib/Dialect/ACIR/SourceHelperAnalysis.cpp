@@ -1,7 +1,6 @@
 #include "pycircuit/Dialect/ACIR/SourceHelperAnalysis.h"
 #include "ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
-#include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
@@ -23,12 +22,12 @@ bool payload(Type type) {
 }
 
 bool structuredPureOperation(Operation &operation) {
-  return isa<sac::IfOp, sac::LoopOp, sac::StepOp, sac::OrdinalOp,
-             sac::StructSetOp, sac::TableSetOp>(operation);
+  return isa<ac::SourceIfOp, ac::SourceLoopOp, ac::SourceStepOp, ac::SourceOrdinalOp,
+             ac::SourceStructSetOp, ac::SourceTableSetOp>(operation);
 }
 
 bool helperTerminator(Operation &operation) {
-  return isa<func::ReturnOp, YieldOp, sac::YieldOp>(operation);
+  return isa<func::ReturnOp, YieldOp, ac::SourceYieldOp>(operation);
 }
 
 LogicalResult charge(Operation *site, uint64_t amount, uint64_t &work) {
@@ -82,7 +81,7 @@ LogicalResult preflightBody(func::FuncOp helper, SourceHelperLookup lookup,
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp, sac::IfOp, sac::LoopOp>(operation))
+          !isa<TableMapOp, TableMatchOp, ac::SourceIfOp, ac::SourceLoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       if (isa<func::CallOp>(operation)) {
         auto callee = operation.getAttrOfType<FlatSymbolRefAttr>("callee");
@@ -237,20 +236,20 @@ LogicalResult verifyBody(func::FuncOp helper, SourceHelperLookup lookup,
           return operation.emitOpError() << "value helper cannot return early";
         continue;
       }
-      if (isa<YieldOp, sac::YieldOp>(operation)) {
+      if (isa<YieldOp, ac::SourceYieldOp>(operation)) {
         if (&region == &helper.getBody() ||
             &operation != &region.front().back())
           return operation.emitOpError() << "value helper region yield is invalid";
         continue;
       }
-      if (auto step = dyn_cast<sac::StepOp>(operation); step && step.getBreakIf())
+      if (auto step = dyn_cast<ac::SourceStepOp>(operation); step && step.getBreakIf())
         return step.emitOpError("pure value helper loop requires a fixed trip count");
       bool hardware = detail::isCombinationalHardwareOperation(&operation);
       if (!hardware && !structuredPureOperation(operation))
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp, sac::IfOp, sac::LoopOp>(operation))
+          !isa<TableMapOp, TableMatchOp, ac::SourceIfOp, ac::SourceLoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       for (Type type : operation.getOperandTypes())
         if (failed(detail::verifyHardwareTypeScope(type, helper)))

@@ -7,7 +7,7 @@
 
 namespace acir::compiler::detail {
 
-inline constexpr llvm::StringLiteral moduleContractsAttr = "sac.module_contracts";
+inline constexpr llvm::StringLiteral moduleContractsAttr = "ac.source.module_contracts";
 
 bool sameDeclaration(mlir::Operation *definition, mlir::Operation *snapshot);
 std::string moduleContractDigest(mlir::Operation *declaration);

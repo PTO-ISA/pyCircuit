@@ -41,8 +41,6 @@ def test_published_allocation_pool_preserves_replay_and_instance_isolation(tmp_p
         ):
             arguments = [
                 "compile",
-                "--ir",
-                "sac",
                 "-c",
                 str(source / f"{name}.py"),
                 "--source-root",
@@ -59,7 +57,7 @@ def test_published_allocation_pool_preserves_replay_and_instance_isolation(tmp_p
             if name in ("contracts", "pool"):
                 receipt = json.loads((units[name] / "unit.json").read_text())
                 body = units[name] / receipt["files"]["body"]
-                hidden = tmp_path / f"{name}-hidden-body.sac"
+                hidden = tmp_path / f"{name}-hidden-body.acir"
                 body.rename(hidden)
                 hidden_bodies.append((body, hidden))
     finally:
@@ -125,7 +123,7 @@ def test_other_rule_pop_credit_is_four_state_and_discard_atomic(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "queue_external_pop_probe.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "queue_external_pop_probe.py", unit, ir="sac"))
+    _ok(_compile(source, "queue_external_pop_probe.py", unit))
     final = _refine_queues(
         tmp_path,
         "queue-external-pop",

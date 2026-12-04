@@ -34,28 +34,6 @@ def ACIR_MathConstantOp : ACIR_Op<"math.constant"> {
   let hasVerifier = 1;
 }
 
-// These bridges are transient source transport, never executable hardware.
-// The source-control-flow normalizer must eliminate them before publication.
-def ACIR_SourceIndexOp : ACIR_Op<"source.index", [Pure]> {
-  let summary = "Represent one finite source SCF induction value as Integer bits";
-  let arguments = (ins Index:$input, DictionaryAttr:$occurrence,
-      DictionaryAttr:$source_location, BoolAttr:$is_signed);
-  let results = (outs ACIR_BitsType:$result);
-  let hasVerifier = 1;
-}
-
-def ACIR_SourcePredicateOp : ACIR_Op<"source.predicate", [Pure]> {
-  let summary = "Transport original four-state control into transient source SCF";
-  let description = [{
-    This is not a two-state conversion. Its only consumers are source scf.if
-    and scf.condition controls. Normalization recovers the original Bits input
-    and preserves it in ac.branch; no backend may execute the i1 result.
-  }];
-  let arguments = (ins ACIR_BitsType:$input);
-  let results = (outs I1:$result);
-  let hasVerifier = 1;
-}
-
 def ACIR_ValueBindingOp : ACIR_Op<"value.binding"> {
   let summary = "Bind one proof-scoped ValueID to actual SSA and controls";
   let arguments = (ins AnyType:$value, I1:$valid, I1:$path,
@@ -377,30 +355,6 @@ def ACIR_RuleOp : ACIR_Op<"rule", [IsolatedFromAbove, SingleBlock, Pure]> {
   let hasRegionVerifier = 1;
 }
 
-// Typed source effects remain explicit until routing; logical declarations
-// remain source-owned until routing replaces them by gfir.state. None is
-// executable final hardware, and state effects are never marked Pure.
-def ACIR_SourceStateOp : ACIR_Op<"state", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Declare one source-owned state and its old-Q value";
-  let description = [{
-    A source-stage declaration. Routing authenticates each declaration and
-    constructs its routed gfir.state replacement; this class never enters a
-    routed package and does not implement the routed logical-state
-    interface (B1-boundary.md).
-  }];
-  let arguments = (ins ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      ACIR_HardwareType:$initial, StrAttr:$instance_name,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$q);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::DictionaryAttr getPayloadConstraint() {
-      return (*this)->getAttrOfType<::mlir::DictionaryAttr>("ac.payload_constraint");
-    }
-  }];
-}
-
 def ACIR_ClockSourceOp : ACIR_Op<"clock.source"> {
   let summary = "Declare a registered derived clock and retain its identity";
   let description = [{
@@ -436,173 +390,11 @@ def ACIR_CDCRefinementOp : ACIR_Op<"cdc.refinement", [
   let hasVerifier = 1;
 }
 
-def ACIR_SourceStateReadOp : ACIR_Op<"state.read", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Read a selected transaction-local owner candidate";
-  let arguments = (ins ACIR_BitsType:$path, Variadic<ACIR_BitsType>:$indices,
-      StrAttr:$state, ArrayAttr:$selectors,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-
-def ACIR_SourceStateWriteOp : ACIR_Op<"state.write", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Propose a selected transaction-local owner update";
-  let arguments = (ins ACIR_BitsType:$path, ACIR_HardwareType:$value,
-      Variadic<ACIR_BitsType>:$indices, StrAttr:$state,
-      ArrayAttr:$selectors, DictionaryAttr:$occurrence);
-  let hasVerifier = 1;
-}
-
-// Retired spellings parse for diagnostics but fail verification. Native FIFO
-// methods use ordinary instance receivers and ac.method.call.
-def ACIR_SourceQueuePopOp : ACIR_Op<"queue.pop", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue pop spelling";
-  let arguments = (ins ACIR_BitsType:$path, StrAttr:$queue,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-def ACIR_SourceQueuePeekOp : ACIR_Op<"queue.peek", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue peek spelling";
-  let arguments = (ins ACIR_BitsType:$path, StrAttr:$queue,
-      DictionaryAttr:$occurrence);
-  let results = (outs ACIR_HardwareType:$value);
-  let hasVerifier = 1;
-}
-def ACIR_SourceQueuePushOp : ACIR_Op<"queue.push", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retired Queue push spelling";
-  let arguments = (ins ACIR_BitsType:$path, ACIR_HardwareType:$value,
-      StrAttr:$queue, DictionaryAttr:$occurrence);
-  let hasVerifier = 1;
-}
-
-def ACIR_SourceBranchOp : ACIR_Op<"branch", [SingleBlock,
-    RecursiveMemoryEffects]> {
-  let summary = "Preserve source branch arms and payload SSA results";
-  let description = [{
-    Both arms start from the same transaction candidate environment. Each arm
-    has no block arguments and terminates with ac.yield. The condition is
-    ordinary four-state data, not a required guard. The required
-    ac.condition_location attribute is the original provider-owned SourceSpan.
-    This source operation must be materialized and cannot remain in final IR.
-  }];
-  let arguments = (ins ACIR_BitsType:$condition, DictionaryAttr:$occurrence);
-  let results = (outs Variadic<AnyTypeOf<[ACIR_BitsType, ACIR_EnumType, ACIR_StructType, ACIR_TableType]>>:$results);
-  let regions = (region AnyRegion:$then_region, AnyRegion:$else_region);
-  let hasVerifier = 1;
-  let hasRegionVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::DictionaryAttr getConditionLocation() {
-      return (*this)->getAttrOfType<::mlir::DictionaryAttr>(
-          "ac.condition_location");
-    }
-  }];
-}
-
-def ACIR_SourceMethodOp : ACIR_Op<"method", [Symbol, IsolatedFromAbove,
-    SingleBlock, RecursiveMemoryEffects]> {
-  let summary = "Define an instance operation with entry guard and ordered body";
-  let description = [{
-    Both regions take the explicit function inputs followed by captures.
-    The guard yields one four-state predicate. The body yields the ordinary
-    function results. State access remains explicit and belongs to the calling
-    transaction; this definition does not introduce a commit boundary.
-    Required ac.parameters, ac.result_constraints and ac.return_form metadata
-    preserve source-call type authority independently of physical payload types.
-    Captures are not explicit source parameters.
-    Mandatory ac.guard_location is a provider-owned SourceSpan: the entire
-    explicit guard Lambda, or the entire callable declaration for a bare guard.
-    It is not reconstructed from the MLIR location or a caller's span.
-  }];
-  let arguments = (ins Variadic<ACIR_HardwareType>:$captures,
-      StrAttr:$sym_name, TypeAttrOf<FunctionType>:$function_type,
-      StrArrayAttr:$argument_names, DictionaryAttr:$occurrence);
-  let regions = (region AnyRegion:$guard, AnyRegion:$body);
-  let hasVerifier = 1;
-  let hasRegionVerifier = 1;
-}
-
-def ACIR_SourceMethodCallOp : ACIR_Op<"method.call", [
-    DeclareOpInterfaceMethods<SymbolUserOpInterface>,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Invoke a Method on a statically identified instance path";
-  let arguments = (ins ACIR_BitsType:$path,
-      Variadic<ACIR_HardwareType>:$arguments, SymbolRefAttr:$callee,
-      StrArrayAttr:$instance_path, DictionaryAttr:$occurrence);
-  let results = (outs Variadic<ACIR_HardwareType>:$results);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::ArrayAttr getFormalOwnerBindings() {
-      return (*this)->getAttrOfType<::mlir::ArrayAttr>(
-          "ac.formal_owner_bindings");
-    }
-  }];
-}
-
-def ACIR_SourceFormalWriteOp : ACIR_Op<"formal.write", [
-    AttrSizedOperandSegments,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Retain each reached writable-formal assignment demand";
-  let description = [{
-    payload retains the converted selected source RHS even if a later assignment
-    overwrites it. selectors and indices retain the exact assignment footprint;
-    candidate is the whole typed formal after this assignment;
-    path remains a raw four-state predicate. This is demand/provenance evidence,
-    not a second storage write or an authored assertion. The invoking Method
-    call's checked owner binding determines whether the demand applies.
-    A forwarded proposal also supplies previous and produces snapshot; these
-    must be present together. Its snapshot is candidate for an owner-bound
-    invocation and previous for a by-value invocation. A direct assignment
-    omits both, preserving normal local SSA assignment in by-value calls.
-    A forwarded proposal has empty selectors and indices; authenticated callee
-    write domains determine its footprint rather than a new whole-owner write.
-  }];
-  let arguments = (ins ACIR_HardwareType:$payload, ACIR_BitsType:$path,
-      ACIR_HardwareType:$candidate, Variadic<ACIR_BitsType>:$indices,
-      Optional<ACIR_HardwareType>:$previous, I64Attr:$formal, ArrayAttr:$selectors,
-      DictionaryAttr:$occurrence);
-  let results = (outs Optional<ACIR_HardwareType>:$snapshot);
-  let hasVerifier = 1;
-  let extraClassDeclaration = [{
-    ::mlir::DictionaryAttr getSourceLocation() {
-      return (*this)->getAttrOfType<::mlir::DictionaryAttr>("ac.location");
-    }
-  }];
-}
-
-def ACIR_SourceTransactionOp : ACIR_Op<"transaction", [
-    IsolatedFromAbove, SingleBlock,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let summary = "Register a source Rule with explicit guard and ordered effects";
-  let description = [{
-    Both regions take captures. The guard yields one four-state predicate and
-    the body yields ordinary results. declaration identifies the source Rule;
-    occurrence identifies its unique registration in the owning module.
-    Admission and state SSA must be resolved before lowering to pure ac.rule.
-    Mandatory ac.guard_location has the same SourceSpan contract as ac.method;
-    it refers to the declaration's guard, never the registration call site.
-  }];
-  let arguments = (ins ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      Variadic<ACIR_HardwareType>:$captures, StrAttr:$name,
-      DictionaryAttr:$declaration, DictionaryAttr:$occurrence);
-  let results = (outs Variadic<ACIR_HardwareType>:$results);
-  let regions = (region AnyRegion:$guard, AnyRegion:$body);
-  let hasVerifier = 1;
-  let hasRegionVerifier = 1;
-}
-
 def ACIR_SourceObserveOp : ACIR_Op<"observe", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Retain one source observation for managed publication";
   let description = [{
-    Module-level observations carry their final ObservationID. A direct source
-    Method or transaction body may contain log/report with an original statement
-    occurrence and source span, before invocation identity is materialized.
+    Module-level observations carry their final ObservationID and source span.
     Observations retain effects and cannot appear in guards or pure regions.
   }];
   let arguments = (ins ACIR_BitsType:$path, Variadic<AnyType>:$values, StrAttr:$kind,
@@ -719,27 +511,6 @@ def ACIR_CollectionOp : ACIR_Op<"collection", [
     ::mlir::DictionaryAttr getDeclaredOccurrence() { return getOccurrence(); }
   }];
 
-}
-
-def ACIR_QueueOp : ACIR_Op<"queue"> {
-  let summary = "Retired FIFO operation, retained only for migration diagnostics";
-  let description = [{
-    Verification rejects this operation. FIFO ownership uses ac.instance with
-    a canonical native FIFO callee; callable operations use ac.method.call.
-  }];
-  let arguments = (ins
-      ACIR_BitsType:$clk, ACIR_BitsType:$rst,
-      ACIR_BitsType:$in_valid, ACIR_HardwareType:$in_data,
-      ACIR_BitsType:$out_ready, StrAttr:$instance_name,
-      ACIR_StaticExprAttr:$depth, StrAttr:$ready_policy,
-      ACIR_StaticExprAttr:$availability_latency,
-      ACIR_StaticExprAttr:$head_read_latency, BoolAttr:$empty_flow,
-      StrAttr:$read_during_write, StrAttr:$reset_policy,
-      StrAttr:$empty_data, DictionaryAttr:$occurrence);
-  let results = (outs ACIR_BitsType:$in_ready,
-      ACIR_BitsType:$out_valid, ACIR_HardwareType:$out_data,
-      ACIR_BitsType:$local_capacity);
-  let hasVerifier = 1;
 }
 
 def ACIR_TableCreateOp : ACIR_Op<"table.create", [Pure]> {
@@ -895,5 +666,7 @@ def ACIR_StructGetOp : ACIR_Op<"struct.get", [Pure]> {
   let assemblyFormat =
       "$value `[` $field `]` attr-dict `:` functional-type(operands, results)";
 }
+
+include "pycircuit/Dialect/ACIR/SourceOps.td"
 
 #endif // ACIR_DIALECT_ACIR_ACIROPS_TD

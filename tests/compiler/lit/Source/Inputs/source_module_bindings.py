@@ -62,8 +62,6 @@ def run(arguments, accepted=True):
 def compile_unit(name, target, imports=(), replace=False):
     arguments = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         source / name,
         "--source-root",
@@ -123,8 +121,8 @@ units.mkdir()
 child, parent = units / "child", units / "parent"
 run(compile_unit("child.py", child))
 assert {p.name for p in child.iterdir()} == {
-    "child.sac",
-    "child.interface.sac",
+    "child.acir",
+    "child.interface.acir",
     "child.d",
     "unit.json",
 }
@@ -152,7 +150,7 @@ for path in (child_body, child_dependencies):
 top = "bindings.parent.Top"
 graph = root / "program.gfir"
 final = root / "program.ac"
-link = ["link", "--ir", "structured", "--target", "gfir", child, parent, "--top", top]
+link = ["link", "--target", "gfir", child, parent, "--top", top]
 run([*link, "-o", graph])
 run(["link", "--from-gfir", graph, "--target", "final", "-o", final])
 final_hash = hashlib.sha256(final.read_bytes()).hexdigest()
@@ -169,8 +167,6 @@ fitting_graph = root / "fitting.gfir"
 run(
     [
         "link",
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         child,

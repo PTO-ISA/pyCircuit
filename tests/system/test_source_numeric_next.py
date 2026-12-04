@@ -21,8 +21,8 @@ def test_numeric_next_lowering_is_serialization_stable(tmp_path: Path) -> None:
     first_final = _final(first, text)
     second_final = _final(second, text)
     assert first_final.read_bytes() == second_final.read_bytes()
-    assert (first / "unit/counter.sac").read_bytes() == (
-        second / "unit/counter.sac"
+    assert (first / "unit/counter.acir").read_bytes() == (
+        second / "unit/counter.acir"
     ).read_bytes()
     assert (first / "gfir/design.gfir.mlir").read_bytes() == (
         second / "gfir/design.gfir.mlir"

@@ -81,9 +81,10 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
     if type(value) is not dict or set(value) != {"kind", "source", "files"}:
         raise _PublicationError("source-unit receipt fields are not closed")
     kind = value["kind"]
-    if kind not in ("pycircuit-source-unit", "pycircuit-structured-source-unit"):
-        raise _PublicationError("source-unit receipt kind is invalid")
-    structured = kind == "pycircuit-structured-source-unit"
+    if kind != "pycircuit-acir-unit":
+        raise _PublicationError(
+            "source-unit receipt kind is invalid; recompile the source with pycircuit compile"
+        )
     source = value["source"]
     files = value["files"]
     if type(source) is not dict or set(source) != {"package", "path"}:
@@ -98,10 +99,9 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
     package = source["package"]
     assert type(source_path) is str and type(package) is str
     stem = Path(source_path).stem
-    extension = "sac" if structured else "ac"
     expected_files = {
-        "body": f"{stem}.{extension}",
-        "interface": f"{stem}.interface.{extension}",
+        "body": f"{stem}.acir",
+        "interface": f"{stem}.interface.acir",
         "depfile": f"{stem}.d",
     }
     if files != expected_files:
@@ -315,8 +315,10 @@ def _receipt_owner(destination: str | Path) -> dict[str, object]:
     if type(value) is not dict or set(value) != {"kind", "source", "files"}:
         raise _PublicationError("source-unit receipt fields are not closed")
     kind = value["kind"]
-    if kind not in ("pycircuit-source-unit", "pycircuit-structured-source-unit"):
-        raise _PublicationError("source-unit receipt kind is invalid")
+    if kind != "pycircuit-acir-unit":
+        raise _PublicationError(
+            "source-unit receipt kind is invalid; recompile the source with pycircuit compile"
+        )
     source = value["source"]
     if type(source) is not dict or set(source) != {"package", "path"}:
         raise _PublicationError("source-unit receipt source fields are not closed")

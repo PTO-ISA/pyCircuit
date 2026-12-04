@@ -120,9 +120,9 @@ TEST_F(FinalSourceUnitsTest, SampledTransactionMetadataIsFinalOnly) {
     Builder b(&context);
     auto module = *unit->getOps<ac::ModuleOp>().begin();
     module->setAttr(name, b.getDictionaryAttr({}));
-    unit->getOperation()->setAttr("sac.stage", b.getStringAttr("source"));
+    unit->getOperation()->setAttr("ac.source.stage", b.getStringAttr("source"));
     for (StringRef kind : {"implementation", "interface"}) {
-      unit->getOperation()->setAttr("sac.unit_kind", b.getStringAttr(kind));
+      unit->getOperation()->setAttr("ac.source.unit_kind", b.getStringAttr(kind));
       diagnostics.clear();
       ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
         llvm::raw_string_ostream out(diagnostics);

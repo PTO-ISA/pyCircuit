@@ -212,23 +212,23 @@ def test_declaration_unit_publishes_the_closed_four_file_set(tmp_path: Path) -> 
     root, units = _workspace(tmp_path)
     result = _publish_types(root, units, _fake_compiler(tmp_path, OK))
 
-    assert sorted(entry.name for entry in (units / "types").iterdir()) == [
+    assert {entry.name for entry in (units / "types").iterdir()} == {
+        "types.acir",
         "types.d",
-        "types.interface.sac",
-        "types.sac",
+        "types.interface.acir",
         "unit.json",
-    ]
+    }
     assert (result.body, result.interface, result.depfile) == (
-        "types.sac",
-        "types.interface.sac",
+        "types.acir",
+        "types.interface.acir",
         "types.d",
     )
     assert json.loads((units / "types" / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": "pycircuit-structured-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": "types.sac",
-            "interface": "types.interface.sac",
+            "body": "types.acir",
+            "interface": "types.interface.acir",
             "depfile": "types.d",
         },
     }
@@ -260,9 +260,9 @@ def test_depfile_lists_only_consumed_interfaces(tmp_path: Path) -> None:
     )
 
     depfile = (units / "counter" / "counter.d").read_text(encoding="utf-8")
-    assert depfile.startswith(f"{(units / 'counter' / 'counter.sac')}: ")
+    assert depfile.startswith(f"{(units / 'counter' / 'counter.acir')}: ")
     assert str(root / "counter.py") in depfile
-    assert str(units / "types" / "types.interface.sac") in depfile
+    assert str(units / "types" / "types.interface.acir") in depfile
     assert str(units / "types" / "unit.json") in depfile
     # the supplied but unconsumed unit and every scratch input stay out
     assert "extra" not in depfile
@@ -407,18 +407,18 @@ def test_unmanaged_interface_unit_is_rejected(tmp_path: Path) -> None:
     (unmanaged / "unit.json").write_text(
         json.dumps(
             {
-                "kind": "pycircuit-structured-source-unit",
+                "kind": "pycircuit-acir-unit",
                 "source": {"package": "demo", "path": "types.py"},
                 "files": {
-                    "body": "types.sac",
-                    "interface": "types.interface.sac",
+                    "body": "types.acir",
+                    "interface": "types.interface.acir",
                     "depfile": "types.d",
                 },
             }
         ),
         encoding="utf-8",
     )
-    (unmanaged / "types.interface.sac").write_text("// loose\n", encoding="utf-8")
+    (unmanaged / "types.interface.acir").write_text("// loose\n", encoding="utf-8")
 
     with pytest.raises(_PublicationError, match="unmanaged publication input"):
         _compile_source_unit(

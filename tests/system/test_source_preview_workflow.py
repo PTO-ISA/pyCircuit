@@ -442,8 +442,8 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
     units = built_design / "units"
     for stem in ("types", "counter", "design_top"):
         unit = units / stem
-        assert (unit / f"{stem}.sac").is_file()
-        assert (unit / f"{stem}.interface.sac").is_file()
+        assert (unit / f"{stem}.acir").is_file()
+        assert (unit / f"{stem}.interface.acir").is_file()
         assert (unit / f"{stem}.d").is_file()
         assert (unit / "unit.json").is_file()
     final = built_design / "linked/design_top.ac"
@@ -454,7 +454,7 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
     rtl_bundle = built_design / "artifacts/verilog"
     cpp_receipt = _receipt(cpp_bundle, "cpp")
     rtl_receipt = _receipt(rtl_bundle, "verilog")
-    package = built_design / "structured"
+    package = built_design / "gfir"
     assert (package / "design.gfir.mlir").is_file()
     assert (package / "gfir.json").is_file()
     cpp_groups = _group_map(cpp_receipt)

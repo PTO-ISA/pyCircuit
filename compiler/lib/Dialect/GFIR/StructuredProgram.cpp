@@ -3,6 +3,7 @@
 #include "Dialect/ACIR/HardwareValueAvailability.h"
 #include "Dialect/ACIR/HardwareValueProofs.h"
 #include "Dialect/GFIR/StructuredClocked.h"
+#include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -21,7 +22,7 @@ namespace detail {
 LogicalResult verifyAttributes(Operation *op, ArrayRef<StringRef> allowed) {
   for (NamedAttribute attr : op->getAttrs())
     if (!llvm::is_contained(allowed, attr.getName().getValue()))
-      return op->emitOpError() << "unsupported structured GFIR attribute "
+      return op->emitOpError() << "unsupported GFIR attribute "
                                << attr.getName();
   return success();
 }
@@ -64,7 +65,7 @@ LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
         view.getKind() != "transpose" &&
         (view.getKind() != "rotate" || input.getShape().size() != 1))
       return view.emitOpError(
-          "structured GFIR supports reshapes, slices, transposes and rank-one rotations");
+          "GFIR supports reshapes, slices, transposes and rank-one rotations");
   } else if (!isCombinational(op) &&
              !isa<ac::TableCreateOp, ac::TableIndexOp, ac::TableReadOp,
                   ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp,
@@ -712,7 +713,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
       continue;
     }
     if (failed(detail::verifyValueOperation(hardware, &op,
-                                            "the structured GFIR graph")))
+                                            "the GFIR graph")))
       return failure();
   }
   for (auto instance : body->getOps<InstanceOp>())
@@ -986,7 +987,7 @@ Analyzer::orderDefinitions(ArrayRef<ModuleOp> modules) {
     }
   }
   return getOrder(dependents, std::move(remaining), package,
-                  "recursive structured GFIR hierarchy");
+                  "recursive GFIR hierarchy");
 }
 
 LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) {
@@ -1190,7 +1191,7 @@ FailureOr<unsigned> Analyzer::findWire(const StructuredDefinition &definition,
       if (definition.wires[index].endpoint.path == endpoint.path)
         return index;
   }
-  return site->emitOpError("unresolved field dependency in structured GFIR");
+  return site->emitOpError("unresolved field dependency in GFIR");
 }
 
 FailureOr<bool>
@@ -2135,8 +2136,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   }
   auto order = getOrder(dependents, std::move(remaining), module,
                         definition.clockedCalls.empty()
-                            ? "structured GFIR combinational cycle in field dependencies"
-                            : "structured GFIR field and child preparation dependencies cannot be scheduled");
+                            ? "GFIR combinational cycle in field dependencies"
+                            : "GFIR field and child preparation dependencies cannot be scheduled");
   if (failed(order))
     return failure();
   definition.order = std::move(*order);
@@ -2227,6 +2228,13 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
 }
 
 FailureOr<StructuredProgram> Analyzer::run() {
+  if (package->walk([](Operation *operation) {
+        if (!operation->hasTrait<ac::SourceOnlyOpTrait>())
+          return WalkResult::advance();
+        operation->emitOpError("ACIR source operation cannot appear in GFIR");
+        return WalkResult::interrupt();
+      }).wasInterrupted())
+    return failure();
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
                                         "gfir.execution_model", "gfir.execution_selection",
@@ -2238,7 +2246,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
   if (Attribute raw = package->getAttr("gfir.profile")) {
     auto profile = dyn_cast<StringAttr>(raw);
     if (!profile || profile.getValue() != "pycircuit-v1")
-      return package.emitOpError("unsupported structured GFIR profile");
+      return package.emitOpError("unsupported GFIR profile");
   }
   if (Attribute raw = package->getAttr("ac.source_units")) {
     auto inventory = dyn_cast<ArrayAttr>(raw);
@@ -2256,10 +2264,10 @@ FailureOr<StructuredProgram> Analyzer::run() {
   }
   auto contract = package->getAttrOfType<IntegerAttr>("gfir.contract");
   if (!contract || !contract.getType().isSignlessInteger(64) || contract.getInt() != 1)
-    return package.emitOpError("structured GFIR requires gfir.contract = 1 : i64");
+    return package.emitOpError("GFIR requires gfir.contract = 1 : i64");
   auto roots = package.getOps<RootOp>();
   if (!llvm::hasSingleElement(roots))
-    return package.emitOpError("structured GFIR requires one gfir.root");
+    return package.emitOpError("GFIR requires one gfir.root");
   result.root = *roots.begin();
   if (failed(verifyRoot(result.root)))
     return failure();
@@ -2323,7 +2331,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   }
   SmallVector<ModuleOp> modules;
-  budget.setPhase("structured GFIR field dependency verification");
+  budget.setPhase("GFIR field dependency verification");
   for (Operation &op : *package.getBody()) {
     if (failed(budget.debit(1, &op)))
       return failure();
@@ -2351,7 +2359,7 @@ FailureOr<StructuredProgram> Analyzer::run() {
         return failure();
       }
     } else if (!isa<RootOp>(op)) {
-      return op.emitOpError("unexpected declaration in structured GFIR package");
+      return op.emitOpError("unexpected declaration in GFIR package");
     }
   }
   if (!explicitInputs.empty())
@@ -2450,7 +2458,7 @@ class VerifyStructuredPass
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyStructuredPass)
   StringRef getArgument() const final { return "gfir-verify"; }
-  StringRef getDescription() const final { return "Verify a closed structured GFIR package"; }
+  StringRef getDescription() const final { return "Verify a closed GFIR package"; }
   void runOnOperation() final {
     if (failed(analyzeStructured(getOperation())))
       signalPassFailure();

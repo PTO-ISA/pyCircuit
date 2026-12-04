@@ -79,7 +79,7 @@ def snapshot(directory):
 
 def source_unit_files(directory):
     receipt = json.loads((directory / "unit.json").read_text())
-    assert receipt["kind"] == "pycircuit-structured-source-unit", receipt
+    assert receipt["kind"] == "pycircuit-acir-unit", receipt
     return {kind: directory / path for kind, path in receipt["files"].items()}
 
 
@@ -622,15 +622,15 @@ diagnostics = {
     "duplicate-actual": "module call arguments differ from the callee declaration",
     "wrong-kind-actual": "structured module value changes the hardware type",
     "wrong-nominal-actual": "struct constructor nominal type disagrees with destination",
-    "observed-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
-    "self-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
-    "dead-cycle": "'gfir.module' op structured GFIR combinational cycle in field dependencies",
-    "tuple-scalar-target": "SAC module assignment targets differ in count from the value results",
-    "tuple-list-target": "SAC module locals require Name targets",
-    "tuple-star-target": "SAC module locals require Name targets",
-    "tuple-nested-target": "SAC module locals require Name targets",
-    "tuple-short-target": "SAC module assignment targets differ in count from the value results",
-    "tuple-long-target": "SAC module assignment targets differ in count from the value results",
+    "observed-cycle": "'gfir.module' op GFIR combinational cycle in field dependencies",
+    "self-cycle": "'gfir.module' op GFIR combinational cycle in field dependencies",
+    "dead-cycle": "'gfir.module' op GFIR combinational cycle in field dependencies",
+    "tuple-scalar-target": "Source ACIR module assignment targets differ in count from the value results",
+    "tuple-list-target": "Source ACIR module locals require Name targets",
+    "tuple-star-target": "Source ACIR module locals require Name targets",
+    "tuple-nested-target": "Source ACIR module locals require Name targets",
+    "tuple-short-target": "Source ACIR module assignment targets differ in count from the value results",
+    "tuple-long-target": "Source ACIR module assignment targets differ in count from the value results",
     "tuple-duplicate-target": "tuple Module result targets must be distinct Names",
     "tuple-input-target": "a Module local cannot rebind an input or allocation",
     "tuple-owner-target": "a Module local cannot rebind a declared owner, instance or imported binding",
@@ -750,7 +750,7 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
         name: next(
             line
             for line in tuple_interface.splitlines()
-            if f"sac.module.import @graph_binding.tuple_provider.{name}(" in line
+            if f"ac.source.module.import @graph_binding.tuple_provider.{name}(" in line
         )
         for name in ("Split", "Singleton", "Logical")
     }
@@ -821,7 +821,7 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
             output = build / (top + "-" + variant)
             output.mkdir()
             final = output / "design_top.ac"
-            gfir = output / "structured"
+            gfir = output / "gfir"
             if variant == "tuple_consumer":
                 units = (tuple_provider, tuple_consumer)
                 owner = "graph_binding.tuple_consumer.TupleComposition"
@@ -943,8 +943,8 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
                 {"top": top, "variant": variant, "frames": frames, "masks": masks}
             )
 
-    # Combinational dependency legality belongs to the Structured GFIR
-    # program, after the separately valid SAC definitions are linked.
+    # Combinational dependency legality belongs to the GFIR
+    # program, after the separately valid Source ACIR definitions are linked.
     design.write_text(ordinary("    a = Single(first)\n    return a\n"))
     cycle_control = build / "cycle-control-unit"
     compile_source(design, cycle_control)
@@ -1008,7 +1008,7 @@ with tempfile.TemporaryDirectory(prefix="direct-call-graph-", dir=scratch) as te
                 "execution": summaries,
                 "historical_roots": HISTORICAL_ROOTS,
                 "rejected_cases": {
-                    name: "gfir-refine" if name in cycle_cases else "sac"
+                    name: "gfir-refine" if name in cycle_cases else "acir"
                     for name in sorted(cases)
                 },
                 "protected_rejections": len(cases) * 2,

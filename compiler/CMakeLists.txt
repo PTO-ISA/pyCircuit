@@ -351,8 +351,8 @@ function(_pyc_link_closure target out)
           endforeach()
           # A layer target mentioned inside an entry that did not resolve to
           # a dependency must not slip through silently (r8 review batch 3).
-          foreach(_pyc_layer IN ITEMS GFIRDialect GFIRStructured SACDialect ACIRDialect ACIRAnalysis ACIRCore
-              GFIRValidation HWIRValidation ACIRConversionCommon ACIRToGFIR
+          foreach(_pyc_layer IN ITEMS GFIRDialect GFIRStructured ACIRDialect ACIRAnalysis ACIRCore
+              HWIRValidation
               GFIRToHWIR)
             if("${entry}" MATCHES "(^|[^A-Za-z0-9_:.${_pyc_layer}])${_pyc_layer}([^A-Za-z0-9_:.]|$)")
               set(_pyc_resolved 0)
@@ -378,47 +378,16 @@ endfunction()
 function(pycircuit_verify_layering)
   set(forbidden
     "GFIRDialect:ACIRDialect"
-    # The structured source dialect sits beside GFIR and depends on the
-    # common ac core only; it never links the routed dialect or any layer
-    # above it.
-    "SACDialect:GFIRDialect"
-    "SACDialect:ACIRDialect"
-    "SACDialect:ACIRAnalysis"
-    "SACDialect:ACIRTransforms"
-    "SACDialect:ACIRCodegen"
     "GFIRDialect:ACIRAnalysis"
     "GFIRStructured:HWIRValidation"
-    "GFIRStructured:ACIRToGFIR"
     "GFIRStructured:ACIRCodegen"
     "ACIRCore:ACIRDialect"
     "ACIRCore:ACIRAnalysis"
     "ACIRDialect:ACIRAnalysis"
-    "ACIRAnalysis:ACIRTransforms"
     "ACIRAnalysis:ACIRCodegen"
-    # The two package-verification targets are independent siblings above
-    # ACIRAnalysis (C-package design §5): neither links the other, neither
-    # links GFIRDialect (the routed walk compares registered op NAME
-    # strings), and neither may grow an upper-layer dependency.
-    "GFIRValidation:HWIRValidation"
-    "HWIRValidation:GFIRValidation"
-    "GFIRValidation:GFIRDialect"
     "HWIRValidation:GFIRDialect"
-    "GFIRValidation:ACIRTransforms"
-    "GFIRValidation:ACIRCodegen"
-    "HWIRValidation:ACIRTransforms"
     "HWIRValidation:ACIRCodegen"
-    # The two conversion stages sit between the analysis/validation layer and
-    # the integration/emitter layer (C-package design §1.2/B2 tail): each may
-    # consume both dialects, the staged analysis and the two validations
-    # through the conversion-common helpers, but never each other, never a
-    # source transform, never the integration owner and never an emitter.
-    "ACIRToGFIR:GFIRToHWIR"
-    "GFIRToHWIR:ACIRToGFIR"
-    "ACIRToGFIR:ACIRTransforms"
-    "GFIRToHWIR:ACIRTransforms"
-    "ACIRToGFIR:ACIRSourceCompiler"
     "GFIRToHWIR:ACIRSourceCompiler"
-    "ACIRToGFIR:ACIRCodegen"
     "GFIRToHWIR:ACIRCodegen")
   foreach(pair IN LISTS forbidden)
     string(REPLACE ":" ";" ends "${pair}")
@@ -433,12 +402,8 @@ function(pycircuit_verify_layering)
         "layering violation: ${lower} transitively links ${upper}")
     endif()
   endforeach()
-  # The prospective conversion DAG is enforced positively as well: each
-  # conversion stage must actually consume its declared analysis and
-  # dialect/validation inputs, not merely avoid the forbidden edges.
+  # Structured refinement consumes both its graph and final admission.
   set(required
-    "ACIRToGFIR:ACIRAnalysis"
-    "ACIRToGFIR:GFIRDialect"
     "GFIRToHWIR:GFIRDialect"
     "GFIRToHWIR:GFIRStructured"
     "GFIRToHWIR:HWIRValidation")

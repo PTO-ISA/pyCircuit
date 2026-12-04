@@ -1,4 +1,4 @@
-"""Real Packet sources and private captures compile through the SAC producer."""
+"""Real Packet sources and private captures compile through the Source ACIR producer."""
 
 from __future__ import annotations
 
@@ -85,8 +85,8 @@ def _compile_unit(
 ) -> UnitResult:
     captured = _capture_source_file(source, source_root=source_root)
     transport = output_root / f"{source.stem}.transport.mlir"
-    body = output_root / f"{source.stem}.sac"
-    interface = output_root / f"{source.stem}.interface.sac"
+    body = output_root / f"{source.stem}.acir"
+    interface = output_root / f"{source.stem}.interface.acir"
     transport.write_text(_emit_source_transport(captured), encoding="utf-8")
     command = [
         str(_configured_harness()),
@@ -125,8 +125,8 @@ def _run_transport_text(
     headers: tuple[Path, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     transport = tmp_path / "mutated.transport.mlir"
-    body = tmp_path / "mutated.sac"
-    interface = tmp_path / "mutated.interface.sac"
+    body = tmp_path / "mutated.acir"
+    interface = tmp_path / "mutated.interface.acir"
     transport.write_text(transport_text, encoding="utf-8")
     command = [
         str(_configured_harness()),
@@ -156,7 +156,7 @@ def test_ordinary_helper_capture_without_python_type_parameters(tmp_path: Path) 
     assert "type_params" not in transport
     completed = _run_transport_text(tmp_path, transport, source_path=source.name)
     assert completed.returncode == 0, completed.stderr
-    assert "func.func @demo.helper.helper" in (tmp_path / "mutated.sac").read_text()
+    assert "func.func @demo.helper.helper" in (tmp_path / "mutated.acir").read_text()
 
 
 def _compile_packet(tmp_path: Path, source_root: Path) -> UnitResult:

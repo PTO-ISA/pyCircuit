@@ -337,51 +337,6 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
       if (auto rule = dyn_cast<RuleOp>(owner)) {
         if (argument.getOwner()->getNumArguments() != rule.getCaptures().size() || ordinal >= rule.getCaptures().size()) return failure();
         next = rule.getCaptures()[ordinal];
-      } else if (auto transaction = dyn_cast<SourceTransactionOp>(owner)) {
-        if (argument.getOwner()->getNumArguments() != transaction.getCaptures().size() || ordinal >= transaction.getCaptures().size()) return failure();
-        next = transaction.getCaptures()[ordinal];
-      } else if (auto method = dyn_cast<SourceMethodOp>(owner)) {
-        auto signature = method.getFunctionType();
-        if (argument.getOwner()->getNumArguments() != signature.getNumInputs() + method.getCaptures().size()) return failure();
-        if (ordinal >= signature.getNumInputs()) next = method.getCaptures()[ordinal - signature.getNumInputs()];
-        else {
-          auto visibility = method->getAttrOfType<StringAttr>("sym_visibility");
-          if (!visibility || visibility.getValue() != "private")
-            return std::optional<Node>();
-          auto module = method->getParentOfType<ModuleOp>();
-          SourceMethodCallOp registrationCall;
-          for (auto transaction : module.getBody().front().getOps<SourceTransactionOp>()) {
-            if (failed(budget.debit(1, site))) return failure();
-            if (transaction.getDeclaration() != method.getOccurrence()) continue;
-            auto entry = getSourceRegistrationEntry(transaction);
-            if (failed(entry)) return failure();
-            if (!*entry || (**entry).method != method) continue;
-            if (ordinal >= (**entry).argumentCaptureOrdinals.size()) return failure();
-            unsigned capture = (**entry).argumentCaptureOrdinals[ordinal];
-            if (next || capture >= transaction.getCaptures().size()) return failure();
-            next = transaction.getCaptures()[capture];
-            registrationCall = (**entry).call;
-          }
-          if (next) {
-            // A template specialization can also be called by another Rule.
-            // Its registration actual is an identity only when that exact
-            // authenticated entry is the private body's sole call site.
-            bool exclusive = true;
-            auto walked = module.walk([&](Operation *operation) {
-              if (failed(budget.debit(1, site))) return WalkResult::interrupt();
-              auto call = dyn_cast<SourceMethodCallOp>(operation);
-              auto callee = operation->getAttrOfType<SymbolRefAttr>("callee");
-              if (call && callee && callee.getRootReference() == module.getSymNameAttr() &&
-                  callee.getNestedReferences().size() == 1 &&
-                  callee.getNestedReferences().front().getValue() == method.getSymName() &&
-                  call != registrationCall)
-                exclusive = false;
-              return WalkResult::advance();
-            });
-            if (walked.wasInterrupted()) return failure();
-            if (!exclusive) return std::optional<Node>();
-          }
-        }
       } else if (additionalCapture) {
         next = additionalCapture(argument);
       }
@@ -579,14 +534,6 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
         if (failed(select.verifyInvariantsImpl()) || failed(select.verify()) || failed(validate(select, node.context))) return failure();
         return selectRange(select.getCondition(), select.getTrueValue(), select.getFalseValue());
       }
-      if (auto branch = dyn_cast_or_null<SourceBranchOp>(operation)) {
-        if (!branch.getThenRegion().hasOneBlock() || !branch.getElseRegion().hasOneBlock() ||
-            branch.getThenRegion().front().empty() || branch.getElseRegion().front().empty()) return failure();
-        auto yes = dyn_cast<YieldOp>(branch.getThenRegion().front().back()), no = dyn_cast<YieldOp>(branch.getElseRegion().front().back());
-        unsigned ordinal = cast<OpResult>(node.value).getResultNumber();
-        if (!yes || !no || ordinal >= yes.getNumOperands() || ordinal >= no.getNumOperands()) return failure();
-        return selectRange(branch.getCondition(), yes.getOperand(ordinal), no.getOperand(ordinal));
-      }
       if (auto binary = dyn_cast_or_null<BitsBinaryOp>(operation)) {
         if (failed(binary.verifyInvariantsImpl()) || failed(binary.verify()) || failed(validate(binary, node.context))) return failure();
         auto residual = remainder(binary, node.context, depth + 1);
@@ -629,8 +576,6 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<CDCRefinementOp>(op) &&
       failed(verifyBoundHardwareCDCOperation(*this, op, bindings)))
     return failure();
-  if (isa<QueueOp>(op))
-    return op->emitOpError() << "ac.queue is retired; use a canonical FIFO instance";
   if (auto read = dyn_cast<TableReadOp>(op)) {
     if (op->getNumOperands() != 2 || op->getNumResults() != 1 || op->getNumRegions() ||
         failed(read.verifyInvariantsImpl()))
@@ -651,36 +596,6 @@ LogicalResult HardwareAnalysis::verifyResolvedOperation(
   if (isa<ModuleOp, ModuleImportOp, InstanceOp, SourceExpectOp>(op) &&
       failed(verifyModuleDeclaration(op, bindings, true)))
     return failure();
-  if (isa<SourceStateReadOp, SourceStateWriteOp, SourceFormalWriteOp,
-          SourceMethodOp, SourceMethodCallOp, SourceBranchOp,
-          SourceTransactionOp>(op) &&
-      failed(verifyTransactionSurfaceOperation(op, bindings, true)))
-    return failure();
-  if (auto observe = dyn_cast<SourceObserveOp>(op);
-      observe && failed(detail::verifySourceObservationWidths(*this, observe,
-                                                              bindings)))
-    return failure();
-  if (auto pred = dyn_cast<SourcePredicateOp>(op)) {
-    if (!isa<BitsType>(pred.getInput().getType()))
-      return op->emitOpError() << "source SCF predicate requires width-one Bits";
-    auto width = getPackedWidth(pred.getInput().getType(), bindings, op);
-    if (failed(width))
-      return failure();
-    if (*width != 1)
-      return op->emitOpError() << "source SCF predicate requires width-one Bits";
-  }
-  if (auto write = dyn_cast<SourceStateWriteOp>(op); write && !write.getIndices().empty()) {
-    auto owner = write->getParentOfType<ModuleOp>();
-    SourceStateOp state;
-    for (auto candidate : owner.getBody().front().getOps<SourceStateOp>())
-      if (candidate.getInstanceNameAttr() == write.getStateAttr()) state = candidate;
-    auto table = state ? dyn_cast<TableType>(state.getQ().getType()) : TableType();
-    if (table) {
-      if (write.getIndices().size() != 1 ||
-          failed(verifySourceIndex(write.getIndices().front(), table, bindings, write)))
-        return failure();
-    }
-  }
   SmallVector<uint64_t> inputs, outputs;
   for (Type type : op->getOperandTypes()) {
     auto width = getPackedWidth(type, bindings, op);

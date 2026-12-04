@@ -11,7 +11,7 @@ LogicalResult Importer::structuredIfStatement(
     return failure();
 
   Location loc = statement.location(b.getContext(), source.path);
-  Operation *branch = createOp(at, loc, "sac.if", {predicate->value}, {}, {}, 2);
+  Operation *branch = createOp(at, loc, "ac.source.if", {predicate->value}, {}, {}, 2);
   branch->getRegion(0).push_back(new Block());
   branch->getRegion(1).push_back(new Block());
   auto thenAt = OpBuilder::atBlockEnd(&branch->getRegion(0).front());
@@ -81,10 +81,10 @@ LogicalResult Importer::structuredIfStatement(
     falseValues.push_back(whenFalse);
     resultTypes.push_back(whenTrue.getType());
   }
-  createOp(thenAt, loc, "sac.yield", trueValues, {}, {});
-  createOp(elseAt, loc, "sac.yield", falseValues, {}, {});
+  createOp(thenAt, loc, "ac.source.yield", trueValues, {}, {});
+  createOp(elseAt, loc, "ac.source.yield", falseValues, {}, {});
 
-  OperationState state(loc, "sac.if");
+  OperationState state(loc, "ac.source.if");
   state.addOperands(predicate->value);
   state.addTypes(resultTypes);
   state.addRegion()->takeBody(branch->getRegion(0));
@@ -182,7 +182,7 @@ LogicalResult Importer::structuredForStatement(
   SmallVector<Value> initial;
   for (StringRef name : carries)
     initial.push_back(environment.values.lookup(name));
-  Operation *draft = createOp(at, loc, "sac.loop", initial, {natural}, {tripCount}, 1);
+  Operation *draft = createOp(at, loc, "ac.source.loop", initial, {natural}, {tripCount}, 1);
   auto &block = draft->getRegion(0).emplaceBlock();
   auto ordinal = block.addArgument(b.getI64Type(), loc);
   BranchEnvironment scope = environment;
@@ -196,7 +196,7 @@ LogicalResult Importer::structuredForStatement(
   }
   auto inside = OpBuilder::atBlockEnd(&block);
   Type indexType = bits(std::max(1u, llvm::Log2_64_Ceil(trips)), range->target, symbol);
-  Value index = createOp(inside, loc, "sac.ordinal", {ordinal}, {indexType}, {})->getResult(0);
+  Value index = createOp(inside, loc, "ac.source.ordinal", {ordinal}, {indexType}, {})->getResult(0);
   remember(index, ac::detail::ValueKind::Integer,
            IntegerInterval{llvm::APSInt::getUnsigned(0),
                            llvm::APSInt::getUnsigned(trips)});
@@ -252,11 +252,11 @@ LogicalResult Importer::structuredForStatement(
     next.push_back(value);
     types.push_back(before.getType());
   }
-  createOp(inside, loc, "sac.step", next, {},
+  createOp(inside, loc, "ac.source.step", next, {},
            {inside.getNamedAttr("operandSegmentSizes", b.getDenseI32ArrayAttr(
                {static_cast<int32_t>(next.size()), 0}))});
   types.push_back(natural);
-  OperationState state(loc, "sac.loop");
+  OperationState state(loc, "ac.source.loop");
   state.addOperands(initial);
   state.addTypes(types);
   state.addAttributes({tripCount});

@@ -118,8 +118,8 @@ def _published_with_hidden_providers(tmp_path, provider_text, consumer_text, exp
     )
     _ok(_compile(source, "provider.py", provider))
     _ok(_compile(source, "facade.py", facade, [provider]))
-    interface = (facade / "facade.interface.sac").read_text(encoding="utf-8")
-    assert "sac.module.import" not in interface
+    interface = (facade / "facade.interface.acir").read_text(encoding="utf-8")
+    assert "ac.source.module.import" not in interface
     names = re.findall(
         r'\{import_binding = \d+ : i64, module, name = "([^"]+)"\}', interface
     )
@@ -272,16 +272,16 @@ def Exercise() -> None:
                 )
                 unmarked_pair.extend((option, str(unmarked)))
                 text, mutations = re.subn(
-                    r'(sac\.import_bindings = \[\{name = )"Empty"(, site = .*?, source = )'
+                    r'(ac\.source\.import_bindings = \[\{name = )"Empty"(, site = .*?, source = )'
                     + re.escape(provider_owner),
                     r'\g<1>"Last"\g<2>' + bridge_owner,
                     text,
                 )
                 assert mutations == 1
-                before = f"sac.imports = [{provider_owner}]"
+                before = f"ac.source.imports = [{provider_owner}]"
                 assert text.count(before) == 1
                 text = text.replace(
-                    before, f"sac.imports = [{bridge_owner}, {provider_owner}]"
+                    before, f"ac.source.imports = [{bridge_owner}, {provider_owner}]"
                 )
                 artifact = tmp_path / ("forged-" + artifact.name)
                 artifact.write_text(text, encoding="utf-8")
@@ -294,7 +294,7 @@ def Exercise() -> None:
         native + ["--top", "checks.bench.Exercise", "--output", str(rejected)]
     )
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "cyclic SAC Module re-export" in result.stderr
+    assert "cyclic Source ACIR Module re-export" in result.stderr
     assert not rejected.exists()
 
 
@@ -413,7 +413,10 @@ def test_unannotated_module_results_still_require_an_annotation(tmp_path, payloa
     "body,result",
     [
         ("    occupied = value\n    occupied = Sink(value)\n", "None"),
-        ("    occupied = value\n    first = Sink(value)\n    occupied = first\n", "None"),
+        (
+            "    occupied = value\n    first = Sink(value)\n    occupied = first\n",
+            "None",
+        ),
         ("    first = Sink(value)\n    first = Sink(value)\n", "None"),
         (
             "    first = Sink(value)\n    alias = first\n    alias = Sink(value)\n",
@@ -489,3 +492,40 @@ def Parent(value: ac.u8) -> None:
     rejected = _compile_replace(source, "provider.py", output)
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
     assert _tree(output) == before
+
+
+def test_structured_header_rejects_a_legacy_module_import(tmp_path):
+    source = _source(tmp_path)
+    (source / "consumer.py").write_text(
+        "import pycircuit as ac\n"
+        "from checks.provider import Empty\n"
+        "@ac.module\n"
+        "def Consumer() -> None:\n"
+        "    Empty()\n",
+        encoding="utf-8",
+    )
+    provider = tmp_path / "provider"
+    consumer = tmp_path / "consumer"
+    _ok(_compile(source, "provider.py", provider))
+    _ok(_compile(source, "consumer.py", consumer, [provider]))
+    preserved = _tree(consumer)
+    interface = provider / "provider.interface.acir"
+    text, count = re.subn(
+        r"^  ac\.source\.module\.import @checks\.provider\.Empty[^\n]*",
+        '  "ac.module.import"() {sym_name = "checks.provider.Empty", '
+        'source_owner = {package = "checks", path = "provider.py"}, '
+        'ac.declaration_role = "definition", semantic_kind = "hardware", '
+        "function_type = () -> (), parameters = [], type_parameters = [], "
+        "input_names = [], output_names = [], dependency_summary = []} : () -> ()",
+        interface.read_text(encoding="utf-8"),
+        flags=re.M,
+    )
+    assert count == 1
+    interface.write_text(text, encoding="utf-8")
+    rejected = _compile_replace(source, "consumer.py", consumer, [provider])
+    assert rejected.returncode != 0
+    assert (
+        "legacy ac.module.import is forbidden in a Source ACIR interface"
+        in rejected.stderr
+    )
+    assert _tree(consumer) == preserved

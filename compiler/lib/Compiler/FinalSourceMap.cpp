@@ -131,6 +131,10 @@ collectOrigins(const ac::FinalSourceUnitView &unit,
           unit.owner, sites.first,
           [&](ac::detail::AuthoredSite site) -> LogicalResult {
             auto operation = site.operation.getValue();
+            // Physical fault controls use the table for attribution. Public
+            // source maps inventory authored declarations and effects.
+            if (operation == "ac.control")
+              return success();
             if (!llvm::is_contained(
                     ArrayRef<StringRef>{"ac.module", "ac.struct", "ac.enum",
                                         "ac.rule", "ac.instance", "ac.expect",

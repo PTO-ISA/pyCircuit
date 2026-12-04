@@ -150,11 +150,13 @@ def assert_unit(unit, kind):
     header = payload(unit, "interface")
     body_text = body.read_text()
     header_text = header.read_text()
-    assert 'sac.unit_kind = "implementation"' in body_text, body_text
-    assert 'sac.unit_kind = "interface"' in header_text, header_text
+    assert 'ac.source.unit_kind = "implementation"' in body_text, body_text
+    assert 'ac.source.unit_kind = "interface"' in header_text, header_text
     if kind == "declarations":
-        assert not re.search(r"(?m)^  sac\.module(?:\.import)? ", body_text), body_text
-    assert not re.search(r"(?m)^  sac\.module ", header_text), header_text
+        assert not re.search(
+            r"(?m)^  ac\.source\.module(?:\.import)? ", body_text
+        ), body_text
+    assert not re.search(r"(?m)^  ac\.source\.module ", header_text), header_text
     run(
         [
             args.linker,
@@ -785,7 +787,7 @@ expected_closure = {
     "facade2.py",
 }
 assert 'ac.source_owner = {package = "enums", path = "top.py"}' in top_header
-assert set(owner_paths(top_header, "sac.imports")) == expected_closure - {
+assert set(owner_paths(top_header, "ac.source.imports")) == expected_closure - {
     "top.py"
 }, top_header
 assert "unrelated.py" not in top_header and "empty.py" not in top_header, top_header
@@ -842,7 +844,7 @@ for case, supplied, top, diagnostic in (
         "enum-is-not-top",
         closure,
         "enums.types.State",
-        "no supplied SAC unit provides @enums.types.State",
+        "no supplied Source ACIR unit provides @enums.types.State",
     ),
 ):
     absent = build / (case + ".ac")
@@ -1875,7 +1877,7 @@ S3C_GUARDS = {
     "index-target": "enum_from_bits targets must be ordinary Names",
     "persistent-owner-target": "fixed-result producer cannot rebind a captured input",
     "readonly-owner-target": "overlapping writable owner aliases",
-    "nonlocal-target": "unsupported SAC Rule statement 'Nonlocal'",
+    "nonlocal-target": "unsupported Source ACIR Rule statement 'Nonlocal'",
     "structural-rebind": "enum_from_bits target cannot write an owner or shadow a binding: 'decoded'",
     "structural-input-shadow": "a Module local cannot rebind an input or allocation",
     "partial-carrier-read": "unknown hardware value 'decoded'",
@@ -1893,7 +1895,7 @@ S3C_GUARDS = {
     "raw-boolean": "enum_from_bits requires authoritative fixed bits",
     "raw-nominal": "enum_from_bits requires authoritative fixed bits",
     "marker-shadow-formal": "module input shadows a source declaration or namespace",
-    "chained-tuple": "unsupported SAC Rule statement 'Assign'",
+    "chained-tuple": "unsupported Source ACIR Rule statement 'Assign'",
     "arbitrary-tuple-producer": "a tuple assignment requires a matching multi-result call",
     "untyped-producer": "enum_from_bits[Enum] requires exactly one positional bits value",
 }
@@ -4231,7 +4233,8 @@ if args.semantics:
                 assert not (source / "alias_provider.py").exists()
                 assert '!ac.enum<"enums.alias_provider.State">' in body, body
                 assert (
-                    "sac.imports = " in body and 'path = "alias_provider.py"' in body
+                    "ac.source.imports = " in body
+                    and 'path = "alias_provider.py"' in body
                 ), body
             b3_receipts.append(
                 {

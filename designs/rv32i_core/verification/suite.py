@@ -16,7 +16,6 @@ def main():
     p.add_argument("--prefix", type=Path, required=True)
     p.add_argument("--programs", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--ir", choices=["structured", "acir"], default="structured")
     p.add_argument("--case", action="append")
     p.add_argument("--target", action="append", choices=["cpp", "verilog"])
     p.add_argument("--strategy", action="append", choices=["functional", "timing"])
@@ -28,9 +27,7 @@ def main():
     )
     a = p.parse_args()
     strategies = a.strategy or ["timing", "functional"]
-    build_dir = a.output / "build"
-    if a.ir == "structured":
-        build_dir /= "structured"
+    build_dir = a.output / "build" / "gfir"
     targets = a.target or ["cpp", "verilog"]
     a.prefix = a.prefix.resolve()
     a.programs = a.programs.resolve()
@@ -89,8 +86,6 @@ def main():
                         str(cli),
                         "run",
                         str(source),
-                        "--ir",
-                        a.ir,
                         "--model",
                         "rv32i_core.core.Core",
                         "--execution",
@@ -113,7 +108,7 @@ def main():
                     report = {
                         "case": name,
                         "schedule": schedule,
-                        "ir": a.ir,
+                        "ir": "gfir",
                         "strategy": strategy,
                         "target": target,
                         "returncode": run.returncode,
@@ -124,13 +119,8 @@ def main():
                     try:
                         if run.returncode:
                             raise AssertionError("public run failed; see command.log")
-                        if (
-                            a.ir == "structured"
-                            and not (
-                                build / "structured" / "design.gfir.mlir"
-                            ).is_file()
-                        ):
-                            raise AssertionError("structured GFIR was not published")
+                        if not (build / "gfir/design.gfir.mlir").is_file():
+                            raise AssertionError("GFIR was not published")
                         current = build / "clocked-run"
                         for file in current.iterdir():
                             if file.is_file():

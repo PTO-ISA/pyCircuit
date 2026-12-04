@@ -1,4 +1,4 @@
-"""Lexical bindings, Rule registration, and source ownership on the SAC path."""
+"""Lexical bindings, Rule registration, and source ownership on the Source ACIR path."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def Top():
             ),
         ],
     )
-    assert units["top"].count("sac.state @q ") == 1
+    assert units["top"].count("ac.source.state @q ") == 1
     assert "gfir.state @alias " not in gfir
     rows = _dual_trace(final, tmp_path, 4)
     sequences = {}
@@ -202,8 +202,8 @@ def Top():
         tmp_path,
         [("child", child, ()), ("top", top, ("child",))],
     )
-    assert "sac.queue" not in units["child"] and "gfir.queue" not in gfir
-    assert "sac.module.import @checks.child.Child" not in units["child"]
+    assert "ac.source.queue" not in units["child"] and "gfir.queue" not in gfir
+    assert "ac.source.module.import @checks.child.Child" not in units["child"]
     rows = _dual_trace(final, tmp_path, 3)
     for event in ("written", "read"):
         observed = [
@@ -277,8 +277,6 @@ def test_retired_lexical_forms_fail_before_publication(
         str(tmp_path),
         "--package-prefix",
         "checks",
-        "--ir",
-        "sac",
         "-o",
         str(output),
         expected=1,
@@ -296,8 +294,8 @@ def test_imported_system_interface_never_authorizes_a_child_instance(
         encoding="utf-8",
     )
     unit = tmp_path / "root"
-    execution._ok(execution._compile(tmp_path, provider.name, unit, [], ir="sac"))
-    assert 'root_kind = "system"' in (unit / "root.interface.sac").read_text()
+    execution._ok(execution._compile(tmp_path, provider.name, unit, []))
+    assert 'root_kind = "system"' in (unit / "root.interface.acir").read_text()
     parent = tmp_path / "top.py"
     parent.write_text(
         "import pycircuit as ac\nfrom checks.root import Root\n"
@@ -305,7 +303,7 @@ def test_imported_system_interface_never_authorizes_a_child_instance(
         encoding="utf-8",
     )
     output = tmp_path / "top"
-    result = execution._compile(tmp_path, parent.name, output, [unit], ir="sac")
+    result = execution._compile(tmp_path, parent.name, output, [unit])
     assert result.returncode != 0
     assert (
         "a system is root-only and cannot be a structural child"

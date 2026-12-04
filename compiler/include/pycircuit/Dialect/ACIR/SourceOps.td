@@ -1,33 +1,29 @@
-#ifndef PYCIRCUIT_DIALECT_SAC_SACOPS_TD
-#define PYCIRCUIT_DIALECT_SAC_SACOPS_TD
+#ifndef PYCIRCUIT_DIALECT_ACIR_SOURCEOPS_TD
+#define PYCIRCUIT_DIALECT_ACIR_SOURCEOPS_TD
 
-include "pycircuit/Dialect/SAC/SACDialect.td"
-include "pycircuit/Dialect/ACIR/ACIRTypes.td"
-include "mlir/IR/OpBase.td"
-include "mlir/IR/RegionKindInterface.td"
-include "mlir/IR/SymbolInterfaces.td"
-include "mlir/Interfaces/SideEffectInterfaces.td"
+def ACIR_SourceOnlyOpTrait : NativeOpTrait<"acir::ac::SourceOnlyOpTrait">;
 
-class SAC_Op<string mnemonic, list<Trait> traits = []>
-    : Op<SAC_Dialect, mnemonic, traits>;
+class ACIR_SourceOp<string mnemonic, list<Trait> traits = []>
+    : ACIR_Op<!strconcat("source.", mnemonic),
+              !listconcat([ACIR_SourceOnlyOpTrait], traits)>;
 
-// One SAC unit is the direct translation of one Python source file. Nothing
+// One Source ACIR unit is the direct translation of one Python source file. Nothing
 // is inlined, flattened or expanded: every source construct keeps its own
 // operation. Local verifiers prove types, region shapes, names and placement
 // only; cross-unit visibility, acyclic call graphs and interface freshness
 // belong to the unit and link stages, not to these verifiers. Handles are
 // plain SSA values of the existing !ac.* reference types. Operation for
-// operation this vocabulary mirrors the structured gfir package; the link
+// operation this vocabulary mirrors the GFIR package; the link
 // swaps each op one-to-one and never rewrites bodies.
 
-def SAC_ModuleOp : SAC_Op<"module", [
+def ACIR_SourceModuleOp : ACIR_SourceOp<"module", [
     Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {
   let summary = "Define one module or system of this source unit";
   let description = [{
     One module definition of the unit. Instance parameters are the
-    module_ref-typed inputs; clocked behavior is expressed by sac.rule and
-    sac.method bodies and by sac.state declarations, never by physical clock
+    module_ref-typed inputs; clocked behavior is expressed by ac.source.rule and
+    ac.source.method bodies and by ac.source.state declarations, never by physical clock
     or reset ports. root_kind selects whether this definition is a leaf
     module or the system the unit exposes; the linker promotes the chosen
     root into a gfir.root.
@@ -49,7 +45,7 @@ def SAC_ModuleOp : SAC_Op<"module", [
   let hasRegionVerifier = 1;
 }
 
-def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
+def ACIR_SourceModuleImportOp : ACIR_SourceOp<"module.import", [Symbol]> {
   let summary = "Declare a module exported by another source unit";
   let description = [{
     The interface half of an imported module: its signature, whether it is
@@ -68,7 +64,7 @@ def SAC_ModuleImportOp : SAC_Op<"module.import", [Symbol]> {
   let hasVerifier = 1;
 }
 
-def SAC_StateOp : SAC_Op<"state", [
+def ACIR_SourceStateOp : ACIR_SourceOp<"state", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Declare a state variable and yield its handle";
   let description = [{
@@ -83,7 +79,7 @@ def SAC_StateOp : SAC_Op<"state", [
   let hasVerifier = 1;
 }
 
-def SAC_QueueOp : SAC_Op<"queue", [
+def ACIR_SourceQueueOp : ACIR_SourceOp<"queue", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
     AttrSizedOperandSegments]> {
   let summary = "Declare a FIFO and yield its handle";
@@ -104,23 +100,23 @@ def SAC_QueueOp : SAC_Op<"queue", [
   let hasVerifier = 1;
 }
 
-def SAC_MemoryOp : SAC_Op<"memory", [
+def ACIR_SourceMemoryOp : ACIR_SourceOp<"memory", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Declare a storage memory and yield its handle";
   let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$element,
-      StrAttr:$kind, I64Attr:$depth);
+      StrAttr:$kind, I64Attr:$depth, OptionalAttr<StrAttr>:$access);
   let results = (outs ACIR_PrimitiveType:$handle);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
 
-def SAC_InstanceOp : SAC_Op<"instance"> {
+def ACIR_SourceInstanceOp : ACIR_SourceOp<"instance"> {
   let summary = "Declare a child module instance and yield its handle";
   let description = [{
     One child instance written in the source, named after the source binding
     or synthesized from the callee. The operands supply the callee's declared
     module_ref-typed instance parameters in declaration order; the handle
-    result is the callee-typed module reference used by sac.call. The optional
+    result is the callee-typed module reference used by ac.source.call. The optional
     integer_actuals attribute binds the callee's static Integer parameters in
     declaration order, with expressions in the caller's scope.
   }];
@@ -132,7 +128,7 @@ def SAC_InstanceOp : SAC_Op<"instance"> {
   let hasVerifier = 1;
 }
 
-def SAC_RegisterOp : SAC_Op<"register"> {
+def ACIR_SourceRegisterOp : ACIR_SourceOp<"register"> {
   let summary = "Retain the explicit pins and sampled Q of a DFF or DFFE";
   let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
       ArrayAttr:$type_arguments, DictionaryAttr:$occurrence,
@@ -141,7 +137,7 @@ def SAC_RegisterOp : SAC_Op<"register"> {
   let hasVerifier = 1;
 }
 
-def SAC_ExplicitMemoryOp : SAC_Op<"memory.explicit"> {
+def ACIR_SourceExplicitMemoryOp : ACIR_SourceOp<"memory.explicit"> {
   let summary = "Retain a native Memory with authored clock and reset pins";
   let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
       ArrayAttr:$parameters, ArrayAttr:$type_arguments,
@@ -150,7 +146,7 @@ def SAC_ExplicitMemoryOp : SAC_Op<"memory.explicit"> {
   let hasVerifier = 1;
 }
 
-def SAC_CallOp : SAC_Op<"call", [
+def ACIR_SourceCallOp : ACIR_SourceOp<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>, AttrSizedOperandSegments]> {
   let summary = "Invoke a method, evaluate a child module or access a resource";
   let description = [{
@@ -169,7 +165,7 @@ def SAC_CallOp : SAC_Op<"call", [
   let hasVerifier = 1;
 }
 
-def SAC_ResultOp : SAC_Op<"result"> {
+def ACIR_SourceResultOp : ACIR_SourceOp<"result"> {
   let summary = "Refer to a result of this module's Rule for this cycle";
   let description = [{
     The source reads a rule name as the rule's value for this cycle; this
@@ -181,7 +177,7 @@ def SAC_ResultOp : SAC_Op<"result"> {
   let hasVerifier = 1;
 }
 
-def SAC_LoadOp : SAC_Op<"load", [
+def ACIR_SourceLoadOp : ACIR_SourceOp<"load", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Read committed state or the current transaction candidate";
   let description = [{
@@ -197,7 +193,7 @@ def SAC_LoadOp : SAC_Op<"load", [
   let hasVerifier = 1;
 }
 
-def SAC_StoreOp : SAC_Op<"store", [
+def ACIR_SourceStoreOp : ACIR_SourceOp<"store", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Write a transaction candidate, nested field or indexed row";
   let arguments = (ins ACIR_StateType:$state, AnyType:$value,
@@ -207,7 +203,7 @@ def SAC_StoreOp : SAC_Op<"store", [
   let hasVerifier = 1;
 }
 
-def SAC_StructSetOp : SAC_Op<"struct.set", [Pure]> {
+def ACIR_SourceStructSetOp : ACIR_SourceOp<"struct.set", [Pure]> {
   let summary = "Functionally update one struct field path of a value";
   let arguments = (ins AnyType:$record, AnyType:$value, StrArrayAttr:$fields);
   let results = (outs AnyType:$result);
@@ -215,7 +211,7 @@ def SAC_StructSetOp : SAC_Op<"struct.set", [Pure]> {
   let hasVerifier = 1;
 }
 
-def SAC_TableSetOp : SAC_Op<"table.set", [Pure]> {
+def ACIR_SourceTableSetOp : ACIR_SourceOp<"table.set", [Pure]> {
   let summary = "Functionally update a table element or one field of it";
   let description = [{
     A row field path selects only that field or subtree of a rank-one table
@@ -229,7 +225,7 @@ def SAC_TableSetOp : SAC_Op<"table.set", [Pure]> {
   let hasVerifier = 1;
 }
 
-def SAC_IfOp : SAC_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {
+def ACIR_SourceIfOp : ACIR_SourceOp<"if", [SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Select values and statements on a condition";
   let description = [{
     The source's if / elif / else. Both arms execute in program order on the
@@ -243,7 +239,7 @@ def SAC_IfOp : SAC_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {
   let hasRegionVerifier = 1;
 }
 
-def SAC_MatchOp : SAC_Op<"match", [SingleBlock, RecursiveMemoryEffects]> {
+def ACIR_SourceMatchOp : ACIR_SourceOp<"match", [SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Dispatch on literal integer keys with a default region";
   let description = [{
     The source's `match`. case_counts sizes one key group per case region;
@@ -261,7 +257,7 @@ def SAC_MatchOp : SAC_Op<"match", [SingleBlock, RecursiveMemoryEffects]> {
   let hasRegionVerifier = 1;
 }
 
-def SAC_LoopOp : SAC_Op<"loop", [SingleBlock, RecursiveMemoryEffects]> {
+def ACIR_SourceLoopOp : ACIR_SourceOp<"loop", [SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Execute a fixed range with ordered carried values";
   let description = [{
     The source's `for i in range(n)` with its loop-carried locals. break
@@ -275,18 +271,18 @@ def SAC_LoopOp : SAC_Op<"loop", [SingleBlock, RecursiveMemoryEffects]> {
   let hasRegionVerifier = 1;
 }
 
-def SAC_StepOp : SAC_Op<"step", [Terminator, MemoryEffects<[]>,
+def ACIR_SourceStepOp : ACIR_SourceOp<"step", [Terminator, MemoryEffects<[]>,
     AttrSizedOperandSegments]> {
   let summary = "Carry values to the next fixed-range iteration";
   let arguments = (ins Variadic<AnyType>:$values,
       Optional<ACIR_BitsType>:$break_if);
   // Custom assembly: the declarative form's `(` type($values) `)` cannot parse
-  // the empty type list of a loop without carried values (`sac.step() : ()`).
+  // the empty type list of a loop without carried values (`ac.source.step() : ()`).
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
 
-def SAC_OrdinalOp : SAC_Op<"ordinal", [MemoryEffects<[]>]> {
+def ACIR_SourceOrdinalOp : ACIR_SourceOp<"ordinal", [MemoryEffects<[]>]> {
   let summary = "Convert a bounded loop ordinal to unsigned Bits";
   let arguments = (ins I64:$ordinal);
   let results = (outs ACIR_BitsType:$value);
@@ -295,7 +291,7 @@ def SAC_OrdinalOp : SAC_Op<"ordinal", [MemoryEffects<[]>]> {
   let hasVerifier = 1;
 }
 
-def SAC_GuardOp : SAC_Op<"guard", [
+def ACIR_SourceGuardOp : ACIR_SourceOp<"guard", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Stop the enclosing rule here when the predicate is false";
   let description = [{
@@ -308,7 +304,7 @@ def SAC_GuardOp : SAC_Op<"guard", [
   let hasVerifier = 1;
 }
 
-def SAC_EffectOp : SAC_Op<"effect", [
+def ACIR_SourceEffectOp : ACIR_SourceOp<"effect", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Capture an ordered assertion, log or report";
   let description = [{
@@ -324,14 +320,14 @@ def SAC_EffectOp : SAC_Op<"effect", [
   let hasVerifier = 1;
 }
 
-def SAC_YieldOp : SAC_Op<"yield", [Terminator, MemoryEffects<[]>]> {
+def ACIR_SourceYieldOp : ACIR_SourceOp<"yield", [Terminator, MemoryEffects<[]>]> {
   let summary = "Return the outputs of a graph or ordered body";
   let arguments = (ins Variadic<AnyType>:$values);
   let assemblyFormat = "attr-dict ($values^ `:` type($values))?";
   let hasVerifier = 1;
 }
 
-def SAC_RuleOp : SAC_Op<"rule", [IsolatedFromAbove,
+def ACIR_SourceRuleOp : ACIR_SourceOp<"rule", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Register an autonomous transaction of the module";
   let description = [{
@@ -350,7 +346,7 @@ def SAC_RuleOp : SAC_Op<"rule", [IsolatedFromAbove,
   let hasRegionVerifier = 1;
 }
 
-def SAC_MethodOp : SAC_Op<"method", [IsolatedFromAbove,
+def ACIR_SourceMethodOp : ACIR_SourceOp<"method", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an ordered interface running in its caller transaction";
   let description = [{
@@ -368,4 +364,4 @@ def SAC_MethodOp : SAC_Op<"method", [IsolatedFromAbove,
   let hasRegionVerifier = 1;
 }
 
-#endif // PYCIRCUIT_DIALECT_SAC_SACOPS_TD
+#endif // PYCIRCUIT_DIALECT_ACIR_SOURCEOPS_TD

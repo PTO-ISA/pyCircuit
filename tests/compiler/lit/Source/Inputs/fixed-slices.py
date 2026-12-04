@@ -69,8 +69,6 @@ def link_saved(unit, top, final):
     graph = final.with_suffix(".gfir")
     cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         unit,
@@ -503,8 +501,6 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
     def compile_source(output, accepted=True, replace=False):
         arguments = [
             "compile",
-            "--ir",
-            "sac",
             "-c",
             design,
             "--source-root",
@@ -551,12 +547,10 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
             "slices",
             "--path",
             "design.py",
-            "--ir",
-            "sac",
             "--body-out",
-            reproduced / "design.sac",
+            reproduced / "design.acir",
             "--interface-out",
-            reproduced / "design.interface.sac",
+            reproduced / "design.interface.acir",
             "--deps-out",
             reproduced / "consumed.json",
         ]
@@ -751,7 +745,7 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
                 "protected_rejections": len(cases) * 2,
                 "icarus_four_state": bool(args.iverilog and args.vvp),
                 "main_capture_transport_native_reproduction": "existing capture/transport API, identical source/package/path/no headers; published body/interface byte equal",
-                "refinement": "verified HWIR read back from the saved Structured GFIR package",
+                "refinement": "verified HWIR read back from the saved GFIR package",
                 "retained_artifacts_sha256": {
                     str(path.relative_to(retained)): hashlib.sha256(
                         path.read_bytes()

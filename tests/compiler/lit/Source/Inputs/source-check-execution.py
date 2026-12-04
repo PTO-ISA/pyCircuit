@@ -169,8 +169,6 @@ def main():
         unit = units / name
         command = [
             "compile",
-            "--ir",
-            "sac",
             "-c",
             source / (name + ".py"),
             "--source-root",
@@ -190,8 +188,6 @@ def main():
         final = root / (name + ".ac")
         cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             *imports,

@@ -16,7 +16,7 @@ pytestmark = pytest.mark.system
 
 
 def _link_structured(provider, bench, top, final, *, save_gfir=True):
-    arguments = ("link", "--ir", "structured", str(provider), str(bench), "--top", top)
+    arguments = ("link", str(provider), str(bench), "--top", top)
     if not save_gfir:
         return _cli(*arguments, "--target", "final", "-o", str(final))
     graph = final.with_suffix(".gfir")
@@ -109,8 +109,8 @@ def _program(tmp_path, local_field="right", local_whole=False):
     (source / "provider.py").write_text(_provider(local_field, local_whole))
     (source / "bench.py").write_text(BENCH)
     provider, bench = tmp_path / "provider unit", tmp_path / "bench unit"
-    _ok(_compile(source, "provider.py", provider, ir="sac"))
-    _ok(_compile(source, "bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "provider.py", provider))
+    _ok(_compile(source, "bench.py", bench, [provider]))
     final = tmp_path / "cross scope.ac"
     return provider, bench, final
 
@@ -242,8 +242,8 @@ def test_ordered_cross_scope_partial_method_updates_compose(tmp_path):
         tmp_path / "ordered method provider",
         tmp_path / "ordered method bench",
     )
-    _ok(_compile(source, "ordered_method_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "ordered_method_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "ordered_method_provider.py", provider))
+    _ok(_compile(source, "ordered_method_bench.py", bench, [provider]))
     final = tmp_path / "ordered method.ac"
     _ok(
         _link_structured(
@@ -364,8 +364,8 @@ def test_disjoint_cross_scope_table_indices_compose_per_element(tmp_path):
     (source / "table_provider.py").write_text(TABLE_PROVIDER)
     (source / "table_bench.py").write_text(TABLE_BENCH)
     provider, bench = tmp_path / "table provider", tmp_path / "table bench"
-    _ok(_compile(source, "table_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "table_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "table_provider.py", provider))
+    _ok(_compile(source, "table_bench.py", bench, [provider]))
     final = tmp_path / "table cross scope.ac"
     _ok(
         _link_structured(
@@ -522,8 +522,8 @@ def test_cross_scope_partial_name_and_composite_types_compose(tmp_path):
     (source / "composite_provider.py").write_text(COMPOSITE_PROVIDER)
     (source / "composite_bench.py").write_text(COMPOSITE_BENCH)
     provider, bench = tmp_path / "composite provider", tmp_path / "composite bench"
-    _ok(_compile(source, "composite_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "composite_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "composite_provider.py", provider))
+    _ok(_compile(source, "composite_bench.py", bench, [provider]))
     final = tmp_path / "composite cross scope.ac"
     _ok(
         _link_structured(
@@ -592,8 +592,8 @@ def test_cross_scope_same_table_index_rejects_without_output(tmp_path):
     )
     (source / "table_bench.py").write_text(TABLE_BENCH)
     provider, bench = tmp_path / "conflict provider", tmp_path / "conflict bench"
-    _ok(_compile(source, "table_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "table_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "table_provider.py", provider))
+    _ok(_compile(source, "table_bench.py", bench, [provider]))
     final = tmp_path / "table conflict.ac"
     result = _link_structured(
         provider,
@@ -695,8 +695,8 @@ def test_two_level_cross_scope_partial_lane_preserves_old_q(tmp_path):
     (source / "two_level_provider.py").write_text(TWO_LEVEL_PROVIDER)
     (source / "two_level_bench.py").write_text(TWO_LEVEL_BENCH)
     provider, bench = tmp_path / "two level provider", tmp_path / "two level bench"
-    _ok(_compile(source, "two_level_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "two_level_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "two_level_provider.py", provider))
+    _ok(_compile(source, "two_level_bench.py", bench, [provider]))
     final = tmp_path / "two level.ac"
     _ok(
         _link_structured(
@@ -808,8 +808,8 @@ def test_cross_scope_same_field_exclusive_paths_share_one_owner(tmp_path):
     (source / "exclusive_provider.py").write_text(EXCLUSIVE_PROVIDER)
     (source / "exclusive_bench.py").write_text(EXCLUSIVE_BENCH)
     provider, bench = tmp_path / "exclusive provider", tmp_path / "exclusive bench"
-    _ok(_compile(source, "exclusive_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "exclusive_bench.py", bench, [provider], ir="sac"))
+    _ok(_compile(source, "exclusive_provider.py", provider))
+    _ok(_compile(source, "exclusive_bench.py", bench, [provider]))
     final = tmp_path / "exclusive.ac"
     _ok(
         _link_structured(

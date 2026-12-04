@@ -35,8 +35,6 @@ def _refine_queues(tmp_path, name, top, *units):
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             *(str(unit) for unit in units),
@@ -67,16 +65,16 @@ def _program(tmp_path, top, latency=1):
     )
     provider = tmp_path / "queue provider"
     consumer = tmp_path / "queue consumer"
-    _ok(_compile(source, "rule_queue_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "rule_queue_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable queue provider body.sac.mlir"
+    hidden = tmp_path / "unavailable queue provider body.acir.mlir"
     # Publication must carry resource identity and effect requirements. A
     # consumer cannot repair an incomplete interface by reading provider code.
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, "rule_queue_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "rule_queue_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     return _refine_queues(
@@ -289,14 +287,12 @@ def test_rule_queue_same_physical_port_conflicts_reject(
         "    tokens = ac.queue[ac.u8](depth=2, latency=1)\n" + body
     )
     unit = tmp_path / "queue conflict unit"
-    _ok(_compile(source, "conflict.py", unit, ir="sac"))
+    _ok(_compile(source, "conflict.py", unit))
     # Actual-owner conflicts are decided after the complete unit closure links.
     final = tmp_path / "conflict.ac"
     final.write_text("preserve prior output\n")
     result = _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         str(unit),
@@ -334,14 +330,14 @@ def _branch_joined_feedback_program(tmp_path, depth, latency):
     )
     provider = tmp_path / "branch feedback provider"
     consumer = tmp_path / "branch feedback consumer"
-    _ok(_compile(source, provider_name, provider, ir="sac"))
+    _ok(_compile(source, provider_name, provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable feedback provider body.sac.mlir"
+    hidden = tmp_path / "unavailable feedback provider body.acir.mlir"
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
+        _ok(_compile(source, bench_name, consumer, [provider]))
     finally:
         hidden.rename(body)
     return _refine_queues(
@@ -414,7 +410,7 @@ def test_rule_queue_raw_bound_pop_preserves_full_replacement(tmp_path, depth, la
         text.replace("depth=1, latency=1", f"depth={depth}, latency={latency}")
     )
     unit = tmp_path / "raw-bound queue unit"
-    _ok(_compile(source, name, unit, ir="sac"))
+    _ok(_compile(source, name, unit))
     final = _refine_queues(
         tmp_path,
         "raw-bound-queue-system",
@@ -475,14 +471,14 @@ def test_rule_queue_two_actual_instances_route_cross_level_pop_credit(tmp_path):
         shutil.copy2(FIXTURE / name, source)
     provider = tmp_path / "hierarchical queue provider"
     consumer = tmp_path / "hierarchical queue consumer"
-    _ok(_compile(source, provider_name, provider, ir="sac"))
+    _ok(_compile(source, provider_name, provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable hierarchy provider body.sac.mlir"
+    hidden = tmp_path / "unavailable hierarchy provider body.acir.mlir"
     (source / provider_name).unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
+        _ok(_compile(source, bench_name, consumer, [provider]))
     finally:
         hidden.rename(body)
     final = _refine_queues(
@@ -562,14 +558,14 @@ def test_rule_queue_conditional_two_queue_exchange_is_atomic(tmp_path, latency):
     )
     provider = tmp_path / "conditional queue exchange provider"
     consumer = tmp_path / "conditional queue exchange consumer"
-    _ok(_compile(source, provider_name, provider, ir="sac"))
+    _ok(_compile(source, provider_name, provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "unavailable exchange provider body.sac.mlir"
+    hidden = tmp_path / "unavailable exchange provider body.acir.mlir"
     provider_source.unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, bench_name, consumer, [provider], ir="sac"))
+        _ok(_compile(source, bench_name, consumer, [provider]))
     finally:
         hidden.rename(body)
     final = _refine_queues(

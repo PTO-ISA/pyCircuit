@@ -2,11 +2,31 @@ if (node.kind() == "Call" && intrinsic(node.child("func"), "four_state")) {
   auto pattern = fourStatePattern(node);
   if (failed(pattern))
     return failure();
+  auto target = expected ? dyn_cast<ac::BitsType>(*expected) : ac::BitsType();
+  auto literal = target ? target.getLiteralWidth() : ac::MathIntAttr();
+  uint64_t width = pattern->size();
+  if (literal && literal.getCanonicalValue().getAsInteger(10, width))
+    return error() << "four_state destination width is out of range";
+  if (width < pattern->size())
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "four_state narrowing requires an explicit slice";
+  std::string symbols = pattern->lower();
+  if (width > symbols.size()) {
+    uint64_t padding = width - symbols.size();
+    TableQueryCharge charge;
+    std::string reason;
+    if (!TableQueryBudget::add(charge, TableQueryResource::ConstantBytes, padding) ||
+        !TableQueryBudget::add(charge, TableQueryResource::Work, padding) ||
+        !queryBudget.reserve(charge, reason))
+      return error() << "four_state widening budget exceeded: " << reason;
+    symbols.insert(0, padding, '0');
+  }
+  Type type = literal ? target : internalBits(width, node, ownerSymbol);
   auto result =
       createOp(at, node.location(b.getContext(), source.path),
                ac::BitsConstant4Op::getOperationName(), {},
-               TypeRange{internalBits(pattern->size(), node, ownerSymbol)},
-               {at.getNamedAttr("pattern", at.getStringAttr(pattern->lower()))})
+               TypeRange{type},
+               {at.getNamedAttr("pattern", at.getStringAttr(symbols))})
           ->getResult(0);
   remember(result, std::nullopt);
   fixedValues.insert(result);
@@ -60,26 +80,20 @@ if (node.kind() == "Call" && (intrinsic(node.child("func"), "case_eq") ||
   remember(result, ValueKind::Boolean);
   return result;
 }
-// Memory handles are static identities; all data accesses are Rule operations.
-AstNode memoryBase = node.kind() == "Attribute" ? node.child("value") : node;
-if (memoryBase.kind() == "Name") {
-  auto found = instances.find(memoryBase.string("id"));
-  if (found != instances.end() && memoryInstance(found->second) &&
-      !values.contains(memoryBase.string("id")))
-    return error() << "Memory handle is a static allocation identity, not a payload value";
-}
-// Queue construction produces an ordinary immutable instance handle. Its three
-// public raw views are ordinary instance outputs.
-auto queueRaw = queueRawExpression(node, at, ownerSymbol, values, instances);
-if (failed(queueRaw)) return failure();
-if (*queueRaw) return **queueRaw;
-if (activeSourceEffects &&
-    (node.kind() == "Name" || node.kind() == "Call")) {
-  auto effect = sourceEffectExpression(node, at, ownerSymbol, values, instances);
-  if (failed(effect))
-    return failure();
-  if (*effect)
-    return **effect;
+if (node.kind() == "Name" && activeSourceEffects &&
+    !queryBound(node.string("id"))) {
+  auto &states = *activeSourceEffects->states;
+  auto state = states.find(node.string("id"));
+  if (state != states.end()) {
+    Value handle = values.lookup(node.string("id"));
+    if (!handle || !isa<ac::StateType>(handle.getType()))
+      handle = state->second.op->getResult(0);
+    auto read = createOp(at, node.location(b.getContext(), source.path),
+                         "ac.source.load", {handle}, {state->second.type}, {})
+                    ->getResult(0);
+    rememberState(read, state->second);
+    return read;
+  }
 }
 if (node.kind() == "Call" && node.child("func").kind() == "Attribute" &&
     llvm::is_contained(
@@ -195,17 +209,14 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
   StringRef root = assignmentRoot(node);
   // A structured ordered body binds state names to their !ac.state handles.
   // Route those roots through the ordinary attribute descent instead: the
-  // base name resolves through sourceEffectExpression to a sac.load payload,
+  // base name resolves to a ac.source.load payload,
   // and the field projection applies to that payload struct.
   Value binding = values.lookup(root);
   if (!queryBound(root) && binding && !isa<ac::ModuleRefType>(binding.getType()) &&
-      !(structuredSource &&
-        isa<ac::StateType>(values.lookup(root).getType()))) {
+      !isa<ac::StateType>(binding.getType())) {
     // A structured module graph binds queue names to !ac.queue handles;
     // their ready/valid/data views are one status call per read.
-    if (structuredSource &&
-        isa<ac::QueueType>(values.lookup(root).getType()) &&
-        node.kind() == "Attribute") {
+    if (isa<ac::QueueType>(binding.getType()) && node.kind() == "Attribute") {
       StringRef view = node.string("attr");
       unsigned index = view == "ready" ? 0 : view == "valid" ? 1
                        : view == "data" ? 2 : 3;
@@ -217,7 +228,7 @@ if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
         FunctionType status =
             FunctionType::get(b.getContext(), {queueType}, results);
         Operation *call = createOp(
-            at, node.location(b.getContext(), source.path), "sac.call",
+            at, node.location(b.getContext(), source.path), "ac.source.call",
             {values.lookup(root)}, results,
             {at.getNamedAttr("interface", at.getStringAttr("status")),
              at.getNamedAttr("function_type", TypeAttr::get(status)),
@@ -265,13 +276,7 @@ if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
   {
     auto checked = checkedRuleRegistration(node, behavioralRules[node.child("func").string("id")]);
     if (failed(checked)) return failure();
-    if (activeValueHelper || !activeBehavioralDecl || !activeStates ||
-        !isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()))
-      return error() << "Rule calls are only complete Module/System registrations";
-    auto results = behavioralCall(*activeBehavioralDecl, node, at, values, *activeStates);
-    if (failed(results)) return failure();
-    if (results->size() != 1) return error() << "Rule value registration requires one ordinary result";
-    return results->front();
+    return error() << "Rule calls are only complete Module/System registrations";
   }
 }
 if (node.kind() == "Call") {
@@ -287,21 +292,7 @@ if (node.kind() == "Call") {
 }
 if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
     behavioralRules.contains(node.child("func").string("id"))) {
-  if (activeValueHelper || !activeBehavioralDecl || !activeStates ||
-      !isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()))
-    return error() << "Rule calls are only complete Module/System registrations";
-  auto results = behavioralCall(*activeBehavioralDecl, node, at, values, *activeStates);
-  if (failed(results)) return failure();
-  if (results->size() != 1)
-    return error() << "Rule value registration requires one ordinary result";
-  return results->front();
-}
-if (node.kind() == "Call" && node.child("func").kind() == "Name" &&
-    local.contains(node.child("func").string("id"))) {
-  if (activeValueHelper)
-    return error() << "pure helper cannot instantiate a module";
-  else
-    return directModuleCall(node, at, ownerSymbol, values, instances);
+  return error() << "Rule calls are only complete Module/System registrations";
 }
 if (node.kind() == "Subscript") {
   auto base = expression(node.child("value"), at, ownerSymbol, values,

@@ -56,20 +56,18 @@ def final_values(
             str(source),
             "--package-prefix",
             "checks",
-            "--ir",
-            "sac",
             "-o",
             str(output),
             *inputs,
         )
 
-    interface = (provider / "provider.interface.sac").read_text(encoding="utf-8")
+    interface = (provider / "provider.interface.acir").read_text(encoding="utf-8")
     assert all(
         f'name = "{symbol}"' in interface
         for symbol in ("VALUE", "ENABLED", "UNUSED_WIDE")
     )
     source_ops: dict[str, str] = {}
-    for line in (provider / "provider.sac").read_text(encoding="utf-8").splitlines():
+    for line in (provider / "provider.acir").read_text(encoding="utf-8").splitlines():
         if (
             '"ac.constant"' in line
             and 'sym_name = "checks.provider.UNUSED_WIDE"' in line
@@ -131,7 +129,7 @@ def test_valid_source_declarations_are_rejected_if_injected_into_final(
     original = final.read_text(encoding="utf-8")
     end = original.rindex("}")
     fabricated = tmp_path / f"{name}.ac"
-    # A compact SAC envelope omits the occurrence. Supply a valid authored
+    # A compact Source ACIR envelope omits the occurrence. Supply a valid authored
     # occurrence to isolate the final package boundary from per-op parsing.
     symbol = "UNUSED_WIDE" if name == "unused-wide-constant" else "ENABLED"
     index, site = next(

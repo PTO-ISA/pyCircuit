@@ -1,4 +1,4 @@
-"""Saved Structured GFIR survives relocation and retains independent execution."""
+"""Saved GFIR survives relocation and retains independent execution."""
 
 from __future__ import annotations
 
@@ -36,15 +36,15 @@ def _publish(tmp_path, *, remove_sources=True):
     for filename in ("method_nominal_provider.py", "method_nominal_bench.py"):
         shutil.copy2(FIXTURE / filename, source)
     provider, consumer = tmp_path / "provider", tmp_path / "consumer"
-    _ok(_compile(source, "method_nominal_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "method_nominal_provider.py", provider))
     # Consumer capture receives only the admitted interface, never provider code.
     (source / "method_nominal_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "hidden-body.sac"
+    hidden = tmp_path / "hidden-body.acir"
     body.rename(hidden)
     try:
-        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider], ir="sac"))
+        _ok(_compile(source, "method_nominal_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     unit_bytes = (_tree(provider), _tree(consumer))
@@ -56,8 +56,6 @@ def _publish(tmp_path, *, remove_sources=True):
         _ok(
             _cli(
                 "link",
-                "--ir",
-                "structured",
                 *(str(unit) for unit in units),
                 "--top",
                 TOP,
@@ -98,14 +96,12 @@ def test_saved_gfir_roundtrip_with_escaped_source_owner_paths(tmp_path):
         # provenance rows. Empty headers retain an admitted interface owner.
         (source / filename).write_text("# Empty source interface owner.\n")
         unit = tmp_path / f"empty-{index}"
-        _ok(_compile(source, filename, unit, ir="sac"))
+        _ok(_compile(source, filename, unit))
         units.append(unit)
     directory = tmp_path / "escaped-gfir"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             *(str(unit) for unit in units),
             "--top",
             TOP,
@@ -249,8 +245,8 @@ def test_portable_gfir_refines_and_executes_with_original_rollback_oracle(
         ("root", "structured design does not match"),
         ("owner", "source owners do not match"),
         ("design", "structured design does not match"),
-        ("missing-design", "structured program file set is not closed"),
-        ("extra-file", "structured program file set is not closed"),
+        ("missing-design", "GFIR program file set is not closed"),
+        ("extra-file", "GFIR program file set is not closed"),
     ],
 )
 def test_mutated_gfir_rejects_in_public_and_native_loaders_without_replacement(

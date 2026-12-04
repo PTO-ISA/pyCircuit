@@ -21,12 +21,12 @@ vectors = root / "tests/compiler/oracles/history_slot_issue/vectors.json"
 def published_interface(name):
     unit = gate / (name + "-unit")
     receipt = json.loads((unit / "unit.json").read_text())
-    assert receipt["kind"] == "pycircuit-structured-source-unit", receipt
+    assert receipt["kind"] == "pycircuit-acir-unit", receipt
     assert receipt["source"] == {
         "package": "history_slot_issue", "path": name + ".py"
     }, receipt
     interface = unit / receipt["files"]["interface"]
-    assert interface.suffix == ".sac", receipt
+    assert interface.suffix == ".acir", receipt
     return interface
 
 
@@ -107,7 +107,7 @@ for name in ("valid_cell", "payload_cell"):
     interface = published_interface(name)
     declaration = next(
         line for line in interface.read_text().splitlines()
-        if f"sac.module.import @history_slot_issue.{name}.{name}(" in line
+        if f"ac.source.module.import @history_slot_issue.{name}.{name}(" in line
     )
     assert 'input_names = ["en", "d"]' in declaration and 'kind = "clocked"' in declaration
     owners[name] = {
@@ -135,11 +135,11 @@ for port in ("pyc_7079635f636c6b", "pyc_7079635f727374"):
 providers_interface = published_interface("providers")
 line = next(
     text for text in providers_interface.read_text().splitlines()
-    if "sac.module.import @history_slot_issue.providers.nested_mailbox(" in text
+    if "ac.source.module.import @history_slot_issue.providers.nested_mailbox(" in text
     and 'ac.declaration_role = "definition"' in text
 )
 assert 'input_names = ["incoming_available", "incoming_head", "outgoing_space"]' in line
-# Use generated ABI pins and active state owners. The SAC contract contains
+# Use generated ABI pins and active state owners. The Source ACIR contract contains
 # only the authored ports. HWIR supplies and propagates the domain.
 mailbox = gate / "mailbox_original_body"
 ports = json.loads((mailbox / "cpp/ports.json").read_text())

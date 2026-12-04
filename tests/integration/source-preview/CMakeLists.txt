@@ -59,18 +59,18 @@ function(source_unit stem)
   foreach(_dependency IN LISTS ARGN)
     list(APPEND _interfaces -I "${_units}/${_dependency}")
     list(APPEND _dependencies
-      "${_units}/${_dependency}/${_dependency}.interface.sac"
+      "${_units}/${_dependency}/${_dependency}.interface.acir"
       "${_units}/${_dependency}/unit.json")
   endforeach()
   add_custom_command(
-    OUTPUT "${_directory}/${stem}.sac"
-      "${_directory}/${stem}.interface.sac" "${_directory}/unit.json"
+    OUTPUT "${_directory}/${stem}.acir"
+      "${_directory}/${stem}.interface.acir" "${_directory}/unit.json"
     BYPRODUCTS "${_directory}/${stem}.d"
     DEPFILE "${_directory}/${stem}.d"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
     COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_directory}"
     COMMAND "${CMAKE_COMMAND}" -E env ${_environment}
-      "${Python3_EXECUTABLE}" -m pycircuit.cli compile --ir sac
+      "${Python3_EXECUTABLE}" -m pycircuit.cli compile
       -c "${_src}/${stem}.py" --source-root "${_src}"
       --package-prefix preview ${_interfaces} -o "${_directory}" --replace
     DEPENDS "${_src}/${stem}.py" "${_prepare}" ${_dependencies}
@@ -93,17 +93,17 @@ set(_link_inputs)
 set(_link_dependencies)
 foreach(_stem IN LISTS _stems)
   list(APPEND _link_inputs "${_units}/${_stem}")
-  list(APPEND _link_dependencies "${_units}/${_stem}/${_stem}.sac"
-    "${_units}/${_stem}/${_stem}.interface.sac"
+  list(APPEND _link_dependencies "${_units}/${_stem}/${_stem}.acir"
+    "${_units}/${_stem}/${_stem}.interface.acir"
     "${_units}/${_stem}/unit.json")
 endforeach()
-set(_structured "${CMAKE_BINARY_DIR}/structured")
+set(_structured "${CMAKE_BINARY_DIR}/gfir")
 add_custom_command(OUTPUT "${_structured}/gfir.json"
   BYPRODUCTS "${_structured}/design.gfir.mlir"
   COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
   COMMAND "${CMAKE_COMMAND}" -E env ${_environment}
     "${Python3_EXECUTABLE}" -m pycircuit.cli link ${_link_inputs}
-    --ir structured --target gfir
+    --target gfir
     --top "preview.${PYCIRCUIT_DESIGN}.${_definition_${PYCIRCUIT_DESIGN}}"
     -o "${_structured}" --replace
   DEPENDS ${_link_dependencies} ${_python_sources} "${_design_helper}" "${_prepare}"

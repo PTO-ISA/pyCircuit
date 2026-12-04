@@ -1,4 +1,4 @@
-"""Register pipeline ownership and replay through saved Structured GFIR."""
+"""Register pipeline ownership and replay through saved GFIR."""
 
 from __future__ import annotations
 
@@ -95,18 +95,18 @@ def _publish(tmp_path: Path) -> Path:
     units = tmp_path / "units"
     units.mkdir()
     types, stage, top = (units / stem for stem in SOURCES)
-    _ok(_compile(source, "types.py", types, ir="sac"))
-    _ok(_compile(source, "stage.py", stage, [types], ir="sac"))
+    _ok(_compile(source, "types.py", types))
+    _ok(_compile(source, "stage.py", stage, [types]))
     provider_bytes = [_tree(unit) for unit in (types, stage)]
     bodies = []
     for stem, unit in (("types", types), ("stage", stage)):
         (source / f"{stem}.py").unlink()
         body = unit / _files(unit)["body"]
-        hidden = tmp_path / f"hidden-{stem}.sac"
+        hidden = tmp_path / f"hidden-{stem}.acir"
         body.rename(hidden)
         bodies.append((body, hidden))
     try:
-        _ok(_compile(source, "design_top.py", top, [types, stage], ir="sac"))
+        _ok(_compile(source, "design_top.py", top, [types, stage]))
     finally:
         for body, hidden in bodies:
             hidden.rename(body)
@@ -128,8 +128,6 @@ def _publish(tmp_path: Path) -> Path:
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             *map(str, (types, stage, top)),
             "--top",
             TOP,

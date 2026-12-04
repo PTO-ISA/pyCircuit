@@ -268,15 +268,15 @@ def _direct_program(
 
     scratch.mkdir(parents=True, exist_ok=True)
     program = scratch / "direct.ac"
-    gfir = scratch / "structured"
+    gfir = scratch / "gfir"
     report = scratch / "direct-owner.json"
     command = [harnesses["PYCIRCUIT_LINKER"]]
     for stem in stems:
         command += [
             "--body",
-            str(workspace.units / stem / f"{stem}.sac"),
+            str(workspace.units / stem / f"{stem}.acir"),
             "--header",
-            str(workspace.units / stem / f"{stem}.interface.sac"),
+            str(workspace.units / stem / f"{stem}.interface.acir"),
         ]
     command += [
         "--top",
@@ -340,31 +340,33 @@ def test_compile_publishes_the_four_file_set_and_receipt(
     unit = workspace.units / "types"
     assert sorted(entry.name for entry in unit.iterdir()) == [
         "types.d",
-        "types.interface.sac",
-        "types.sac",
+        "types.interface.acir",
+        "types.acir",
         "unit.json",
     ]
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": "pycircuit-structured-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": "types.sac",
-            "interface": "types.interface.sac",
+            "body": "types.acir",
+            "interface": "types.interface.acir",
             "depfile": "types.d",
         },
     }
     target, prerequisites = _depfile((unit / "types.d").read_text(encoding="utf-8"))
-    assert target == str(unit / "types.sac")
+    assert target == str(unit / "types.acir")
     assert prerequisites == [
         str(workspace.root / "types.py"),
         harnesses["PYCIRCUIT_SOURCE_COMPILER"],
     ]
     # A declaration-only source is published as declarations: it gains no
     # fabricated module, and it exports the declared name.
-    body = (unit / "types.sac").read_text(encoding="utf-8")
-    assert 'sac.stage = "source"' in body
-    assert "sac.module " not in body
-    assert 'name = "Word"' in (unit / "types.interface.sac").read_text(encoding="utf-8")
+    body = (unit / "types.acir").read_text(encoding="utf-8")
+    assert 'ac.source.stage = "source"' in body
+    assert "ac.source.module " not in body
+    assert 'name = "Word"' in (unit / "types.interface.acir").read_text(
+        encoding="utf-8"
+    )
     # Nothing but the unit and its publication control directory is created.
     assert sorted(entry.name for entry in workspace.units.iterdir()) == [
         ".types.pycircuit-publication",
@@ -401,8 +403,8 @@ def test_compile_consumes_a_declaration_provider_through_interface_unit(
     unit = workspace.units / "counter"
     assert sorted(entry.name for entry in unit.iterdir()) == [
         "counter.d",
-        "counter.interface.sac",
-        "counter.sac",
+        "counter.interface.acir",
+        "counter.acir",
         "unit.json",
     ]
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8"))["source"] == {
@@ -410,21 +412,21 @@ def test_compile_consumes_a_declaration_provider_through_interface_unit(
         "path": "counter.py",
     }
     target, prerequisites = _depfile((unit / "counter.d").read_text(encoding="utf-8"))
-    assert target == str(unit / "counter.sac")
+    assert target == str(unit / "counter.acir")
     assert prerequisites == [
         str(workspace.root / "counter.py"),
-        str(workspace.units / "types" / "types.interface.sac"),
+        str(workspace.units / "types" / "types.interface.acir"),
         str(workspace.units / "types" / "unit.json"),
         harnesses["PYCIRCUIT_SOURCE_COMPILER"],
     ]
     # The consumed provider is the managed interface; its body is not a
     # prerequisite and is never opened by this compile.
-    assert str(workspace.units / "types" / "types.sac") not in prerequisites
-    body = (unit / "counter.sac").read_text(encoding="utf-8")
+    assert str(workspace.units / "types" / "types.acir") not in prerequisites
+    body = (unit / "counter.acir").read_text(encoding="utf-8")
     assert 'ac.source_owner = {package = "demo", path = "counter.py"}' in body
-    assert "sac.module @demo.counter.Counter" in body
-    assert "sac.module.import @demo.counter.Counter" in (
-        unit / "counter.interface.sac"
+    assert "ac.source.module @demo.counter.Counter" in body
+    assert "ac.source.module.import @demo.counter.Counter" in (
+        unit / "counter.interface.acir"
     ).read_text(encoding="utf-8")
 
 
@@ -464,8 +466,8 @@ def test_compile_existing_destination_requires_replace(
 
     _ok(replaced)
     after = {entry.name: entry.read_bytes() for entry in unit.iterdir()}
-    assert after["types.interface.sac"] != before["types.interface.sac"]
-    assert "Alias" in (unit / "types.interface.sac").read_text(encoding="utf-8")
+    assert after["types.interface.acir"] != before["types.interface.acir"]
+    assert "Alias" in (unit / "types.interface.acir").read_text(encoding="utf-8")
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8"))["source"] == {
         "package": "demo",
         "path": "types.py",
@@ -636,7 +638,7 @@ def test_link_top_must_name_the_linked_graph_root(
     )
 
     diagnostic = _diagnostic(result, "link")
-    assert f"no supplied SAC unit provides @{top}" in diagnostic
+    assert f"no supplied Source ACIR unit provides @{top}" in diagnostic
     _assert_nothing_published(destination)
 
 
@@ -941,11 +943,11 @@ def test_link_requires_the_full_body_closure_that_compile_does_not(
     _ok(_link(cli_environment, (types, counter), "demo.counter.Counter", destination))
     published = destination.read_bytes()
 
-    body = types / "types.sac"
+    body = types / "types.acir"
     body.unlink()
     assert sorted(entry.name for entry in types.iterdir()) == [
         "types.d",
-        "types.interface.sac",
+        "types.interface.acir",
         "unit.json",
     ]
 

@@ -14,69 +14,6 @@
 using namespace mlir;
 namespace acir::ac::detail {
 
-FailureOr<bool> needsEntryBoundary(const HardwareAnalysis &analysis,
-    const std::function<LogicalResult(uint64_t, Operation *)> &debit) {
-  auto package = analysis.getPackage();
-  auto systems = package.getOps<SystemOp>();
-  if (!llvm::hasSingleElement(systems)) return package.emitOpError("entry normalization requires one System");
-  auto selected = resolveHardwareRootBindings(analysis);
-  if (failed(selected)) return failure();
-  auto root = cast<ModuleOp>(selected->owner);
-  if (root->hasAttr("ac.root_kind")) return false;
-  if (!root.getTypeParameters().empty() || root->hasAttr("ac.reference_parameters"))
-    return root.emitOpError("entry normalization requires ordinary Integer formals");
-  auto closure = [&](ModuleOp start, auto &&visit) -> LogicalResult {
-    SmallVector<ModuleOp> pending;
-    llvm::DenseSet<Operation *> seen;
-    if (failed(debit(16, start))) return failure();
-    pending.push_back(start);
-    while (!pending.empty()) {
-      auto module = pending.pop_back_val();
-      if (failed(debit(16, module))) return failure();
-      if (!seen.insert(module).second) continue;
-      if (failed(visit(module))) return failure();
-      for (Operation &op : module.getBody().front()) {
-        if (failed(debit(8, &op))) return failure();
-        Operation *callee = nullptr;
-        if (auto instance = dyn_cast<InstanceOp>(op)) callee = analysis.resolveCallee(instance);
-        if (auto collection = dyn_cast<CollectionOp>(op)) callee = analysis.resolveCallee(collection);
-        if (auto child = dyn_cast_or_null<ModuleOp>(callee)) {
-          if (failed(debit(8, &op))) return failure();
-          pending.push_back(child);
-        }
-      }
-    }
-    return success();
-  };
-  // Occurrence lifting depends on the complete allocation closure, just as
-  // transaction state analysis does. A fixed wrapper can therefore share a
-  // parameterized state owner without having integer formals of its own.
-  bool transactions = false, integerParameters = false, allocated = false;
-  if (failed(closure(root, [&](ModuleOp module) {
-        integerParameters |= !module.getParameters().empty();
-        for (Operation &op : module.getBody().front()) {
-          if (failed(debit(1, &op))) return failure();
-          transactions |= isa<SourceTransactionOp>(op);
-        }
-        return success();
-      }))) return failure();
-  if (!transactions || !integerParameters) return false;
-  for (auto module : package.getOps<ModuleOp>()) {
-    if (failed(debit(1, module))) return failure();
-    // A distinct closed root must actually allocate the selection. Counting
-    // the selected fixed wrapper's zero-edge closure would admit an adapter
-    // even when it has no external allocating occurrence.
-    if (module == root || !module.getParameters().empty() || !module.getTypeParameters().empty() || module->hasAttr("ac.reference_parameters") ||
-        module->hasAttr("ac.root_kind")) continue;
-    if (failed(closure(module, [&](ModuleOp child) {
-          allocated |= child == root;
-          return success();
-        }))) return failure();
-    if (allocated) return true;
-  }
-  return false;
-}
-
 FailureOr<DictionaryAttr> getEntryBoundaryDomainBindings(
     ModuleOp logical,
     const std::function<LogicalResult(uint64_t, Operation *)> &debit) {
@@ -108,7 +45,7 @@ FailureOr<DictionaryAttr> getEntryBoundaryDomainBindings(
   return bindings.getDictionary(logical.getContext());
 }
 
-LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis, bool normalizedInput,
+LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis,
     const std::function<LogicalResult(uint64_t, Operation *)> &debit) {
   auto package = analysis.getPackage();
   SystemOp system;
@@ -211,7 +148,7 @@ LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis, bool normali
   for (NamedAttribute attr : adapter->getAttrs()) {
     StringRef name = attr.getName().getValue();
     if (llvm::is_contained(ArrayRef<StringRef>{"sym_name", "source_owner", "parameters", "type_parameters", "function_type", "input_names", "output_names", "ac.domain_inputs", "ac.domain_params", "ac.default_domain", "ac.domain_clock_inputs", "ac.port_domains"}, name)) continue;
-    if (!normalizedInput && llvm::is_contained(ArrayRef<StringRef>{"ac.internal_ports", "ac.input_validity", "ac.output_validity", "ac.routed_output_validity", "ac.transaction_wiring", "ac.queue_wiring", "ac.transaction_returns"}, name)) continue;
+    if (llvm::is_contained(ArrayRef<StringRef>{"ac.internal_ports", "ac.input_validity", "ac.output_validity", "ac.routed_output_validity", "ac.transaction_wiring", "ac.queue_wiring", "ac.transaction_returns"}, name)) continue;
     return error() << "unexpected entry boundary declaration metadata: " << name;
   }
   auto logicalLayout = getModulePortLayout(logical);
@@ -242,9 +179,7 @@ LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis, bool normali
   for (Operation &op : body) {
     if (failed(debit(8, &op))) return failure();
     if (auto instance = dyn_cast<InstanceOp>(op)) { child = instance; ++children; }
-    if (normalizedInput && !isa<InstanceOp, YieldOp>(op)) return error() << "normalized entry boundary accepts only canonical child and yield";
-    if (isa<SourceStateOp, SourceMethodOp, SourceTransactionOp, CollectionOp>(
-            op) ||
+    if (isa<CollectionOp>(op) ||
         isa<acir::LogicalStateOpInterface, acir::LogicalStateUpdateOpInterface>(
             op))
       return error() << "entry boundary cannot own storage, collections or source declarations";
@@ -288,8 +223,6 @@ LogicalResult verifyEntryBoundary(const HardwareAnalysis &analysis, bool normali
   }
   if (child.getParameters() != builder.getArrayAttr(actuals)) return error() << "entry boundary canonical literal actuals mismatch";
   unsigned inputs = adapterLayout->sourceInputCount, outputs = adapterLayout->sourceOutputCount;
-  if (normalizedInput && (body.getOperations().size() != 2 || child->getNumOperands() != inputs || child->getNumResults() != outputs ||
-      body.getNumArguments() != inputs || body.back().getNumOperands() != outputs)) return error() << "normalized entry boundary has extra wiring";
   if (child->getNumOperands() < inputs || child->getNumResults() < outputs || body.back().getNumOperands() < outputs) return error() << "entry boundary public wiring is incomplete";
   for (unsigned i = 0; i < inputs; ++i)
     if (child->getOperand(i) != body.getArgument(i)) return error() << "entry boundary public input is not directly connected";

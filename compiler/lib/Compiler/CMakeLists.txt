@@ -1,5 +1,4 @@
 add_acir_library(ACIRSourceCompiler SOURCES
-  AnchorArtifact.cpp
   ExecutionProjection.cpp
   FixedUnsignedDivRemLowering.cpp
   NumericLowering.cpp
@@ -10,11 +9,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   PythonImportRecords.cpp
   SourceHeaderRegistry.cpp
   SourceHeaderHelpers.cpp
-  SourceBodySnapshots.cpp
-  SourceDependencies.cpp
   SourceDeclarationContext.cpp
-  SourceEntryBoundary.cpp
-  SourceLink.cpp
   StructuredLink.cpp
   StructuredExecutionProjection.cpp
   StructuredHelperInlining.cpp
@@ -29,18 +24,13 @@ add_acir_library(ACIRSourceCompiler SOURCES
   TableQueryStages.cpp
   LINK_LIBRARIES
     ACIRDialect
-    SACDialect
     ACIRAnalysis
-    GFIRValidation
     HWIRValidation
-    ACIRToGFIR
     GFIRToHWIR
-    ACIRTransforms
     MLIRArithDialect
     MLIRFuncDialect
     MLIRParser
     MLIRPass
-    MLIRSCFDialect
 )
 target_include_directories(ACIRSourceCompiler PUBLIC
   "$<BUILD_INTERFACE:${PYCIRCUIT_SOURCE_DIR}/lib>"

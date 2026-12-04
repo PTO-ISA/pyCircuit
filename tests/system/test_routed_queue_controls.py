@@ -1,4 +1,4 @@
-"""Exercise atomic Queue admission and portable Structured GFIR."""
+"""Exercise atomic Queue admission and portable GFIR."""
 
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ def _compile_queue_add(source, unit):
             str(source),
             "--package-prefix",
             "checks",
-            "--ir",
-            "sac",
             "-o",
             str(unit),
         )
@@ -36,15 +34,13 @@ def _compile_queue_add(source, unit):
 def test_structured_queue_add_waits_for_both_operands(tmp_path):
     unit = tmp_path / "unit"
     _compile_queue_add(FIXTURE, unit)
-    linked = tmp_path / "structured"
+    linked = tmp_path / "gfir"
     _ok(
         _cli(
             "link",
             str(unit),
             "--top",
             TOP,
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             "-o",
@@ -111,22 +107,20 @@ def test_saved_queue_add_controls_refine_without_source(tmp_path):
     shutil.copy2(FIXTURE / SOURCE, source)
     unit = tmp_path / "unit"
     _compile_queue_add(source, unit)
-    linked = tmp_path / "structured"
+    linked = tmp_path / "gfir"
     _ok(
         _cli(
             "link",
             str(unit),
             "--top",
             TOP,
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             "-o",
             str(linked),
         )
     )
-    portable = tmp_path / "relocated" / "structured"
+    portable = tmp_path / "relocated" / "gfir"
     shutil.copytree(linked, portable)
     original = {path.name: path.read_bytes() for path in portable.iterdir()}
     assert set(original) == {"design.gfir.mlir", "gfir.json"}
@@ -137,8 +131,6 @@ def test_saved_queue_add_controls_refine_without_source(tmp_path):
             str(unit),
             "--top",
             TOP,
-            "--ir",
-            "structured",
             "--target",
             "final",
             "-o",

@@ -110,8 +110,6 @@ def test_structured_fixed_range_controls_use_same_cycle_candidates(tmp_path):
     _ok(
         _cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             str(source),
             "--source-root",
@@ -126,8 +124,6 @@ def test_structured_fixed_range_controls_use_same_cycle_candidates(tmp_path):
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.counter.Counter",
@@ -225,13 +221,11 @@ def test_structured_for_preserves_source_scf_control_columns(tmp_path):
     filename = "scf_for_control_bench.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit, ir="sac"))
+    _ok(_compile(source, filename, unit))
     final = tmp_path / "for-control.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_for_control_bench.ExerciseScfForControl",
@@ -284,14 +278,12 @@ def test_break_continue_and_loop_else_preserve_same_cycle_state(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "scf_control_bench.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "scf_control_bench.py", unit, ir="sac"))
+    _ok(_compile(source, "scf_control_bench.py", unit))
     gfir = tmp_path / "gfir"
     final = tmp_path / "scf-control.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_control_bench.ExerciseScfControl",
@@ -386,17 +378,15 @@ def test_nested_for_values_bindings_and_nearest_control_from_one_final(
     provider, bench = tmp_path / "provider", tmp_path / "bench"
     providers = []
     if system != "ExerciseNestedRule":
-        _ok(_compile(source, provider_name, provider, ir="sac"))
+        _ok(_compile(source, provider_name, provider))
         providers.append(provider)
-    _ok(_compile(source, bench_name, bench, providers, ir="sac"))
+    _ok(_compile(source, bench_name, bench, providers))
     final = tmp_path / "nested-for.ac"
     top = f"checks.{filename}.{system}"
     gfir = tmp_path / "gfir"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             *(str(unit) for unit in providers),
             str(bench),
             "--top",
@@ -455,13 +445,11 @@ def test_loop_else_boundary_values_and_snapshots_from_one_final(tmp_path):
     filename = "scf_else_boundaries.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit, ir="sac"))
+    _ok(_compile(source, filename, unit))
     final = tmp_path / "else-boundaries.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_else_boundaries.ExerciseLoopElseBoundaries",
@@ -547,7 +535,7 @@ def test_loop_else_rejections_preserve_published_unit(tmp_path, body, diagnostic
     suffix = "@ac.module\ndef Top(value: ac.u8) -> ac.u8:\n    return evaluate(value)\n"
     design.write_text(prefix + "    return value\n" + suffix)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit, ir="sac"))
+    _ok(_compile(source, design.name, unit))
     before = {
         p.relative_to(unit): p.read_bytes() for p in unit.rglob("*") if p.is_file()
     }
@@ -555,8 +543,6 @@ def test_loop_else_rejections_preserve_published_unit(tmp_path, body, diagnostic
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.rejected_else.Top",
@@ -570,8 +556,6 @@ def test_loop_else_rejections_preserve_published_unit(tmp_path, body, diagnostic
     design.write_text(prefix + body + suffix)
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -645,13 +629,11 @@ def Top(limit: ac.u2, stop: ac.u1) -> ac.u2:
 """
     source.write_text(text)
     unit = tmp_path / "unit"
-    _ok(_compile(tmp_path, source.name, unit, ir="sac"))
+    _ok(_compile(tmp_path, source.name, unit))
     graph = tmp_path / "gfir"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.progress.Top",
@@ -676,8 +658,6 @@ def Top(limit: ac.u2, stop: ac.u1) -> ac.u2:
     for output, replace in ((fresh, ()), (unit, ("--replace",))):
         rejected = _cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             str(source),
             "--source-root",
@@ -699,13 +679,11 @@ def test_loop_else_failure_discards_state_clocks_and_observations(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "scf_else_failure.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "scf_else_failure.py", unit, ir="sac"))
+    _ok(_compile(source, "scf_else_failure.py", unit))
     final = tmp_path / "loop-else-failure.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_else_failure.LoopElseFailure",
@@ -789,13 +767,11 @@ def test_inferred_loop_else_returns_reload_and_execute(tmp_path):
     filename = "scf_else_returns.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit, ir="sac"))
+    _ok(_compile(source, filename, unit))
     final = tmp_path / "else-returns.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_else_returns.ExerciseElseReturns",
@@ -937,13 +913,11 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     suffix = "@ac.module\ndef Top(value: ac.u8) -> ac.u8:\n    return evaluate(value)\n"
     design.write_text(prefix + "    return value\n" + suffix)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit, ir="sac"))
+    _ok(_compile(source, design.name, unit))
     final = tmp_path / "protected.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.else_admission.Top",
@@ -965,8 +939,6 @@ def test_loop_else_return_and_nesting_rejections_preserve_outputs(
     design.write_text(prefix + body + suffix)
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -1021,13 +993,11 @@ def test_conditional_loop_else_reserves_its_branch_occurrence(tmp_path):
     flat_if = "    if True:\n        pass\n"
     design.write_text(prefix + flat_if + finish)
     unit = tmp_path / "unit"
-    _ok(_compile(source, design.name, unit, ir="sac"))
+    _ok(_compile(source, design.name, unit))
     final = tmp_path / "protected.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.budget_else.Top",
@@ -1049,8 +1019,6 @@ def test_conditional_loop_else_reserves_its_branch_occurrence(tmp_path):
     design.write_text(prefix + flat_if * (occurrence_limit - 1) + finish)
     rejected = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(design),
         "--source-root",
@@ -1098,17 +1066,15 @@ def test_body_while_and_sequential_else_release_nesting_budget(tmp_path):
     (source / filename).write_text(text.replace(clause, clause * repetitions))
     # Admission owns the active-depth cap. Later independent link-proof budgets
     # need not accept this many clauses; execute the small control separately.
-    _ok(_compile(source, filename, tmp_path / "many-clauses-unit", ir="sac"))
+    _ok(_compile(source, filename, tmp_path / "many-clauses-unit"))
     (source / filename).write_text(text)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit, ir="sac"))
+    _ok(_compile(source, filename, unit))
     gfir = tmp_path / "gfir"
     final = tmp_path / "while-controls.ac"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(unit),
             "--top",
             "checks.scf_while_controls.ExerciseWhileControls",
@@ -1167,11 +1133,9 @@ def test_native_conditional_else_charges_active_branch_nesting(tmp_path):
     )
     captured = _capture_source_file(source, source_root=tmp_path)
     transport = tmp_path / "capture.mlir"
-    outputs = [tmp_path / "body.sac", tmp_path / "interface.sac"]
+    outputs = [tmp_path / "body.acir", tmp_path / "interface.acir"]
     command = [
         os.environ["PYCIRCUIT_SOURCE_COMPILER"],
-        "--ir",
-        "sac",
         "--capture",
         str(transport),
         "--package",

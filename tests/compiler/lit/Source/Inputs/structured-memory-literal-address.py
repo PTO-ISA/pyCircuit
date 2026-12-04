@@ -63,10 +63,8 @@ def compile_case(name, body):
             str(folder),
             "--package-prefix",
             f"literal_{name}",
-            "--ir",
-            "sac",
             "-o",
-            str(folder / "sac"),
+            str(folder / "acir"),
         ],
         cwd=folder,
         env=env,
@@ -79,14 +77,14 @@ def compile_case(name, body):
     )
     assert result.returncode == 0, commands[-1]
     assert "Traceback" not in result.stderr, commands[-1]
-    text = (folder / "sac" / "store.sac").read_text()
-    return text[text.index("sac.rule @access") :]
+    text = (folder / "acir" / "store.acir").read_text()
+    return text[text.index("ac.source.rule @access") :]
 
 
 def operands(rule, interface):
     # The operands of the one call of the access Rule, and whether each is
     # a literal, with its value.
-    call = re.search(r'sac\.call %\S+\["' + interface + r'"\]\(([^)]*)\)', rule)
+    call = re.search(r'ac\.source\.call %\S+\["' + interface + r'"\]\(([^)]*)\)', rule)
     assert call, rule
     found = []
     for operand in call.group(1).split(", "):

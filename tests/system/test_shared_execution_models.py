@@ -271,8 +271,6 @@ def run(
         str(toolchain / "bin/pycircuit"),
         "run",
         str(EXAMPLE),
-        "--ir",
-        "structured",
         "--execution",
         strategy,
         "--model",
@@ -317,9 +315,9 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
         for target in ("cpp", "verilog"):
             directory = tmp_path / f"{strategy}-{target}"
             run(toolchain, directory, profile, rows, strategy, target)
-            assert (directory / "structured/design.gfir.mlir").is_file()
-            manifest = json.loads((directory / "structured/gfir.json").read_text())
-            assert manifest["kind"] == "pycircuit-structured-gfir"
+            assert (directory / "gfir/design.gfir.mlir").is_file()
+            manifest = json.loads((directory / "gfir/gfir.json").read_text())
+            assert manifest["kind"] == "pycircuit-gfir"
             results[strategy, target] = compare(directory, expected[strategy])
         assert (tmp_path / f"{strategy}-cpp/bench.ac").read_bytes() == (
             tmp_path / f"{strategy}-verilog/bench.ac"
@@ -429,8 +427,6 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
 
     compile_args = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -443,8 +439,6 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
     ]
     link_args = [
         "link",
-        "--ir",
-        "structured",
         str(unit),
         "--top",
         "projection.model.TimedDigestPipeline",

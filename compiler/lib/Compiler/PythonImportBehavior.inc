@@ -255,13 +255,10 @@ Importer::prepareMatch(const AstNode &statement, OpBuilder &at,
 LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
                                        FlatSymbolRefAttr ownerSymbol,
                                        BranchEnvironment &environment,
-                                       llvm::StringSet<> &owners,
-    llvm::function_ref<LogicalResult(const AstNode &, OpBuilder &, BranchEnvironment &)> emitArm,
-    llvm::StringMap<Instance *> *sourceInstances) {
+                                       llvm::StringSet<> &owners) {
   BranchEnvironment incoming = environment;
   llvm::StringMap<Instance *> noInstances;
-  auto &instances = sourceInstances          ? *sourceInstances
-                    : activeModuleStatements ? activeModuleStatements->instances
+  auto &instances = activeModuleStatements ? activeModuleStatements->instances
                     : activeRule && activeRule->instances
                         ? *activeRule->instances
                         : noInstances;
@@ -270,38 +267,6 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     return failure();
   auto *syntax = &prepared->arms;
   auto &predicates = prepared->predicates;
-  auto subjectSite = statement.child("subject");
-  if (emitArm) {
-    std::function<LogicalResult(size_t, OpBuilder &, BranchEnvironment &)> lower;
-    lower = [&](size_t index, OpBuilder &at, BranchEnvironment &environment) -> LogicalResult {
-      if (index == syntax->size()) return success();
-      const auto &arm = (*syntax)[index];
-      if (arm.catchAll) return emitArm(arm.originalSite, at, environment);
-      if (failed(chargeLoopDescriptorWork(arm.originalSite, "source match branch")) ||
-          failed(reserveSourceEnvironmentCopies(arm.originalSite, environment))) return failure();
-      auto predicate = predicateView(predicates[index], arm.originalSite, ownerSymbol);
-      if (failed(predicate)) return failure();
-      auto branch = cast<ac::SourceBranchOp>(createOp(at,
-          arm.originalSite.location(b.getContext(), source.path),
-          ac::SourceBranchOp::getOperationName(), {predicate->value}, {},
-          {at.getNamedAttr("occurrence", sourceOccurrence(at, ownerSymbol, arm.originalSite)),
-           at.getNamedAttr("ac.condition_location", sourceSpan(at, source.path, subjectSite))}, 2));
-      branch.getThenRegion().push_back(new Block());
-      branch.getElseRegion().push_back(new Block());
-      OpBuilder thenAt = OpBuilder::atBlockEnd(&branch.getThenRegion().front());
-      OpBuilder elseAt = OpBuilder::atBlockEnd(&branch.getElseRegion().front());
-      BranchEnvironment yes = environment, no = environment;
-      if (failed(emitArm(arm.originalSite, thenAt, yes)) ||
-          failed(lower(index + 1, elseAt, no))) return failure();
-      auto joined = joinBranches(*predicate, environment, yes, no, arm.originalSite,
-                                  at, ownerSymbol, branch);
-      if (failed(joined)) return failure();
-      environment = std::move(*joined);
-      return success();
-    };
-    environment = std::move(incoming);
-    return lower(0, at, environment);
-  }
   SmallVector<BranchEnvironment> environments;
   Value remaining;
   if (incoming.continuation) {
@@ -1797,8 +1762,7 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
     fact(item.second);
   slots(activeSourceExpansion.size());
   if (activeRule) {
-    slots(activeRule->domains.size() + activeRule->checks.size() +
-          activeRule->deferredObservations.size() +
+    slots(activeRule->domains.size() +
           activeRule->bindingValues.size() +
           activeRule->structuralTargets.size() + 16);
     path(activeRule->binding);
@@ -1806,14 +1770,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
       text(domain.formal);
       path(domain.assignment);
       path(domain.occurrence);
-    }
-    for (const auto &check : activeRule->checks) {
-      path(check.statement);
-      path(check.observationRule);
-    }
-    for (const auto &entry : activeRule->deferredObservations) {
-      path(entry.first);
-      path(entry.second);
     }
     if (activeRule->instances)
       for (const auto &entry : *activeRule->instances) {
@@ -2021,10 +1977,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
       return !activeRule;
     bool same =
         activeRule->domains.size() == savedEvaluation->domains.size() &&
-        activeRule->checks.size() == savedEvaluation->checks.size() &&
-        activeRule->deferredObservations.size() ==
-            savedEvaluation->deferredObservations.size() &&
-        activeRule->observationEntries == savedEvaluation->observationEntries &&
         activeRule->instances == savedEvaluation->instances &&
         activeRule->outputs == savedEvaluation->outputs &&
         activeRule->target == savedEvaluation->target &&
@@ -2045,23 +1997,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
           !sameSourceSite(current.occurrence, saved.occurrence) ||
           current.maskType != saved.maskType || current.index != saved.index ||
           current.mask != saved.mask)
-        return false;
-    for (auto [current, saved] :
-         llvm::zip(activeRule->checks, savedEvaluation->checks))
-      if (!sameSourceSite(current.statement, saved.statement) ||
-          current.condition != saved.condition || current.path != saved.path ||
-          current.message != saved.message ||
-          current.observationKind != saved.observationKind ||
-          current.observationSpec != saved.observationSpec ||
-          !sameSourceSite(current.observationRule, saved.observationRule) ||
-          current.observationValues != saved.observationValues ||
-          current.observationCarriesValue != saved.observationCarriesValue)
-        return false;
-    for (auto [current, saved] :
-         llvm::zip(activeRule->deferredObservations,
-                   savedEvaluation->deferredObservations))
-      if (!sameSourceSite(current.first, saved.first) ||
-          !sameSourceSite(current.second, saved.second))
         return false;
     if (savedEvaluation->instances) {
       if (savedEvaluation->instances->size() != savedInstances.size())
@@ -2131,20 +2066,6 @@ LogicalResult Importer::lowerLiteralFor(const AstNode &statement, OpBuilder &at,
   return success();
 }
 
-bool Importer::isModuleInstanceHandle(Value value) const {
-  auto instance =
-      value ? value.getDefiningOp<ac::InstanceOp>() : ac::InstanceOp();
-  if (!instance)
-    return false;
-  auto site = directCallSites.find(instance.getOccurrence());
-  // Tuple elements are independent ordinary data bindings. A whole scalar or
-  // Struct call result retains its instance identity, including direct aliases.
-  return site != directCallSites.end() &&
-         site->second.op == instance.getOperation() && site->second.bound &&
-         site->second.callee &&
-         site->second.callee->returnShape != ReturnShape::Tuple;
-}
-
 LogicalResult
 Importer::validateModuleStatement(const AstNode &statement,
                                   const ModuleStatementContext &context) {
@@ -2179,14 +2100,13 @@ Importer::validateModuleStatement(const AstNode &statement,
       return forEachAssignmentLeaf(
           lhs, [&](const AstNode &leaf) -> LogicalResult {
             StringRef name = assignmentRoot(leaf);
-            bool boundInstance =
-                isModuleInstanceHandle(context.values.lookup(name));
+            Value value = context.values.lookup(name);
+            bool boundInstance = value && isa<ac::ModuleRefType>(value.getType());
             if (name.empty() || boundInstance ||
                 context.protectedNames.contains(name) ||
                 context.instances.contains(name) || names.contains(name) ||
                 structs.contains(name) || enums.contains(name) ||
-                queueResultNames.contains(name) ||
-                memoryResultNames.contains(name) || name == "pyc_clk" ||
+                name == "pyc_clk" ||
                 name == "pyc_rst")
               return mlir::emitError(leaf.location(b.getContext(), source.path))
                      << "Module ordinary assignment cannot write a persistent "
@@ -2342,112 +2262,29 @@ LogicalResult Importer::ifStatement(
     const BranchStatementContext &context,
     llvm::function_ref<LogicalResult(const AstNode &, StringRef, OpBuilder &,
                                      BranchEnvironment &)> emitArm) {
-  bool transactional = context.effects != nullptr;
-  std::string reason;
-  if (transactional && !queryBudget.enter(reason))
-    return mlir::emitError(statement.location(b.getContext(), source.path))
-           << "source branch: " << reason;
-  auto leave = llvm::scope_exit([&] {
-    if (transactional)
-      queryBudget.leave();
-  });
-  if (transactional &&
-      failed(chargeLoopDescriptorWork(statement, "source branch statement")))
-    return failure();
-  auto guard = [&]() {
-    bool wasPure = context.effects && context.effects->pureExpression;
-    if (context.effects)
-      context.effects->pureExpression = true;
-    auto restore = llvm::scope_exit([&] {
-      if (context.effects)
-        context.effects->pureExpression = wasPure;
-    });
-    return expression(statement.child("test"), at, context.symbol,
-                      environment.values, context.instances);
-  }();
+  auto guard = expression(statement.child("test"), at, context.symbol,
+                          environment.values, context.instances);
   if (failed(guard))
     return failure();
   auto predicate = predicateView(*guard, statement.child("test"), context.symbol);
   if (failed(predicate))
     return failure();
-  if (transactional) {
-    // Source captures retain their declaration authority before any arm copies.
-    // Ordinary Module entries seed their boundaries in moduleStatement instead.
-    for (const auto &binding : environment.values) {
-      if (environment.boundaries.contains(binding.first()))
-        continue;
-      TableQueryCharge charge;
-      bool fits = TableQueryBudget::add(charge, TableQueryResource::Slots, 16) &&
-                  TableQueryBudget::add(charge, TableQueryResource::Work, 2) &&
-                  TableQueryBudget::addProduct(
-                      charge, TableQueryResource::ConstantBytes, 2,
-                      binding.first().size());
-      for (const AstStep &step : statement.path)
-        fits &= TableQueryBudget::add(charge, TableQueryResource::Slots, 8) &&
-                TableQueryBudget::add(charge, TableQueryResource::Work, 1) &&
-                TableQueryBudget::add(charge, TableQueryResource::ConstantBytes,
-                                      step.field.size());
-      if (!fits || !queryBudget.reserve(charge, reason))
-        return mlir::emitError(statement.location(b.getContext(), source.path))
-               << "source branch capture binding: "
-               << (fits ? reason : "binding storage counter exhausted");
-      environment.boundaries[binding.first()] =
-          inferredBoundary(binding.first(), binding.second, statement);
-    }
-  }
-  // Keep the existing transaction empty-else optimization and ordinary copy
-  // policy. Both paths hand immutable entry/arm environments to one join.
-  bool unchangedElse = transactional && statement.array("orelse").empty();
-  if ((transactional || context.module) &&
-      failed(reserveSourceEnvironmentCopies(statement, environment, nullptr,
-                                             nullptr, unchangedElse ? 1 : 2)))
+  if (context.module &&
+      failed(reserveSourceEnvironmentCopies(statement, environment)))
     return failure();
-  BranchEnvironment yes = environment;
-  std::optional<BranchEnvironment> materializedElse;
-  if (!unchangedElse)
-    materializedElse.emplace(environment);
-  const BranchEnvironment &no = unchangedElse ? environment : *materializedElse;
-  ac::SourceBranchOp branch;
-  OpBuilder thenAt = at, elseAt = at;
-  if (transactional) {
-    TableQueryCharge charge;
-    bool fits = TableQueryBudget::add(charge, TableQueryResource::Occurrences, 1) &&
-                TableQueryBudget::add(charge, TableQueryResource::Operations, 4) &&
-                TableQueryBudget::add(charge, TableQueryResource::Slots, 12) &&
-                TableQueryBudget::add(charge, TableQueryResource::Work, 4);
-    if (!fits || !queryBudget.reserve(charge, reason))
-      return mlir::emitError(statement.location(b.getContext(), source.path))
-             << "source branch construction: "
-             << (fits ? reason : "operation storage counter exhausted");
-    branch = cast<ac::SourceBranchOp>(createOp(
-        at, statement.location(b.getContext(), source.path),
-        ac::SourceBranchOp::getOperationName(), {predicate->value}, {},
-        {at.getNamedAttr("occurrence", sourceOccurrence(at, context.symbol, statement)),
-         at.getNamedAttr("ac.condition_location",
-                         sourceSpan(at, source.path, statement.child("test")))}, 2));
-    branch.getThenRegion().push_back(new Block());
-    branch.getElseRegion().push_back(new Block());
-    thenAt = OpBuilder::atBlockEnd(&branch.getThenRegion().front());
-    elseAt = OpBuilder::atBlockEnd(&branch.getElseRegion().front());
-  } else if (environment.continuation) {
+  BranchEnvironment yes = environment, no = environment;
+  if (environment.continuation) {
     auto opposite = checkNot(*guard, statement, at, context.symbol);
     if (failed(opposite) ||
         failed(enterCheckBranch(yes, *guard, statement, at, context.symbol)) ||
-        failed(enterCheckBranch(*materializedElse, *opposite, statement, at,
-                                context.symbol)))
+        failed(enterCheckBranch(no, *opposite, statement, at, context.symbol)))
       return failure();
-    thenAt = at;
-    elseAt = at;
   }
-  if (failed(emitArm(statement, "body", thenAt, yes)) ||
-      (!unchangedElse &&
-       failed(emitArm(statement, "orelse", elseAt, *materializedElse))))
-    return failure();
-  if (transactional &&
-      failed(reserveSourceEnvironmentCopies(statement, environment, &yes, &no)))
+  if (failed(emitArm(statement, "body", at, yes)) ||
+      failed(emitArm(statement, "orelse", at, no)))
     return failure();
   auto joined = joinBranches(*predicate, environment, yes, no, statement, at,
-                              context.symbol, branch);
+                             context.symbol);
   if (failed(joined))
     return failure();
   environment = std::move(*joined);
@@ -2495,11 +2332,8 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
         continue;
       }
     }
-    if (stmt.kind() == "Assert") {
-      if (failed(captureSourceCheck(stmt, at, symbol, environment)))
-        return failure();
-      continue;
-    }
+    if (stmt.kind() == "Assert")
+      return mlir::emitError(loc) << "a pure value helper cannot perform an assertion";
     if (activeRule && activeRule->structural && stmt.kind() == "Expr") {
       auto call = stmt.child("value");
       auto function = call.kind() == "Call" ? call.child("func") : AstNode();
@@ -2510,58 +2344,10 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
           return failure();
         continue;
       }
-      StringRef callee =
-          call.kind() == "Call" && call.child("func").kind() == "Name"
-              ? call.child("func").string("id")
-              : StringRef();
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "log"))
-        callee = "log";
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "report"))
-        callee = "report";
-      if (parent.kind() == "FunctionDef" &&
-          (callee == "log" || callee == "report")) {
-        // A structural rule does not lower its own observations: `ac.observe`
-        // requires module placement, so the module-level instrumentation pass
-        // republishes every site from the same rule body. Record the site so
-        // that pass must prove it published it; a source observation may not
-        // disappear because two readings of one rule body disagreed.
-        activeRule->deferredObservations.push_back({parent, stmt});
-        continue;
-      }
       return error() << "unsupported expression statement in pure rule";
     }
-    // A `log`/`report` statement in a behavioral rule body. The observation
-    // value is a rule-local SSA value, so it leaves the rule on the existing
-    // result suffix -- the same route a source assertion already takes -- and
-    // publishSourceChecks creates the module-placed `ac.observe` once the rule
-    // operation exists. An observation carries an unconditional path, so a
-    // branch-nested site stays unsupported and is named here.
-    if (activeRule && !activeRule->structural && stmt.kind() == "Expr") {
-      auto call = stmt.child("value");
-      StringRef callee =
-          call.kind() == "Call" && call.child("func").kind() == "Name"
-              ? call.child("func").string("id")
-              : StringRef();
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "log"))
-        callee = "log";
-      if (call.kind() == "Call" && intrinsic(call.child("func"), "report"))
-        callee = "report";
-      if (callee == "log" || callee == "report") {
-        if (parent.kind() != "FunctionDef")
-          return mlir::emitError(loc)
-                 << callee
-                 << " observation must be an unconditional rule statement";
-        if (failed(
-                captureRuleObservation(parent, stmt, at, symbol, environment)))
-          return failure();
-        continue;
-      }
-    }
     if (stmt.kind() == "For") {
-      auto lowered = structuredSource
-                         ? structuredForStatement(stmt, at, symbol, environment)
-                         : lowerLiteralFor(stmt, at, symbol, environment, owners);
-      if (failed(lowered))
+      if (failed(structuredForStatement(stmt, at, symbol, environment)))
         return failure();
       continue;
     }
@@ -2665,742 +2451,5 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
       writes[name] = *normalized;
     }
   }
-  return success();
-}
-
-LogicalResult Importer::predeclareStructuralInstances(
-    ModuleDecl &decl, OpBuilder &at, SmallVectorImpl<Instance> &structuralStorage,
-    llvm::StringMap<Instance *> &structuralInstances) {
-  size_t capacity = decl.references ? decl.references.size() : 0;
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto stmt = decl.node.item("body", i);
-    if (stmt.kind() == "Assign" && stmt.array("targets").size() == 1 &&
-        stmt.child("value").kind() == "Call")
-      ++capacity;
-  }
-  structuralStorage.reserve(capacity);
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto stmt = decl.node.item("body", i);
-    if (stmt.kind() != "Assign" || stmt.array("targets").size() != 1 ||
-        stmt.item("targets", 0).kind() != "Name")
-      continue;
-    auto call = stmt.child("value");
-    if (!moduleCall(call))
-      continue;
-    auto binding = lookupBinding(call.child("func"));
-    if (!binding || binding->category != BindingCategory::Module)
-      continue;
-    auto primitive = dyn_cast_or_null<ac::ModuleImportOp>(binding->declaration);
-    auto primitiveKind =
-        primitive ? primitive.getPrimitiveKindAttr() : StringAttr();
-    // Canonical storage leaves keep their raw structural constructor and
-    // explicit pin binding, including inside ordinary typed Modules.
-    bool trustedStorageLeaf = binding->builtin &&
-                              headers.isTrustedBuiltin(primitive) &&
-                              primitiveKind &&
-                              (primitiveKind.getValue() == "dff" ||
-                               primitiveKind.getValue() == "dffe" ||
-                               primitiveKind.getValue() == "sync_mem" ||
-                               primitiveKind.getValue() == "sync_mem_dp" ||
-                               primitiveKind.getValue() == "byte_mem");
-    if (!decl.system && !trustedStorageLeaf)
-      continue;
-    bool callable = false;
-    if (auto found = local.find(call.child("func").string("id"));
-        found != local.end())
-      callable = llvm::any_of(modules[found->second].sourceCallAttrs,
-                              [](NamedAttribute attr) {
-                                return attr.getName() == "ac.return_form";
-                              });
-    else {
-      auto view = headers.lookupModule(binding->symbol);
-      callable = view && view.hasSourceCallContract();
-    }
-    if (callable)
-      continue;
-    if (decl.system &&
-        (!call.array("args").empty() || !call.array("keywords").empty()))
-      return error() << "structural module declaration requires an empty "
-                        "constructor; bind authored inputs in a rule";
-    DictionaryAttr calleeAttrs = binding->declaration
-                                     ? binding->declaration->getAttrDictionary()
-                                     : DictionaryAttr();
-    if (!calleeAttrs) {
-      auto found = local.find(call.child("func").string("id"));
-      if (found == local.end())
-        return error() << "structural module declaration has no provider";
-      auto attrs = moduleSignatureAttrs(modules[found->second]);
-      if (failed(attrs))
-        return failure();
-      calleeAttrs = *attrs;
-    }
-    if (calleeAttrs.getAs<StringAttr>("ac.root_kind"))
-      return error() << "@system is root-only and cannot be instantiated as "
-                        "a child";
-    auto signature = dyn_cast<FunctionType>(
-        calleeAttrs.getAs<TypeAttr>("function_type").getValue());
-    auto inputNames = calleeAttrs.getAs<ArrayAttr>("input_names");
-    auto outputNames = calleeAttrs.getAs<ArrayAttr>("output_names");
-    if (!signature || !inputNames || !outputNames ||
-        inputNames.size() != signature.getNumInputs() ||
-        outputNames.size() != signature.getNumResults())
-      return error() << "structural module declaration has invalid signature";
-    Instance instance;
-    instance.name = stmt.item("targets", 0).string("id").str();
-    if (nestedRuleBinding(instance.name))
-      return error() << "module instance conflicts with nested Rule";
-    instance.node = stmt;
-    instance.callee = binding->symbol;
-    instance.declaration = binding->declaration;
-    auto parameters = bindParameters(calleeAttrs, call, decl.symbol);
-    auto typeArguments = bindTypeArguments(calleeAttrs, call, decl.symbol);
-    if (failed(parameters) || failed(typeArguments))
-      return failure();
-    instance.parameters = std::move(*parameters);
-    instance.typeArguments = std::move(*typeArguments);
-    auto appendPorts = [&](ArrayAttr names, TypeRange types,
-                           SmallVectorImpl<Port> &ports) -> LogicalResult {
-      for (auto [name, formalType] : llvm::zip(names, types)) {
-        auto type = substitute(formalType, calleeAttrs, instance.parameters,
-                               instance.typeArguments);
-        if (failed(type))
-          return failure();
-        std::optional<ac::detail::ValueKind> kind;
-        bool fixed = false;
-        if (auto formal = dyn_cast<ac::TypeParamType>(formalType)) {
-          for (size_t i = 0; i < call.array("keywords").size(); ++i) {
-            auto keyword = call.item("keywords", i);
-            auto actualName = dyn_cast_or_null<StringAttr>(keyword.get("arg"));
-            if (actualName == formal.getName()) {
-              kind = annotationKind(keyword.child("value"));
-              fixed = fixedAnnotation(keyword.child("value"));
-            }
-          }
-        } else if (!decl.system) {
-          // The authenticated primitive contract distinguishes controls from
-          // address/strobe bit vectors, independently of their actual widths.
-          StringRef port = cast<StringAttr>(name).getValue();
-          bool control = primitiveKind.getValue() == "dff" ||
-                         primitiveKind.getValue() == "dffe" ||
-                         llvm::is_contained(ArrayRef<StringRef>{
-                             "clk", "rst", "ren", "ren0", "ren1", "wvalid",
-                             "rlive", "rlive0", "rlive1"}, port);
-          if (control) kind = ac::detail::ValueKind::Boolean;
-          else fixed = true;
-        }
-        ports.push_back(
-            {cast<StringAttr>(name).getValue().str(), *type, stmt, kind, fixed});
-      }
-      return success();
-    };
-    if (failed(
-            appendPorts(inputNames, signature.getInputs(), instance.inputs)) ||
-        failed(
-            appendPorts(outputNames, signature.getResults(), instance.outputs)))
-      return failure();
-    if (auto domain = calleeAttrs.getAs<DictionaryAttr>("ac.domain_inputs")) {
-      instance.clockInput =
-          domain.getAs<IntegerAttr>("clock").getValue().getZExtValue();
-      instance.resetInput =
-          domain.getAs<IntegerAttr>("reset").getValue().getZExtValue();
-    }
-    SmallVector<Type> resultTypes;
-    for (const Port &output : instance.outputs)
-      resultTypes.push_back(output.type);
-    instance.op = createOp(
-        at, stmt.location(b.getContext(), source.path),
-        ac::InstanceOp::getOperationName(), {}, resultTypes,
-        {at.getNamedAttr("instance_name", at.getStringAttr(instance.name)),
-         at.getNamedAttr("callee", instance.callee),
-         at.getNamedAttr("parameters", at.getArrayAttr(instance.parameters)),
-         at.getNamedAttr("type_arguments",
-                         at.getArrayAttr(instance.typeArguments)),
-         at.getNamedAttr("occurrence",
-                         sourceOccurrence(at, decl.symbol, stmt))});
-    if (!decl.system)
-      for (auto [output, port] :
-           llvm::zip(instance.op->getResults(), instance.outputs)) {
-        remember(output, port.sourceKind);
-        if (port.fixedBits) fixedValues.insert(output);
-      }
-    structuralCallSites.insert(sourceOccurrence(at, decl.symbol, call));
-    structuralStorage.push_back(std::move(instance));
-    structuralInstances[structuralStorage.back().name] =
-        &structuralStorage.back();
-  }
-  return success();
-}
-
-LogicalResult Importer::emitBehavioral(ModuleDecl &decl) {
-  auto savedRules = behavioralRules;
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto statement = decl.node.item("body", i);
-    if (statement.kind() == "FunctionDef" && hasDecorator(statement, "rule"))
-      behavioralRules[statement.string("name")] = statement;
-  }
-  auto restoreRules = llvm::scope_exit([&] { behavioralRules = std::move(savedRules); });
-  auto signature = moduleSignatureAttrs(decl);
-  if (failed(signature))
-    return failure();
-  llvm::StringSet<> parameterNames;
-  for (const Parameter &parameter : decl.parameters)
-    parameterNames.insert(parameter.name);
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto statement = decl.node.item("body", i);
-    if (statement.kind() == "FunctionDef" &&
-        parameterNames.contains(statement.string("name")))
-      return error() << "module declaration cannot replace a static parameter";
-    auto check = [&](const AstNode &target) {
-      return forEachAssignmentLeaf(target, [&](const AstNode &leaf) -> LogicalResult {
-        if (parameterNames.contains(assignmentRoot(leaf)))
-          return error() << "module assignment cannot replace a static parameter";
-        return success();
-      });
-    };
-    if (statement.kind() == "Assign") {
-      for (size_t j = 0; j < statement.array("targets").size(); ++j)
-        if (failed(check(statement.item("targets", j))))
-          return failure();
-    } else if (statement.kind() == "AnnAssign" &&
-               failed(check(statement.child("target"))))
-      return failure();
-  }
-  b.setInsertionPointToEnd(body->getBody());
-  auto module = createOp(
-      b, decl.node.location(b.getContext(), source.path),
-      ac::ModuleOp::getOperationName(), {}, {},
-      {b.getNamedAttr("sym_name", b.getStringAttr(decl.symbol.getValue())),
-       b.getNamedAttr("source_owner", owner),
-       b.getNamedAttr("parameters", signature->getAs<ArrayAttr>("parameters")),
-       b.getNamedAttr("type_parameters",
-                      signature->getAs<ArrayAttr>("type_parameters")),
-       b.getNamedAttr("function_type", TypeAttr::get(decl.type)),
-       b.getNamedAttr("input_names", portNames(b, decl.inputs)),
-       b.getNamedAttr("output_names", portNames(b, decl.outputs)),
-       b.getNamedAttr("ac.declaration_role", b.getStringAttr("definition")),
-       b.getNamedAttr("ac.origin",
-                      sourceOccurrence(b, decl.symbol, decl.node))},
-      1);
-  if (decl.system)
-    module->setAttr("ac.root_kind", b.getStringAttr("system"));
-  if (decl.systemSamples)
-    module->setAttr("ac.system_samples", decl.systemSamples);
-  for (NamedAttribute attr : decl.sourceCallAttrs)
-    module->setAttr(attr.getName(), attr.getValue());
-  if (failed(ac::detail::verifyModuleSourceCallContract(module)))
-    return failure();
-  auto graph = new Block();
-  module->getRegion(0).push_back(graph);
-  llvm::StringMap<Value> values;
-  for (auto &port : decl.inputs) {
-    auto value = graph->addArgument(port.type, module->getLoc());
-    values[port.name] = value;
-    remember(value, port.sourceKind);
-    if (port.fixedBits)
-      fixedValues.insert(value);
-  }
-  auto at = OpBuilder::atBlockEnd(graph);
-  structuralCallSites.clear();
-  SmallVector<Instance, 0> structuralStorage;
-  llvm::StringMap<Instance *> structuralInstances;
-  llvm::StringMap<AstNode> structuralRules;
-  SmallVector<AstNode> structuralRegistrations;
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto stmt = decl.node.item("body", i);
-    if (stmt.kind() == "FunctionDef" && hasDecorator(stmt, "rule"))
-      structuralRules[stmt.string("name")] = stmt;
-  }
-  if (failed(predeclareStructuralInstances(decl, at, structuralStorage,
-                                          structuralInstances)))
-    return failure();
-  SmallVector<std::string> computationalRules;
-  for (const auto &entry : structuralRules) {
-    bool structural = true;
-    bool bindsInstance = false;
-    for (size_t i = 0; i < entry.second.array("body").size(); ++i) {
-      auto statement = entry.second.item("body", i);
-      if (docstring(statement) || statement.kind() == "Pass")
-        continue;
-      if (statement.kind() == "Assert" || statement.kind() == "If" ||
-          statement.kind() == "Match")
-        continue;
-      auto call =
-          statement.kind() == "Expr" ? statement.child("value") : AstNode();
-      bool binding =
-          call.kind() == "Call" && call.child("func").kind() == "Name" &&
-          structuralInstances.contains(call.child("func").string("id"));
-      bindsInstance |= binding;
-      bool observation =
-          call.kind() == "Call" && (intrinsic(call.child("func"), "log") ||
-                                    intrinsic(call.child("func"), "report"));
-      if (!binding && !observation)
-        structural = false;
-    }
-    if (!structural || (!decl.system && !bindsInstance))
-      computationalRules.push_back(entry.first().str());
-  }
-  for (const auto &name : computationalRules)
-    structuralRules.erase(name);
-  SmallVector<StateOwner> states;
-  ownerProposals.clear();
-  activeBehavioralDecl = &decl;
-  activeStates = &states;
-  if (failed(predeclareDirectCalls(decl, at)))
-    return failure();
-  AstNode returned;
-  llvm::StringMap<BindingBoundary> ordinaryBoundaries;
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    auto stmt = decl.node.item("body", i);
-    if (docstring(stmt))
-      continue;
-    AstNode statementCall = llvm::is_contained(
-        ArrayRef<StringRef>{"Assign", "AnnAssign", "Expr", "Return"}, stmt.kind())
-        ? stmt.child("value") : AstNode();
-    if (statementCall.kind() == "Call" && statementCall.child("func").kind() == "Name" &&
-        behavioralRules.contains(statementCall.child("func").string("id"))) {
-      auto checked = checkedRuleRegistration(statementCall,
-          behavioralRules[statementCall.child("func").string("id")]);
-      if (failed(checked) || failed(noteNestedRuleRegistration(statementCall))) return failure();
-    }
-    if (stmt.kind() == "Return") {
-      if (failed(fixedResultTargets(stmt)))
-        return failure();
-      if (returned)
-        return error() << "multiple module returns";
-      returned = stmt;
-      continue;
-    }
-    if (returned)
-      return error() << "declaration after module return is unsupported";
-    if (stmt.kind() == "FunctionDef") {
-      if (stmt.array("decorator_list").empty()) {
-        if (structuralInstances.contains(stmt.string("name")))
-          return error() << "pure helper cannot replace an instance binding";
-        if (failed(declareValueHelper(stmt, decl.symbol, values))) return failure();
-      } else if (!hasDecorator(stmt, "rule"))
-        return error() << "nested callable requires Rule or ordinary typed helper";
-      else if (failed(noteNestedRuleDeclaration(stmt))) return failure();
-      continue;
-    }
-    if (stmt.kind() == "Assign" &&
-        structuralCallSites.contains(
-            sourceOccurrence(at, decl.symbol, stmt.child("value"))))
-      continue;
-    if (stmt.kind() == "Expr") {
-      auto call = stmt.child("value");
-      auto bound = moduleInstanceBinding(call, at, decl.symbol, values,
-                                         structuralInstances);
-      if (failed(bound)) return failure();
-      if (*bound) continue;
-      if (moduleCall(call)) {
-        auto results = directModuleResults(call, at, decl.symbol, values,
-                                           structuralInstances);
-        if (failed(results)) return failure();
-        if (!results->empty())
-          return error() << "Module value results require an explicit binding";
-        continue;
-      }
-      if (call.kind() == "Call") {
-        auto helper = resolveValueHelper(call.child("func"), decl.symbol);
-        if (failed(helper)) return failure();
-        if (*helper) {
-          if (failed(valueHelperCall(call, at, decl.symbol, values,
-                                     structuralInstances)))
-            return failure();
-          continue;
-        }
-      }
-      if (call.kind() == "Call" &&
-          call.child("func").kind() == "Name" &&
-          structuralRules.contains(call.child("func").string("id"))) {
-        if (!call.array("args").empty() || !call.array("keywords").empty())
-          return error() << "structural rule registration takes no arguments";
-        structuralRegistrations.push_back(call);
-        continue;
-      }
-      if (call.kind() == "Call" && call.child("func").kind() == "Name" &&
-          behavioralRules.contains(call.child("func").string("id"))) {
-        if (failed(behavioralCall(decl, call, at, values, states, true)))
-          return failure();
-        continue;
-      }
-    }
-    llvm::StringSet<> tupleForbidden;
-    for (const Port &input : decl.inputs)
-      tupleForbidden.insert(input.name);
-    for (const auto &parameter : parameterNames)
-      tupleForbidden.insert(parameter.getKey());
-    for (const StateOwner &state : states)
-      tupleForbidden.insert(state.name);
-    if (stmt.kind() == "Assign" && fixedResultCall(stmt.child("value")).empty() &&
-        !moduleCall(stmt.child("value"))) {
-      auto target = stmt.item("targets", 0);
-      if (target.kind() == "Tuple")
-        for (size_t k = 0; k < target.array("elts").size(); ++k)
-          if (nestedRuleBinding(target.item("elts", k).string("id")))
-            return error() << "hardware result binding conflicts with nested Rule";
-    }
-    auto memory = bindMemoryResults(stmt, at, decl.symbol, values,
-                                    structuralInstances, structuralStorage);
-    if (failed(memory))
-      return failure();
-    if (*memory)
-      continue;
-    auto queued =
-        bindQueueResults(stmt, at, decl.symbol, values, structuralInstances,
-                         structuralStorage);
-    if (failed(queued))
-      return failure();
-    if (*queued)
-      continue;
-    if (stmt.kind() == "Assign" && stmt.array("targets").size() == 1 &&
-        stmt.item("targets", 0).kind() == "Name" &&
-        stmt.child("value").kind() == "Name") {
-      StringRef source = stmt.child("value").string("id");
-      auto original = structuralInstances.find(source);
-      if (original != structuralInstances.end()) {
-        StringRef alias = stmt.item("targets", 0).string("id");
-        if (values.contains(alias) || structuralInstances.contains(alias) ||
-            nestedRuleBinding(alias) || names.contains(alias) ||
-            structs.contains(alias) || enums.contains(alias) ||
-            behavioralRules.contains(alias))
-          return error()
-                 << "instance alias requires a fresh immutable ordinary Name";
-        structuralInstances[alias] = original->second;
-        if (queueInstance(original->second))
-          queueResultNames.insert(alias);
-        continue;
-      }
-    }
-    for (const auto &name : queueResultNames)
-      tupleForbidden.insert(name.getKey());
-    auto call = stmt.child("value");
-    if (stmt.kind() == "Assign" && call.kind() == "Call" &&
-        call.child("func").kind() == "Name" &&
-        behavioralRules.contains(call.child("func").string("id"))) {
-      auto rule = behavioralRules[call.child("func").string("id")];
-      auto annotation = rule.child("returns");
-      if (annotation.kind() == "Subscript" &&
-          annotation.child("value").kind() == "Name" &&
-          annotation.child("value").string("id") == "tuple") {
-        // Validate the targets before registering effects or publishing wires.
-        ModuleDecl contract = decl;
-        llvm::StringSet<> resultNames;
-        if (failed(readReturnContract(contract, annotation, resultNames, true)))
-          return failure();
-        auto targets = moduleResultTargets(stmt, contract.outputs.size());
-        if (failed(targets)) return failure();
-        for (StringRef name : *targets)
-          if (tupleForbidden.contains(name))
-            return error() << "tuple Rule result cannot write a protected owner";
-        auto results = behavioralCall(decl, call, at, values, states, false, true);
-        if (failed(results) || failed(bindCallableResults(stmt, *results, at,
-                decl.symbol, values, structuralInstances, tupleForbidden)))
-          return failure();
-        continue;
-      }
-    }
-    auto moduleResults = bindModuleResults(stmt, at, decl.symbol, values,
-                                          structuralInstances, tupleForbidden);
-    if (failed(moduleResults))
-      return failure();
-    if (*moduleResults)
-      continue;
-    auto fixed = bindFixedResults(stmt, at, decl.symbol, values,
-                                  structuralInstances,
-                                  nullptr, tupleForbidden, false);
-    if (failed(fixed))
-      return failure();
-    if (*fixed)
-      continue;
-    // Scalar static allocations and registered Rule results retain the same
-    // expression owner as tuple calls above. In particular, do not carry the
-    // Module ordinary context into a Rule's own statement lowering.
-    if (stmt.kind() == "Assign" && stmt.array("targets").size() == 1 &&
-        stmt.item("targets", 0).kind() == "Name" && call.kind() == "Call" &&
-        (moduleCall(call) ||
-         (call.child("func").kind() == "Name" &&
-          behavioralRules.contains(call.child("func").string("id"))))) {
-      StringRef name = stmt.item("targets", 0).string("id");
-      if (tupleForbidden.contains(name) || names.contains(name) ||
-          structs.contains(name) || enums.contains(name) ||
-          structuralInstances.contains(name) ||
-          memoryResultNames.contains(name) || name == "pyc_clk" ||
-          name == "pyc_rst" || isModuleInstanceHandle(values.lookup(name)))
-        return error() << "Module call result cannot replace a protected "
-                          "binding or instance";
-      if (failed(requireNestedRuleDataTarget(name, stmt)))
-        return failure();
-      if (moduleCall(call)) {
-        auto contract = callable(call.child("func"));
-        if (failed(contract)) return failure();
-        if (contract->returnShape == ReturnShape::None) {
-          if (values.contains(name) || nestedRuleBinding(name) ||
-              behavioralRules.contains(name))
-            return error() << "Module instance binding requires a fresh ordinary Name";
-          auto results = directModuleResults(call, at, decl.symbol, values,
-                                             structuralInstances);
-          if (failed(results) ||
-              failed(registerDirectModuleHandle(name, stmt, *contract, at,
-                         decl.symbol, structuralStorage, structuralInstances)))
-            return failure();
-          continue;
-        }
-      }
-      auto value =
-          expression(call, at, decl.symbol, values, structuralInstances);
-      if (failed(value))
-        return failure();
-      values[name] = *value;
-      ordinaryBoundaries[name] = inferredBoundary(name, *value, stmt);
-      noteNestedRuleDataBinding(name);
-      continue;
-    }
-    if (stmt.kind() == "If" || stmt.kind() == "Match" || stmt.kind() == "For" ||
-        stmt.kind() == "Pass") {
-      if (failed(moduleStatement(decl, i, at, values, ordinaryBoundaries,
-                                 structuralInstances, tupleForbidden)))
-        return failure();
-      continue;
-    }
-    AstNode target, initializer, annotation;
-    if (stmt.kind() == "AnnAssign") {
-      target = stmt.child("target");
-      initializer = stmt.child("value");
-      annotation = stmt.child("annotation");
-    } else if (stmt.kind() == "Assign" && stmt.array("targets").size() == 1) {
-      target = stmt.item("targets", 0);
-      auto rhs = stmt.child("value");
-      if (rhs.kind() == "Call" && rhs.child("func").kind() == "Subscript" &&
-          intrinsic(rhs.child("func").child("value"), "table")) {
-        annotation = rhs.child("func");
-        if (!rhs.array("args").empty() || rhs.array("keywords").size() != 1 ||
-            rhs.item("keywords", 0).string("arg") != "init")
-          return error() << "table allocation requires exactly init";
-        initializer = rhs.item("keywords", 0).child("value");
-      } else {
-        if (failed(moduleStatement(decl, i, at, values, ordinaryBoundaries,
-                                   structuralInstances, tupleForbidden)))
-          return failure();
-        continue;
-      }
-    } else
-      return error() << "behavioral module supports persistent declarations "
-                        "and module-scope rule calls";
-    if (queueResultNames.contains(assignmentRoot(target)))
-      return error() << "queue result binding is immutable";
-    if (target.kind() != "Name" || !initializer ||
-        values.contains(target.string("id")) ||
-        names.contains(target.string("id")) ||
-        structuralInstances.contains(target.string("id")) ||
-        structs.contains(target.string("id")) ||
-        behavioralRules.contains(target.string("id")))
-      return error()
-             << "persistent declaration requires a unique name and initializer";
-    auto type = portType(annotation, decl.symbol);
-    if (failed(type))
-      return failure();
-    Port stateContract{target.string("id").str(), *type, annotation,
-                       annotationKind(annotation), fixedAnnotation(annotation)};
-    auto init = stateInitializer(stateContract, initializer, stmt, at,
-                                  decl.symbol, values, structuralInstances);
-    if (failed(init)) return failure();
-    auto builtin = headers.lookupBuiltin("dffe");
-    if (!builtin || !headers.isTrustedBuiltin(builtin.declaration))
-      return error() << "trusted dffe unavailable";
-    auto table = dyn_cast<ac::TableType>(*type);
-    Type element = table ? table.getElementType() : *type;
-    SmallVector<NamedAttribute> attrs{
-        at.getNamedAttr("instance_name", at.getStringAttr(target.string("id"))),
-        at.getNamedAttr("callee", builtin.symbol),
-        at.getNamedAttr("parameters", at.getArrayAttr({})),
-        at.getNamedAttr("type_arguments",
-                        at.getArrayAttr({TypeAttr::get(element)})),
-        at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, stmt))};
-    if (table)
-      attrs.push_back(at.getNamedAttr("shape", table.getShape()));
-    auto storage = createOp(at, stmt.location(b.getContext(), source.path),
-                            table ? ac::CollectionOp::getOperationName()
-                                  : ac::InstanceOp::getOperationName(),
-                            {}, TypeRange{*type}, attrs);
-    helperOwnerBindings.insert(target.string("id"));
-    states.push_back({target.string("id").str(), *type, *init, storage, stmt});
-    values[target.string("id")] = storage->getResult(0);
-    rememberState(storage->getResult(0), states.back());
-    auto held = constant(bits(1, stmt, decl.symbol), 0, stmt, at, decl.symbol);
-    if (failed(held))
-      return failure();
-    bindState(states.back(), storage->getResult(0), *held, at, values);
-  }
-  for (const AstNode &registration : structuralRegistrations) {
-    AstNode rule = structuralRules[registration.child("func").string("id")];
-    RuleEvaluation evaluation;
-    evaluation.structural = true;
-    evaluation.instances = &structuralInstances;
-    size_t checkCount = countSourceAssertions(rule, "body");
-    size_t observationCount = 0;
-    for (size_t i = 0; i < rule.array("body").size(); ++i) {
-      auto stmt = rule.item("body", i);
-      auto call = stmt.kind() == "Expr" ? stmt.child("value") : AstNode();
-      auto function = call.kind() == "Call" ? call.child("func") : AstNode();
-      if (call.kind() == "Call" &&
-          (intrinsic(function, "log") || intrinsic(function, "report"))) {
-        ++observationCount;
-        continue;
-      }
-      if (function.kind() != "Name")
-        continue;
-      auto found = structuralInstances.find(function.string("id"));
-      if (found == structuralInstances.end())
-        continue;
-      if (found->second->bound ||
-          llvm::is_contained(evaluation.structuralTargets, found->second))
-        return error() << "each structural instance requires one complete "
-                          "binding";
-      evaluation.structuralTargets.push_back(found->second);
-    }
-    if (evaluation.structuralTargets.empty() && !checkCount &&
-        !observationCount)
-      return error() << "registered structural rule has no hardware behavior";
-    SmallVector<Value> captures;
-    for (const auto &item : values)
-      captures.push_back(item.second);
-    for (const Instance &item : structuralStorage)
-      llvm::append_range(captures, item.op->getResults());
-    SmallVector<Type> resultTypes;
-    for (Instance *target : evaluation.structuralTargets)
-      for (const Port &input : target->inputs)
-        resultTypes.push_back(input.type);
-    for (size_t i = 0; i < 2 * checkCount; ++i)
-      resultTypes.push_back(bits(1, rule, decl.symbol));
-    auto ruleOp = createOp(
-        at, rule.location(b.getContext(), source.path),
-        ac::RuleOp::getOperationName(), captures, resultTypes,
-        {at.getNamedAttr("name", at.getStringAttr(rule.string("name"))),
-         at.getNamedAttr("occurrence",
-                         sourceOccurrence(at, decl.symbol, registration))},
-        1);
-    Block *block = new Block();
-    ruleOp->getRegion(0).push_back(block);
-    BranchEnvironment environment;
-    unsigned ordinal = 0;
-    auto captureArgument = [&]() {
-      return captureValue(block, captures[ordinal++], ruleOp->getLoc());
-    };
-    for (const auto &item : values)
-      environment.values[item.first()] = captureArgument();
-    llvm::StringMap<SmallVector<Value>> capturedOutputs;
-    for (const Instance &item : structuralStorage)
-      for (Value output : item.op->getResults()) {
-        (void)output;
-        capturedOutputs[item.name].push_back(captureArgument());
-      }
-    evaluation.outputs = &capturedOutputs;
-    activeRule = &evaluation;
-    OpBuilder inRule = OpBuilder::atBlockEnd(block);
-    if (checkCount) {
-      auto one =
-          constant(bits(1, rule, decl.symbol), 1, rule, inRule, decl.symbol);
-      if (failed(one))
-        return failure();
-      environment.ambient = environment.continuation = *one;
-    }
-    llvm::StringSet<> noOwners;
-    AstNode ruleReturn;
-    if (failed(statements(rule, "body", inRule, decl.symbol, environment,
-                          noOwners, ruleReturn)))
-      return failure();
-    size_t inputCount = 0;
-    for (Instance *target : evaluation.structuralTargets)
-      inputCount += target->inputs.size();
-    if (evaluation.bindingValues.size() != inputCount ||
-        evaluation.nextStructuralTarget != evaluation.structuralTargets.size())
-      return error() << "structural rule did not bind every inferred input";
-    SmallVector<Value> yields = evaluation.bindingValues;
-    for (const auto &check : evaluation.checks) {
-      yields.push_back(check.condition);
-      yields.push_back(check.path);
-    }
-    if (evaluation.checks.size() != checkCount)
-      return error() << "source assertion capture count differs from rule "
-                        "suffix";
-    createOp(inRule, rule.location(b.getContext(), source.path),
-             ac::YieldOp::getOperationName(), yields, {}, {});
-    activeRule = nullptr;
-    if (failed(publishSourceChecks(ruleOp, evaluation, at, decl.symbol)))
-      return failure();
-    unsigned result = 0;
-    for (Instance *target : evaluation.structuralTargets) {
-      target->op->setOperands(
-          ruleOp->getResults().slice(result, target->inputs.size()));
-      result += target->inputs.size();
-      target->bound = true;
-    }
-    unsigned instrumentationOrdinal = 0;
-    for (size_t i = 0; i < rule.array("body").size(); ++i) {
-      auto stmt = rule.item("body", i);
-      auto value = stmt.kind() == "Expr" ? stmt.child("value") : AstNode();
-      StringRef callee =
-          value.kind() == "Call" && value.child("func").kind() == "Name"
-              ? value.child("func").string("id")
-              : StringRef();
-      if (value.kind() == "Call" && intrinsic(value.child("func"), "log"))
-        callee = "log";
-      if (value.kind() == "Call" && intrinsic(value.child("func"), "report"))
-        callee = "report";
-      if (stmt.kind() == "Assert") {
-        ++instrumentationOrdinal;
-        continue;
-      }
-      if (callee == "log" || callee == "report")
-        if (failed(emitInstrumentation(decl, rule, stmt,
-                                       instrumentationOrdinal++, at, values,
-                                       structuralInstances)))
-          return failure();
-    }
-  }
-  for (const Instance &instance : structuralStorage)
-    if (!instance.bound)
-      return error() << "unbound instance '" << instance.name << "'";
-  if (decl.system && returned && returned.child("value"))
-    return error() << "@system cannot return a value";
-  if (!returned && !decl.system && decl.returnShape != ReturnShape::None)
-    return error() << "behavioral module requires a return";
-  SmallVector<Value> outputs;
-  auto node = returned ? returned.child("value") : AstNode();
-  if (decl.system) {
-    outputs.clear();
-  } else if (decl.returnShape == ReturnShape::Mapping &&
-             node.kind() == "Call" && node.child("func").kind() == "Name" &&
-             behavioralRules.contains(node.child("func").string("id"))) {
-    auto result = behavioralCall(decl, node, at, values, states);
-    if (failed(result))
-      return failure();
-    outputs = std::move(*result);
-    if (outputs.size() != decl.outputs.size())
-      return error() << "rule output arity disagrees with module";
-    for (size_t i = 0; i < outputs.size(); ++i)
-      if (!ac::areEquivalentHardwareTypes(outputs[i].getType(),
-                                          decl.outputs[i].type))
-        return error() << "rule output type disagrees with module";
-  } else {
-    auto result = lowerReturn(decl, node, at, values, structuralInstances);
-    if (failed(result))
-      return failure();
-    outputs = std::move(*result);
-  }
-  if (failed(bindProposals(states, at, values, decl.symbol)))
-    return failure();
-  ownerProposals.clear();
-  activeBehavioralDecl = nullptr;
-  activeStates = nullptr;
-  for (auto &site : directCallSites)
-    if (!site.second.bound)
-      return error() << "direct module call site was not bound";
-  directCallSites.clear();
-  structuralCallSites.clear();
-  forwardCallBindings.clear();
-  createOp(at, module->getLoc(), ac::YieldOp::getOperationName(), outputs, {},
-           {});
   return success();
 }

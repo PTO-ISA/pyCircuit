@@ -1,7 +1,6 @@
 #include "Compiler/SourceUnit.h"
 #include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
-#include "pycircuit/Dialect/SAC/SACDialect.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -9,16 +8,13 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/FileUtilities.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/ToolOutputFile.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,16 +28,6 @@ llvm::cl::list<std::string> headerPaths("header", llvm::cl::ZeroOrMore);
 llvm::cl::opt<std::string> bodyOutput("body-out", llvm::cl::Required);
 llvm::cl::opt<std::string> interfaceOutput("interface-out", llvm::cl::Required);
 llvm::cl::opt<std::string> depsOutput("deps-out", llvm::cl::init(""));
-llvm::cl::opt<std::string> sourceImportOutput(
-    "source-import-out", llvm::cl::init(""),
-    llvm::cl::desc("Retain reproduction post-Lower, pre-Simplify IR text"));
-enum class SourceIRKind { ACIR, SAC };
-llvm::cl::opt<SourceIRKind> sourceIRKind(
-    "ir", llvm::cl::init(SourceIRKind::ACIR),
-    llvm::cl::desc("Source unit representation"),
-    llvm::cl::values(clEnumValN(SourceIRKind::ACIR, "acir", "legacy source ACIR"),
-                     clEnumValN(SourceIRKind::SAC, "sac",
-                                "structured source ACIR")));
 
 void printNonfatalDiagnostic(const mlir::Diagnostic &diagnostic) {
   llvm::errs() << diagnostic.getLocation() << ": ";
@@ -88,7 +74,7 @@ bool writeModule(mlir::ModuleOp module, llvm::StringRef path) {
     return false;
   }
   mlir::OpPrintingFlags flags;
-  if (!module->hasAttr("sac.compact"))
+  if (!module->hasAttr("ac.source.compact"))
     flags.enableDebugInfo();
   module.print(output.os(), flags);
   output.os() << '\n';
@@ -139,7 +125,7 @@ bool writeConsumedDependencies(mlir::ModuleOp body,
                                mlir::DictionaryAttr owner,
                                llvm::StringRef path) {
   auto interfaces = body->getAttrOfType<mlir::ArrayAttr>(
-      body->hasAttr("sac.unit_kind") ? "sac.imports" : "ac.interfaces");
+      "ac.source.imports");
   auto ownerPackage = owner.getAs<mlir::StringAttr>("package");
   auto ownerPath = owner.getAs<mlir::StringAttr>("path");
   if (!interfaces || !ownerPackage || !ownerPath)
@@ -180,81 +166,14 @@ bool writeConsumedDependencies(mlir::ModuleOp body,
   return true;
 }
 
-std::unique_ptr<llvm::ToolOutputFile>
-openSourceImport(llvm::ArrayRef<llvm::StringRef> otherPaths) {
-  if (sourceImportOutput.empty() || sourceImportOutput == "-") {
-    llvm::errs() << "source-import-out requires a fresh ordinary file path\n";
-    return nullptr;
-  }
-  auto normalized = [](llvm::StringRef path,
-                       llvm::SmallVectorImpl<char> &absolute) {
-    absolute.assign(path.begin(), path.end());
-    if (auto error = llvm::sys::fs::make_absolute(absolute)) {
-      llvm::errs() << path << ": " << error.message() << '\n';
-      return false;
-    }
-    llvm::sys::path::remove_dots(absolute, true);
-    return true;
-  };
-  llvm::SmallString<256> destination;
-  if (!normalized(sourceImportOutput, destination))
-    return nullptr;
-  for (llvm::StringRef path : otherPaths) {
-    llvm::SmallString<256> other;
-    if (!normalized(path, other))
-      return nullptr;
-    if (destination == other) {
-      llvm::errs() << "source-import-out collides with " << path << '\n';
-      return nullptr;
-    }
-  }
-  int descriptor = -1;
-  if (auto error = llvm::sys::fs::openFileForWrite(
-          sourceImportOutput, descriptor, llvm::sys::fs::CD_CreateNew,
-          llvm::sys::fs::OF_Text)) {
-    llvm::errs() << sourceImportOutput << ": " << error.message() << '\n';
-    return nullptr;
-  }
-  auto output =
-      std::make_unique<llvm::ToolOutputFile>(sourceImportOutput, descriptor);
-  llvm::sys::fs::file_status destinationStatus;
-  if (auto error = llvm::sys::fs::status(descriptor, destinationStatus)) {
-    llvm::errs() << sourceImportOutput << ": " << error.message() << '\n';
-    return nullptr;
-  }
-  if (!llvm::sys::fs::is_regular_file(destinationStatus)) {
-    llvm::errs() << "source-import-out requires an ordinary file\n";
-    return nullptr;
-  }
-  // Creation can make a formerly dangling output symlink resolve. Check real
-  // identities now, before any ordinary output can truncate this diagnostic.
-  for (llvm::StringRef path : otherPaths) {
-    llvm::sys::fs::file_status otherStatus;
-    auto error = llvm::sys::fs::status(path, otherStatus);
-    if (error == std::errc::no_such_file_or_directory)
-      continue;
-    if (error) {
-      llvm::errs() << path << ": " << error.message() << '\n';
-      return nullptr;
-    }
-    if (otherStatus.type() == llvm::sys::fs::file_type::file_not_found)
-      continue;
-    if (llvm::sys::fs::equivalent(destinationStatus, otherStatus)) {
-      llvm::errs() << "source-import-out aliases " << path << '\n';
-      return nullptr;
-    }
-  }
-  return output;
-}
-
 } // namespace
 
 int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "isolated pyCircuit source-unit harness\n");
   mlir::DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect, acir::sac::SACDialect,
-                  mlir::arith::ArithDialect, mlir::func::FuncDialect>();
+  dialects.insert<acir::ac::ACIRDialect, mlir::arith::ArithDialect,
+                  mlir::func::FuncDialect>();
   mlir::MLIRContext context(dialects);
   mlir::ScopedDiagnosticHandler nonfatalDiagnostics(
       &context, [](mlir::Diagnostic &diagnostic) {
@@ -280,18 +199,15 @@ int main(int argc, char **argv) {
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
-  bool structured = sourceIRKind == SourceIRKind::SAC;
-  if (structured) {
-    for (mlir::ModuleOp header : headers) {
-      // Normalize signatures from SAC versions that predate compact widths.
-      if (header->hasAttr("sac.unit_kind") && !header->hasAttr("sac.compact")) {
-        header->setAttr("sac.compact", mlir::UnitAttr::get(header.getContext()));
-        acir::compiler::stripStructuredProvenance(header);
-      }
+  for (mlir::ModuleOp header : headers) {
+    // Normalize signatures from Source ACIR versions that predate compact widths.
+    if (header->hasAttr("ac.source.unit_kind") && !header->hasAttr("ac.source.compact")) {
+      header->setAttr("ac.source.compact", mlir::UnitAttr::get(header.getContext()));
+      acir::compiler::stripStructuredProvenance(header);
     }
   }
   auto registry = acir::compiler::SourceHeaderRegistry::create(
-      &context, headers, emitError, structured);
+      &context, headers, emitError);
   if (mlir::failed(registry))
     return 1;
   mlir::Builder builder(&context);
@@ -299,17 +215,8 @@ int main(int argc, char **argv) {
       builder.getNamedAttr("package", builder.getStringAttr(packageName)),
       builder.getNamedAttr("path", builder.getStringAttr(sourcePath)),
   });
-  bool retainSourceImport = sourceImportOutput.getNumOccurrences() != 0;
-  if (sourceIRKind == SourceIRKind::SAC && retainSourceImport) {
-    llvm::errs() << "--source-import-out is specific to the legacy ACIR pipeline\n";
-    return 1;
-  }
-  auto result = sourceIRKind == SourceIRKind::SAC
-                    ? acir::compiler::compileStructuredPythonSourceUnit(
-                          *capture, owner, *registry, emitError)
-                    : acir::compiler::compilePythonSourceUnit(
-                          *capture, owner, *registry, emitError,
-                          retainSourceImport);
+  auto result = acir::compiler::compileStructuredPythonSourceUnit(
+      *capture, owner, *registry, emitError);
   if (mlir::failed(result) || mlir::failed(mlir::verify(*result->body)) ||
       mlir::failed(mlir::verify(*result->interface)))
     return 1;
@@ -318,32 +225,11 @@ int main(int argc, char **argv) {
     llvm::errs() << "compiled source unit does not carry the requested owner\n";
     return 1;
   }
-  std::unique_ptr<llvm::ToolOutputFile> sourceImportFile;
-  if (retainSourceImport) {
-    if (!result->sourceImport) {
-      llvm::errs() << "compiled source unit is missing source-import text\n";
-      return 1;
-    }
-    llvm::SmallVector<llvm::StringRef> otherPaths{capturePath, bodyOutput,
-                                                  interfaceOutput};
-    for (const std::string &path : headerPaths)
-      otherPaths.push_back(path);
-    if (!depsOutput.empty())
-      otherPaths.push_back(depsOutput);
-    sourceImportFile = openSourceImport(otherPaths);
-    if (!sourceImportFile)
-      return 1;
-    sourceImportFile->os() << *result->sourceImport;
-    if (!closeOutput(*sourceImportFile))
-      return 1;
-  }
   if (!depsOutput.empty() &&
       !writeConsumedDependencies(*result->body, owner, depsOutput))
     return 1;
   if (!writeModule(*result->body, bodyOutput) ||
       !writeModule(*result->interface, interfaceOutput))
     return 1;
-  if (sourceImportFile)
-    sourceImportFile->keep();
   return 0;
 }

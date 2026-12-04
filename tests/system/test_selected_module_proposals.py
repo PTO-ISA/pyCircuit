@@ -18,8 +18,8 @@ def test_selected_typed_state_owner_defaults_unreached_proposals(tmp_path, targe
     for name in ("finite_state_provider.py", "finite_state_bench.py"):
         shutil.copy2(FIXTURE / name, source)
     provider, caller = tmp_path / "provider", tmp_path / "caller"
-    _ok(_compile(source, "finite_state_provider.py", provider, ir="sac"))
-    _ok(_compile(source, "finite_state_bench.py", caller, [provider], ir="sac"))
+    _ok(_compile(source, "finite_state_provider.py", provider))
+    _ok(_compile(source, "finite_state_bench.py", caller, [provider]))
     owner = "checks.finite_state_provider.FiniteStateOwner"
     system = "checks.finite_state_bench.ExerciseFiniteState"
 
@@ -27,8 +27,6 @@ def test_selected_typed_state_owner_defaults_unreached_proposals(tmp_path, targe
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(provider),
             str(caller),
             "--top",
@@ -53,8 +51,6 @@ def test_selected_typed_state_owner_defaults_unreached_proposals(tmp_path, targe
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             str(provider),
             str(caller),
             "--top",

@@ -21,7 +21,7 @@ def Top(value: {value_type}) -> Result:
 def admission_cases():
     cases = []
 
-    def add(name, text, categories, *, stage="sac"):
+    def add(name, text, categories, *, stage="acir"):
         cases.append({"name": name, "text": text, "categories": categories, "stage": stage})
 
     identity = "def helper(value: u8) -> u8:\n    return value\n"

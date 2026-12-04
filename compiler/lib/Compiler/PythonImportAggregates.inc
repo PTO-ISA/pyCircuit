@@ -185,11 +185,8 @@ ac::StaticExprAttr Importer::literal(ac::MathIntAttr value, const AstNode &node,
 }
 
 Attribute Importer::bitsConstantLiteral(ac::MathIntAttr value,
-                                       const AstNode &node,
-                                       FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return value;
-  return literal(value, node, symbol);
+                                       const AstNode &, FlatSymbolRefAttr) {
+  return value;
 }
 
 Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
@@ -199,29 +196,13 @@ Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
       node, symbol);
 }
 
-Type Importer::bits(uint64_t width, const AstNode &node,
-                    FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return ac::BitsType::get(
-        b.getContext(), ac::MathIntAttr::get(b.getContext(),
-                                            llvm::APSInt::getUnsigned(width)));
-  return ac::BitsType::get(b.getContext(), literal(width, node, symbol));
+Type Importer::bits(uint64_t width, const AstNode &, FlatSymbolRefAttr) {
+  return ac::BitsType::get(
+      b.getContext(), ac::MathIntAttr::get(b.getContext(),
+                                          llvm::APSInt::getUnsigned(width)));
 }
 Type Importer::internalBits(unsigned width, const AstNode &node,
                             FlatSymbolRefAttr symbol) {
-  if (structuredSource)
-    return bits(width, node, symbol);
-  // Generated control widths share one proof origin per lexical Module. Keep
-  // the operation/value occurrence at its actual source site and leave all
-  // authored boundary types unchanged.
-  if (activeSourceEffects && activeSourceEffects->module &&
-      activeSourceEffects->module->symbol == symbol)
-    return bits(width, activeSourceEffects->module->node, symbol);
-  if (activeBehavioralDecl && activeBehavioralDecl->symbol == symbol)
-    return bits(width, activeBehavioralDecl->node, symbol);
-  for (const ModuleDecl &module : modules)
-    if (module.symbol == symbol)
-      return bits(width, module.node, symbol);
   return bits(width, node, symbol);
 }
 bool Importer::concatCall(const AstNode &node) const {
@@ -1057,145 +1038,6 @@ FailureOr<SourceIndexAdmission> Importer::proveIndex(Value table, Value index,
   if (failed(proveIndexExtent(index, *size, node, "table"))) return failure();
   return SourceIndexAdmission::Proved;
 }
-FailureOr<Value> Importer::tableUpdate(Value table, Value index,
-                                       Value replacement,
-                                       ArrayRef<Attribute> fieldPath,
-                                       const AstNode &node, OpBuilder &at,
-                                       FlatSymbolRefAttr symbol,
-                                       std::optional<size_t> domainSlot) {
-  auto admission = proveIndex(table, index, node);
-  if (failed(admission)) return failure();
-  if (*admission == SourceIndexAdmission::Deferred)
-    return mlir::emitError(node.location(b.getContext(), source.path))
-        << "deferred local Table reconstruction is unsupported; use an indexed state write";
-  auto type = cast<ac::TableType>(table.getType());
-  SmallVector<Type> resultTypes{type};
-  if (domainSlot) {
-    if (!activeRule || *domainSlot >= activeRule->domains.size())
-      return error() << "invalid assignment-time address witness slot";
-    auto &witness = activeRule->domains[*domainSlot];
-    if (witness.index || witness.mask || !isa<ac::BitsType>(index.getType()) ||
-        !sameSourceSite(witness.assignment, node))
-      return error() << "invalid or duplicate assignment-time address witness";
-    witness.index = index;
-    resultTypes.push_back(witness.maskType);
-  }
-  auto loc = node.location(b.getContext(), source.path);
-  auto splat = [&](Value value) {
-    return createOp(at, loc, ac::TableSplatOp::getOperationName(), {value},
-                    TypeRange{ac::TableType::get(
-                        b.getContext(), type.getShape(), value.getType())},
-                    {at.getNamedAttr("shape", type.getShape())})
-        ->getResult(0);
-  };
-  auto map = createOp(
-      at, loc, ac::TableMapOp::getOperationName(),
-      {table, splat(index), splat(replacement)}, resultTypes,
-      {at.getNamedAttr("shape", type.getShape()),
-       at.getNamedAttr("operandSegmentSizes", at.getDenseI32ArrayAttr({3, 0}))},
-      1);
-  ac::HardwareAnalysis analysis(*body);
-  auto size = analysis.getTableSize(type, {}, map);
-  if (failed(size))
-    return failure();
-  auto block = new Block();
-  map->getRegion(0).push_back(block);
-  auto ordinalWidth = std::max(1u, llvm::Log2_64_Ceil(*size));
-  auto ordinalType = bits(ordinalWidth, node, symbol);
-  Value ordinal = block->addArgument(ordinalType, loc);
-  auto old = block->addArgument(type.getElementType(), loc);
-  Value idx = block->addArgument(index.getType(), loc);
-  auto next = block->addArgument(replacement.getType(), loc);
-  auto nested = OpBuilder::atBlockEnd(block);
-  // Range proof does not establish known bits. Compare at the wider width so
-  // high X/Z index bits participate, and normalize equal-width spelling only.
-  auto width = analysis.getPackedWidth(idx.getType(), {}, map);
-  if (failed(width))
-    return failure();
-  if (*width == ordinalWidth &&
-      !ac::areEquivalentHardwareTypes(idx.getType(), ordinalType)) {
-    auto equivalent = equivalentBoundaryTypes(idx.getType(), ordinalType, map);
-    if (failed(equivalent))
-      return failure();
-    if (!*equivalent)
-      return error()
-             << "table index comparison requires equivalent equal-width types";
-    idx = boundaryBitsIdentity(idx, ordinalType, node, nested, symbol);
-  } else if (*width < ordinalWidth) {
-    idx = createOp(nested, loc, ac::BitsResizeOp::getOperationName(), {idx},
-                   TypeRange{ordinalType},
-                   {nested.getNamedAttr("mode", nested.getStringAttr("zext"))})
-              ->getResult(0);
-  } else if (*width > ordinalWidth) {
-    ordinal =
-        createOp(nested, loc, ac::BitsResizeOp::getOperationName(), {ordinal},
-                 TypeRange{idx.getType()},
-                 {nested.getNamedAttr("mode", nested.getStringAttr("zext"))})
-            ->getResult(0);
-  }
-  auto equal =
-      createOp(nested, loc, ac::BitsCompareOp::getOperationName(),
-               {ordinal, idx}, TypeRange{internalBits(1, node, symbol)},
-               {nested.getNamedAttr("predicate", nested.getStringAttr("eq"))})
-          ->getResult(0);
-  Value value;
-  if (fieldPath.empty()) {
-    auto selected = select(equal, next, old, node, nested, symbol);
-    if (failed(selected))
-      return failure();
-    value = *selected;
-  } else if (structuredSource) {
-    // Mask the selected field against this row's own old field. Rebuilding a
-    // whole row read through the index would poison unrelated fields on X/Z.
-    SmallVector<std::pair<Value, DictionaryAttr>> parents;
-    Value previous = old;
-    for (Attribute fieldName : fieldPath) {
-      auto field = accessField(previous.getType(),
-                               cast<StringAttr>(fieldName).getValue());
-      if (failed(field))
-        return failure();
-      auto read = readAccessField(previous, *field, node, nested);
-      if (failed(read))
-        return failure();
-      parents.push_back({previous, *field});
-      previous = *read;
-    }
-    auto selected = select(equal, next, previous, node, nested, symbol);
-    if (failed(selected))
-      return failure();
-    rememberStructField(*selected, parents.back().second, node);
-    value = *selected;
-    for (auto [parent, field] : llvm::reverse(parents)) {
-      auto updated = replaceField(parent, field.getAs<StringAttr>("name").getValue(),
-                                  value, node, nested, symbol,
-                                  /*preserveProjectionWitnesses=*/false);
-      if (failed(updated))
-        return failure();
-      value = *updated;
-    }
-  } else {
-    // The index equality masks data only; the source owner enable is separate.
-    // Use each current element as the base so untouched fields never read
-    // through the possibly unknown index.
-    value =
-        createOp(nested, loc, ac::ValueMergeOp::getOperationName(),
-                 {old, equal, next}, TypeRange{old.getType(), equal.getType()},
-                 {nested.getNamedAttr(
-                      "paths",
-                      nested.getArrayAttr({nested.getArrayAttr(fieldPath)})),
-                  nested.getNamedAttr("operandSegmentSizes",
-                                      nested.getDenseI32ArrayAttr({1, 1, 1}))})
-            ->getResult(0);
-  }
-  SmallVector<Value> yields{value};
-  if (domainSlot) {
-    yields.push_back(equal);
-    activeRule->domains[*domainSlot].mask = map->getResult(1);
-  }
-  createOp(nested, loc, ac::YieldOp::getOperationName(), yields, {}, {});
-  return map->getResult(0);
-}
-
 FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
                                             const AstNode &node, OpBuilder &at,
                                             FlatSymbolRefAttr symbol,

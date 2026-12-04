@@ -174,8 +174,6 @@ def timer_design(tmp_path_factory):
     _ok(
         _cli(
             "compile",
-            "--ir",
-            "sac",
             "-c",
             str(source),
             "--source-root",
@@ -190,8 +188,6 @@ def timer_design(tmp_path_factory):
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(unit),

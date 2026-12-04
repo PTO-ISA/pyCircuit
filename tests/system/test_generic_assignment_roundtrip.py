@@ -1,4 +1,4 @@
-"""SAC/Structured GFIR register-assignment roundtrips with a reset oracle."""
+"""Source ACIR/GFIR register-assignment roundtrips with a reset oracle."""
 
 from __future__ import annotations
 
@@ -89,8 +89,6 @@ TOP = "demo.test_holder.TestHolder"
 def _compile(source: Path, *, source_root: Path, output: Path, interfaces=()) -> Path:
     args = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -110,8 +108,6 @@ def _link(units, output: Path, top: str, *, target="final") -> Path:
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             *map(str, units),
             "--top",
             top,

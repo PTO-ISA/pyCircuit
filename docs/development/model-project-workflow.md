@@ -22,8 +22,8 @@ pycircuit verify telemetry --build-dir .pycircuit_out/telemetry-check --rtl
 pycircuit benchmark telemetry --output .pycircuit_out/telemetry-measurement
 ```
 
-Pass `--ir structured` to `verify` or `benchmark` to use SAC and Structured
-GFIR for every execution strategy and backend in that run.
+Both commands use ACIR source units and GFIR packages for every execution
+strategy and backend in the run.
 
 Run these commands from a parent directory; build/measurement directories must
 be outside the project source directory. init requires a new directory and

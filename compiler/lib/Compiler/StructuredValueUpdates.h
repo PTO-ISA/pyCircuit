@@ -22,7 +22,7 @@ mlir::FailureOr<mlir::Value> selectStructuredValue(
     mlir::Value no, mlir::Type type,
     llvm::function_ref<mlir::LogicalResult()> charge = {});
 
-/// Expand SAC value updates into expressions admitted by the Structured GFIR
+/// Expand Source ACIR value updates into expressions admitted by the GFIR
 /// graph. This operates on the private package before verification and publication.
 mlir::LogicalResult lowerStructuredValueUpdates(mlir::ModuleOp package);
 

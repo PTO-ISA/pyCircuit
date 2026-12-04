@@ -87,20 +87,20 @@ def _write_unit(stage: Path, *, owner: Mapping[str, object] = OWNER) -> None:
     source = owner["source"]
     assert isinstance(source, Mapping)
     receipt = {
-        "kind": "pycircuit-structured-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": dict(source),
         "files": {
-            "body": "leaf.sac",
-            "interface": "leaf.interface.sac",
+            "body": "leaf.acir",
+            "interface": "leaf.interface.acir",
             "depfile": "leaf.d",
         },
     }
     (stage / "unit.json").write_text(json.dumps(receipt), encoding="utf-8")
-    (stage / "leaf.sac").write_text("module { // body\n}\n", encoding="utf-8")
-    (stage / "leaf.interface.sac").write_text(
+    (stage / "leaf.acir").write_text("module { // body\n}\n", encoding="utf-8")
+    (stage / "leaf.interface.acir").write_text(
         "module { // interface\n}\n", encoding="utf-8"
     )
-    (stage / "leaf.d").write_text("leaf.sac: leaf.py\n", encoding="utf-8")
+    (stage / "leaf.d").write_text("leaf.acir: leaf.py\n", encoding="utf-8")
 
 
 def _publish(
@@ -131,7 +131,7 @@ def test_full_source_unit_reads_closed_receipt_and_all_files(tmp_path: Path) -> 
     )
     assert "body" in unit.body
     assert "interface" in unit.interface
-    assert unit.depfile == "leaf.sac: leaf.py\n"
+    assert unit.depfile == "leaf.acir: leaf.py\n"
 
 
 def test_stable_header_view_reads_only_receipt_and_interface(
@@ -151,18 +151,18 @@ def test_stable_header_view_reads_only_receipt_and_interface(
     view = _load_source_unit_header(destination, owner=OWNER)
 
     assert "interface" in view.interface
-    assert reads == ["owner.json", "unit.json", "leaf.interface.sac"]
+    assert reads == ["owner.json", "unit.json", "leaf.interface.acir"]
 
 
 def test_stable_header_view_accepts_header_only_provider(tmp_path: Path) -> None:
     destination = tmp_path / "unit"
     _publish(destination)
-    (destination / "leaf.sac").unlink()
+    (destination / "leaf.acir").unlink()
     (destination / "leaf.d").unlink()
 
     view = _load_source_unit_header(destination, owner=OWNER)
 
-    assert view.receipt.interface == "leaf.interface.sac"
+    assert view.receipt.interface == "leaf.interface.acir"
     with pytest.raises(_PublicationError, match="file set is not closed"):
         _load_full_source_unit(destination, owner=OWNER)
 
@@ -217,7 +217,7 @@ def test_managed_header_projection_rejects_destination_symlink(tmp_path: Path) -
             "file names do not match source stem",
         ),
         (
-            lambda value: value["files"].update(interface="../leaf.interface.sac"),
+            lambda value: value["files"].update(interface="../leaf.interface.acir"),
             "file names do not match source stem",
         ),
         (
@@ -246,10 +246,10 @@ def test_duplicate_json_keys_are_rejected_in_receipt_and_nested_objects(
     destination = tmp_path / "unit"
     _publish(destination)
     (destination / "unit.json").write_text(
-        '{"kind":"pycircuit-structured-source-unit","kind":"pycircuit-structured-source-unit",'
+        '{"kind":"pycircuit-acir-unit","kind":"pycircuit-acir-unit",'
         '"source":{"package":"demo.units","path":"blocks/leaf.py"},'
-        '"files":{"body":"leaf.sac","interface":"leaf.interface.sac",'
-        '"interface":"leaf.interface.sac","depfile":"leaf.d"}}',
+        '"files":{"body":"leaf.acir","interface":"leaf.interface.acir",'
+        '"interface":"leaf.interface.acir","depfile":"leaf.d"}}',
         encoding="utf-8",
     )
 
@@ -258,7 +258,7 @@ def test_duplicate_json_keys_are_rejected_in_receipt_and_nested_objects(
 
 
 @pytest.mark.parametrize(
-    "missing", ["unit.json", "leaf.sac", "leaf.interface.sac", "leaf.d"]
+    "missing", ["unit.json", "leaf.acir", "leaf.interface.acir", "leaf.d"]
 )
 def test_full_source_unit_rejects_every_missing_file(
     tmp_path: Path, missing: str
@@ -282,9 +282,9 @@ def test_full_source_unit_rejects_extra_files_and_symlinks(tmp_path: Path) -> No
     _publish(linked_destination)
     target = tmp_path / "replacement.ac"
     target.write_text("module {}\n", encoding="utf-8")
-    (linked_destination / "leaf.sac").unlink()
+    (linked_destination / "leaf.acir").unlink()
     try:
-        (linked_destination / "leaf.sac").symlink_to(target)
+        (linked_destination / "leaf.acir").symlink_to(target)
     except (NotImplementedError, OSError):
         pytest.skip("file symlinks are not available")
     with pytest.raises(_PublicationError, match="unsafe"):

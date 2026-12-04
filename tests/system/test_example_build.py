@@ -176,7 +176,7 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
     )
     for stem, unit in outputs.items():
         query = _run(
-            [ninja, "-C", str(build), "-t", "query", str(unit / f"{stem}.sac")],
+            [ninja, "-C", str(build), "-t", "query", str(unit / f"{stem}.acir")],
             cwd=tmp_path,
         )
         for required in (
@@ -202,23 +202,23 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
             str(build),
             "-t",
             "query",
-            str(outputs["module_loop"] / "module_loop.sac"),
+            str(outputs["module_loop"] / "module_loop.acir"),
         ],
         cwd=tmp_path,
     )
     for imported in ("child",):
-        assert f"units/{imported}/{imported}.interface.sac" in root_query
+        assert f"units/{imported}/{imported}.interface.acir" in root_query
         assert f"units/{imported}/unit.json" in root_query
-        assert f"units/{imported}/{imported}.sac" not in root_query
+        assert f"units/{imported}/{imported}.acir" not in root_query
 
     final = build / "module_loop.ac"
-    gfir = build / "structured"
+    gfir = build / "gfir"
     final_query = _run(
         [ninja, "-C", str(build), "-t", "query", str(final)],
         cwd=tmp_path,
     )
-    assert "structured/gfir.json" in final_query
-    assert "structured/design.gfir.mlir" in final_query
+    assert "gfir/gfir.json" in final_query
+    assert "gfir/design.gfir.mlir" in final_query
     assert str(prefix / "bin/pycircuit-opt") in final_query
 
     for target in ("cpp", "verilog"):
@@ -253,8 +253,8 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
     assert refine[refine.index("--from-gfir") + 1] == str(gfir)
 
     for stem, unit in outputs.items():
-        assert (unit / f"{stem}.sac").is_file()
-        assert (unit / f"{stem}.interface.sac").is_file()
+        assert (unit / f"{stem}.acir").is_file()
+        assert (unit / f"{stem}.interface.acir").is_file()
         assert (unit / f"{stem}.d").is_file()
         assert (unit / "unit.json").is_file()
     assert (build / "module_loop.ac").is_file()

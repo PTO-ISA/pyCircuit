@@ -1,4 +1,4 @@
-"""Exercise cross-instance ordered Method candidates through the public SAC chain."""
+"""Exercise cross-instance ordered Method candidates through the public Source ACIR chain."""
 
 import pytest
 from test_module_statement_parity import _system_records
@@ -67,13 +67,11 @@ def _program(tmp_path, source):
     source_dir.mkdir()
     (source_dir / "method.py").write_text(OWNER + source)
     unit = tmp_path / "unit"
-    _ok(_compile(source_dir, "method.py", unit, ir="sac"))
+    _ok(_compile(source_dir, "method.py", unit))
     graph = tmp_path / "gf"
     _ok(
         _cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             str(unit),

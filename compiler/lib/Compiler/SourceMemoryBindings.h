@@ -9,24 +9,15 @@ namespace acir::compiler::detail {
 class SourceDeclarationContext;
 class SourceRuleWritesAnalysis;
 struct MemoryCallPlan {
-  AstNode module, call;
+  AstNode call;
   std::string handleName;
   mlir::DictionaryAttr occurrence;
-  mlir::FlatSymbolRefAttr callee;
   llvm::SmallVector<AstNode> actuals;
   llvm::SmallVector<std::string> inputNames, resultNames;
   llvm::SmallVector<mlir::Type> inputTypes, resultTypes;
   llvm::SmallVector<bool> resultFixedBits;
-  llvm::SmallVector<mlir::Attribute> parameters, typeArguments;
-  uint64_t depth = 0, addressWidth = 0, payloadWidth = 0, strobeWidth = 0;
-  unsigned clockPosition = 0, resetPosition = 1;
-};
-struct ModuleDomainPlan {
-  AstNode module;
-  mlir::FlatSymbolRefAttr symbol;
-  mlir::FunctionType signature;
-  llvm::SmallVector<mlir::NamedAttribute> sourceCallAttributes;
-  bool needsDomain = false;
+  llvm::SmallVector<mlir::Attribute> typeArguments;
+  uint64_t depth = 0;
 };
 /// Owns supplied header operations as well as the registry which borrows them.
 struct SourceCompilationInputs {
@@ -42,8 +33,6 @@ public:
       const SourceHeaderRegistry &headers, const SourceRuleWritesAnalysis &writes);
   bool isInitialized() const { return initialized; }
   bool isValid() const { return valid; }
-  llvm::ArrayRef<MemoryCallPlan> memoryCalls() const;
-  llvm::ArrayRef<ModuleDomainPlan> moduleDomains() const;
   mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>> lower(
       mlir::DictionaryAttr owner, const SourceHeaderRegistry &headers);
 private:
@@ -57,6 +46,5 @@ private:
 };
 std::unique_ptr<mlir::Pass> createInferSourceBindingsPass(
     mlir::DictionaryAttr owner, const SourceHeaderRegistry &headers);
-void registerSourceBindingsPass();
 } // namespace acir::compiler::detail
 #endif

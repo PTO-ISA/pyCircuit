@@ -153,7 +153,7 @@ def test_cmake_package_exports_only_the_approved_runtime_and_compiler_components
         .split("EXPORT pycircuitCompilerTargets", 1)[0]
         .split()
     )
-    assert {"ACIRSourceCompiler", "SACDialect", "GFIRStructured", "GFIRToHWIR"} <= set(
+    assert {"ACIRSourceCompiler", "ACIRDialect", "GFIRStructured", "GFIRToHWIR"} <= set(
         compiler_install
     )
     assert {"ACIRToGFIR", "ACIRConversionCommon", "GFIRValidation"}.isdisjoint(

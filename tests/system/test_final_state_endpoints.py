@@ -1,4 +1,4 @@
-"""Verify the native final and Structured GFIR storage boundaries."""
+"""Verify the native final and GFIR storage boundaries."""
 
 import re
 from pathlib import Path

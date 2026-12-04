@@ -387,7 +387,7 @@ def check_source_authored_checks(text, path):
     effects = [
         line
         for line in text.splitlines()
-        if '"sac.effect"(' in line and 'kind = "assert"' in line
+        if '"ac.source.effect"(' in line and 'kind = "assert"' in line
     ]
     assert len(effects) == len(checks), (path, len(effects), len(checks))
     actual = {}
@@ -538,8 +538,6 @@ def main():
     ):
         command = [
             "compile",
-            "--ir",
-            "sac",
             "-c",
             source / name,
             "--source-root",
@@ -581,8 +579,6 @@ def main():
         graph = final.with_suffix(".gfir")
         cli(
             "link",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             *units,
@@ -990,12 +986,12 @@ def main():
     expect_index = next(
         i
         for i, line in enumerate(body_lines)
-        if "sac.effect assert " in line and 'message = "provider"' in line
+        if "ac.source.effect assert " in line and 'message = "provider"' in line
     )
     dropped = body_lines.pop(expect_index)
     mutated = "".join(body_lines)
-    assert mutated.count("sac.effect assert ") + 1 == original_text.count(
-        "sac.effect assert "
+    assert mutated.count("ac.source.effect assert ") + 1 == original_text.count(
+        "ac.source.effect assert "
     )
     source_key = occurrence(attribute(dropped, "site"))[1]
     provider_syntax = ast.parse((hidden / "provider.py").read_text())
@@ -1020,7 +1016,7 @@ def main():
     diagnostic = (
         f'loc("provider.py":{authored.lineno}:{authored.col_offset + 1}'
         f" to :{authored.end_col_offset + 1}): error: "
-        "authored assertion is missing from its SAC callable body"
+        "authored assertion is missing from its Source ACIR callable body"
     )
     bad_final = root / "tampered-body.ac"
     try:

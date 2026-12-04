@@ -85,7 +85,7 @@ LogicalResult checkMalformedForwardNode(ac::CDCRefinementOp witness) {
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    llvm::errs() << "expected a Structured GFIR fixture\n";
+    llvm::errs() << "expected a GFIR fixture\n";
     return 2;
   }
   MLIRContext context;

@@ -50,7 +50,7 @@ def _source(tmp_path: Path, name: str, text: str) -> tuple[Path, Path]:
 def _published(tmp_path: Path, name: str, text: str, providers=()) -> Path:
     root, path = _source(tmp_path, name, text)
     unit = tmp_path / (name + "-unit")
-    _ok(_compile(root, path.name, unit, providers, ir="sac"))
+    _ok(_compile(root, path.name, unit, providers))
     return unit
 
 
@@ -65,8 +65,6 @@ def _link(
     graph = output.with_suffix(".gfir")
     arguments = [
         "link",
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         *(str(unit) for unit in units),
@@ -333,7 +331,7 @@ def Top(value: ac.bits[4]) -> ac.u1:
 """,
     )
     unit = tmp_path / "unit"
-    _ok(_compile(root, path.name, unit, ir="sac"))
+    _ok(_compile(root, path.name, unit))
     _assert_verification_only(unit, "checks.field_escape.Top", tmp_path / "escape.ac")
 
 
@@ -383,7 +381,7 @@ def Top(value: ac.bits[4]) -> {result}:
 """
     root, path = _source(tmp_path, "escape", source)
     unit = tmp_path / "unit"
-    _ok(_compile(root, path.name, unit, ir="sac"))
+    _ok(_compile(root, path.name, unit))
     _assert_verification_only(unit, "checks.escape.Top", tmp_path / "escape.ac")
 
 

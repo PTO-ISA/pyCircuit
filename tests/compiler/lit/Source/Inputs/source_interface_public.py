@@ -144,7 +144,7 @@ def source_effects(node, path=()):
 def verify_effect_sources(body, text, definition):
     expected = dict(source_effects(ast.parse(text)))
     effects = re.findall(
-        r"sac\.effect (assert|log|report)(?=[ (])[^\n]+?"
+        r"ac\.source\.effect (assert|log|report)(?=[ (])[^\n]+?"
         r"site = \{ast_path = \[(.*?)\], definition = @([\w.]+)\}",
         body,
     )
@@ -236,8 +236,8 @@ def verify_callback_projections(body, text, name):
             "source_line": attribute.lineno,
             "source_column": attribute.col_offset + 1,
             "field": field,
-            "sac_map_result": value,
-            "sac_map_operands": operands,
+            "acir_map_result": value,
+            "acir_map_operands": operands,
         }
         for attribute, (field, value, operands) in zip(
             attributes, projections, strict=True
@@ -251,8 +251,8 @@ if args.method_checks:
     compile_unit("source_interface_parent.py", parent, [child])
     for unit in (child, parent):
         header = verify_pair(unit)
-        assert "sac.module @" not in header
-        assert 'sac.unit_kind = "interface"' in header
+        assert "ac.source.module @" not in header
+        assert 'ac.source.unit_kind = "interface"' in header
 
 if args.helper_checks:
     provider_text = """import pycircuit as ac
@@ -599,7 +599,7 @@ def MethodEffectsSystem():
     )
     for unit in (provider_unit, relay_unit, consumer_unit, execution_unit):
         header = verify_pair(unit)
-        assert "sac.module.import" in header and "sac.rule @" not in header
+        assert "ac.source.module.import" in header and "ac.source.rule @" not in header
     provider_header = payload(provider_unit, "interface").read_text()
     for name in ("boolean", "integer"):
         assert (
@@ -620,9 +620,9 @@ def MethodEffectsSystem():
     assert "ac.observation_id" not in provider_body
     consumer_body = payload(consumer_unit, "body").read_text()
     relay_body = payload(relay_unit, "body").read_text()
-    assert consumer_body.count("sac.instance ") == 2
-    assert relay_body.count("sac.instance ") == 2
-    assert "sac.call " in consumer_body and "sac.rule @" in consumer_body
+    assert consumer_body.count("ac.source.instance ") == 2
+    assert relay_body.count("ac.source.instance ") == 2
+    assert "ac.source.call " in consumer_body and "ac.source.rule @" in consumer_body
 
     # Retain a separately linked ordinary program as the publication control.
     control_final = archive / "control.ac"
@@ -1029,7 +1029,7 @@ if args.query_checks:
                 receipts.append(
                     {
                         "case": name,
-                        "structure": "one distinct SAC Table map projection per Python callback in source order",
+                        "structure": "one distinct Source ACIR Table map projection per Python callback in source order",
                         "callback_witnesses": witness,
                         "body_sha256": hashlib.sha256(body.encode()).hexdigest(),
                     }

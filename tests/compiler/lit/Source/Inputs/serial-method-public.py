@@ -112,7 +112,7 @@ def emitted_instance_name(actual, source_name):
 
 
 def compile_unit(source, path, output, imports=()):
-    arguments = ["compile", "--ir", "sac", "-c", path, "--source-root", source,
+    arguments = ["compile", "-c", path, "--source-root", source,
                  "--package-prefix", "serial_methods", "-o", output]
     for unit in imports:
         arguments.extend(("-I", unit))
@@ -161,7 +161,7 @@ def prepare_native_probe(case):
 def link_saved(units, top, case):
     graph = case / "design.gfir"
     final, replay = case / "public-final.ac", case / "native-replay.ac"
-    cli("link", "--ir", "structured", "--target", "gfir", *units, "--top", top, "-o", graph)
+    cli("link", "--target", "gfir", *units, "--top", top, "-o", graph)
     cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
     replay_bundle = case / "native-replay.gfir"
     run([*replay_arguments(units, top), "--output", replay_bundle])
@@ -181,7 +181,7 @@ def protection_checks(graph, final, directory, units, top):
     sentinel.write_bytes(b"existing artifact bytes\n")
     protected = {path: snapshot(path) for path in (*units, graph)}
     final_bytes = final.read_bytes()
-    public_source = ("link", "--ir", "structured", *units, "--top", top, "--target", "gfir")
+    public_source = ("link", *units, "--top", top, "--target", "gfir")
     refine = ("link", "--from-gfir", graph, "--target", "final")
     dangling = directory / "absent" / "final.ac"
     source = payload(units[0], "body")
@@ -296,7 +296,7 @@ for mode, width, initial, first, second, bias, last in cases:
            "serial_methods.cross_consumer.Top")
     graph, before, final, replay = link_saved(units, top, case)
     graph_text, final_text = before.read_text(), final.read_text()
-    assert any("sac.call " in payload(unit, "body").read_text() for unit in units)
+    assert any("ac.source.call " in payload(unit, "body").read_text() for unit in units)
     assert "gfir.rule " in graph_text
     assert "gfir.var " in graph_text and '"ac.rule"' in final_text
     definitions = re.findall(r"^  gfir\.module ", graph_text, re.M)
@@ -347,7 +347,7 @@ for mode, width, initial, first, second, bias, last in cases:
         # logical path, even when the runtime top is flattened.
         instance_names = {"left": "left.counter", "right": "right.counter", "idle": "idle"}
         owner_names = {
-            side: {name: emitted_instance_name(native_states, f"__sac_instance.{logical}.{name}")
+            side: {name: emitted_instance_name(native_states, f"__acir_instance.{logical}.{name}")
                    for name in owners}
             for side, logical in instance_names.items()
         }
@@ -605,7 +605,7 @@ for changed_text in (
 ):
     assert changed_text != consumer_text
     consumer_path.write_text(changed_text)
-    cli("compile", "--ir", "sac", "-c", consumer_path, "--source-root", source,
+    cli("compile", "-c", consumer_path, "--source-root", source,
         "--package-prefix", "serial_methods", "-o", consumer,
         "-I", provider, accepted=False)
     assert snapshot(consumer) == published_consumer
@@ -691,7 +691,7 @@ for mode, top_name in (("dynamic-independent", "IndependentTop"),
     units = (parent, provider)
     top = "serial_methods.dynamic_consumer." + top_name
     graph, before, final, replay = link_saved(units, top, case)
-    assert any("sac.call " in payload(unit, "body").read_text() for unit in units)
+    assert any("ac.source.call " in payload(unit, "body").read_text() for unit in units)
     assert not re.search(r'\bgfir\.(?:var|method|rule|call|if)\b', final.read_text())
     protected_cases = protection_checks(graph, final, case / "protection", units, top)
 

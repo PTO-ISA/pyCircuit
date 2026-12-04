@@ -147,20 +147,20 @@ def _cmake_source(stems: list[str], parents: dict[str, list[str]]) -> str:
         for provider in parents[stem]:
             dependencies.extend(
                 (
-                    f'"${{_units}}/{provider}/{provider}.interface.sac"',
+                    f'"${{_units}}/{provider}/{provider}.interface.acir"',
                     f'"${{_units}}/{provider}/unit.json"',
                 )
             )
         lines.extend(
             (
-                f'add_custom_command(OUTPUT "{directory}/{stem}.sac" "{directory}/{stem}.interface.sac" "{directory}/unit.json"',
+                f'add_custom_command(OUTPUT "{directory}/{stem}.acir" "{directory}/{stem}.interface.acir" "{directory}/unit.json"',
                 f'  BYPRODUCTS "{directory}/{stem}.d"',
                 f'  COMMAND "${{Python3_EXECUTABLE}}" "${{_prepared}}" "{directory}"',
-                f'  COMMAND "${{_driver}}" compile --ir sac -c "${{_src}}/{stem}.py" --source-root "${{_src}}" --package-prefix {PACKAGE}{import_args} -o "{directory}" --replace',
+                f'  COMMAND "${{_driver}}" compile -c "${{_src}}/{stem}.py" --source-root "${{_src}}" --package-prefix {PACKAGE}{import_args} -o "{directory}" --replace',
                 f'  DEPFILE "{directory}/{stem}.d"',
                 "  DEPENDS " + " ".join(dependencies),
                 "  VERBATIM)",
-                f'add_custom_target(unit_{stem} DEPENDS "{directory}/{stem}.sac" "{directory}/{stem}.interface.sac" "{directory}/unit.json")',
+                f'add_custom_target(unit_{stem} DEPENDS "{directory}/{stem}.acir" "{directory}/{stem}.interface.acir" "{directory}/unit.json")',
             )
         )
     unit_dirs = " ".join(f'"${{_units}}/{stem}"' for stem in stems)
@@ -168,7 +168,7 @@ def _cmake_source(stems: list[str], parents: dict[str, list[str]]) -> str:
         " ".join(
             f'"${{_units}}/{stem}/{stem}.{suffix}"'
             for stem in stems
-            for suffix in ("sac", "interface.sac")
+            for suffix in ("acir", "interface.acir")
         )
         + " "
         + " ".join(f'"${{_units}}/{stem}/unit.json"' for stem in stems)
@@ -177,7 +177,7 @@ def _cmake_source(stems: list[str], parents: dict[str, list[str]]) -> str:
         (
             'set(_program "${CMAKE_CURRENT_BINARY_DIR}/design_top.ac")',
             'add_custom_command(OUTPUT "${_program}"',
-            f'  COMMAND "${{_driver}}" link --ir structured --target final {unit_dirs} --top {PACKAGE}.design_top.DesignTop -o "${{_program}}" --replace',
+            f'  COMMAND "${{_driver}}" link --target final {unit_dirs} --top {PACKAGE}.design_top.DesignTop -o "${{_program}}" --replace',
             f'  DEPENDS {link_inputs} ${{_compiler_dependencies}} "${{_toolchain_config}}"',
             "  VERBATIM)",
             'add_custom_target(source-unit-all DEPENDS "${_program}")',

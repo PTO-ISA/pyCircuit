@@ -68,14 +68,12 @@ def _file(unit: Path, role: str) -> Path:
 
 
 def _compile(source, filename, unit, providers=()):
-    return _compile_source(source, filename, unit, providers, ir="sac")
+    return _compile_source(source, filename, unit, providers)
 
 
 def _link(units, output, *, target="final"):
     return _cli(
         "link",
-        "--ir",
-        "structured",
         *map(str, units),
         "--top",
         "checks.bench.Exercise",
@@ -105,8 +103,6 @@ def _native_compile(source, output, headers=()):
     unit = _Unit(source, output / "body.mlir", output / "interface.mlir")
     arguments = [
         str(_install() / "bin/pycircuit-source-unit"),
-        "--ir",
-        "sac",
         "--capture",
         str(transport),
         "--package",
@@ -135,7 +131,7 @@ def _link_raw(units, final, *, top="checks.bench.Top"):
     # output must not mask failure to validate the literal declarations.
     with TemporaryDirectory(dir=final.parent) as staging:
         program = Path(staging) / "gfir"
-        arguments = [str(_install() / "bin/pycircuit-link"), "--ir", "structured"]
+        arguments = [str(_install() / "bin/pycircuit-link")]
         for unit in units:
             arguments.extend(("--body", str(unit.body), "--header", str(unit.header)))
         arguments.extend(("--top", top, "--output", str(program)))
@@ -158,8 +154,6 @@ def _link_raw(units, final, *, top="checks.bench.Top"):
 def _replace(source, unit, providers=()):
     arguments = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source / "bench.py"),
         "--source-root",

@@ -324,9 +324,9 @@ def test_verifier_removes_previous_success_before_real_failed_process(documented
     _, build, source, _ = documented_build
     unit = build / "units/model"
     unit.mkdir(parents=True)
-    (unit / "model.sac").write_text("captured source body\n")
-    (unit / "model.interface.sac").write_text("captured source interface\n")
-    package = build / "structured"
+    (unit / "model.acir").write_text("captured source body\n")
+    (unit / "model.interface.acir").write_text("captured source interface\n")
+    package = build / "gfir"
     package.mkdir()
     (package / "gfir.json").write_text("{}\n")
     (package / "design.gfir.mlir").write_text("structured candidate design\n")

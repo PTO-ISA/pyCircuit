@@ -924,13 +924,12 @@ propagates a hidden physical domain through ordinary module calls, including
 imported stateless parents. Queue domain propagation does not establish general
 source collection allocation or parameter-dependent Queue configuration.
 
-Both source forms produce ordinary `ac.instance` nodes referring to canonical
-native FIFO Modules. Typed accesses use `ac.method.call`; the existing transaction
-lowerer supplies their pins and verifies the final instance wiring. The physical
-FIFO also has a compiler-only committed-capacity output, independent of current
-requests. It is not a fourth Python output. C++ and Verilog retain the existing
-FIFO kernels; retired `ac.queue` and `ac.queue.push/pop/peek` IR operations reject.
-Python `ac.queue[T]` remains the public constructor syntax.
+Both source forms produce `ac.source.queue` with their declared Queue type. GFIR represents the Queue as a native FIFO primitive and an instance. Its
+`gfir.call` operations carry the requested access. Hardware refinement connects
+the actual FIFO instance pins and verifies proposal wiring. The physical FIFO
+exposes a compiler-only committed-capacity output, independent of current
+requests. Python exposes three raw outputs. C++ and Verilog use the shared FIFO
+kernels.
 
 The named form may bind raw `in_valid`/`in_data` together or raw `out_ready` at
 construction. A raw-bound direction cannot also be driven transactionally, even
@@ -1204,6 +1203,12 @@ output bundle that can later be unpacked with `first, second = child`; a
 zero-result Module still supplies an instance handle. Immutable aliases retain
 the same allocation and candidate state. Unpacked outputs are ordinary values
 and do not acquire the instance handle.
+
+`ref = ac.instance_ref(Child, "child")` declares an immutable receiver alias in
+the Module body. A Method call through the alias resolves to an existing direct
+child allocation with the same nominal Module type. The compiler checks
+declaration syntax even for unused aliases. Access across ancestors or sibling
+branches uses an explicitly bound Module-typed parameter.
 
 A direct call may read a later module result or its fields. The later name must
 have exactly one unannotated assignment whose right-hand side is a direct module

@@ -224,7 +224,7 @@ def main():
             "--replace",
         )
         receipt = json.loads((unit / "unit.json").read_text())
-        assert receipt["kind"] == "pycircuit-structured-source-unit", receipt
+        assert receipt["kind"] == "pycircuit-acir-unit", receipt
         run(
             f"verify-{module_name}-unit",
             [args.linker, "--verify-only",

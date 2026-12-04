@@ -7,6 +7,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <limits>
+#include <utility>
 
 namespace acir::ac::detail {
 
@@ -37,6 +38,68 @@ inline mlir::LocationAttr decodeAuthoredLocation(mlir::StringAttr path,
   if (values[0] == values[2])
     return mlir::FileLineColRange::get(path, values[0], values[1], values[3]);
   return mlir::FileLineColRange::get(path, values[0], values[1], values[2], values[3]);
+}
+
+struct AuthoredSiteReference {
+  mlir::LocationAttr location;
+  mlir::FlatSymbolRefAttr definition;
+  mlir::StringAttr anchor;
+};
+
+inline AuthoredSiteReference lookupAuthoredSite(
+    mlir::ArrayAttr records, mlir::DenseI32ArrayAttr reference,
+    mlir::StringRef expectedOperation) {
+  if (!records || !reference || reference.size() != 3)
+    return {};
+  auto at = [](mlir::ArrayAttr rows, int32_t offset) -> mlir::ArrayAttr {
+    if (!rows || offset < 0 || size_t(offset) >= rows.size())
+      return {};
+    return mlir::dyn_cast<mlir::ArrayAttr>(rows[offset]);
+  };
+  auto record = at(records, reference[0]);
+  if (!record || record.size() != 3)
+    return {};
+  auto owner = mlir::dyn_cast<mlir::DictionaryAttr>(record[0]);
+  auto group = at(mlir::dyn_cast<mlir::ArrayAttr>(record[1]), reference[1]);
+  if (!owner || !group || group.size() != 3)
+    return {};
+  auto path = owner.getAs<mlir::StringAttr>("path");
+  auto row = at(mlir::dyn_cast<mlir::ArrayAttr>(group[2]), reference[2]);
+  if (!path || !row || row.size() < 3)
+    return {};
+  auto operation = mlir::dyn_cast<mlir::StringAttr>(row[0]);
+  if (!operation || operation.getValue() != expectedOperation)
+    return {};
+  auto definition = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(group[0]);
+  if (!definition)
+    return {};
+  return {decodeAuthoredLocation(path, row[2]), definition,
+          row.size() > 3 ? mlir::dyn_cast<mlir::StringAttr>(row[3]) : mlir::StringAttr()};
+}
+
+inline mlir::LocationAttr lookupAuthoredSiteLocation(
+    mlir::ArrayAttr records, mlir::DenseI32ArrayAttr reference,
+    mlir::StringRef expectedOperation) {
+  return lookupAuthoredSite(records, reference, expectedOperation).location;
+}
+
+inline mlir::DictionaryAttr authoredSiteSpan(mlir::LocationAttr source) {
+  auto range = mlir::dyn_cast_if_present<mlir::FileLineColRange>(source);
+  if (!range)
+    return {};
+  mlir::Builder b(range.getContext());
+  uint64_t line = range.getStartLine(), column = range.getStartColumn();
+  uint64_t endLine = range.getEndLine(), endColumn = range.getEndColumn();
+  if (std::pair(endLine, endColumn) <= std::pair(line, column)) {
+    endLine = line;
+    endColumn = column + 1;
+  }
+  return b.getDictionaryAttr({
+      b.getNamedAttr("path", range.getFilename()),
+      b.getNamedAttr("line", b.getI64IntegerAttr(line)),
+      b.getNamedAttr("column", b.getI64IntegerAttr(column)),
+      b.getNamedAttr("end_line", b.getI64IntegerAttr(endLine)),
+      b.getNamedAttr("end_column", b.getI64IntegerAttr(endColumn))});
 }
 
 // A file owns one table. Each definition stores its common AST path prefix;
@@ -79,9 +142,16 @@ inline mlir::ArrayAttr encodeAuthoredSites(mlir::DictionaryAttr owner,
     llvm::SmallVector<mlir::Attribute> rows;
     for (const auto *entry : entries) {
       mlir::Attribute where = entry->location;
-      if (auto loc = mlir::dyn_cast<mlir::FileLineColLoc>(where);
-          loc && loc.getFilename() == file)
-        where = b.getDenseI64ArrayAttr({loc.getLine(), loc.getColumn()});
+      if (auto range = mlir::dyn_cast<mlir::FileLineColRange>(where);
+          range && range.getFilename() == file) {
+        auto start = std::pair(range.getStartLine(), range.getStartColumn());
+        auto end = std::pair(range.getEndLine(), range.getEndColumn());
+        if (start < end)
+          where = b.getDenseI64ArrayAttr({start.first, start.second,
+                                          end.first, end.second});
+        else
+          where = b.getDenseI64ArrayAttr({start.first, start.second});
+      }
       llvm::SmallVector<mlir::Attribute> row = {
           entry->operation, compactPath(getPath(*entry).drop_front(prefix.size())),
           where};
@@ -131,28 +201,23 @@ inline mlir::LogicalResult readAuthoredSites(
           !mlir::isa<mlir::ArrayAttr>(row[1]))
         return emitError() << "invalid source provenance row";
       auto operation = mlir::cast<mlir::StringAttr>(row[0]);
-      auto where = mlir::dyn_cast<mlir::LocationAttr>(row[2]);
-      if (auto coordinates = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(row[2])) {
-        auto values = coordinates.asArrayRef();
-        if (values.size() != 2 || llvm::any_of(values, [](int64_t number) {
-              return number < 1 || number > std::numeric_limits<unsigned>::max();
-            }))
-          return emitError() << "invalid source provenance coordinates";
-        where = mlir::FileLineColLoc::get(path, values[0], values[1]);
-      }
+      auto where = decodeAuthoredLocation(path, row[2]);
       if (!where)
         return emitError() << "invalid source provenance location";
       llvm::SmallVector<mlir::Attribute> components(prefix);
       appendPath(mlir::cast<mlir::ArrayAttr>(row[1]), components);
       auto placement = operation.getValue() == "ac.instance";
+      auto control = operation.getValue() == "ac.control";
       unsigned next = 3;
       mlir::StringAttr anchor;
-      if ((placement || operation.getValue() == "ac.rule") &&
+      if ((placement || control || operation.getValue() == "ac.rule") &&
           next < row.size())
         if ((anchor = mlir::dyn_cast<mlir::StringAttr>(row[next])))
           ++next;
       if (placement && !anchor)
         return emitError() << "source provenance placement has no identity";
+      if (control && !anchor)
+        return emitError() << "source control provenance has no Rule anchor";
       auto expansion = b.getArrayAttr({});
       if (next < row.size())
         expansion = mlir::dyn_cast<mlir::ArrayAttr>(row[next++]);

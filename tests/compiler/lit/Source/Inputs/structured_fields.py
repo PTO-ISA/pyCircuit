@@ -1,4 +1,4 @@
-"""Checks for the existing SAC interface and Structured field dependency plan."""
+"""Checks for the existing Source ACIR interface and Structured field dependency plan."""
 
 import json
 import re
@@ -8,7 +8,7 @@ from pathlib import Path
 def module_header(header, symbol):
     return next(
         line for line in header.splitlines()
-        if line.lstrip().startswith(f"sac.module.import @{symbol}(")
+        if line.lstrip().startswith(f"ac.source.module.import @{symbol}(")
     )
 
 
@@ -54,7 +54,7 @@ def verify_packed_width_limit(cli, unit, top, graph, absent, prior):
 
 
 def forge_fixed_input_kind(path, symbol):
-    """Change only the source kind in a valid same-width SAC interface."""
+    """Change only the source kind in a valid same-width Source ACIR interface."""
     header = path.read_text()
     row = module_header(header, symbol)
     assert "argument_kinds =" not in row and "input_names = [\"value\"]" in row

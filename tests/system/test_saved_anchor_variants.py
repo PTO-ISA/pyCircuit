@@ -1,4 +1,4 @@
-"""Saved Structured GFIR preserves provider identity and compact storage."""
+"""Saved GFIR preserves provider identity and compact storage."""
 
 from __future__ import annotations
 
@@ -70,23 +70,19 @@ def test_saved_read_and_write_keep_one_provider_definition(tmp_path):
     ):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "provider"
-    _ok(_compile(source, "anchor_variant_provider.py", provider, ir="sac"))
+    _ok(_compile(source, "anchor_variant_provider.py", provider))
     provider_bytes = _tree(provider)
     provider_receipt = json.loads((provider / "unit.json").read_text())
     provider_body = provider / provider_receipt["files"]["body"]
     # Both consumers compile against the same immutable provider interface.
     (source / "anchor_variant_provider.py").unlink()
-    hidden_body = tmp_path / "hidden-body.sac"
+    hidden_body = tmp_path / "hidden-body.acir"
     provider_body.rename(hidden_body)
     consumers = []
     try:
         for kind in ("read", "write"):
             consumer = tmp_path / (kind + "-unit")
-            _ok(
-                _compile(
-                    source, f"anchor_variant_{kind}.py", consumer, [provider], ir="sac"
-                )
-            )
+            _ok(_compile(source, f"anchor_variant_{kind}.py", consumer, [provider]))
             consumers.append(consumer)
     finally:
         hidden_body.rename(provider_body)
@@ -103,8 +99,6 @@ def test_saved_read_and_write_keep_one_provider_definition(tmp_path):
                 str(consumer),
                 "--top",
                 f"checks.anchor_variant_{kind}.{top}",
-                "--ir",
-                "structured",
                 "--target",
                 "gfir",
                 "-o",
@@ -157,16 +151,14 @@ def test_saved_gfir_keeps_table_state_compact_through_refinement(tmp_path):
     filename = "anchor_collection_bench.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit, ir="sac"))
-    package = tmp_path / "structured"
+    _ok(_compile(source, filename, unit))
+    package = tmp_path / "gfir"
     _ok(
         _cli(
             "link",
             str(unit),
             "--top",
             "checks.anchor_collection_bench.ExerciseAnchorCollection",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             "-o",

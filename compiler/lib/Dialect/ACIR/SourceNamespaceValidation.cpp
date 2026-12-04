@@ -114,17 +114,20 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
     return emitError() << "namespace target has no declaration: " << target;
   if (isa<ac::TypeAliasOp, ac::ConstantOp, ac::StructOp, ac::EnumOp,
           ac::ModuleOp, ac::ModuleImportOp>(declaration) ||
-      // A SAC interface publishes its module as `sac.module.import`. It is
-      // classified by registered name: this layer carries no SAC operation
+      // A Source ACIR interface publishes its module as `ac.source.module.import`. It is
+      // classified by registered name: this layer carries no Source ACIR operation
       // classes.
-      declaration->getName().getStringRef() == "sac.module.import")
+      declaration->getName().getStringRef() == "ac.source.module.import")
     return success();
   if (auto helper = dyn_cast<func::FuncOp>(declaration)) {
     auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");
     if (kind && kind.getValue() == "value") {
       auto visibility = helper->getAttrOfType<StringAttr>("sym_visibility");
+      auto role = helper->getAttrOfType<StringAttr>("ac.declaration_role");
+      bool importDeclaration = helper.isExternal() && role &&
+                               role.getValue() == "import_snapshot";
       if (helper->hasAttr("ac.lexical_owner") ||
-          (visibility && visibility.getValue() == "private"))
+          (visibility && visibility.getValue() == "private" && !importDeclaration))
         return emitError() << "private lexical helpers cannot be namespace exports";
       return success();
     }

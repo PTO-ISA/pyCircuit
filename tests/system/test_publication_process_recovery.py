@@ -107,8 +107,6 @@ def _compile(source: Path, destination: Path, *, replace: bool = False) -> list[
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = _cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(source / "root.py"),
         "--source-root",
@@ -126,8 +124,6 @@ def _link(unit: Path, destination: Path, *, replace: bool = False) -> list[str]:
     command = _cli(
         "link",
         str(unit),
-        "--ir",
-        "structured",
         "--target",
         "final",
         "--top",
@@ -406,8 +402,6 @@ def test_saved_structured_program_recovers_policy_replacement_crashes(
     arguments = (
         "link",
         str(unit),
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         "--top",

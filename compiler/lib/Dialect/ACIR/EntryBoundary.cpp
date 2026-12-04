@@ -21,7 +21,7 @@ LogicalResult verifyEntryBoundaryAttribute(Operation *operation, Attribute attri
   auto record = dyn_cast<DictionaryAttr>(attribute);
   auto version = record ? record.getAs<IntegerAttr>("version") : IntegerAttr();
   if (!system || !package || package->hasAttr("ac.unit_kind") ||
-      (stage ? stage.getValue() != "routed" && stage.getValue() != "final"
+      (stage ? stage.getValue() != "final"
              : !package->getAttrOfType<ArrayAttr>("ac.source_units")) ||
       !record || record.size() != 2 || !version || !version.getType().isSignlessInteger(64) ||
       version.getInt() != 1 || !entryShape(record.getAs<DictionaryAttr>("logical_entry")))
@@ -30,7 +30,7 @@ LogicalResult verifyEntryBoundaryAttribute(Operation *operation, Attribute attri
     auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
     if (!contract || !contract.getType().isSignlessInteger(64) ||
         (contract.getInt() != 5 && contract.getInt() != 7))
-      return operation->emitOpError("ac.entry_boundary requires ac.routed_contract = 5 or 7 : i64 in routed and final packages");
+      return operation->emitOpError("ac.entry_boundary requires ac.routed_contract = 5 or 7 : i64 in final HWIR");
   }
   return success();
 }

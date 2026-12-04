@@ -3,7 +3,7 @@
 `design_top.py` defines a closed System that instances the reusable Counter
 module twice. The three Python files publish separate Structured Source Units,
 including the declaration-only `types.py` owner. CMake saves and verifies a
-Structured GFIR package, reloads it to publish final HWIR, then emits C++ and
+GFIR package, reloads it to publish final HWIR, then emits C++ and
 Verilog from the same final snapshot. Each runner uses the installed Runtime
 package.
 

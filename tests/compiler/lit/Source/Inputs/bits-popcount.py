@@ -477,8 +477,8 @@ def Top(value: ac.u5) -> Result:
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.sac").write_text(header)
-    (scratch / "provider.interface.sac").write_text(provider_header)
+    (scratch / "consumer.interface.acir").write_text(header)
+    (scratch / "provider.interface.acir").write_text(provider_header)
     parameters = parameter_kinds(header, "popcount_probe.design.Top")
     assert parameters == {
         **{f"w{w}": '"fixed_bits"' for w in WIDTHS},
@@ -514,7 +514,7 @@ def Top(value: ac.u5) -> Result:
     assert {str(w.bit_length()) for w in WIDTHS if w > 1} <= set(
         natural_widths
     ), natural_widths
-    (scratch / "source-body.sac").write_text(body)
+    (scratch / "source-body.acir").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -642,7 +642,8 @@ def Top(value: ac.u5) -> Result:
     compile_source("observe.py", observe_unit)
     observed_body = payload(observe_unit, "body").read_text()
     assert (
-        '"ac.bits.extract"' in observed_body and "sac.effect report(" in observed_body
+        '"ac.bits.extract"' in observed_body
+        and "ac.source.effect report(" in observed_body
     )
     observe_final = build / "observe.ac"
     cli(

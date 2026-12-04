@@ -50,7 +50,7 @@ def TestBlinker():
 
 
 def _native_link(units: list[tuple[Path, Path]], top: str, output: Path):
-    command = [str(public._native() / "bin/pycircuit-link"), "--ir", "structured"]
+    command = [str(public._native() / "bin/pycircuit-link")]
     for body, header in units:
         command += ["--body", str(body), "--header", str(header)]
     return execution._run([*command, "--top", top, "--output", str(output)])
@@ -68,8 +68,6 @@ def published_designs(
     first = directory / "blinker"
     public._cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(blinker),
         "--source-root",
@@ -106,8 +104,6 @@ def published_designs(
     second = directory / "bench"
     public._cli(
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(bench),
         "--source-root",
@@ -120,7 +116,7 @@ def published_designs(
         str(second),
     )
     pairs = [
-        (unit / f"{unit.name}.sac", unit / f"{unit.name}.interface.sac")
+        (unit / f"{unit.name}.acir", unit / f"{unit.name}.interface.acir")
         for unit in (first, second)
     ]
     shutil.rmtree(source)
@@ -232,7 +228,7 @@ def test_native_link_rejects_invalid_source_pairs_before_creating_a_program(
     top = "bridge.bench.TestBlinker"
     if case == "duplicate":
         pairs = [*pairs, pairs[0]]
-        diagnostic = r"duplicate SAC source owner"
+        diagnostic = r"duplicate Source ACIR source owner"
     elif case == "unequal-header":
         pairs = [pairs[0], (pairs[1][0], pairs[0][1])]
         diagnostic = r"interface is stale|owner.*match|source owner"

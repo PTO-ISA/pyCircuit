@@ -5,8 +5,6 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
-#include "pycircuit/Dialect/SAC/SACDialect.h"
-#include "pycircuit/Dialect/SAC/SACOps.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "llvm/ADT/STLExtras.h"
@@ -18,18 +16,18 @@
 namespace acir::ac {
 namespace {
 
-constexpr llvm::StringLiteral methods = R"sac(
+constexpr llvm::StringLiteral methods = R"acir(
 module {
-  sac.module @surface.design.Counter(%enable: !ac.bits<1>) -> () attributes {domains = ["default"], input_names = ["enable"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
-    sac.method @combine(%left: !ac.bits<8>, %right: !ac.bits<8>)[%ready = %enable : !ac.bits<1>] attributes {argument_names = ["left", "right"]} guard {
-      sac.yield %ready : !ac.bits<1>
+  ac.source.module @surface.design.Counter(%enable: !ac.bits<1>) -> () attributes {domains = ["default"], input_names = ["enable"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+    ac.source.method @combine(%left: !ac.bits<8>, %right: !ac.bits<8>)[%ready = %enable : !ac.bits<1>] attributes {argument_names = ["left", "right"]} guard {
+      ac.source.yield %ready : !ac.bits<1>
     } -> (!ac.bits<8>) {
-      sac.yield %left : !ac.bits<8>
+      ac.source.yield %left : !ac.bits<8>
     }
-    sac.yield
+    ac.source.yield
   }
 }
-)sac";
+)acir";
 
 class TransactionEffectsTest : public ::testing::Test {
 protected:
@@ -37,7 +35,7 @@ protected:
   mlir::OpBuilder builder{&context};
   std::string diagnostics;
 
-  void SetUp() override { context.loadDialect<ACIRDialect, sac::SACDialect>(); }
+  void SetUp() override { context.loadDialect<ACIRDialect>(); }
 
   mlir::OwningOpRef<mlir::ModuleOp> parseMethods() {
     return mlir::parseSourceString<mlir::ModuleOp>(methods, &context);
@@ -81,28 +79,27 @@ protected:
 };
 
 TEST_F(TransactionEffectsTest, StateEffectsAreDistinctFromCheckEffects) {
-  context.loadDialect<sac::SACDialect>();
-  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"sac(
+  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"acir(
 module {
-  sac.module @surface.design.Counter() -> (!ac.bits<8>) attributes {domains = ["default"], input_names = [], output_names = ["result"], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+  ac.source.module @surface.design.Counter() -> (!ac.bits<8>) attributes {domains = ["default"], input_names = [], output_names = ["result"], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
     %zero = "ac.bits.constant"() <{value = #ac.math_int<0>}> : () -> !ac.bits<8>
-    %state = sac.state @count init %zero : !ac.bits<8>
-    %old = sac.load %state : (!ac.state<!ac.bits<8>>) -> !ac.bits<8>
-    sac.method @step(%delta: !ac.bits<8>)[%target = %state : !ac.state<!ac.bits<8>>] attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Counter}}} -> (!ac.bits<8>) {
+    %state = ac.source.state @count init %zero : !ac.bits<8>
+    %old = ac.source.load %state : (!ac.state<!ac.bits<8>>) -> !ac.bits<8>
+    ac.source.method @step(%delta: !ac.bits<8>)[%target = %state : !ac.state<!ac.bits<8>>] attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Counter}}} -> (!ac.bits<8>) {
       %yes = "ac.bits.constant"() <{value = #ac.math_int<1>}> : () -> !ac.bits<1>
-      sac.store %target, %delta : (!ac.state<!ac.bits<8>>, !ac.bits<8>) -> ()
-      sac.effect assert %yes : !ac.bits<1>
-      sac.yield %delta : !ac.bits<8>
+      ac.source.store %target, %delta : (!ac.state<!ac.bits<8>>, !ac.bits<8>) -> ()
+      ac.source.effect assert %yes : !ac.bits<1>
+      ac.source.yield %delta : !ac.bits<8>
     }
-    sac.yield %old : !ac.bits<8>
+    ac.source.yield %old : !ac.bits<8>
   }
 }
-)sac", &context);
+)acir", &context);
   ASSERT_TRUE(unit);
-  auto *state = find(*unit, "sac.state");
-  auto *read = find(*unit, "sac.load");
-  auto *write = find(*unit, "sac.store");
-  auto *check = find(*unit, "sac.effect");
+  auto *state = find(*unit, "ac.source.state");
+  auto *read = find(*unit, "ac.source.load");
+  auto *write = find(*unit, "ac.source.store");
+  auto *check = find(*unit, "ac.source.effect");
   EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Allocate>(state, "source.state")));
   EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(state, "source.state")));
   EXPECT_FALSE(mlir::isMemoryEffectFree(state));
@@ -121,25 +118,24 @@ module {
 }
 
 TEST_F(TransactionEffectsTest, CallsAndTransactionsRetainConservativeEffects) {
-  context.loadDialect<sac::SACDialect>();
-  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"sac(
+  auto unit = mlir::parseSourceString<mlir::ModuleOp>(R"acir(
 module {
-  sac.module @surface.design.Top(%input: !ac.bits<8>) -> () attributes {domains = ["default"], input_names = ["input"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
-    sac.method @read(%delta: !ac.bits<8>) attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Top}}} -> (!ac.bits<8>) {
-      sac.yield %delta : !ac.bits<8>
+  ac.source.module @surface.design.Top(%input: !ac.bits<8>) -> () attributes {domains = ["default"], input_names = ["input"], output_names = [], parameters = [], root_kind = "module", source_owner = {package = "surface", path = "design.py"}} {
+    ac.source.method @read(%delta: !ac.bits<8>) attributes {argument_names = ["delta"], occurrence = {expansion = [], site = {ast_path = [], definition = @surface.design.Top}}} -> (!ac.bits<8>) {
+      ac.source.yield %delta : !ac.bits<8>
     }
-    sac.rule @tick() [%capture = %input : !ac.bits<8>] -> () {
-      %unused = sac.call self["read"](%capture) : (!ac.bits<8>) -> (!ac.bits<8>)
-      sac.yield
+    ac.source.rule @tick() [%capture = %input : !ac.bits<8>] -> () {
+      %unused = ac.source.call self["read"](%capture) : (!ac.bits<8>) -> (!ac.bits<8>)
+      ac.source.yield
     }
-    sac.yield
+    ac.source.yield
   }
 }
-)sac", &context);
+)acir", &context);
   ASSERT_TRUE(unit);
-  auto *call = find(*unit, "sac.call");
+  auto *call = find(*unit, "ac.source.call");
   ASSERT_TRUE(call->use_empty());
-  for (auto *op : {call, find(*unit, "sac.rule")}) {
+  for (auto *op : {call, find(*unit, "ac.source.rule")}) {
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Read>(op, "source.state")));
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(op, "source.state")));
     EXPECT_TRUE((hasEffect<mlir::MemoryEffects::Write>(op, "source.check")));
@@ -156,7 +152,7 @@ TEST_F(TransactionEffectsTest, MethodParameterNamesMatchTheDeclaredABI) {
                                            builder.getUnitAttr()})}) {
     auto file = parseMethods();
     ASSERT_TRUE(file);
-    find(*file, "sac.method")->setAttr("argument_names", names);
+    find(*file, "ac.source.method")->setAttr("argument_names", names);
     diagnostics.clear();
     reject(*file, "Method argument names");
   }
@@ -166,7 +162,7 @@ TEST_F(TransactionEffectsTest, GuardAndBodyMustMatchExplicitArgumentsAndCaptures
   for (unsigned region : {0u, 1u}) {
     auto file = parseMethods();
     ASSERT_TRUE(file);
-    auto *method = find(*file, "sac.method");
+    auto *method = find(*file, "ac.source.method");
     auto &entry = method->getRegion(region).front();
     entry.addArgument(entry.getArgument(0).getType(), method->getLoc());
     diagnostics.clear();
@@ -178,7 +174,7 @@ TEST_F(TransactionEffectsTest, GuardAndBodyMustMatchExplicitArgumentsAndCaptures
 TEST_F(TransactionEffectsTest, MethodCannotOverrideRuleOrdering) {
   auto file = parseMethods();
   ASSERT_TRUE(file);
-  find(*file, "sac.method")->setAttr("ac.after", builder.getUnitAttr());
+  find(*file, "ac.source.method")->setAttr("ac.after", builder.getUnitAttr());
   reject(*file, "determined by the calling Rule");
 }
 

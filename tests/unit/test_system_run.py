@@ -215,7 +215,7 @@ def test_same_role_retry_failure_invalidates_previous_execution_success(
 
 
 def _write_structured_stage(directory):
-    package = directory / "structured"
+    package = directory / "gfir"
     package.mkdir(parents=True, exist_ok=True)
     (package / "gfir.json").write_text("{}\n")
     (package / "design.gfir.mlir").write_text("linked candidate program\n")
@@ -299,8 +299,8 @@ def test_parallel_backends_do_not_reconfigure_each_others_default_build(
         assert receipt["inputs"] == receipt["inputs_after"]
         assert set(receipt["inputs"]) == {
             receipt["command"][0],
-            str(directory / "structured/gfir.json"),
-            str(directory / "structured/design.gfir.mlir"),
+            str(directory / "gfir/gfir.json"),
+            str(directory / "gfir/design.gfir.mlir"),
             str(directory / configured[directory] / "generated.json"),
             str(
                 directory

@@ -325,7 +325,7 @@ def native_compile(
     return run(command, accepted, file_size_limit)
 
 
-ordinary_names = ("design.sac", "design.interface.sac", "consumed.json")
+ordinary_names = ("design.acir", "design.interface.acir", "consumed.json")
 default = native / "default"
 default.mkdir()
 off_outputs = [default / name for name in ordinary_names]
@@ -343,9 +343,9 @@ cli("link", unit, "--top", "record_probe.design.Top", "-o", final)
 replay_base = [
     args.linker,
     "--body",
-    unit / "design.sac",
+    unit / "design.acir",
     "--header",
-    unit / "design.interface.sac",
+    unit / "design.interface.acir",
     "--top",
     "record_probe.design.Top",
     "--target",
@@ -365,25 +365,25 @@ cli("link", "--from-gfir", package, "--verify-only")
 cli("link", "--from-gfir", package, "--target", "final", "-o", roundtrip)
 assert snapshot(package) == before_package
 assert replay.read_bytes() == final.read_bytes() == roundtrip.read_bytes()
-assert "sac.struct.set" in (unit / "design.sac").read_text()
+assert "ac.source.struct.set" in (unit / "design.acir").read_text()
 assert "gfir.rule" in gfir.read_text()
 assert "ac.struct.get" in final.read_text()
-for stage in (unit / "design.sac", gfir, final):
+for stage in (unit / "design.acir", gfir, final):
     run([optimizer, stage, "-o", native / ("parsed-" + stage.name)])
 
 protection = native / "stage-output-protection"
 protection.mkdir()
 sentinel = protection / "sentinel"
 sentinel.write_bytes(b"existing output bytes\n")
-body_alias = protection / "body-alias.sac"
-body_alias.symlink_to(unit / "design.sac")
-hard_alias = protection / "hard-body-alias.sac"
-os.link(unit / "design.sac", hard_alias)
+body_alias = protection / "body-alias.acir"
+body_alias.symlink_to(unit / "design.acir")
+hard_alias = protection / "hard-body-alias.acir"
+os.link(unit / "design.acir", hard_alias)
 protected_unit = snapshot(unit)
 protected_final = final.read_bytes()
 stage_cases = [
     ("body-input-alias", body_alias),
-    ("header-input-alias", unit / "design.interface.sac"),
+    ("header-input-alias", unit / "design.interface.acir"),
     ("hard-link-input-alias", hard_alias),
     ("existing-final", sentinel),
     ("missing-parent", protection / "absent" / "final.ac"),
@@ -621,7 +621,7 @@ paths = [
             "structured_stage_retention": {
                 "native_body_interface_match_public_compile": True,
                 "ordinary_stdout_bytes_unchanged": True,
-                "sac_gfir_and_final_parsed_verified": True,
+                "acir_gfir_and_final_parsed_verified": True,
                 "saved_gfir_matches_native_replay_and_public_final": True,
                 "projection_retained_across_final_lowering": True,
                 "protected_stage_rejections": stage_rejections,

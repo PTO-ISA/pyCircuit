@@ -566,8 +566,8 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.sac").write_text(header)
-    (scratch / "provider.interface.sac").write_text(provider_header)
+    (scratch / "consumer.interface.acir").write_text(header)
+    (scratch / "provider.interface.acir").write_text(provider_header)
     parameters = parameter_kinds(header, "count_zero_probe.design.Top")
     assert parameters == {
         **{f"w{w}": '"fixed_bits"' for w in WIDTHS},
@@ -623,7 +623,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     assert (
         'opcode = "sub"' in body
     ), "four-state endpoint poison must survive source lowering"
-    (scratch / "source-body.sac").write_text(body)
+    (scratch / "source-body.acir").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -758,7 +758,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
         observed_body = payload(observe_unit, "body").read_text()
         assert (
             '"ac.bits.extract"' in observed_body
-            and "sac.effect report(" in observed_body
+            and "ac.source.effect report(" in observed_body
         )
         observe_final = build / ("observe-" + direction + ".ac")
         cli(
@@ -891,7 +891,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
                 final,
             )
             assert_protected()
-            (scratch / f"huge-{direction}-{width}-body.sac").write_text(huge_body)
+            (scratch / f"huge-{direction}-{width}-body.acir").write_text(huge_body)
             huge_receipts.append(
                 {
                     "helper": helper,
@@ -1014,7 +1014,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     )
     assert_protected()
     # A false Integer input kind keeps the five-bit signature but must
-    # fail authentication against the defining SAC body.
+    # fail authentication against the defining Source ACIR body.
     forged_units = build / "forged-units"
     forged_units.mkdir()
 
@@ -1073,7 +1073,7 @@ with tempfile.TemporaryDirectory(prefix="count-zeros-", dir=scratch) as temporar
     assert {
         str(path): managed(path) for path in (forged_provider, forged_consumer)
     } == forged_before
-    (scratch / "forged-provider.interface.sac").write_bytes(
+    (scratch / "forged-provider.interface.acir").write_bytes(
         payload(forged_provider, "interface").read_bytes()
     )
 

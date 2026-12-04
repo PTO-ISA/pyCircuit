@@ -12,10 +12,10 @@ namespace acir::compiler {
 namespace {
 
 struct RequestProjection {
-  sac::MethodOp submit, take, snapshot;
-  sac::MethodOp process;
-  sac::InstanceOp worker;
-  sac::StateOp accepted, gap;
+  ac::SourceMethodOp submit, take, snapshot;
+  ac::SourceMethodOp process;
+  ac::SourceInstanceOp worker;
+  ac::SourceStateOp accepted, gap;
   Type request, response, bit;
   StringAttr enabled, valid;
   ac::StructOp requestRecord;
@@ -33,9 +33,9 @@ Value capturedValue(Value value) {
   auto argument = dyn_cast_or_null<BlockArgument>(value);
   if (!argument)
     return value;
-  if (auto rule = dyn_cast<sac::RuleOp>(argument.getOwner()->getParentOp()))
+  if (auto rule = dyn_cast<ac::SourceRuleOp>(argument.getOwner()->getParentOp()))
     return rule.getCaptures()[argument.getArgNumber()];
-  if (auto method = dyn_cast<sac::MethodOp>(argument.getOwner()->getParentOp())) {
+  if (auto method = dyn_cast<ac::SourceMethodOp>(argument.getOwner()->getParentOp())) {
     unsigned inputs = method.getFunctionType().getNumInputs();
     if (argument.getArgNumber() >= inputs)
       return method.getCaptures()[argument.getArgNumber() - inputs];
@@ -43,13 +43,13 @@ Value capturedValue(Value value) {
   return value;
 }
 
-bool calls(sac::CallOp call, Value receiver, StringRef method) {
+bool calls(ac::SourceCallOp call, Value receiver, StringRef method) {
   return capturedValue(call.getReceiver()) == receiver && call.getInterfaceAttr() &&
          call.getInterfaceAttr().getValue() == method;
 }
 
 bool belongsToTrueArm(Operation *op, Value record, StringAttr field) {
-  auto branch = dyn_cast_or_null<sac::IfOp>(op->getParentOp());
+  auto branch = dyn_cast_or_null<ac::SourceIfOp>(op->getParentOp());
   if (!branch || op->getParentRegion() != &branch.getThenBody())
     return false;
   auto access = branch.getPredicate().getDefiningOp<ac::StructGetOp>();
@@ -60,14 +60,14 @@ template <typename Callable>
 bool unconditional(Callable call, const ac::HardwareAnalysis &analysis) {
   if (call.getGuard().empty())
     return true;
-  auto yield = cast<sac::YieldOp>(call.getGuard().front().front().getTerminator());
+  auto yield = cast<ac::SourceYieldOp>(call.getGuard().front().front().getTerminator());
   return yield.getValues().size() == 1 &&
          ac::detail::literalIs(yield.getValues().front(), 1, analysis, call);
 }
 
 bool hasOrderedChecks(Operation *op) {
   return op->walk([](Operation *nested) {
-    return isa<sac::EffectOp, sac::GuardOp>(nested) ? WalkResult::interrupt()
+    return isa<ac::SourceEffectOp, ac::SourceGuardOp>(nested) ? WalkResult::interrupt()
                                                  : WalkResult::advance();
   }).wasInterrupted();
 }
@@ -80,7 +80,7 @@ bool isBitOne(Type type, const ac::HardwareAnalysis &analysis, Operation *site) 
 }
 
 FailureOr<RequestProjection> planRequests(
-    sac::ModuleOp root, const llvm::StringMap<Operation *> &modules,
+    ac::SourceModuleOp root, const llvm::StringMap<Operation *> &modules,
     const ac::HardwareAnalysis &analysis) {
   auto contract = root.getExecutionModelAttr();
   if (!contract || contract.size() != 13)
@@ -106,32 +106,32 @@ FailureOr<RequestProjection> planRequests(
       domains[0] != StringAttr::get(root.getContext(), "default"))
     return root.emitOpError("request execution requires a callable-only module in the default domain");
 
-  sac::InstanceOp worker;
-  sac::QueueOp ingress, egress;
-  sac::StateOp accepted, gap;
-  sac::RuleOp transfer;
+  ac::SourceInstanceOp worker;
+  ac::SourceQueueOp ingress, egress;
+  ac::SourceStateOp accepted, gap;
+  ac::SourceRuleOp transfer;
   RequestProjection plan;
   auto &body = root.getBody().front();
   for (Operation &op : body) {
-    if (auto instance = dyn_cast<sac::InstanceOp>(op);
+    if (auto instance = dyn_cast<ac::SourceInstanceOp>(op);
         instance && instance.getSymNameAttr() == role("worker") && !worker)
       worker = instance;
-    else if (auto queue = dyn_cast<sac::QueueOp>(op);
+    else if (auto queue = dyn_cast<ac::SourceQueueOp>(op);
              queue && queue.getSymNameAttr() == role("ingress") && !ingress)
       ingress = queue;
-    else if (auto queue = dyn_cast<sac::QueueOp>(op);
+    else if (auto queue = dyn_cast<ac::SourceQueueOp>(op);
              queue && queue.getSymNameAttr() == role("egress") && !egress)
       egress = queue;
-    else if (auto state = dyn_cast<sac::StateOp>(op);
+    else if (auto state = dyn_cast<ac::SourceStateOp>(op);
              state && state.getSymNameAttr() == role("accepted") && !accepted)
       accepted = state;
-    else if (auto state = dyn_cast<sac::StateOp>(op);
+    else if (auto state = dyn_cast<ac::SourceStateOp>(op);
              state && state.getSymNameAttr() == role("wait_state") && !gap)
       gap = state;
-    else if (auto rule = dyn_cast<sac::RuleOp>(op);
+    else if (auto rule = dyn_cast<ac::SourceRuleOp>(op);
              rule && rule.getSymNameAttr() == role("transfer") && !transfer)
       transfer = rule;
-    else if (auto method = dyn_cast<sac::MethodOp>(op)) {
+    else if (auto method = dyn_cast<ac::SourceMethodOp>(op)) {
       if (method.getSymNameAttr() == role("submit") && !plan.submit)
         plan.submit = method;
       else if (method.getSymNameAttr() == role("take") && !plan.take)
@@ -140,7 +140,7 @@ FailureOr<RequestProjection> planRequests(
         plan.snapshot = method;
       else
         return method.emitOpError("extra callable prevents request execution projection");
-    } else if (!isa<sac::YieldOp, sac::CallOp, sac::LoadOp, ac::BitsConstantOp>(op)) {
+    } else if (!isa<ac::SourceYieldOp, ac::SourceCallOp, ac::SourceLoadOp, ac::BitsConstantOp>(op)) {
       return op.emitOpError("extra wrapper work prevents request execution projection");
     }
   }
@@ -159,23 +159,23 @@ FailureOr<RequestProjection> planRequests(
         cast<IntegerAttr>(queue.getLatencyAttr()).getValue().ugt(255) ||
         queue.getInValid() || queue.getInData() || queue.getOutReady())
       return queue.emitOpError("request transport requires a bounded unbound downstream-pop FIFO");
-  for (auto call : body.getOps<sac::CallOp>())
+  for (auto call : body.getOps<ac::SourceCallOp>())
     if (call.getReceiver() != worker.getHandle() || call.getInterfaceAttr() ||
         !call.getInputs().empty() || call.getNumResults())
       return call.emitOpError("the worker may only bind to the wrapper's default domain");
 
-  auto workerDef = dyn_cast_or_null<sac::ModuleOp>(modules.lookup(worker.getCallee()));
-  auto process = workerDef ? sac::findMethod(workerDef, role("process")) : sac::MethodOp();
+  auto workerDef = dyn_cast_or_null<ac::SourceModuleOp>(modules.lookup(worker.getCallee()));
+  auto process = workerDef ? ac::findSourceMethod(workerDef, role("process")) : ac::SourceMethodOp();
   if (!process || workerDef.getFunctionType().getNumInputs() ||
       workerDef.getFunctionType().getNumResults() ||
       !unconditional(process, analysis) || hasOrderedChecks(workerDef) ||
-      !collect<sac::InstanceOp>(workerDef).empty() ||
-      !collect<sac::QueueOp>(workerDef).empty() ||
-      !collect<sac::MemoryOp>(workerDef).empty() ||
-      !collect<sac::RegisterOp>(workerDef).empty() ||
-      !collect<sac::ExplicitMemoryOp>(workerDef).empty() ||
-      !collect<sac::RuleOp>(workerDef).empty() ||
-      !collect<sac::CallOp>(workerDef).empty())
+      !collect<ac::SourceInstanceOp>(workerDef).empty() ||
+      !collect<ac::SourceQueueOp>(workerDef).empty() ||
+      !collect<ac::SourceMemoryOp>(workerDef).empty() ||
+      !collect<ac::SourceRegisterOp>(workerDef).empty() ||
+      !collect<ac::SourceExplicitMemoryOp>(workerDef).empty() ||
+      !collect<ac::SourceRuleOp>(workerDef).empty() ||
+      !collect<ac::SourceCallOp>(workerDef).empty())
     return root.emitOpError("request execution requires a resource-free worker with an unconditional process method");
 
   auto offerType = plan.submit.getFunctionType(), takeType = plan.take.getFunctionType();
@@ -227,22 +227,22 @@ FailureOr<RequestProjection> planRequests(
   if (!unconditional(transfer, analysis) || hasOrderedChecks(transfer))
     return transfer.emitOpError("request transfer requires an unconditional atomic Rule");
 
-  auto returned = [](sac::MethodOp method) {
-    return cast<sac::YieldOp>(method.getBody().front().getTerminator()).getValues();
+  auto returned = [](ac::SourceMethodOp method) {
+    return cast<ac::SourceYieldOp>(method.getBody().front().getTerminator()).getValues();
   };
   auto request = plan.submit.getBody().front().getArgument(0);
-  auto offer = collect<sac::CallOp>(plan.submit);
-  auto counterWrites = collect<sac::StoreOp>(plan.submit);
+  auto offer = collect<ac::SourceCallOp>(plan.submit);
+  auto counterWrites = collect<ac::SourceStoreOp>(plan.submit);
   if (offer.size() != 1 || !calls(offer.front(), ingress.getHandle(), "push") ||
       offer.front().getInputs().size() != 1 || offer.front().getInputs().front() != request ||
       !belongsToTrueArm(offer.front(), request, plan.enabled) ||
       offer.front()->getParentOp()->getParentOp() != plan.submit ||
-      counterWrites.size() != 1 || collect<sac::IfOp>(plan.submit).size() != 1 ||
+      counterWrites.size() != 1 || collect<ac::SourceIfOp>(plan.submit).size() != 1 ||
       !ac::detail::literalIs(returned(plan.submit).front(), 1, analysis, plan.submit))
     return plan.submit.emitOpError("submit must push the enabled request unchanged and acknowledge it once");
   auto counter = counterWrites.front();
   auto add = counter.getValue().getDefiningOp<ac::BitsBinaryOp>();
-  auto load = add ? add.getLhs().getDefiningOp<sac::LoadOp>() : sac::LoadOp();
+  auto load = add ? add.getLhs().getDefiningOp<ac::SourceLoadOp>() : ac::SourceLoadOp();
   if (capturedValue(counter.getState()) != accepted.getHandle() ||
       counter.getFieldsAttr() || !counter.getIndices().empty() ||
       counter->getParentRegion() != offer.front()->getParentRegion() ||
@@ -251,12 +251,12 @@ FailureOr<RequestProjection> planRequests(
       !ac::detail::literalIs(add.getRhs(), 1, analysis, counter))
     return counter.emitOpError("submit must increment the acceptance counter in its enabled arm");
 
-  auto take = collect<sac::CallOp>(plan.take);
+  auto take = collect<ac::SourceCallOp>(plan.take);
   if (take.size() != 1 || !calls(take.front(), egress.getHandle(), "pop") ||
       take.front()->getParentOp() != plan.take || returned(plan.take).front() != take.front().getResult(0) ||
-      !collect<sac::StoreOp>(plan.take).empty() || !collect<sac::IfOp>(plan.take).empty())
+      !collect<ac::SourceStoreOp>(plan.take).empty() || !collect<ac::SourceIfOp>(plan.take).empty())
     return plan.take.emitOpError("take must return the unmodified egress pop");
-  auto moves = collect<sac::CallOp>(transfer);
+  auto moves = collect<ac::SourceCallOp>(transfer);
   if (moves.size() != 3 || !calls(moves[0], ingress.getHandle(), "pop") ||
       !calls(moves[1], worker.getHandle(), role("process").getValue()) ||
       !calls(moves[2], egress.getHandle(), "push") ||
@@ -268,11 +268,11 @@ FailureOr<RequestProjection> planRequests(
       moves[2]->getParentOp()->getBlock() != moves[1]->getBlock())
     return transfer.emitOpError("transfer must move one ingress result through process to the valid egress arm");
 
-  auto transferWrites = collect<sac::StoreOp>(transfer);
-  auto branches = collect<sac::IfOp>(transfer);
+  auto transferWrites = collect<ac::SourceStoreOp>(transfer);
+  auto branches = collect<ac::SourceIfOp>(transfer);
   if (gap) {
-    auto wait = dyn_cast_or_null<sac::IfOp>(moves[0]->getParentOp());
-    auto read = wait ? wait.getPredicate().getDefiningOp<sac::LoadOp>() : sac::LoadOp();
+    auto wait = dyn_cast_or_null<ac::SourceIfOp>(moves[0]->getParentOp());
+    auto read = wait ? wait.getPredicate().getDefiningOp<ac::SourceLoadOp>() : ac::SourceLoadOp();
     if (!wait || wait->getParentOp() != transfer || moves[0]->getParentRegion() != &wait.getElseBody() ||
         !read || capturedValue(read.getState()) != gap.getHandle() ||
         read.getFieldsAttr() || !read.getIndices().empty() ||
@@ -294,16 +294,16 @@ FailureOr<RequestProjection> planRequests(
     return transfer.emitOpError("interval 1 transfer cannot depend on hidden timing state");
   }
 
-  for (auto call : collect<sac::CallOp>(plan.snapshot)) {
-    auto callee = call.getInterfaceAttr() ? sac::findMethod(workerDef, call.getInterfaceAttr()) : sac::MethodOp();
+  for (auto call : collect<ac::SourceCallOp>(plan.snapshot)) {
+    auto callee = call.getInterfaceAttr() ? ac::findSourceMethod(workerDef, call.getInterfaceAttr()) : ac::SourceMethodOp();
     if (capturedValue(call.getReceiver()) != worker.getHandle() || !callee || callee == process ||
-        !unconditional(callee, analysis) || !collect<sac::StoreOp>(callee).empty())
+        !unconditional(callee, analysis) || !collect<ac::SourceStoreOp>(callee).empty())
       return call.emitOpError("snapshot may only call a read-only worker method");
   }
-  if (!collect<sac::StoreOp>(plan.snapshot).empty())
+  if (!collect<ac::SourceStoreOp>(plan.snapshot).empty())
     return plan.snapshot.emitOpError("snapshot must be read-only");
   if (gap)
-    for (auto read : collect<sac::LoadOp>(plan.snapshot))
+    for (auto read : collect<ac::SourceLoadOp>(plan.snapshot))
       if (capturedValue(read.getState()) == gap.getHandle())
         return read.emitOpError("snapshot cannot expose private timing state");
   plan.process = process;
@@ -325,22 +325,22 @@ Operation *create(OpBuilder &builder, Location loc, StringRef name,
   return builder.create(state);
 }
 
-LogicalResult removeTransport(sac::ModuleOp module, StringRef snapshot,
-                              sac::StateOp gap) {
+LogicalResult removeTransport(ac::SourceModuleOp module, StringRef snapshot,
+                              ac::SourceStateOp gap) {
   Block &graph = module.getBody().front();
-  for (auto rule : llvm::make_early_inc_range(graph.getOps<sac::RuleOp>()))
+  for (auto rule : llvm::make_early_inc_range(graph.getOps<ac::SourceRuleOp>()))
     rule.erase();
-  for (auto method : llvm::make_early_inc_range(graph.getOps<sac::MethodOp>()))
+  for (auto method : llvm::make_early_inc_range(graph.getOps<ac::SourceMethodOp>()))
     if (method.getSymName() != snapshot)
       method.erase();
-  for (auto queue : llvm::make_early_inc_range(graph.getOps<sac::QueueOp>())) {
+  for (auto queue : llvm::make_early_inc_range(graph.getOps<ac::SourceQueueOp>())) {
     if (!queue->use_empty())
       return queue.emitOpError("transport handle escapes the verified execution roles");
     queue.erase();
   }
   if (gap) {
     for (Operation *user : llvm::make_early_inc_range(gap.getHandle().getUsers())) {
-      if (!isa<sac::LoadOp>(user) || !user->use_empty())
+      if (!isa<ac::SourceLoadOp>(user) || !user->use_empty())
         return gap.emitOpError("private wait state escapes the verified transport");
       user->erase();
     }
@@ -352,14 +352,14 @@ LogicalResult removeTransport(sac::ModuleOp module, StringRef snapshot,
 /// Both views use the same submitted value, worker and architectural snapshot.
 /// Timing retains the autonomous transfer and queue contracts. Functional
 /// replaces just those verified roles with one transaction per enabled offer.
-LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
+LogicalResult materializeBoundary(ac::SourceModuleOp module, RequestProjection &plan,
                                   const IRMapping &mapping, bool timing) {
   Block &graph = module.getBody().front();
   OpBuilder builder(module.getContext());
   Location loc = module.getLoc();
   if (!timing) {
-    auto gap = plan.gap ? mapping.lookup(plan.gap.getHandle()).getDefiningOp<sac::StateOp>()
-                       : sac::StateOp();
+    auto gap = plan.gap ? mapping.lookup(plan.gap.getHandle()).getDefiningOp<ac::SourceStateOp>()
+                       : ac::SourceStateOp();
     if (failed(removeTransport(module, plan.snapshot.getSymName(), gap)))
       return failure();
   }
@@ -370,8 +370,8 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
     consume = graph.addArgument(plan.bit, loc);
   auto beginRule = [&](StringRef name, ValueRange captures, TypeRange results) {
     builder.setInsertionPoint(graph.getTerminator());
-    auto rule = cast<sac::RuleOp>(create(
-        builder, loc, sac::RuleOp::getOperationName(), captures, {},
+    auto rule = cast<ac::SourceRuleOp>(create(
+        builder, loc, ac::SourceRuleOp::getOperationName(), captures, {},
         {builder.getNamedAttr("sym_name", builder.getStringAttr(name)),
          builder.getNamedAttr("function_type", TypeAttr::get(
              builder.getFunctionType(captures.getTypes(), results)))}, 1));
@@ -381,13 +381,13 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
     builder.setInsertionPointToEnd(&block);
     return rule;
   };
-  auto call = [&](sac::MethodOp method, ValueRange inputs, Value receiver = {}) {
+  auto call = [&](ac::SourceMethodOp method, ValueRange inputs, Value receiver = {}) {
     auto signature = method.getFunctionType();
     SmallVector<Type> argumentTypes;
     if (receiver)
       argumentTypes.push_back(receiver.getType());
     llvm::append_range(argumentTypes, signature.getInputs());
-    return sac::CallOp::create(
+    return ac::SourceCallOp::create(
         builder, loc, signature.getResults(), receiver,
         receiver ? UnitAttr() : builder.getUnitAttr(), method.getSymNameAttr(),
         IntegerAttr(), TypeAttr::get(builder.getFunctionType(argumentTypes, signature.getResults())), inputs);
@@ -411,8 +411,8 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
   auto validation = beginRule("__pyc_validate_request", {request, active}, {});
   auto &validationBody = validation.getBody().front();
   Value incoming = validationBody.getArgument(0);
-  sac::GuardOp::create(builder, loc, validationBody.getArgument(1));
-  sac::GuardOp::create(builder, loc, field(incoming, plan.enabled, plan.bit));
+  ac::SourceGuardOp::create(builder, loc, validationBody.getArgument(1));
+  ac::SourceGuardOp::create(builder, loc, field(incoming, plan.enabled, plan.bit));
   Value trueBit = one(plan.bit), known = trueBit;
   for (Attribute raw : plan.requestRecord.getFields()) {
     auto item = cast<DictionaryAttr>(raw);
@@ -421,50 +421,50 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
     known = create(builder, loc, ac::BitsBinaryOp::getOperationName(), {known, hasValue}, {plan.bit},
                    {builder.getNamedAttr("opcode", builder.getStringAttr("and"))})->getResult(0);
   }
-  create(builder, loc, sac::EffectOp::getOperationName(), {known}, {},
+  create(builder, loc, ac::SourceEffectOp::getOperationName(), {known}, {},
          {builder.getNamedAttr("kind", builder.getStringAttr("assert")),
           builder.getNamedAttr("message", builder.getStringAttr("execution admission requires known request data"))});
-  sac::YieldOp::create(builder, loc, ValueRange{});
+  ac::SourceYieldOp::create(builder, loc, ValueRange{});
 
-  sac::RuleOp offer, completion;
+  ac::SourceRuleOp offer, completion;
   if (timing) {
     offer = beginRule("__pyc_timing_offer", {request, active}, {plan.bit});
-    sac::GuardOp::create(builder, loc, offer.getBody().front().getArgument(1));
-    sac::YieldOp::create(
+    ac::SourceGuardOp::create(builder, loc, offer.getBody().front().getArgument(1));
+    ac::SourceYieldOp::create(
         builder, loc, call(plan.submit, {offer.getBody().front().getArgument(0)}).getOutputs());
     completion = beginRule("__pyc_timing_consume", {consume}, {plan.response});
-    sac::GuardOp::create(builder, loc, completion.getBody().front().getArgument(0));
-    sac::YieldOp::create(builder, loc, call(plan.take, {}).getOutputs());
+    ac::SourceGuardOp::create(builder, loc, completion.getBody().front().getArgument(0));
+    ac::SourceYieldOp::create(builder, loc, call(plan.take, {}).getOutputs());
   } else {
     offer = beginRule("__pyc_functional_offer", {active}, {plan.bit});
-    sac::GuardOp::create(builder, loc, offer.getBody().front().getArgument(0));
-    sac::YieldOp::create(builder, loc, ValueRange{one(plan.bit)});
+    ac::SourceGuardOp::create(builder, loc, offer.getBody().front().getArgument(0));
+    ac::SourceYieldOp::create(builder, loc, ValueRange{one(plan.bit)});
 
     Value worker = mapping.lookup(plan.worker.getHandle());
     Value accepted = mapping.lookup(plan.accepted.getHandle());
     completion = beginRule("__pyc_functional_execute", {request, active, accepted, worker}, {plan.response});
     auto &execute = completion.getBody().front();
     auto packet = execute.getArgument(0);
-    sac::GuardOp::create(builder, loc, execute.getArgument(1));
-    sac::GuardOp::create(builder, loc, field(packet, plan.enabled, plan.bit));
+    ac::SourceGuardOp::create(builder, loc, execute.getArgument(1));
+    ac::SourceGuardOp::create(builder, loc, field(packet, plan.enabled, plan.bit));
     auto counter = execute.getArgument(2);
     Type counterType = plan.accepted.getInitial().getType();
-    Value current = sac::LoadOp::create(builder, loc, counterType, counter, ValueRange{}, ArrayAttr());
+    Value current = ac::SourceLoadOp::create(builder, loc, counterType, counter, ValueRange{}, ArrayAttr());
     auto next = create(builder, loc, ac::BitsBinaryOp::getOperationName(),
                        {current, one(counterType)}, {counterType},
                        {builder.getNamedAttr("opcode", builder.getStringAttr("add"))})->getResult(0);
-    sac::StoreOp::create(builder, loc, counter, next, ValueRange{}, ArrayAttr(),
+    ac::SourceStoreOp::create(builder, loc, counter, next, ValueRange{}, ArrayAttr(),
                          ArrayAttr());
-    sac::YieldOp::create(builder, loc, call(plan.process, {packet}, execute.getArgument(3)).getOutputs());
+    ac::SourceYieldOp::create(builder, loc, call(plan.process, {packet}, execute.getArgument(3)).getOutputs());
   }
   auto snapshot = beginRule("__pyc_execution_snapshot", {}, plan.snapshot.getFunctionType().getResults());
-  sac::YieldOp::create(builder, loc, call(plan.snapshot, {}).getOutputs());
+  ac::SourceYieldOp::create(builder, loc, call(plan.snapshot, {}).getOutputs());
 
   builder.setInsertionPoint(graph.getTerminator());
   SmallVector<Value> outputs;
   for (auto rule : {offer, completion, snapshot})
     for (auto [index, type] : llvm::enumerate(rule.getFunctionType().getResults()))
-      outputs.push_back(sac::ResultOp::create(
+      outputs.push_back(ac::SourceResultOp::create(
           builder, loc, type, FlatSymbolRefAttr::get(rule.getSymNameAttr()),
           builder.getI64IntegerAttr(index)));
   graph.getTerminator()->setOperands(outputs);
@@ -485,8 +485,8 @@ LogicalResult materializeBoundary(sac::ModuleOp module, RequestProjection &plan,
 
 } // namespace
 
-FailureOr<OwningOpRef<sac::ModuleOp>> projectStructuredRequests(
-    sac::ModuleOp root, ModuleOp sourceUnit,
+FailureOr<OwningOpRef<ac::SourceModuleOp>> projectStructuredRequests(
+    ac::SourceModuleOp root, ModuleOp sourceUnit,
     const llvm::StringMap<Operation *> &modules, StringRef execution) {
   ac::HardwareAnalysis analysis(sourceUnit);
   auto plan = planRequests(root, modules, analysis);
@@ -494,13 +494,13 @@ FailureOr<OwningOpRef<sac::ModuleOp>> projectStructuredRequests(
     return failure();
   IRMapping mapping;
   OwningOpRef<ModuleOp> scratch(ModuleOp::create(root.getLoc()));
-  auto view = cast<sac::ModuleOp>(root->clone(mapping));
+  auto view = cast<ac::SourceModuleOp>(root->clone(mapping));
   scratch->getBody()->push_back(view);
   if (failed(materializeBoundary(view, *plan, mapping, execution != "functional")) ||
       failed(verify(scratch->getOperation())))
     return failure();
   view->remove();
-  return OwningOpRef<sac::ModuleOp>(view);
+  return OwningOpRef<ac::SourceModuleOp>(view);
 }
 
 } // namespace acir::compiler

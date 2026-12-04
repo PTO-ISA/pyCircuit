@@ -2,6 +2,7 @@
 #define ACIR_DIALECT_ACIR_ACIROPS_H
 
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
+#include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "pycircuit/Interfaces/LogicalStateInterfaces.h"
 #include "pycircuit/Interfaces/ModuleChildInterfaces.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
@@ -16,6 +17,9 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h.inc"
 
 namespace acir::ac {
+
+SourceRuleOp findSourceRule(SourceModuleOp module, mlir::FlatSymbolRefAttr name);
+SourceMethodOp findSourceMethod(SourceModuleOp module, mlir::StringAttr name);
 
 /// Recognize native integers and literal integer leaves of legacy expressions.
 MathIntAttr directBitsConstantInteger(mlir::Attribute value);

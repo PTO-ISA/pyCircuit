@@ -55,8 +55,6 @@ def _compile(
         str(source.parent),
         "--package-prefix",
         "checks",
-        "--ir",
-        "sac",
         "-o",
         str(output),
     ]
@@ -77,8 +75,6 @@ def _publish_final(
         *(str(unit) for unit in units),
         "--top",
         "checks.root.Top",
-        "--ir",
-        "structured",
         "--target",
         "final",
         "-o",
@@ -119,7 +115,7 @@ def test_live_record_declaration_is_owned_ordered_and_runs_in_both_backends(
     final = tmp_path / "final.ac"
     shutil.copyfile(original, final)
     structure = _record_line(final.read_text(encoding="utf-8"))
-    header = (units[0] / "provider.interface.sac").read_text(encoding="utf-8")
+    header = (units[0] / "provider.interface.acir").read_text(encoding="utf-8")
     for text in (structure, _record_line(header)):
         assert re.findall(r'name = "(\w+)"', text) == ["lo", "hi", "third"]
         assert 'path = "provider.py"' in text
@@ -152,7 +148,7 @@ def test_changed_provider_interface_preserves_published_final(
     final, fresh = tmp_path / "final.ac", tmp_path / "fresh.ac"
     _publish_final(units, final)
     prior = final.read_bytes()
-    header = units[0] / "provider.interface.sac"
+    header = units[0] / "provider.interface.acir"
     contents = header.read_text(encoding="utf-8")
     assert 'name = "third"' in contents
     header.write_text(

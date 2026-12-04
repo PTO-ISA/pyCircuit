@@ -56,7 +56,7 @@ public:
       if (failed(rawPreflight()))
         return failure();
     }
-    if (failed(verifyHardwarePackageStage(analysis, policy))) return failure();
+    if (failed(verifyHardwarePackageStage(analysis))) return failure();
     {
       NativeSourceCheckScope native(analysis, validation, budget, nativeChecks);
       // Establish the builtin package's own ODS/trait/custom shape before any
@@ -146,8 +146,7 @@ public:
       plan.managedSampling |= system->hasAttr("ac.managed_sampling");
     // Named domains need storage endpoints even without source checks so
     // physical event batches and public port metadata share one inventory.
-    bool finalEvents = policy.stageValue == "final" &&
-                       usesNamedHardwareDomains(package);
+    bool finalEvents = usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
     if (!plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))
@@ -1200,8 +1199,8 @@ private:
           auto package = analysis.getPackage();
           auto stage = package->getAttrOfType<StringAttr>("ac.stage");
           if (op != definition || !stage ||
-              (stage.getValue() != "final" && stage.getValue() != "routed")) {
-            op->emitOpError() << "ac.queue_wiring requires its owning module in a routed or final package";
+              stage.getValue() != "final") {
+            op->emitOpError() << "ac.queue_wiring requires its owning module in a final HWIR package";
             return WalkResult::interrupt();
           }
           auto schema = queueWiringSchemaCost(attribute, op);
@@ -1452,14 +1451,6 @@ private:
         if (auto logical = dyn_cast<acir::LogicalStateOpInterface>(&op)) {
           if (failed(verifyLogicalStateDeclarationBinding(logical, &analysis,
                                                            &local, &budget)))
-            return failure();
-        } else if (auto source = dyn_cast<acir::ac::SourceStateOp>(&op)) {
-          // Source ac.state declarations do not implement the routed
-          // logical-state interface; their source binding (the identical
-          // declarationBoundChecks plus closed-initializer set the native
-          // verify ran) is this catalog's declaration row since the B2
-          // step-2 transaction family moved it off the native verifier.
-          if (failed(verifyLogicalStateSourceBinding(source)))
             return failure();
         }
       }

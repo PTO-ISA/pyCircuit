@@ -25,7 +25,7 @@ function(pycircuit_add_system_verification name cycles timeout)
   endif()
   add_test(NAME ${name}_system COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/verify_example.py"
-    --system --ir "${PYC_EXAMPLE_IR}" --source "${CMAKE_CURRENT_SOURCE_DIR}"
+    --system --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --runner "${PYC_DRIVER}" --toolchain "${PYCIRCUIT_TOOLCHAIN_ROOT}"
     --build "${CMAKE_CURRENT_BINARY_DIR}/system-verification"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}"
@@ -38,23 +38,12 @@ endfunction()
 function(pycircuit_add_example name)
   cmake_language(DEFER CALL pycircuit_label_example_tests)
   cmake_parse_arguments(EX "" "TOP;PACKAGE;ENTRY_SOURCE;DRIVER;RUNNER;TIMEOUT_SECONDS;CYCLES;SYSTEM_TOP;SYSTEM_ENTRY_SOURCE;SYSTEM_CYCLES;SYSTEM_TIMEOUT_SECONDS" "SOURCES;MODEL_SOURCES;SYSTEM_SOURCES;PROVIDER_UNITS" ${ARGN})
-  if(NOT PYC_EXAMPLE_IR)
-    set(PYC_EXAMPLE_IR structured)
+  if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
+     (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
+    message(FATAL_ERROR "Execution models require a strategy and a model root")
   endif()
-  set(_body_extension ac)
-  set(_interface_extension interface.ac)
-  set(_source_ir_args --ir acir)
-  if(PYC_EXAMPLE_IR STREQUAL "structured")
-    if((PYC_EXAMPLE_EXECUTION OR PYC_EXAMPLE_MODEL_TOP) AND
-       (NOT PYC_EXAMPLE_EXECUTION MATCHES "^(timing|functional)$" OR NOT PYC_EXAMPLE_MODEL_TOP))
-      message(FATAL_ERROR "Structured execution models require a strategy and a model root")
-    endif()
-    set(_body_extension sac)
-    set(_interface_extension interface.sac)
-    set(_source_ir_args --ir sac)
-  elseif(NOT PYC_EXAMPLE_IR STREQUAL "acir")
-    message(FATAL_ERROR "PYC_EXAMPLE_IR must be acir or structured")
-  endif()
+  set(_body_extension acir)
+  set(_interface_extension interface.acir)
   foreach(_required TOP PACKAGE ENTRY_SOURCE SOURCES)
     if(NOT EX_${_required})
       message(FATAL_ERROR "pycircuit_add_example requires ${_required}")
@@ -193,7 +182,7 @@ function(pycircuit_add_example name)
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_provider_unit}"
       COMMAND "${PYC_DRIVER}" compile -c "${_provider_root}/${_provider_file}"
         --source-root "${_provider_root}" --package-prefix "${_provider_package}"
-        ${_provider_imports} ${_source_ir_args} -o "${_provider_unit}" --replace
+        ${_provider_imports} -o "${_provider_unit}" --replace
       DEPFILE "${_provider_unit}/${_provider_stem}.d"
       DEPENDS ${_provider_depends} VERBATIM)
     list(APPEND _unit_dirs "${_provider_unit}")
@@ -226,7 +215,7 @@ function(pycircuit_add_example name)
       BYPRODUCTS "${_units}/${_stem}/${_source}.d"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_units}/${_stem}"
-      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} ${_source_ir_args} -o "${_units}/${_stem}" --replace
+      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} -o "${_units}/${_stem}" --replace
       DEPFILE "${_units}/${_stem}/${_source}.d" DEPENDS ${_dependencies} VERBATIM)
     list(APPEND _unit_dirs "${_units}/${_stem}")
     list(APPEND _interfaces "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json")
@@ -243,30 +232,23 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_MODEL_TOP)
     set(EX_TOP "${PYC_EXAMPLE_MODEL_TOP}")
   endif()
-  if(PYC_EXAMPLE_IR STREQUAL "structured")
-    set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
-    set(_structured_ir "${_structured}/design.gfir.mlir")
-    set(_opt "${PYCIRCUIT_TOOLCHAIN_ROOT}/bin/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
-    if(NOT EXISTS "${_opt}")
-      message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
-    endif()
-    add_custom_command(OUTPUT "${_structured}/gfir.json"
-      BYPRODUCTS "${_structured_ir}"
-      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured
-        --target gfir ${_execution_args} -o "${_structured}" --replace
-      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
-    add_custom_command(OUTPUT "${_final}"
-      COMMAND "${PYC_DRIVER}" link --from-gfir "${_structured}" --target final
-        -o "${_final}" --replace
-      DEPENDS "${_structured}/gfir.json" "${_structured_ir}" "${_opt}"
-        ${_helpers} VERBATIM)
-  else()
-    add_custom_command(OUTPUT "${_final}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir acir
-        ${_execution_args} -o "${_final}" --replace
-      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  set(_gfir "${CMAKE_CURRENT_BINARY_DIR}/gfir")
+  set(_gfir_ir "${_gfir}/design.gfir.mlir")
+  set(_opt "${PYCIRCUIT_TOOLCHAIN_ROOT}/bin/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
+  if(NOT EXISTS "${_opt}")
+    message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
   endif()
+  add_custom_command(OUTPUT "${_gfir}/gfir.json"
+    BYPRODUCTS "${_gfir_ir}"
+    COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_gfir}"
+    COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}"
+      --target gfir ${_execution_args} -o "${_gfir}" --replace
+    DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  add_custom_command(OUTPUT "${_final}"
+    COMMAND "${PYC_DRIVER}" link --from-gfir "${_gfir}" --target final
+      -o "${_final}" --replace
+    DEPENDS "${_gfir}/gfir.json" "${_gfir_ir}" "${_opt}"
+      ${_helpers} VERBATIM)
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()
@@ -393,7 +375,7 @@ function(pycircuit_add_example name)
   endif()
   find_program(VERILATOR_EXECUTABLE verilator REQUIRED)
   add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/verify_example.py"
-    --ir "${PYC_EXAMPLE_IR}" --source "${CMAKE_CURRENT_SOURCE_DIR}"
+    --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --runner "$<TARGET_FILE:${EX_RUNNER}>" --build "${CMAKE_CURRENT_BINARY_DIR}"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}" --verilator "${VERILATOR_EXECUTABLE}"
     --timeout "${EX_TIMEOUT_SECONDS}")

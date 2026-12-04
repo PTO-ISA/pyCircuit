@@ -86,18 +86,15 @@ def _build_saved(
                 file.name,
                 unit,
                 [units[dependency] for dependency in dependencies],
-                ir="sac",
             )
         )
         units[name] = unit
-        source_ir[name] = (unit / f"{name}.sac").read_text(encoding="utf-8")
+        source_ir[name] = (unit / f"{name}.acir").read_text(encoding="utf-8")
 
-    package = directory / "structured"
+    package = directory / "gfir"
     public._cli(
         "link",
         *(str(unit) for unit in units.values()),
-        "--ir",
-        "structured",
         "--target",
         "gfir",
         "--top",
@@ -154,10 +151,10 @@ def test_original_control_flow_fixtures_and_state_placement(
         )
     )
     final, source_ir, gfir = _build_saved(tmp_path, files)
-    assert source_ir["increment"].count("sac.state ") == 1
+    assert source_ir["increment"].count("ac.source.state ") == 1
     if pipeline:
-        assert "sac.state " not in source_ir["pipeline"]
-        for text, operation in ((source_ir["pipeline"], "sac"), (gfir, "gfir")):
+        assert "ac.source.state " not in source_ir["pipeline"]
+        for text, operation in ((source_ir["pipeline"], "ac.source"), (gfir, "gfir")):
             instances = [
                 line
                 for line in text.splitlines()
@@ -224,7 +221,7 @@ def Top():
             ),
         ],
     )
-    assert "sac.if" in source_ir["top"] and "gfir.if" in gfir
+    assert "ac.source.if" in source_ir["top"] and "gfir.if" in gfir
     rows = _dual_trace(final, tmp_path, 4)
     assert [row[2] for row in execution._observations(rows, "log", "sink")] == [
         0,

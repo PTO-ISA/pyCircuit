@@ -1,4 +1,4 @@
-"""Exact mathematical Integer behavior through SAC and Structured GFIR."""
+"""Exact mathematical Integer behavior through Source ACIR and GFIR."""
 
 from pathlib import Path
 
@@ -95,12 +95,12 @@ def _build(tmp_path: Path, text: str, unit: Path, *, replace: bool = False):
 def test_exact_numeric_inputs_arithmetic_and_boolean_outputs(tmp_path: Path) -> None:
     unit = tmp_path / "unit"
     _ok(_build(tmp_path, SOURCE, unit))
-    body = (unit / "numeric.sac").read_text(encoding="utf-8")
-    assert "sac.module @checks.numeric.Calculate" in body
+    body = (unit / "numeric.acir").read_text(encoding="utf-8")
+    assert "ac.source.module @checks.numeric.Calculate" in body
     assert "9007199254740993" in body
     assert '"ac.numeric.proof"' not in body
 
-    saved = tmp_path / "structured"
+    saved = tmp_path / "gfir"
     _ok(
         _cli(
             "link",

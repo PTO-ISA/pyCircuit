@@ -23,7 +23,7 @@ struct ScopedValue {
 };
 
 struct Occurrence {
-  sac::ModuleOp module;
+  ac::SourceModuleOp module;
   std::string path;
   Occurrence *parent = nullptr;
   StringAttr instanceName;
@@ -38,29 +38,29 @@ struct Occurrence {
 // calls. Each lexical declaration has a distinct binding per occurrence.
 class TransactionClosure {
 public:
-  TransactionClosure(sac::ModuleOp source,
+  TransactionClosure(ac::SourceModuleOp source,
                      const llvm::StringMap<Operation *> &definitions)
       : source(source), definitions(definitions), builder(source.getContext()) {
     budget.setPhase("structured transaction closure");
   }
-  FailureOr<OwningOpRef<sac::ModuleOp>> run();
+  FailureOr<OwningOpRef<ac::SourceModuleOp>> run();
 
 private:
   LogicalResult enumerate(Occurrence &scope);
   FailureOr<Value> graphValue(Occurrence &scope, Value old);
   LogicalResult cloneGraph(Occurrence &scope);
   LogicalResult bindGraph();
-  LogicalResult cloneRule(Occurrence &scope, sac::RuleOp rule, Operation *copy);
+  LogicalResult cloneRule(Occurrence &scope, ac::SourceRuleOp rule, Operation *copy);
   FailureOr<Value> value(Occurrence &scope, IRMapping &mapping, Value operand);
   LogicalResult cloneBlock(Occurrence &scope, Block &old, OpBuilder &at,
                            IRMapping &mapping, bool terminator);
-  LogicalResult inlineMethod(Occurrence &scope, sac::CallOp call, OpBuilder &at,
+  LogicalResult inlineMethod(Occurrence &scope, ac::SourceCallOp call, OpBuilder &at,
                              IRMapping &caller);
   LogicalResult cloneGuard(Occurrence &scope, Operation &callable, OpBuilder &at,
                            IRMapping &mapping);
   StringAttr name(Occurrence &scope, StringAttr original);
 
-  sac::ModuleOp source;
+  ac::SourceModuleOp source;
   const llvm::StringMap<Operation *> &definitions;
   OpBuilder builder;
   ac::detail::SourceCheckBudget budget{ac::HardwareSourceCheckLimits{}};
@@ -69,7 +69,7 @@ private:
   DenseSet<std::pair<Occurrence *, Operation *>> activeMethods;
   llvm::StringSet<> names;
   SmallVector<std::pair<Occurrence *, Operation *>> graphCopies;
-  SmallVector<std::tuple<Occurrence *, sac::RuleOp, Operation *>> rules;
+  SmallVector<std::tuple<Occurrence *, ac::SourceRuleOp, Operation *>> rules;
   Block *ruleBody = nullptr;
   SmallVector<Value> ruleCaptures;
   DenseMap<Value, Value> captureArguments;
@@ -85,31 +85,31 @@ LogicalResult TransactionClosure::enumerate(Occurrence &scope) {
     return failure();
   for (Operation &op : body)
     if (auto symbol = op.getAttrOfType<StringAttr>("sym_name"))
-      if (!isa<sac::InstanceOp, sac::MethodOp>(op))
+      if (!isa<ac::SourceInstanceOp, ac::SourceMethodOp>(op))
         scope.names.try_emplace(symbol, name(scope, symbol));
 
-  DenseMap<Value, sac::CallOp> evaluations;
-  for (auto call : body.getOps<sac::CallOp>()) {
+  DenseMap<Value, ac::SourceCallOp> evaluations;
+  for (auto call : body.getOps<ac::SourceCallOp>()) {
     auto receiver = call.getReceiver();
     if (!receiver || !isa<ac::ModuleRefType>(receiver.getType()))
       continue;
     if (call.getInterfaceAttr() || !evaluations.try_emplace(receiver, call).second)
       return call.emitOpError("clocked instance requires one graph binding");
   }
-  for (auto instance : body.getOps<sac::InstanceOp>()) {
+  for (auto instance : body.getOps<ac::SourceInstanceOp>()) {
     if (instance.getDomainsAttr())
       return instance.emitOpError("transaction closure requires instances in the same domain");
     auto callee = definitions.lookup(instance.getCallee());
-    if (!isa_and_nonnull<sac::ModuleOp>(callee))
+    if (!isa_and_nonnull<ac::SourceModuleOp>(callee))
       return instance.emitOpError("instance has no closed definition");
     if (failed(budget.debit(16, instance)))
       return failure();
     auto path = (Twine(scope.path) + "." + instance.getSymName()).str();
-    scopes.emplace_back(Occurrence{cast<sac::ModuleOp>(callee), std::move(path),
+    scopes.emplace_back(Occurrence{cast<ac::SourceModuleOp>(callee), std::move(path),
                                   &scope, instance.getSymNameAttr()});
     scope.receivers.try_emplace(instance.getHandle(), &scopes.back());
   }
-  for (auto instance : body.getOps<sac::InstanceOp>()) {
+  for (auto instance : body.getOps<ac::SourceInstanceOp>()) {
     auto &child = *scope.receivers.lookup(instance.getHandle());
     auto evaluation = evaluations.lookup(instance.getHandle());
     auto &childBody = child.module.getBody().front();
@@ -133,14 +133,14 @@ LogicalResult TransactionClosure::enumerate(Occurrence &scope) {
     if (parameter != parameters.size() || input != binds.size())
       return instance.emitOpError("instance binding differs from callee signature");
     if (evaluation) {
-      auto outputs = cast<sac::YieldOp>(childBody.getTerminator()).getValues();
+      auto outputs = cast<ac::SourceYieldOp>(childBody.getTerminator()).getValues();
       if (outputs.size() != evaluation.getNumResults())
         return evaluation.emitOpError("child result differs from graph binding");
       for (auto [result, output] : llvm::zip_equal(evaluation.getResults(), outputs))
         scope.aliases.try_emplace(result, ScopedValue{&child, output});
     }
   }
-  for (auto instance : body.getOps<sac::InstanceOp>())
+  for (auto instance : body.getOps<ac::SourceInstanceOp>())
     if (failed(enumerate(*scope.receivers.lookup(instance.getHandle()))))
       return failure();
   return success();
@@ -151,7 +151,7 @@ StringAttr TransactionClosure::name(Occurrence &scope, StringAttr original) {
     names.insert(original.getValue());
     return original;
   }
-  auto spelling = (Twine("__sac_instance") + scope.path + "." +
+  auto spelling = (Twine("__acir_instance") + scope.path + "." +
                    original.getValue()).str();
   while (!names.insert(spelling).second)
     spelling += "_";
@@ -178,12 +178,12 @@ LogicalResult TransactionClosure::cloneGraph(Occurrence &scope) {
     if (failed(budget.debit(1 + sourceOp.getNumOperands() + sourceOp.getNumResults(),
                             &sourceOp)))
       return failure();
-    if (isa<sac::InstanceOp, sac::MethodOp>(sourceOp))
+    if (isa<ac::SourceInstanceOp, ac::SourceMethodOp>(sourceOp))
       continue;
-    if (auto call = dyn_cast<sac::CallOp>(sourceOp))
+    if (auto call = dyn_cast<ac::SourceCallOp>(sourceOp))
       if (call.getReceiver() && isa<ac::ModuleRefType>(call.getReceiver().getType()))
         continue; // The child's graph yield is an SSA alias of this evaluation.
-    auto rule = dyn_cast<sac::RuleOp>(sourceOp);
+    auto rule = dyn_cast<ac::SourceRuleOp>(sourceOp);
     IRMapping local;
     Operation *copy;
     if (rule) {
@@ -196,7 +196,7 @@ LogicalResult TransactionClosure::cloneGraph(Occurrence &scope) {
     }
     if (auto symbol = sourceOp.getAttrOfType<StringAttr>("sym_name"))
       copy->setAttr("sym_name", scope.names.lookup(symbol));
-    if (auto result = dyn_cast<sac::ResultOp>(copy))
+    if (auto result = dyn_cast<ac::SourceResultOp>(copy))
       result.setRuleAttr(FlatSymbolRefAttr::get(
           scope.names.lookup(result.getRuleAttr().getAttr())));
     for (auto [original, result] : llvm::zip_equal(sourceOp.getResults(), copy->getResults()))
@@ -253,7 +253,7 @@ LogicalResult TransactionClosure::cloneBlock(Occurrence &scope, Block &old,
       continue;
     if (failed(budget.debit(1 + op.getNumOperands() + op.getNumResults(), &op)))
       return failure();
-    if (auto call = dyn_cast<sac::CallOp>(op);
+    if (auto call = dyn_cast<ac::SourceCallOp>(op);
         call && (call.getSelf() ||
                  (call.getReceiver() && isa<ac::ModuleRefType>(call.getReceiver().getType())))) {
       if (failed(inlineMethod(scope, call, at, mapping)))
@@ -266,7 +266,7 @@ LogicalResult TransactionClosure::cloneBlock(Occurrence &scope, Block &old,
     auto *cloned = at.cloneWithoutRegions(op, mapping);
     // The physical instance disappears, but the observation still belongs to
     // the actual receiver of this ordered execution, not the caller's alias.
-    if (auto effect = dyn_cast<sac::EffectOp>(op);
+    if (auto effect = dyn_cast<ac::SourceEffectOp>(op);
         effect && effect.getKind() != "assert" && scope.parent) {
       if (!scope.observationOwner) {
         SmallVector<Attribute> path;
@@ -306,20 +306,22 @@ LogicalResult TransactionClosure::cloneGuard(Occurrence &scope, Operation &calla
       guardMapping.map(argument, mapped);
   if (failed(cloneBlock(scope, guard, at, guardMapping, false)))
     return failure();
-  auto yield = cast<sac::YieldOp>(guard.getTerminator());
+  auto yield = cast<ac::SourceYieldOp>(guard.getTerminator());
   auto predicate = value(scope, guardMapping, yield.getValues().front());
   if (failed(predicate))
     return failure();
-  at.create<sac::GuardOp>(yield.getLoc(), *predicate);
+  auto control = at.create<ac::SourceGuardOp>(yield.getLoc(), *predicate);
+  if (auto site = yield->getAttr("ac.authored_control"))
+    control->setAttr("ac.authored_control", site);
   return success();
 }
 
 Value lexicalReceiver(Value handle) {
   while (auto argument = dyn_cast<BlockArgument>(handle)) {
     Operation *owner = argument.getOwner()->getParentOp();
-    if (auto rule = dyn_cast<sac::RuleOp>(owner)) {
+    if (auto rule = dyn_cast<ac::SourceRuleOp>(owner)) {
       handle = rule.getCaptures()[argument.getArgNumber()];
-    } else if (auto method = dyn_cast<sac::MethodOp>(owner)) {
+    } else if (auto method = dyn_cast<ac::SourceMethodOp>(owner)) {
       unsigned firstCapture = method.getFunctionType().getNumInputs();
       if (argument.getArgNumber() < firstCapture)
         return {};
@@ -331,13 +333,13 @@ Value lexicalReceiver(Value handle) {
   return handle;
 }
 
-LogicalResult TransactionClosure::inlineMethod(Occurrence &scope, sac::CallOp call,
+LogicalResult TransactionClosure::inlineMethod(Occurrence &scope, ac::SourceCallOp call,
                                                 OpBuilder &at, IRMapping &caller) {
   auto *receiver = call.getSelf() ? &scope
                                  : scope.receivers.lookup(lexicalReceiver(call.getReceiver()));
   if (!receiver || !call.getInterfaceAttr())
     return call.emitOpError("Method call has no closed receiver");
-  auto method = sac::findMethod(receiver->module, call.getInterfaceAttr());
+  auto method = ac::findSourceMethod(receiver->module, call.getInterfaceAttr());
   if (!method || !activeMethods.insert({receiver, method}).second)
     return call.emitOpError("unresolved or recursive closed Method call");
   auto leave = llvm::scope_exit([&] { activeMethods.erase({receiver, method}); });
@@ -365,7 +367,7 @@ LogicalResult TransactionClosure::inlineMethod(Occurrence &scope, sac::CallOp ca
   if (failed(cloneGuard(*receiver, *method, at, mapping)) ||
       failed(cloneBlock(*receiver, body, at, mapping, false)))
     return failure();
-  auto outputs = cast<sac::YieldOp>(body.getTerminator()).getValues();
+  auto outputs = cast<ac::SourceYieldOp>(body.getTerminator()).getValues();
   if (outputs.size() != call.getNumResults())
     return call.emitOpError("closed Method result count differs");
   for (auto [result, output] : llvm::zip_equal(call.getResults(), outputs)) {
@@ -377,7 +379,7 @@ LogicalResult TransactionClosure::inlineMethod(Occurrence &scope, sac::CallOp ca
   return success();
 }
 
-LogicalResult TransactionClosure::cloneRule(Occurrence &scope, sac::RuleOp rule,
+LogicalResult TransactionClosure::cloneRule(Occurrence &scope, ac::SourceRuleOp rule,
                                             Operation *copy) {
   ruleBody = &copy->getRegion(0).emplaceBlock();
   ruleCaptures.clear();
@@ -404,13 +406,13 @@ LogicalResult TransactionClosure::cloneRule(Occurrence &scope, sac::RuleOp rule,
   return success();
 }
 
-FailureOr<OwningOpRef<sac::ModuleOp>> TransactionClosure::run() {
+FailureOr<OwningOpRef<ac::SourceModuleOp>> TransactionClosure::run() {
   scopes.emplace_back(Occurrence{source, {}});
   auto &root = scopes.front();
   if (failed(enumerate(root)))
     return failure();
   IRMapping mapping;
-  OwningOpRef<sac::ModuleOp> closed(cast<sac::ModuleOp>(
+  OwningOpRef<ac::SourceModuleOp> closed(cast<ac::SourceModuleOp>(
       builder.cloneWithoutRegions(*source, mapping)));
   auto &body = closed->getBody().emplaceBlock();
   for (BlockArgument original : source.getBody().front().getArguments())
@@ -424,7 +426,7 @@ FailureOr<OwningOpRef<sac::ModuleOp>> TransactionClosure::run() {
   for (auto [scope, rule, copy] : rules)
     if (failed(cloneRule(*scope, rule, copy)))
       return failure();
-  auto yield = cast<sac::YieldOp>(source.getBody().front().getTerminator());
+  auto yield = cast<ac::SourceYieldOp>(source.getBody().front().getTerminator());
   SmallVector<Value> values;
   for (Value operand : yield.getValues()) {
     auto actual = graphValue(root, operand);
@@ -432,14 +434,14 @@ FailureOr<OwningOpRef<sac::ModuleOp>> TransactionClosure::run() {
       return failure();
     values.push_back(*actual);
   }
-  builder.create<sac::YieldOp>(yield.getLoc(), values);
+  builder.create<ac::SourceYieldOp>(yield.getLoc(), values);
   return closed;
 }
 
 // Gather the state declarations reachable through calls on the same receiver.
 // A declaration may have several field or row writers. The hardware proof
 // will resolve the write domains after closure places them on one actual owner.
-void collectStateWrites(sac::ModuleOp module, SmallVector<Operation *> pending,
+void collectStateWrites(ac::SourceModuleOp module, SmallVector<Operation *> pending,
                         DenseSet<Value> &writes, bool *externalCall = nullptr) {
   DenseSet<Operation *> visited;
   while (!pending.empty()) {
@@ -447,22 +449,22 @@ void collectStateWrites(sac::ModuleOp module, SmallVector<Operation *> pending,
     if (!visited.insert(body).second)
       continue;
     body->walk([&](Operation *op) {
-      if (auto store = dyn_cast<sac::StoreOp>(op)) {
+      if (auto store = dyn_cast<ac::SourceStoreOp>(op)) {
         if (Value state = lexicalReceiver(store.getState()))
-          if (state.getDefiningOp<sac::StateOp>())
+          if (state.getDefiningOp<ac::SourceStateOp>())
             writes.insert(state);
-      } else if (auto call = dyn_cast<sac::CallOp>(op)) {
+      } else if (auto call = dyn_cast<ac::SourceCallOp>(op)) {
         if (!call.getInterfaceAttr())
           return;
         if (call.getSelf()) {
-          if (auto method = sac::findMethod(module, call.getInterfaceAttr())) {
+          if (auto method = ac::findSourceMethod(module, call.getInterfaceAttr())) {
             pending.push_back(method);
             if (externalCall)
               // A writable formal may forward the actual state to another
               // Method. Leave its write-domain proof to the bound closure.
               for (Value actual : call.getInputs())
                 if (Value state = lexicalReceiver(actual);
-                    state && state.getDefiningOp<sac::StateOp>())
+                    state && state.getDefiningOp<ac::SourceStateOp>())
                   writes.insert(state);
           }
         } else if (externalCall && call.getReceiver() &&
@@ -476,14 +478,14 @@ void collectStateWrites(sac::ModuleOp module, SmallVector<Operation *> pending,
 
 } // namespace
 
-bool mayShareStructuredState(sac::ModuleOp module) {
+bool mayShareStructuredState(ac::SourceModuleOp module) {
   auto &graph = module.getBody().front();
-  for (auto instance : graph.getOps<sac::InstanceOp>())
+  for (auto instance : graph.getOps<ac::SourceInstanceOp>())
     if (!instance.getParams().empty())
       return true;
 
   DenseSet<Value> earlierWrites;
-  for (auto rule : graph.getOps<sac::RuleOp>()) {
+  for (auto rule : graph.getOps<ac::SourceRuleOp>()) {
     DenseSet<Value> writes;
     bool externalCall = false;
     collectStateWrites(module, {rule}, writes, &externalCall);
@@ -499,17 +501,17 @@ bool mayShareStructuredState(sac::ModuleOp module) {
 bool needsStructuredTransactionClosure(
     ArrayRef<Operation *> selected, const llvm::StringMap<Operation *> &modules) {
   DenseMap<Operation *, DenseSet<Value>> autonomousWrites, methodWrites;
-  auto sharesState = [&](sac::CallOp call, ac::ModuleRefType receiver) {
-    auto owner = dyn_cast_or_null<sac::ModuleOp>(modules.lookup(receiver.getModule().getValue()));
+  auto sharesState = [&](ac::SourceCallOp call, ac::ModuleRefType receiver) {
+    auto owner = dyn_cast_or_null<ac::SourceModuleOp>(modules.lookup(receiver.getModule().getValue()));
     if (!owner || !call.getInterfaceAttr())
       return false;
-    auto method = sac::findMethod(owner, call.getInterfaceAttr());
+    auto method = ac::findSourceMethod(owner, call.getInterfaceAttr());
     if (!method)
       return false;
     auto [local, newOwner] = autonomousWrites.try_emplace(owner);
     if (newOwner) {
       SmallVector<Operation *> roots;
-      for (auto rule : owner.getBody().front().getOps<sac::RuleOp>())
+      for (auto rule : owner.getBody().front().getOps<ac::SourceRuleOp>())
         roots.push_back(rule);
       collectStateWrites(owner, std::move(roots), local->second);
     }
@@ -523,30 +525,30 @@ bool needsStructuredTransactionClosure(
     });
   };
   return llvm::any_of(selected, [&](Operation *definition) {
-    if (!isa<sac::ModuleOp>(definition))
+    if (!isa<ac::SourceModuleOp>(definition))
       return false;
     return definition->walk([&](Operation *op) {
-      if (auto instance = dyn_cast<sac::InstanceOp>(op); instance && !instance.getParams().empty())
+      if (auto instance = dyn_cast<ac::SourceInstanceOp>(op); instance && !instance.getParams().empty())
         return WalkResult::interrupt();
-      auto call = dyn_cast<sac::CallOp>(op);
+      auto call = dyn_cast<ac::SourceCallOp>(op);
       if (!call || !call.getReceiver())
         return WalkResult::advance();
       Type type = call.getReceiver().getType();
       // The ordered GFIR body can bind another instance in a Rule. A
       // Method's external receiver instead belongs to its caller's closure.
       if (isa<ac::QueueType, ac::PrimitiveType, ac::ModuleRefType>(type) &&
-          call->getParentOfType<sac::MethodOp>())
+          call->getParentOfType<ac::SourceMethodOp>())
         return WalkResult::interrupt();
       if (auto receiver = dyn_cast<ac::ModuleRefType>(type);
-          receiver && call->getParentOfType<sac::RuleOp>() && sharesState(call, receiver))
+          receiver && call->getParentOfType<ac::SourceRuleOp>() && sharesState(call, receiver))
         return WalkResult::interrupt();
       return WalkResult::advance();
     }).wasInterrupted();
   });
 }
 
-FailureOr<OwningOpRef<sac::ModuleOp>>
-closeStructuredTransactions(sac::ModuleOp root,
+FailureOr<OwningOpRef<ac::SourceModuleOp>>
+closeStructuredTransactions(ac::SourceModuleOp root,
                             const llvm::StringMap<Operation *> &modules) {
   return TransactionClosure(root, modules).run();
 }

@@ -1,4 +1,4 @@
-"""Exercise saved Structured GFIR and final hardware clock and reset behavior."""
+"""Exercise saved GFIR and final hardware clock and reset behavior."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _portable_gfir(package, assembly, root, source):
         encoding="utf-8",
     )
     manifest = {
-        "kind": "pycircuit-structured-gfir",
+        "kind": "pycircuit-gfir",
         "root": f"@{root}",
         "design": {
             "path": design.name,

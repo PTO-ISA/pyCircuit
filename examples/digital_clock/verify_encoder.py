@@ -96,7 +96,7 @@ test_inputs = {
     )
 }
 final = build / "digital_clock.ac"
-structured = build / "structured"
+gfir = build / "gfir"
 run(
     [
         args.driver,
@@ -107,7 +107,7 @@ run(
         "--target",
         "gfir",
         "-o",
-        structured,
+        gfir,
         "--replace",
     ],
     "link",
@@ -117,7 +117,7 @@ run(
         args.driver,
         "link",
         "--from-gfir",
-        structured,
+        gfir,
         "--target",
         "final",
         "-o",
@@ -258,8 +258,8 @@ proof.write_text(
     json.dumps(
         {
             "source_unit": str(unit),
-            "ir": "structured",
-            "structured_inputs": inventory(structured),
+            "ir": "gfir",
+            "gfir_inputs": inventory(gfir),
             "source_unit_inputs": unit_before,
             "test_inputs": test_inputs,
             "final_sha256": digest(final),

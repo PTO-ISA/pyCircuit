@@ -365,8 +365,8 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.sac").write_text(header)
-    (scratch / "provider.interface.sac").write_text(provider_header)
+    (scratch / "consumer.interface.acir").write_text(header)
+    (scratch / "provider.interface.acir").write_text(provider_header)
     assert 'path = "provider.py"' in header and 'path = "design.py"' in header
     dependencies = field_dependencies(
         cli,
@@ -392,7 +392,7 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
         if '"ac.bits.concat"' in line
     ]
     assert ["6"] in concat_widths, concat_widths
-    (scratch / "source-body.sac").write_text(body)
+    (scratch / "source-body.acir").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -515,7 +515,10 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
     observe_unit = build / "observe-unit"
     compile_source("observe.py", observe_unit)
     observed_body = payload(observe_unit, "body").read_text()
-    assert '"ac.bits.concat"' in observed_body and "sac.effect report(" in observed_body
+    assert (
+        '"ac.bits.concat"' in observed_body
+        and "ac.source.effect report(" in observed_body
+    )
     observe_final = build / "observe.ac"
     cli("link", observe_unit, "--top", "concat_probe.observe.Top", "-o", observe_final)
     protected_paths.extend((observe_unit, observe_final))

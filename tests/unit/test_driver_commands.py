@@ -167,31 +167,25 @@ def read(path):
 
 def write_program(text):
     output = value("--output")
-    if value("--ir") == "structured":
-        os.mkdir(output)
-        output = os.path.join(output, "design.gfir.mlir")
-        text = "structured fixture\\n" + text
+    os.mkdir(output)
+    output = os.path.join(output, "design.gfir.mlir")
+    text = "structured fixture\\n" + text
     open(output, "w", encoding="utf-8").write(text)
 
 
 def write_report(payload):
     output = value("--output")
-    if value("--ir") == "structured":
-        os.makedirs(output, exist_ok=True)
-        manifest = os.path.join(output, "gfir.json")
-        program = os.path.join(output, "design.gfir.mlir")
-        if not os.path.isfile(program):
-            open(manifest, "w", encoding="utf-8").write("{}")
-            return
-        encoded = read(program)
-        open(manifest, "w", encoding="utf-8").write(
-            json.dumps({"sha256": sha256(encoded)}))
-        remember(encoded, payload)
-        remember(encoded.removeprefix("structured fixture\\n"), payload)
+    os.makedirs(output, exist_ok=True)
+    manifest = os.path.join(output, "gfir.json")
+    program = os.path.join(output, "design.gfir.mlir")
+    if not os.path.isfile(program):
+        open(manifest, "w", encoding="utf-8").write("{}")
         return
-    open(value("--entry-owner-out"), "w", encoding="utf-8").write(payload)
-    if output is not None and os.path.isfile(output):
-        remember(read(output), payload)
+    encoded = read(program)
+    open(manifest, "w", encoding="utf-8").write(
+        json.dumps({"sha256": sha256(encoded)}))
+    remember(encoded, payload)
+    remember(encoded.removeprefix("structured fixture\\n"), payload)
 
 
 def write_record():
@@ -444,7 +438,6 @@ def _publish(
     *,
     prefix: str = "demo",
     interface: tuple[Path, ...] = (),
-    ir: str | None = None,
     replace: bool = False,
 ) -> _Cli:
     argv = [
@@ -460,8 +453,6 @@ def _publish(
     ]
     for unit in interface:
         argv += ["-I", str(unit)]
-    if ir is not None:
-        argv += ["--ir", ir]
     if replace:
         argv.append("--replace")
     return _cli(*argv)
@@ -489,49 +480,39 @@ def _verification_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("ir", "extension", "kind"),
-    [
-        (None, "sac", "pycircuit-structured-source-unit"),
-        ("sac", "sac", "pycircuit-structured-source-unit"),
-    ],
-)
 def test_compile_publishes_exactly_the_four_documented_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    ir: str | None,
-    extension: str,
-    kind: str,
 ) -> None:
     root, units = _workspace(tmp_path)
     (root / "types.py").write_text(DECLARATION, encoding="utf-8")
     compiler = _fake_compiler(tmp_path, _COMPILE_OK)
     monkeypatch.setenv("PYCIRCUIT_SOURCE_COMPILER", str(compiler))
 
-    cli = _publish(root, units, "types.py", ir=ir)
+    cli = _publish(root, units, "types.py")
 
     assert cli.code == 0, cli.stderr
     assert cli.stderr == "" and cli.stdout == ""
     unit = units / "types"
     assert sorted(entry.name for entry in unit.iterdir()) == sorted(
-        (f"types.{extension}", "types.d", f"types.interface.{extension}", "unit.json")
+        ("types.acir", "types.d", "types.interface.acir", "unit.json")
     )
     # The receipt is exactly the documented closed object.
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": kind,
+        "kind": "pycircuit-acir-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": f"types.{extension}",
-            "interface": f"types.interface.{extension}",
+            "body": "types.acir",
+            "interface": "types.interface.acir",
             "depfile": "types.d",
         },
     }
     # Each artifact carries the fake's own deterministic text, so a body and an
     # interface swapped by the driver would fail here.
-    assert (unit / f"types.{extension}").read_text(encoding="utf-8") == (
+    assert (unit / "types.acir").read_text(encoding="utf-8") == (
         "// synthetic body package=demo path=types.py\n"
     )
-    assert (unit / f"types.interface.{extension}").read_text(encoding="utf-8") == (
+    assert (unit / "types.interface.acir").read_text(encoding="utf-8") == (
         "// synthetic interface package=demo path=types.py\n"
     )
     # The depfile names the published target, the captured source, and the
@@ -539,7 +520,7 @@ def test_compile_publishes_exactly_the_four_documented_files(
     depfile = (unit / "types.d").read_text(encoding="utf-8")
     target, separator, prerequisites = depfile.rstrip("\n").partition(": ")
     assert separator == ": "
-    assert target == str(unit / f"types.{extension}")
+    assert target == str(unit / "types.acir")
     assert prerequisites.split(" ") == [
         str(root / "types.py"),
         str(compiler),
@@ -579,16 +560,16 @@ def test_compile_receipt_follows_the_source_file_stem(
         str(units / "victim"),
     )
     assert renamed.code == 0, renamed.stderr
-    assert sorted(entry.name for entry in (units / "victim").iterdir()) == [
+    assert {entry.name for entry in (units / "victim").iterdir()} == {
+        "counter.acir",
         "counter.d",
-        "counter.interface.sac",
-        "counter.sac",
+        "counter.interface.acir",
         "unit.json",
-    ]
+    }
     receipt = json.loads((units / "victim" / "unit.json").read_text(encoding="utf-8"))
     assert receipt["files"] == {
-        "body": "counter.sac",
-        "interface": "counter.interface.sac",
+        "body": "counter.acir",
+        "interface": "counter.interface.acir",
         "depfile": "counter.d",
     }
 
@@ -643,7 +624,7 @@ def test_compile_republishes_only_under_the_same_owner(
     monkeypatch.setenv("PYCIRCUIT_SOURCE_COMPILER", str(changed))
     replaced = _publish(root, units, "types.py", replace=True)
     assert replaced.code == 0, replaced.stderr
-    assert (unit / "types.sac").read_text(encoding="utf-8") == (
+    assert (unit / "types.acir").read_text(encoding="utf-8") == (
         "// replaced body package=demo path=types.py\n"
     )
 
@@ -651,7 +632,7 @@ def test_compile_republishes_only_under_the_same_owner(
     other_owner = _publish(root, units, "types.py", prefix="other", replace=True)
     diagnostic = _reject(other_owner, "compile")
     assert "owner" in diagnostic, diagnostic
-    assert (unit / "types.sac").read_text(encoding="utf-8") == (
+    assert (unit / "types.acir").read_text(encoding="utf-8") == (
         "// replaced body package=demo path=types.py\n"
     )
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8"))["source"] == {
@@ -697,9 +678,9 @@ def test_compile_supplies_listed_interfaces_as_snapshot_headers(
     # The consumed interface and its receipt, never the provider body, are
     # prerequisites of the published artifact.
     depfile = (units / "counter" / "counter.d").read_text(encoding="utf-8")
-    assert str(units / "types" / "types.interface.sac") in depfile
+    assert str(units / "types" / "types.interface.acir") in depfile
     assert str(units / "types" / "unit.json") in depfile
-    assert str(units / "types" / "types.sac") not in depfile
+    assert str(units / "types" / "types.acir") not in depfile
 
 
 def test_compile_rejects_a_consumed_but_unsupplied_interface(
@@ -950,20 +931,15 @@ def test_publication_paths_that_traverse_a_symlink_are_a_diagnostic_not_a_traceb
 # --------------------------------------------------------------------------
 
 
-def _two_units(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ir: str | None = None
-) -> tuple[Path, Path]:
+def _two_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     root, units = _workspace(tmp_path)
     (root / "types.py").write_text(DECLARATION, encoding="utf-8")
     (root / "counter.py").write_text(COUNTER, encoding="utf-8")
     monkeypatch.setenv(
         "PYCIRCUIT_SOURCE_COMPILER", str(_fake_compiler(tmp_path, _COMPILE_OK))
     )
-    assert _publish(root, units, "types.py", ir=ir).code == 0
-    assert (
-        _publish(root, units, "counter.py", interface=(units / "types",), ir=ir).code
-        == 0
-    )
+    assert _publish(root, units, "types.py").code == 0
+    assert _publish(root, units, "counter.py", interface=(units / "types",)).code == 0
     return root, units
 
 
@@ -1132,7 +1108,7 @@ def test_link_hands_the_helper_in_lock_snapshot_copies(
 
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["top"] == "demo.counter.Counter"
-    assert record["ir"] == "structured"
+    assert record["ir"] is None
     assert record["target"] is None
     assert record["report"] is None
     assert record["output"] != str(destination)
@@ -1140,16 +1116,16 @@ def test_link_hands_the_helper_in_lock_snapshot_copies(
     # published directories, paired correctly and copied verbatim.
     published = {
         unit: (
-            (units / unit / f"{unit}.interface.sac").read_text(encoding="utf-8"),
-            (units / unit / f"{unit}.sac").read_text(encoding="utf-8"),
+            (units / unit / f"{unit}.interface.acir").read_text(encoding="utf-8"),
+            (units / unit / f"{unit}.acir").read_text(encoding="utf-8"),
         )
         for unit in ("types", "counter")
     }
     assert len(record["bodies"]) == len(record["headers"]) == 2
     seen = set()
     for body, header in zip(record["bodies"], record["headers"], strict=True):
-        assert body["path"].endswith(".body.sac")
-        assert header["path"].endswith(".interface.sac")
+        assert body["path"].endswith(".body.acir")
+        assert header["path"].endswith(".interface.acir")
         assert Path(body["path"]).parent != units / "types"
         assert Path(header["path"]).parent != units / "counter"
         assert Path(body["path"]).parent == Path(header["path"]).parent
@@ -1181,7 +1157,7 @@ def test_link_requires_the_helper_to_produce_both_outputs(
             "-o",
             str(destination),
         )
-        assert "structured program file set is not closed" in _reject(cli, "link")
+        assert "GFIR program file set is not closed" in _reject(cli, "link")
         _assert_nothing_published(destination)
 
 
@@ -1603,3 +1579,32 @@ def test_link_accepts_omitted_and_empty_parameter_bindings(
     assert first.code == 0, first.stderr
     assert second.code == 0, second.stderr
     assert omitted.read_bytes() == explicit.read_bytes() == b"// linked\n"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "option"),
+    [
+        (
+            (
+                "compile",
+                "-c",
+                "test.py",
+                "--source-root",
+                ".",
+                "-o",
+                "unit",
+                "--ir",
+                "sac",
+            ),
+            "--ir",
+        ),
+        (("link", "--ir", "structured"), "--ir"),
+        (("link", "--target", "anchor"), "anchor"),
+        (("link", "--from-anchor", "old"), "--from-anchor"),
+        (("run", ".", "--ir", "structured"), "--ir"),
+    ],
+)
+def test_public_cli_rejects_retired_source_and_anchor_options(arguments, option):
+    result = _cli(*arguments)
+    assert result.code == 2
+    assert option in result.stderr

@@ -97,7 +97,7 @@ def _source(tmp_path, text, name="provider.py"):
 
 
 def _save_gfir(units, top, output, parameters=None):
-    args = ["link", "--ir", "structured", *(str(unit) for unit in units), "--top", top]
+    args = ["link", *(str(unit) for unit in units), "--top", top]
     if parameters:
         args += ["--parameters", str(parameters)]
     _ok(_cli(*args, "--target", "gfir", "-o", str(output)))
@@ -157,7 +157,7 @@ def _published(tmp_path, consumer, provider_text=PROVIDER):
     body = provider / manifest["files"]["body"]
     interface = (provider / manifest["files"]["interface"]).read_text()
     for name in ("Counter", "Required", "Bank", "BankParent", "Parent"):
-        assert interface.count(f"sac.module.import @checks.provider.{name}(") == 1
+        assert interface.count(f"ac.source.module.import @checks.provider.{name}(") == 1
     # Definitions retain declaration-relative types, even though all consumers
     # in this test happen to use small closed layouts.
     for owner, parameter in (("Counter", "W"), ("Bank", "W"), ("Bank", "N")):
@@ -165,7 +165,7 @@ def _published(tmp_path, consumer, provider_text=PROVIDER):
             f'name = "{parameter}", owner = @checks.provider.{owner}'
             in body.read_text()
         )
-    hidden = tmp_path / "hidden-body.sac"
+    hidden = tmp_path / "hidden-body.acir"
     (source / "provider.py").unlink()
     body.rename(hidden)
     try:
@@ -709,7 +709,7 @@ def test_counter_root_override_execution_checkpoint(tmp_path, width):
     source = _source(tmp_path, COUNTER)
     unit, final = tmp_path / "unit", tmp_path / "root.ac"
     actuals = _parameters(tmp_path / "actuals.json", W=width)
-    _ok(_compile(source, "provider.py", unit, ir="sac"))
+    _ok(_compile(source, "provider.py", unit))
     _ok(_link([unit], "checks.provider.Counter", final, actuals))
     _execute_counter_root(final, tmp_path, width)
 
@@ -737,8 +737,6 @@ def Root(enable: ac.u1) -> tuple[ac.u8, ac.u8, ac.bits[5]]:
             str(source),
             "--package-prefix",
             "checks",
-            "--ir",
-            "sac",
             "-o",
             str(unit),
         )
@@ -749,8 +747,6 @@ def Root(enable: ac.u1) -> tuple[ac.u8, ac.u8, ac.bits[5]]:
             str(unit),
             "--top",
             "checks.provider.Root",
-            "--ir",
-            "structured",
             "--target",
             "gfir",
             "-o",
@@ -933,7 +929,7 @@ def WriteOnly(enable: ac.u1, index: ac.u2, *, N: int = 4) -> ac.table[N, ac.u8]:
     _ok(_compile(source, "provider.py", unit))
     receipt = json.loads((unit / "unit.json").read_text())
     body = (unit / receipt["files"]["body"]).read_text()
-    assert "sac.store" in body
+    assert "ac.source.store" in body
     assert '"ac.table.read"' not in body and '"ac.table.get"' not in body
     _ok(
         _link(

@@ -352,21 +352,21 @@ def _measure_case(
     report["inventory"]["source_units"] = [
         {
             "source": f"src/{stem}.py",
-            "body": f"units/{stem}/{stem}.sac",
-            "interface": f"units/{stem}/{stem}.interface.sac",
+            "body": f"units/{stem}/{stem}.acir",
+            "interface": f"units/{stem}/{stem}.interface.acir",
             "receipt": f"units/{stem}/unit.json",
             "depfile": f"units/{stem}/{stem}.d",
             "definition_count": 0 if stem == "types" else 1,
         }
         for stem in source_names
     ]
-    unit_sac = [
+    unit_acir = [
         row
         for row in after
         if row["path"].startswith("source-build/units/")
-        and row["path"].endswith(".sac")
+        and row["path"].endswith(".acir")
     ]
-    if len(unit_sac) != 2 * len(source_names):
+    if len(unit_acir) != 2 * len(source_names):
         raise RuntimeError(
             "source-unit inventory did not produce exactly one body and one interface per Python source"
         )

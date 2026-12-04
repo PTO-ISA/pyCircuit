@@ -90,15 +90,13 @@ def execution_cli(action, *arguments):
     graph = final.with_suffix(".gfir")
     graph_arguments = list(arguments)
     graph_arguments[output_position] = graph
-    cli("link", "--ir", "structured", "--target", "gfir", *graph_arguments)
+    cli("link", "--target", "gfir", *graph_arguments)
     return cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
 
 
 def compile_unit(filename, output, imports=(), replace=False, code=0, diagnostic=None, reproduce=True):
     command = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         source / filename,
         "--source-root",
@@ -131,21 +129,20 @@ def retain_source_stages(filename, unit):
         ),
         encoding="utf-8",
     )
-    body = stages / "body.sac"
-    interface = stages / "interface.sac"
+    body = stages / "body.acir"
+    interface = stages / "interface.acir"
     run([
         args.source_compiler,
         "--capture", capture,
         "--package", "enums",
         "--path", filename,
-        "--ir", "sac",
         "--body-out", body,
         "--interface-out", interface,
         "--deps-out", stages / "deps.json",
     ])
     for kind, reproduced in (("body", body), ("interface", interface)):
         assert reproduced.read_bytes() == payload(unit, kind).read_bytes()
-    parsed = stages / "parsed-body.sac"
+    parsed = stages / "parsed-body.acir"
     run([args.optimizer, body, "-o", parsed])
     source_stages.append(
         {
@@ -241,7 +238,7 @@ _, execute = execution_tools(
     clock=oracles["CLOCK"],
 )
 receipts = [execute(**case) for case in cases]
-# Saved SAC retains the helper calls and the distinct SSA producers of their
+# Saved Source ACIR retains the helper calls and the distinct SSA producers of their
 # actuals. Check the links themselves so coincident values cannot hide folding
 # away a written occurrence or evaluating a retained local again.
 count_receipt = next(row for row in receipts if row["name"] == "pure_count")
@@ -295,7 +292,7 @@ map_occurrences = {
     "source_spans": expected_map_sites,
     "receiver_then_additional_actual_then_callback": [left[0], right[0], outer[0]],
     "body_sha256": digest(map_body),
-    "scope": "distinct saved SAC map producers in source evaluation order with their actual SSA edges",
+    "scope": "distinct saved Source ACIR map producers in source evaluation order with their actual SSA edges",
 }
 control_receipts = []
 for control in controls:
@@ -317,7 +314,7 @@ for control in controls:
     assembly = graph / gfir_receipt["design"]["path"]
     registration_counts = {}
     for field, operation, artifact in (
-        ("expected_source_rules", r"^\s*sac\.rule\s", payload(unit, "body")),
+        ("expected_source_rules", r"^\s*ac\.source\.rule\s", payload(unit, "body")),
         ("expected_gfir_rules", r"^\s*gfir\.rule\s", assembly),
     ):
         if field in control:
@@ -356,22 +353,22 @@ def prepare_admission_check(case, filename, stage):
     compile_unit(filename, baseline, reproduce=False)
     file.write_text(case["text"])
     rejected = build / ("rejected-" + case["name"])
-    if stage == "sac":
+    if stage == "acir":
         return baseline, rejected.with_suffix(".unit"), ()
     candidate = build / (case["name"] + "-budget-unit")
     compile_unit(filename, candidate)
     if stage == "gfir":
         suffix = ".gfir"
         baseline_output = build / (case["name"] + "-baseline" + suffix)
-        cli("link", "--ir", "structured", "--target", "gfir", baseline, "--top", top,
+        cli("link", "--target", "gfir", baseline, "--top", top,
             "-o", baseline_output)
-        command = ("link", "--ir", "structured", "--target", "gfir", candidate, "--top", top)
+        command = ("link", "--target", "gfir", candidate, "--top", top)
     else:
         suffix = ".ac"
         baseline_output = build / (case["name"] + "-baseline" + suffix)
         execution_cli("link", baseline, "--top", top, "-o", baseline_output)
         graph = build / (case["name"] + "-budget.gfir")
-        cli("link", "--ir", "structured", "--target", "gfir", candidate, "--top", top, "-o", graph)
+        cli("link", "--target", "gfir", candidate, "--top", top, "-o", graph)
         command = ("link", "--from-gfir", graph, "--target", "final")
     return baseline_output, rejected.with_suffix(suffix), command
 
@@ -400,12 +397,12 @@ for case in negatives:
             else call.args[case["diagnostic_actual"]]
         )
         expected_binding_site = (actual.lineno, actual.col_offset + 1)
-    stage = case.get("stage", "sac")
+    stage = case.get("stage", "acir")
     baseline, fresh, failure_command = prepare_admission_check(case, filename, stage)
     before_replacement = managed_snapshot(baseline)
     for replacement in (False, True):
         destination = baseline if replacement else fresh
-        if stage == "sac":
+        if stage == "acir":
             result = compile_unit(filename, destination, replace=replacement, code=1)
         else:
             replace = ("--replace",) if replacement else ()

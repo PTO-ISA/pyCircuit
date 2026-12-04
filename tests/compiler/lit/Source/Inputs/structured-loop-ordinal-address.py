@@ -1,7 +1,7 @@
-"""A loop ordinal used as a memory address compiles to round-trippable SAC.
+"""A loop ordinal used as a memory address compiles to round-trippable Source ACIR.
 
 A structured loop without carried values ends its body with
-`sac.step() : ()`; the step's assembly accepts the empty carried-type list,
+`ac.source.step() : ()`; the step's assembly accepts the empty carried-type list,
 so the published unit passes native verification instead of failing to parse.
 """
 
@@ -61,10 +61,8 @@ def compile_case(name, body):
             str(folder),
             "--package-prefix",
             f"loop_{name}",
-            "--ir",
-            "sac",
             "-o",
-            str(folder / "sac"),
+            str(folder / "acir"),
         ],
         cwd=folder,
         env=env,
@@ -77,17 +75,17 @@ def compile_case(name, body):
     )
     assert result.returncode == 0, commands[-1]
     assert "Traceback" not in result.stderr, commands[-1]
-    text = (folder / "sac" / "store.sac").read_text()
-    return text[text.index("sac.rule @looped") :]
+    text = (folder / "acir" / "store.acir").read_text()
+    return text[text.index("ac.source.rule @looped") :]
 
 
 # The loop carries nothing: the ordinal alone addresses the memory.
 rule = compile_case(
     "ordinal_address", "        for i in range(2):\n            memory.write(i, 1)\n"
 )
-assert "sac.loop range 2" in rule, rule
-assert "sac.ordinal" in rule, rule
-assert "sac.step() : ()" in rule, rule
+assert "ac.source.loop range 2" in rule, rule
+assert "ac.source.ordinal" in rule, rule
+assert "ac.source.step() : ()" in rule, rule
 
 (build / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
 print(f"loop ordinal address evidence: {build}")

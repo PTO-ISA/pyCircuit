@@ -21,7 +21,9 @@ def main():
     # Historical results do not record the IR selection and used the Source ACIR layout.
     selections = {row.get("ir", "acir") for row in rows}
     build_root = a.results / "build"
-    if selections == {"structured"}:
+    if selections == {"gfir"}:
+        build_root /= "gfir"
+    elif selections == {"structured"}:
         build_root /= "structured"
     elif selections != {"acir"}:
         raise AssertionError("results use mixed or unknown IR pipelines")

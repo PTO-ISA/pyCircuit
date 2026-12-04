@@ -212,9 +212,9 @@ def main():
                 "--path",
                 "control.py",
                 "--body-out",
-                out / "control.sac",
+                out / "control.acir",
                 "--interface-out",
-                out / "control.interface.sac",
+                out / "control.interface.acir",
                 "--deps-out",
                 out / "consumed.json",
             ],
@@ -225,15 +225,15 @@ def main():
     preimage.write_text(_emit_source_transport(captured))
     compile_capture(preimage, root / "control-unit", 0)
     # Source-unit owns source lowering. Independently exercise its emitted body
-    # through the native body-derived SAC interface check.
+    # through the native body-derived Source ACIR interface check.
     run(
         [
             args.linker,
             "--verify-only",
             "--body",
-            root / "control-unit/control.sac",
+            root / "control-unit/control.acir",
             "--header",
-            root / "control-unit/control.interface.sac",
+            root / "control-unit/control.interface.acir",
         ],
         0,
     )
@@ -289,7 +289,7 @@ def main():
     }
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(
-        f"PASS: valid native compile/lower + SAC pair verification; {len(outcomes)} malformed guards with fresh/replacement protection"
+        f"PASS: valid native compile/lower + Source ACIR pair verification; {len(outcomes)} malformed guards with fresh/replacement protection"
     )  # noqa: T201 - standalone gate summary
 
 

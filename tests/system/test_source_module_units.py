@@ -1,4 +1,4 @@
-"""Nominal Packet state and imported Module contracts through SAC interfaces."""
+"""Nominal Packet state and imported Module contracts through Source ACIR interfaces."""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def _probe_line(path: Path) -> str:
     lines = [
         line
         for line in path.read_text(encoding="utf-8").splitlines()
-        if "sac.module.import @demo.probe.AccumulatorProbe(" in line
+        if "ac.source.module.import @demo.probe.AccumulatorProbe(" in line
     ]
     assert len(lines) == 1, lines
     return lines[0]
@@ -104,8 +104,8 @@ def test_probe_exports_nominal_fixed_result_and_a_real_default_integer(
     assert 'result_kinds = {result = "fixed_bits"}' in interface
     assert 'path = "probe.py"' in interface
     assert 'name = "initial"' in interface and "#ac.math_int<2>" in interface
-    assert "sac.state @total " in body and "sac.state @owned " not in body
-    assert "sac.module.import @demo.probe.AccumulatorProbe(" not in body
+    assert "ac.source.state @total " in body and "ac.source.state @owned " not in body
+    assert "ac.source.module.import @demo.probe.AccumulatorProbe(" not in body
 
     checked = execution._run(
         [
@@ -133,14 +133,14 @@ def test_header_only_consumer_keeps_both_specializations_and_invalid_request_hol
     root = _compile(tmp_path, "root.py", _ROOT, (packet.interface, probe.interface))
     execution._ok(root.completed)
     root_ir = root.body.read_text(encoding="utf-8")
-    instances = [line for line in root_ir.splitlines() if "sac.instance" in line]
+    instances = [line for line in root_ir.splitlines() if "ac.source.instance" in line]
     assert len(instances) == 2 and all(
         "@demo.probe.AccumulatorProbe" in line for line in instances
     )
     for name, actual in (("small", 2), ("large", 4)):
         line = next(line for line in instances if f"@{name} of" in line)
         assert "integer_actuals" in line and f"#ac.math_int<{actual}>" in line
-    assert "ac.struct.create" in root_ir and "sac.state @request " in root_ir
+    assert "ac.struct.create" in root_ir and "ac.source.state @request " in root_ir
 
     for body, contents in bodies.items():
         body.write_bytes(contents)
@@ -162,13 +162,17 @@ def test_header_only_consumer_keeps_both_specializations_and_invalid_request_hol
 @pytest.mark.parametrize(
     ("needle", "replacement", "diagnostic"),
     [
-        (', result_kinds = {result = "fixed_bits"}', "", "SAC interface is stale"),
+        (
+            ', result_kinds = {result = "fixed_bits"}',
+            "",
+            "Source ACIR interface is stale",
+        ),
         (
             'result_kinds = {result = "fixed_bits"}',
             'result_kinds = {result = "boolean"}',
             "boolean source results require Bits1",
         ),
-        ('path = "probe.py"', 'path = "packet.py"', "SAC interface is stale"),
+        ('path = "probe.py"', 'path = "packet.py"', "Source ACIR interface is stale"),
         (
             "methods = []",
             'methods = [], root_kind = "system"',
@@ -301,7 +305,7 @@ def Top(value: {actual}) -> {return_type.format(integer)}:
     )
     source.write_text(design(integer), encoding="utf-8")
     public._cli(*args, "-o", str(unit))
-    header = (unit / "result.interface.sac").read_text(encoding="utf-8")
+    header = (unit / "result.interface.acir").read_text(encoding="utf-8")
     assert re.search(r'result_kinds = \{[^{}]+ = "integer"\}', header)
     before = public._tree(unit)
 

@@ -33,8 +33,6 @@ def saved_design(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
             str(source),
             "--package-prefix",
             "preview",
-            "--ir",
-            "sac",
             "-o",
             str(unit),
         ]
@@ -171,8 +169,6 @@ def test_backend_bundles_refuse_a_shared_emitted_module_name(tmp_path: Path) -> 
             str(source),
             "--package-prefix",
             "demo",
-            "--ir",
-            "sac",
             "-o",
             str(output),
         ]

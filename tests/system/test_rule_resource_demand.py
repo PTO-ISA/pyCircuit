@@ -26,7 +26,7 @@ def test_rule_resources_gate_only_reached_diagnostics(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "resource_demand_probe.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "resource_demand_probe.py", unit, ir="sac"))
+    _ok(_compile(source, "resource_demand_probe.py", unit))
     final = _refine_queues(
         tmp_path,
         "resource-demand",

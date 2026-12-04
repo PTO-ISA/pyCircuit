@@ -206,7 +206,7 @@ def Top(data: ac.u8) -> Out:
 """,
     )
     assert result.returncode == 1
-    assert "structured GFIR combinational cycle in field dependencies" in result.stderr
+    assert "GFIR combinational cycle in field dependencies" in result.stderr
     assert not final.exists()
 
 

@@ -15,8 +15,6 @@ pytestmark = pytest.mark.system
 def _compile_memory(path: Path, unit: Path, *, providers=(), replace: bool = False):
     arguments = [
         "compile",
-        "--ir",
-        "sac",
         "-c",
         str(path),
         "--source-root",
@@ -38,8 +36,6 @@ def _link_memory(
 ):
     return _cli(
         "link",
-        "--ir",
-        "structured",
         "--target",
         "final",
         *(str(provider) for provider in providers),
@@ -588,7 +584,7 @@ def Cell(address: ac.u2) -> ac.u8:
     )
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden_body = tmp_path / "hidden provider body.sac"
+    hidden_body = tmp_path / "hidden provider body.acir"
     (tmp_path / "provider-source" / "provider.py").unlink()
     body.rename(hidden_body)
     root = tmp_path / "consumer-source"

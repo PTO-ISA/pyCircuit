@@ -2786,6 +2786,11 @@ LogicalResult ClockedMaterializer::lowerSampled(unsigned index) {
         builder.getNamedAttr("ac.check_id", check.id)};
     if (auto message = assertion->getAttr("message"))
       attrs.push_back(builder.getNamedAttr("ac.message", message));
+    auto invocation = cast<DictionaryAttr>(bodyChecks[index]).getAs<ArrayAttr>("invocation");
+    if (invocation.empty() &&
+        check.location.getAs<StringAttr>("path") != source.getSourceOwner().getAs<StringAttr>("path"))
+      if (auto reference = assertion->getAttrOfType<DenseI32ArrayAttr>("source_site"))
+        attrs.push_back(builder.getNamedAttr("ac.source_site", reference));
     make(ac::SourceExpectOp::getOperationName(), {
         lowered->getResult(checkBase + 2 * ordinal),
         lowered->getResult(checkBase + 1 + 2 * ordinal)}, {}, attrs);
@@ -2939,6 +2944,9 @@ LogicalResult ClockedMaterializer::bindObservations() {
           builder.getNamedAttr("spec", effect.getSpecAttr()),
           builder.getNamedAttr("ac.location", observation.location),
           builder.getNamedAttr("ac.observation_id", id)});
+      if (id.get("flattened_owner"))
+        if (auto reference = effect.getSourceSiteAttr())
+          terminal->setAttr("ac.source_site", reference);
       terminal->setLoc(effect.getLoc());
     }
   }

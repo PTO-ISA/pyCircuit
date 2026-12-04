@@ -3,7 +3,6 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/SAC/SACOps.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
@@ -38,7 +37,7 @@ ac::BitsType bitsType(MLIRContext *context, uint64_t width) {
       context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(width)));
 }
 
-FailureOr<StringRef> fifoInterface(sac::CallOp call) {
+FailureOr<StringRef> fifoInterface(ac::SourceCallOp call) {
   auto interface = call.getInterfaceAttr();
   if (!interface)
     return call.emitOpError("queue access requires an interface");
@@ -51,22 +50,28 @@ FailureOr<StringRef> fifoInterface(sac::CallOp call) {
                          .Default({});
   if (native.empty())
     return call.emitOpError() << "unsupported Queue interface " << name;
-  bool ordered = call->getParentOfType<sac::RuleOp>() ||
-                 call->getParentOfType<sac::MethodOp>();
+  bool ordered = call->getParentOfType<ac::SourceRuleOp>() ||
+                 call->getParentOfType<ac::SourceMethodOp>();
   if (name == "status" && ordered)
     return call.emitOpError("Queue status in an ordered body requires an admitted graph capture");
-  if (name != "status" && !call->getParentOfType<sac::RuleOp>())
+  if (name != "status" && !call->getParentOfType<ac::SourceRuleOp>())
     return call.emitOpError() << "Queue " << name << " requires a Rule body";
   return native;
 }
 
-FailureOr<StringRef> memoryInterface(sac::CallOp call, sac::MemoryOp memory) {
+FailureOr<StringRef> memoryInterface(ac::SourceCallOp call, ac::SourceMemoryOp memory) {
   auto interface = call.getInterfaceAttr();
   if (!interface)
     return call.emitOpError("memory access requires an interface");
-  if (!call->getParentOfType<sac::RuleOp>())
-    return call.emitOpError("transaction Memory access requires a Rule body");
   StringRef name = interface.getValue();
+  if (memory.getAccessAttr()) {
+    if (name != "raw" || call.getPortAttr() ||
+        !isa<ac::SourceModuleOp>(call->getParentOp()))
+      return call.emitOpError("raw Memory requires its Module graph pin binding");
+    return name;
+  }
+  if (!call->getParentOfType<ac::SourceRuleOp>())
+    return call.emitOpError("transaction Memory access requires a Rule body");
   auto port = call.getPortAttr();
   auto kind = memory.getKind();
   if (kind == "byte_mem") {
@@ -87,9 +92,9 @@ FailureOr<StringRef> memoryInterface(sac::CallOp call, sac::MemoryOp memory) {
   return call.emitOpError() << "unsupported Memory interface " << name;
 }
 
-std::string nativeName(ModuleOp package, sac::ModuleOp module, StringAttr local) {
+std::string nativeName(ModuleOp package, ac::SourceModuleOp module, StringAttr local) {
   std::string name =
-      (Twine(module.getSymName()) + ".__sac_native_" + local.getValue()).str();
+      (Twine(module.getSymName()) + ".__acir_native_" + local.getValue()).str();
   if (!SymbolTable::lookupSymbolIn(package, name))
     return name;
   for (unsigned ordinal = 1;; ++ordinal) {
@@ -101,29 +106,29 @@ std::string nativeName(ModuleOp package, sac::ModuleOp module, StringAttr local)
 
 } // namespace
 
-FailureOr<OwningOpRef<sac::ModuleOp>>
-captureStructuredQueueStatus(sac::ModuleOp source) {
-  auto orderedStatus = [](sac::CallOp call) {
+FailureOr<OwningOpRef<ac::SourceModuleOp>>
+captureStructuredQueueStatus(ac::SourceModuleOp source) {
+  auto orderedStatus = [](ac::SourceCallOp call) {
     return call.getReceiver() && isa<ac::QueueType>(call.getReceiver().getType()) &&
            call.getInterfaceAttr() && call.getInterfaceAttr().getValue() == "status" &&
-           !isa<sac::ModuleOp>(call->getParentOp());
+           !isa<ac::SourceModuleOp>(call->getParentOp());
   };
-  if (!source.walk([&](sac::CallOp call) {
+  if (!source.walk([&](ac::SourceCallOp call) {
         return orderedStatus(call) ? WalkResult::interrupt() : WalkResult::advance();
       }).wasInterrupted())
-    return OwningOpRef<sac::ModuleOp>{};
+    return OwningOpRef<ac::SourceModuleOp>{};
 
-  OwningOpRef<sac::ModuleOp> module(cast<sac::ModuleOp>(source->clone()));
-  SmallVector<sac::CallOp> inspections;
-  module->walk([&](sac::CallOp call) {
+  OwningOpRef<ac::SourceModuleOp> module(cast<ac::SourceModuleOp>(source->clone()));
+  SmallVector<ac::SourceCallOp> inspections;
+  module->walk([&](ac::SourceCallOp call) {
     if (orderedStatus(call))
       inspections.push_back(call);
   });
   DenseMap<Value, Operation *> statusCalls;
   DenseMap<std::pair<Operation *, Value>, unsigned> captures;
   for (auto call : inspections) {
-    auto rule = call->getParentOfType<sac::RuleOp>();
-    auto method = call->getParentOfType<sac::MethodOp>();
+    auto rule = call->getParentOfType<ac::SourceRuleOp>();
+    auto method = call->getParentOfType<ac::SourceMethodOp>();
     Operation *owner = rule ? rule.getOperation() : method.getOperation();
     auto receiver = dyn_cast<BlockArgument>(call.getReceiver());
     if (!owner || !receiver || receiver.getOwner()->getParentOp() != owner)
@@ -133,7 +138,7 @@ captureStructuredQueueStatus(sac::ModuleOp source) {
         receiver.getArgNumber() - explicitInputs >= owner->getNumOperands())
       return call.emitOpError("Queue status requires a static receiver");
     Value queue = owner->getOperand(receiver.getArgNumber() - explicitInputs);
-    if (!queue.getDefiningOp<sac::QueueOp>() || queue.getParentBlock() != &module->getBody().front())
+    if (!queue.getDefiningOp<ac::SourceQueueOp>() || queue.getParentBlock() != &module->getBody().front())
       return call.emitOpError("Queue status requires a local allocation");
     auto [entry, inserted] = statusCalls.try_emplace(queue);
     if (inserted) {
@@ -169,11 +174,11 @@ captureStructuredQueueStatus(sac::ModuleOp source) {
 
 FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     Operation &source, ModuleOp package) {
-  auto queue = dyn_cast<sac::QueueOp>(source);
-  auto memory = dyn_cast<sac::MemoryOp>(source);
-  auto module = source.getParentOfType<sac::ModuleOp>();
+  auto queue = dyn_cast<ac::SourceQueueOp>(source);
+  auto memory = dyn_cast<ac::SourceMemoryOp>(source);
+  auto module = source.getParentOfType<ac::SourceModuleOp>();
   if ((!queue && !memory) || !module)
-    return source.emitOpError("expected a Queue or Memory declaration in a SAC Module");
+    return source.emitOpError("expected a Queue or Memory declaration in a Source ACIR Module");
 
   Builder builder(package.getContext());
   StringAttr name = queue ? queue.getSymNameAttr() : memory.getSymNameAttr();
@@ -193,7 +198,9 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
     if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(memory.getElement()))
       return memory.emitOpError("transaction Memory requires Bits, Struct or Enum storage");
     primitive.addAttribute("kind", memory.getKindAttr());
-    primitive.addAttribute("access", builder.getStringAttr("transaction"));
+    primitive.addAttribute(
+        "access", memory.getAccessAttr() ? memory.getAccessAttr()
+                                         : builder.getStringAttr("transaction"));
   }
   if (auto constraint = source.getAttr("ac.payload_constraint"))
     primitive.addAttribute("ac.payload_constraint", constraint);
@@ -215,9 +222,9 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
 }
 
 FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
-    sac::CallOp call, Operation &resource, ModuleOp package) {
-  auto queue = dyn_cast<sac::QueueOp>(resource);
-  auto memory = dyn_cast<sac::MemoryOp>(resource);
+    ac::SourceCallOp call, Operation &resource, ModuleOp package) {
+  auto queue = dyn_cast<ac::SourceQueueOp>(resource);
+  auto memory = dyn_cast<ac::SourceMemoryOp>(resource);
   if (!queue && !memory)
     return call.emitOpError("expected a statically resolved Queue or Memory receiver");
   auto interface = queue ? fifoInterface(call) : memoryInterface(call, memory);
@@ -230,7 +237,7 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
 
   if (memory && (interface->starts_with("request") || *interface == "read" ||
                  *interface == "write")) {
-    // Transaction closure can leave the SAC resource in a detached module.
+    // Transaction closure can leave the Source ACIR resource in a detached module.
     // The selected nominal declarations already live in the GFIR package.
     ac::HardwareAnalysis hardware(package);
     if (inputs.empty())

@@ -49,8 +49,6 @@ def test_installed_model_project(tmp_path):
     verify = (
         "verify",
         project,
-        "--ir",
-        "structured",
         "--build-dir",
         build,
         "--toolchain",
@@ -64,7 +62,7 @@ def test_installed_model_project(tmp_path):
     for strategy in ("functional", "timing"):
         for target in ("cpp", "verilog"):
             directory = build / f"{strategy}-{target}"
-            package = directory / "structured"
+            package = directory / "gfir"
             assert (package / "design.gfir.mlir").is_file()
             invoke("link", "--from-gfir", package, "--verify-only")
     # Independent discrete reference: input depth2/L1, output depth1/L2,
@@ -139,8 +137,6 @@ def test_installed_model_project(tmp_path):
     invoke(
         "benchmark",
         project,
-        "--ir",
-        "structured",
         "--toolchain",
         prefix,
         "--output",

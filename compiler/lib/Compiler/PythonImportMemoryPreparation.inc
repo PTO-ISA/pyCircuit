@@ -102,7 +102,6 @@ LogicalResult Importer::prepareMemoryBindings() {
           return diagnostic() << "memory result requires " << resultCount
                               << " ordinary Names";
         MemoryCallPlan plan;
-        plan.module = decl.node;
         plan.call = node;
         if (named) plan.handleName = target.string("id").str();
         plan.occurrence = sourceOccurrence(b, decl.symbol, node);
@@ -124,7 +123,6 @@ LogicalResult Importer::prepareMemoryBindings() {
         if (!builtin || !headers.isTrustedBuiltin(builtin.declaration))
           return diagnostic()
                  << "memory call requires its trusted canonical builtin";
-        plan.callee = builtin.symbol;
         if (!SymbolTable::lookupSymbolIn(*body, builtin.symbol)) {
           auto *copy = builtin.declaration->clone();
           copy->setAttr("ac.declaration_role",
@@ -143,14 +141,18 @@ LogicalResult Importer::prepareMemoryBindings() {
         if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(*payload))
           return diagnostic()
                  << "memory payload requires a scalar hardware binding";
-        auto width =
-            analysis.getPackedWidth(*payload, {}, body->getOperation());
-        if (failed(width))
-          return failure();
-        if (kind == "byte_mem" && *width % 8)
-          return diagnostic() << "byte_mem payload must be byte aligned";
-        plan.payloadWidth = *width;
-        plan.strobeWidth = *width / 8 + (*width % 8 != 0);
+        auto payloadBits = dyn_cast<ac::BitsType>(*payload);
+        // Transaction Memory geometry is checked again for each linked
+        // specialization. A generic payload carries its declared width.
+        if (!named || !payloadBits || payloadBits.getLiteralWidth() ||
+            analysis.isStaticEvaluable(payloadBits.getWidth(), {})) {
+          auto width =
+              analysis.getPackedWidth(*payload, {}, body->getOperation());
+          if (failed(width))
+            return failure();
+          if (kind == "byte_mem" && *width % 8)
+            return diagnostic() << "byte_mem payload must be byte aligned";
+        }
         AstNode depth;
         for (size_t i = 0; i < node.array("keywords").size(); ++i) {
           auto keyword = node.item("keywords", i);
@@ -179,18 +181,21 @@ LogicalResult Importer::prepareMemoryBindings() {
           return diagnostic() << "memory depth requires a positive closed "
                                  "Integer fitting u64";
         plan.depth = depthValue.getZExtValue();
-        plan.addressWidth =
-            plan.depth == 1 ? 1 : llvm::Log2_64(plan.depth - 1) + 1;
-        plan.parameters = {literal(plan.addressWidth, node, decl.symbol),
-                           *depthExpression};
         plan.typeArguments = {TypeAttr::get(*payload)};
+        if (named) {
+          memoryPlans.push_back(std::move(plan));
+          decl.queueDomain = decl.behavioral = true;
+          return success();
+        }
+        unsigned addressWidth =
+            plan.depth == 1 ? 1 : llvm::Log2_64(plan.depth - 1) + 1;
         auto *declaration =
             analysis.lookupDefinition(builtin.symbol.getValue());
         ac::HardwareBindings bindings;
         bindings.owner = declaration;
         bindings.types["T"] = *payload;
         bindings.integers["ADDR_WIDTH"] = ac::MathIntAttr::get(
-            b.getContext(), llvm::APSInt::getUnsigned(plan.addressWidth));
+            b.getContext(), llvm::APSInt::getUnsigned(addressWidth));
         bindings.integers["DEPTH"] = integer;
         auto signature = builtin.declaration.getFunctionType();
         auto inputNames = builtin.declaration.getInputNames();
@@ -217,10 +222,9 @@ LogicalResult Importer::prepareMemoryBindings() {
           if (failed(resolved))
             return failure();
           plan.resultTypes.push_back(*resolved);
-          if (!named && index < resultCount)
+          if (index < resultCount)
             plan.resultFixedBits.push_back(isa<ac::BitsType>(*resolved));
         }
-        if (!named) {
         plan.actuals.resize(plan.inputTypes.size());
         if (node.array("args").size() > plan.actuals.size())
           return diagnostic() << "too many memory runtime arguments";
@@ -254,7 +258,6 @@ LogicalResult Importer::prepareMemoryBindings() {
                                                   plan.inputTypes[i]))
                 return diagnostic() << "memory address width disagrees with "
                                        "depth-derived signature";
-        }
         }
         memoryPlans.push_back(std::move(plan));
         decl.queueDomain = decl.behavioral = true;

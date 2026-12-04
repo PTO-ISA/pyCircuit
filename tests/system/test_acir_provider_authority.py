@@ -1,4 +1,4 @@
-"""Independent SAC consumers retain the authority of their actual providers."""
+"""Independent Source ACIR consumers retain the authority of their actual providers."""
 
 import json
 from pathlib import Path
@@ -208,7 +208,7 @@ def test_actual_provider_overrules_matching_alternate_interface_and_consumer(
                 expected=1,
             )
             assert (
-                "SAC interface is stale or differs from the body-derived interface"
+                "Source ACIR interface is stale or differs from the body-derived interface"
                 in failure.stderr
             )
             assert stable.read_bytes() == published
@@ -224,7 +224,9 @@ def test_actual_provider_overrules_matching_alternate_interface_and_consumer(
     elif case == "helper-parameter":
         diagnostic = "import snapshot differs from its owning header declaration"
     else:
-        diagnostic = "SAC Module import contract differs from its owning declaration"
+        diagnostic = (
+            "Source ACIR Module import contract differs from its owning declaration"
+        )
     for target, replace in ((stale, False), (stable, True)):
         failure = _link(
             original_provider, alternate_consumer, target, replace=replace, expected=1

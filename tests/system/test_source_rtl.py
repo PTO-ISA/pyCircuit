@@ -30,8 +30,6 @@ def _link_sources(
             str(source),
             "--package-prefix",
             package,
-            "--ir",
-            "sac",
             "-o",
             str(output),
         ]
