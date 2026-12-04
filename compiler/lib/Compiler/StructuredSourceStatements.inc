@@ -134,8 +134,12 @@ LogicalResult Importer::structuredForStatement(
       return diagnostic() << "pure loop cannot contain a return";
     return success();
   };
-  if (!trips)
+  if (!trips) {
+    LoopAdmissionSummary capabilities;
+    if (failed(preflightForCapabilities(statement, capabilities)))
+      return failure();
     return suite("orelse", at, environment);
+  }
 
   llvm::StringSet<> assigned;
   auto target = [&](auto &&self, const AstNode &target) -> void {

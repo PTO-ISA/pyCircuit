@@ -375,6 +375,8 @@ Importer::preflightForCapabilities(const AstNode &statement,
     StringRef kind = node.kind();
     if (kind == "Pass" || kind == "Name")
       return success();
+    if (kind == "Expr" && node.child("value").kind() == "Call")
+      return child("value");
     if (kind == "Assign" || kind == "AnnAssign") {
       if (kind == "Assign" && node.array("targets").size() != 1)
         return diagnostic() << "bounded for assignment requires one target";
