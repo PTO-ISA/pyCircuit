@@ -1868,8 +1868,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             return failure();
           boundary = *declared;
         } else if (Value previous = values.lookup(name);
-                   previous && fixedValues.contains(previous)) {
-          // Fixed-bit locals keep their existing representation on rebind.
+                   previous &&
+                   (fixedValues.contains(previous) ||
+                    valueInfo(previous).sourceKind ==
+                        ac::detail::ValueKind::Boolean)) {
+          // Retain the source contract when a local is rebound.
           boundary = inferredBoundary(name, previous, statement);
         }
         auto finish = [&](Value value) -> FailureOr<Value> {
@@ -3591,7 +3594,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       // its results to ordinary Names, as a pure helper body does.
       if (!fixedResultCall(rhs).empty()) {
         auto bound = bindFixedResults(statement, at, decl.symbol, values,
-                                      instances, nullptr, {}, false);
+                                      instances, nullptr, {}, !decl.behavioral);
         if (failed(bound) || !*bound)
           return failed(bound) ? failure()
                                : (error() << "fixed-result producer requires "
