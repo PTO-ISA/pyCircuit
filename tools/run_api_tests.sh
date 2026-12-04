@@ -45,6 +45,7 @@ nightly_python_tests=(
   tests/system/test_physical_rtl_export.py
   tests/system/test_physical_projection_rejections.py
   tests/system/test_final_hwir_stage.py
+  tests/system/test_final_state_endpoints.py
   tests/system/test_source_system_execution.py
   tests/system/test_bound_method_control.py
   tests/system/test_structured_transaction_surface.py

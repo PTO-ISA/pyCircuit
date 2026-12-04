@@ -181,8 +181,8 @@ def test_saved_transaction_surface_rejects_invalid_bindings(
             f"{data_in_rule} : !ac.bits<8>",
         ),
         "wide-predicate": (
-            r"gfir\.if %\w+ : !ac\.bits<1>",
-            f"gfir.if {data_in_rule} : !ac.bits<8>",
+            r"gfir\.if %\w+(?P<attrs> \{[^}\n]*\})? : !ac\.bits<1>",
+            rf"gfir.if {data_in_rule}\g<attrs> : !ac.bits<8>",
         ),
         "dynamic-initializer": (
             r"gfir\.var @current init %\w+",
@@ -294,7 +294,8 @@ def test_branch_yields_match_the_structured_result_contract(
     package = transaction_packages["Top"]
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     pattern = (
-        r"(?P<branch>gfir\.if %\w+ : !ac\.bits<1> -> )\(\)(?P<arm> \{\n"
+        r"(?P<branch>gfir\.if %\w+(?: \{[^}\n]*\})? : !ac\.bits<1> -> )"
+        r"\(\)(?P<arm> \{\n"
         r"\s*gfir\.write @current, (?P<data>%\w+) : !ac\.bits<8>\n"
         r"\s*gfir\.yield)(?P<otherwise>\n\s*\} else \{\n\s*gfir\.yield)"
     )
