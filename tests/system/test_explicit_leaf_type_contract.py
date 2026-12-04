@@ -131,6 +131,34 @@ def test_invalid_explicit_storage_widths_reject_publication(
     assert not unit.exists()
 
 
+@pytest.mark.parametrize(
+    "payload, wrong_kind",
+    (
+        ("bool", "Annotated[int, range(1 << 1)]"),
+        ("Annotated[int, range(1 << 1)]", "bool"),
+    ),
+    ids=("integer-to-boolean", "boolean-to-integer"),
+)
+def test_one_bit_dff_pin_keeps_its_logical_kind(
+    tmp_path: Path, payload: str, wrong_kind: str
+) -> None:
+    def source(actual: str) -> str:
+        return f"""@ac.module
+def Top(clk: bool, rst: bool, data: {actual}, init: {actual}) -> {payload}:
+    state = dff(T={payload})
+    state(clk=clk, rst=rst, d=data, init=init)
+    return state.q
+"""
+
+    control = tmp_path / "control"
+    control.mkdir()
+    _physical(control, source(payload))
+    result, unit = _compile(tmp_path, source(wrong_kind))
+    assert result.returncode == 1
+    assert "source Boolean and Integer kinds cannot be implicitly converted" in result.stderr
+    assert not unit.exists()
+
+
 @pytest.mark.parametrize("actual", ("Left", "Right"), ids=("same", "wrong"))
 def test_equal_width_leaves_keep_their_nominal_type(tmp_path: Path, actual: str) -> None:
     result, unit = _compile(
