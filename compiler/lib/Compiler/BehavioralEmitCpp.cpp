@@ -1844,6 +1844,15 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   for (const auto &definition : program.definitions) {
     if (!definition.clocked)
       continue;
+    const auto &clocked = *definition.clocked;
+    if (!clocked.captureSelections.empty())
+      return definition.module->emitOpError(
+          "behavioral C++ does not support selected capture availability");
+    for (const auto &[site, uses] : clocked.dataCaptureUses)
+      if (clocked.transactionMemoryCalls.contains(site) ||
+          llvm::any_of(uses, [](const auto &use) { return !use.iterations.empty(); }))
+        return site->emitOpError(
+            "behavioral C++ does not support capture availability for Memory arguments or loop iterations");
     for (const auto &fifo : definition.clocked->fifos)
       if (fifo.producers.size() > 1 || fifo.consumers.size() > 1)
         return fifo.instance->emitOpError(
