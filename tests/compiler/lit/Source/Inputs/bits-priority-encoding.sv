@@ -19,6 +19,10 @@ module tb;
   logic [127:0] w128;
   logic [128:0] w129;
   wire [509:0] result;
+  logic pyc_7079635f636c6b=0,pyc_7079635f727374=1;
+  logic [2:0] pyc_phase=0;
+  logic pyc_root_commit_ok=0;
+  wire pyc_check_complete,pyc_sampling_error,pyc_local_error;
   pyc_root dut(.*);
   integer frame=0,known_frames=0,masked_frames=0;
   localparam integer SCALAR=0,ZERO=1,ONES=2,ONEHOT=3,MIXED=4,FOUR_SMALL=5,
@@ -333,11 +337,16 @@ module tb;
   endfunction
   task automatic sample(input bit masked);
     logic [509:0] expected;
-    #1;expected=golden();
+    #1;pyc_phase=1;#1;
+    if(pyc_check_complete!==1'b1 || pyc_sampling_error!==1'b0 || pyc_local_error!==1'b0)
+      $fatal(1,"priority frame %0d did not complete",frame);
+    expected=golden();
     if(result!==expected) $fatal(1,"priority frame %0d got %b expected %b",frame,result,expected);
     if(masked) begin $display("MASK %b",result);masked_frames=masked_frames+1;end
     else begin $display("WORK %b",result);known_frames=known_frames+1;end
     frame=frame+1;
+    pyc_root_commit_ok=1;pyc_phase=2;#1;
+    pyc_phase=0;pyc_root_commit_ok=0;#1;
   endtask
 `ifdef PRIORITY_FOUR_STATE
   task automatic table_check(input integer row);
@@ -354,6 +363,8 @@ module tb;
   endtask
 `endif
   initial begin
+    #1;pyc_phase=4;#1;pyc_root_commit_ok=1;pyc_phase=2;#1;
+    pyc_phase=0;pyc_root_commit_ok=0;pyc_7079635f727374=0;#1;
     for(integer row=0;row<256;row=row+1) begin drive(SCALAR,row,0);sample(0);end
     drive(ZERO,0,0);sample(0);drive(ONES,0,0);sample(0);
     for(integer row=0;row<129;row=row+1) begin drive(ONEHOT,row,0);sample(0);end

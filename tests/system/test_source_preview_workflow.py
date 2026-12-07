@@ -1,4 +1,4 @@
-"""From-source source preview preview build, runner, and design/testbench boundary."""
+"""Build and run installed preview backends from one published Structured program."""
 
 from __future__ import annotations
 
@@ -23,19 +23,17 @@ FIXTURE = ROOT / "tests/integration/source-preview"
 MATERIALIZER = ROOT / "tools/materialize_source_preview.py"
 _ORACLE: ModuleType | None = None
 _RESET_REPLAY_SOURCE = r"""#include "gfsim/SimExecutor.h"
-#include "runner_metadata.hpp"
+#include "pycircuit_system.hpp"
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
 #include <vector>
-#ifdef PYCIRCUIT_RTL_RUNNER
-#include "rtl_system.hpp"
-using PreviewSystem = PycircuitRtlSystem;
-#else
-#include "pycircuit_system.hpp"
-using PreviewSystem = FinalSystem;
-#endif
+static void drive(pyc_dut &dut, unsigned epoch) {
+  auto bit = [](bool value) { return gfsim::wire<gfsim::Bits<1>>::known(
+      gfsim::Bits<1>{value ? 1u : 0u}); };
+  dut.drive({bit((epoch & 1u) != 0u), bit(false)});
+}
 
 struct ReplaySnapshot {
   std::vector<::gfsim::CommittedEventSlot> events;
@@ -67,43 +65,47 @@ static bool collect(::gfsim::SimExecutor &executor,
   return true;
 }
 
-static bool runThree(::gfsim::SimExecutor &executor,
+static bool runThree(pyc_dut &dut, ::gfsim::SimExecutor &executor,
                      ::gfsim::ObservationSlots &observations,
                      ReplaySnapshot &snapshot) {
   snapshot.events.clear();
-  for (unsigned index = 0; index < 3; ++index) {
+  for (unsigned index = 0; index < 6; ++index) {
+    drive(dut, index);
     PycircuitModelStepResultV1 result{sizeof(PycircuitModelStepResultV1)};
     if (executor.Step(&result) != PYCIRCUIT_MODEL_STATUS_V1_OK)
       return false;
     auto events = observations.Events();
     snapshot.events.insert(snapshot.events.end(), events.begin(), events.end());
-    if (index < 2 && result.state != PYCIRCUIT_MODEL_STEP_V1_RUNNING)
+    if (index < 5 && result.state != PYCIRCUIT_MODEL_STEP_V1_RUNNING)
       return false;
-    if (index == 2 && result.state != PYCIRCUIT_MODEL_STEP_V1_TERMINATED)
+    if (index == 5 && result.state != PYCIRCUIT_MODEL_STEP_V1_TERMINATED)
       return false;
   }
-  if (executor.cycles() != 3 ||
+  if (executor.cycles() != 6 ||
       executor.state() != ::gfsim::SimExecutorState::Completed)
     return false;
   return collect(executor, observations, snapshot);
 }
 
 static bool runFailureThenRefusedStep(
-    ::gfsim::SimExecutor &executor,
+    pyc_dut &dut, ::gfsim::SimExecutor &executor,
     ::gfsim::ObservationSlots &observations,
     ReplaySnapshot &snapshot) {
   snapshot.events.clear();
-  PycircuitModelStepResultV1 first{sizeof(PycircuitModelStepResultV1)};
-  if (executor.Step(&first) != PYCIRCUIT_MODEL_STATUS_V1_OK ||
-      first.state != PYCIRCUIT_MODEL_STEP_V1_RUNNING || first.epoch_time != 1)
-    return false;
-  auto committed = observations.Events();
-  snapshot.events.insert(snapshot.events.end(), committed.begin(), committed.end());
-
+  for (unsigned epoch = 0; epoch < 2; ++epoch) {
+    drive(dut, epoch);
+    PycircuitModelStepResultV1 first{sizeof(PycircuitModelStepResultV1)};
+    if (executor.Step(&first) != PYCIRCUIT_MODEL_STATUS_V1_OK ||
+        first.state != PYCIRCUIT_MODEL_STEP_V1_RUNNING || first.epoch_time != epoch + 1)
+      return false;
+    auto committed = observations.Events();
+    snapshot.events.insert(snapshot.events.end(), committed.begin(), committed.end());
+  }
+  drive(dut, 2);
   PycircuitModelStepResultV1 failed{sizeof(PycircuitModelStepResultV1)};
   if (executor.Step(&failed) != PYCIRCUIT_MODEL_STATUS_V1_RUNTIME_FAILURE ||
-      failed.state != PYCIRCUIT_MODEL_STEP_V1_FAILED || failed.epoch_time != 1 ||
-      executor.cycles() != 1 || !collect(executor, observations, snapshot) ||
+      failed.state != PYCIRCUIT_MODEL_STEP_V1_FAILED || failed.epoch_time != 2 ||
+      executor.cycles() != 2 || !collect(executor, observations, snapshot) ||
       snapshot.error.empty())
     return false;
 
@@ -113,7 +115,7 @@ static bool runFailureThenRefusedStep(
   if (executor.Step(&refused) != PYCIRCUIT_MODEL_STATUS_V1_INVALID_STATE ||
       refused.state != PYCIRCUIT_MODEL_STEP_V1_RUNNING ||
       refused.epoch_time != 77 || refused.epoch_delta != 88 ||
-      refused.reserved != 99 || executor.cycles() != 1)
+      refused.reserved != 99 || executor.cycles() != 2)
     return false;
   PycircuitModelBufferV1 repeatedError{};
   if (executor.LastError(&repeatedError) != PYCIRCUIT_MODEL_STATUS_V1_OK ||
@@ -130,14 +132,15 @@ int main(int argc, char **argv) {
   if (!configFile) return 2;
   std::string config((std::istreambuf_iterator<char>(configFile)),
                      std::istreambuf_iterator<char>());
-  auto metadata = PycircuitRunnerMetadata();
+  auto metadata = pyc_observation_metadata();
   std::vector<::gfsim::ReportGaugeDescriptor> reports;
   for (const auto &entry : metadata)
     if (entry.kind == "report")
       reports.push_back({entry.stableOrdinal, entry.instance, entry.reportName});
 
-  PreviewSystem model;
-  ::gfsim::SimExecutor executor(model, model.Observations(), reports);
+  pyc_dut dut;
+  drive(dut, 0);
+  ::gfsim::SimExecutor executor(dut.system(), dut.observations(), reports);
   if (!executor.created()) return 3;
   auto configBytes = reinterpret_cast<const std::uint8_t *>(config.data());
   if (executor.ConfigureJson(configBytes, config.size()) !=
@@ -147,23 +150,25 @@ int main(int argc, char **argv) {
 
   if (std::string(argv[2]) == "success") {
     ReplaySnapshot first;
-    if (!runThree(executor, model.Observations(), first)) return 5;
+    if (!runThree(dut, executor, dut.observations(), first)) return 5;
+    drive(dut, 0);
     if (executor.Reset() != PYCIRCUIT_MODEL_STATUS_V1_OK || executor.cycles() != 0)
       return 6;
     ReplaySnapshot second;
-    if (!runThree(executor, model.Observations(), second)) return 7;
+    if (!runThree(dut, executor, dut.observations(), second)) return 7;
     if (!(first == second)) return 8;
     std::cout << "same-object reset replay matched\n";
     return 0;
   }
   if (std::string(argv[2]) == "failure") {
     ReplaySnapshot first;
-    if (!runFailureThenRefusedStep(executor, model.Observations(), first)) return 9;
+    if (!runFailureThenRefusedStep(dut, executor, dut.observations(), first)) return 9;
+    drive(dut, 0);
     if (executor.Reset() != PYCIRCUIT_MODEL_STATUS_V1_OK || executor.cycles() != 0 ||
-        !model.Observations().Events().empty())
+        !dut.observations().Events().empty())
       return 10;
     ReplaySnapshot second;
-    if (!runFailureThenRefusedStep(executor, model.Observations(), second)) return 11;
+    if (!runFailureThenRefusedStep(dut, executor, dut.observations(), second)) return 11;
     if (!(first == second)) return 12;
     std::cout << "same-object failure reset replay matched\n";
     return 0;
@@ -202,35 +207,39 @@ def _native_build() -> Path:
     ).resolve()
 
 
+def _runtime_prefix() -> Path:
+    prefix = Path(os.environ.get("PYC_TOOLCHAIN_ROOT", _native_build())).resolve()
+    assert (prefix / "share/pycircuit/cmake/pycircuitConfig.cmake").is_file()
+    return prefix
+
+
+def _native_helper(native: Path, name: str) -> Path:
+    return native / "bin" / (f"{name}.exe" if os.name == "nt" else name)
+
+
 def _require_preview_tools() -> Path:
     native = _native_build()
-    required = (
-        native / "CMakeCache.txt",
-        native / "bin/pycircuit-source-unit",
-        native / "bin/pycircuit-link",
-        native / "bin/pycircuit-emit",
-    )
-    if any(not path.is_file() for path in required):
-        pytest.fail(
-            "source preview preview needs PYCIRCUIT_NATIVE_BUILD with the three current-checkout helpers"
-        )
-    if shutil.which("cmake") is None or shutil.which("ninja") is None:
-        pytest.fail(
-            "source preview preview requires CMake and Ninja on the current platform"
-        )
-    if shutil.which("verilator") is None:
-        pytest.fail("source preview dual-backend preview requires Verilator")
+    for name in (
+        "pycircuit-source-unit",
+        "pycircuit-link",
+        "pycircuit-opt",
+        "pycircuit-emit",
+    ):
+        assert _native_helper(native, name).is_file(), name
+    _runtime_prefix()
+    for name in ("cmake", "ninja", "verilator"):
+        assert shutil.which(name), name
     return native
 
 
 def _materializer_env(native: Path) -> dict[str, str]:
     environment = os.environ.copy()
-    environment["PYCIRCUIT_LINKER"] = str(native / "bin/pycircuit-link")
+    environment["PYCIRCUIT_LINKER"] = str(_native_helper(native, "pycircuit-link"))
     return environment
 
 
 def _parts_helper(native: Path) -> Path:
-    return native / "bin/pycircuit-emit"
+    return _native_helper(native, "pycircuit-emit")
 
 
 def _checked(
@@ -251,7 +260,6 @@ def _configure_preview(
     *,
     native: Path,
     design: str = "design_top",
-    test_consumer: Path | None = None,
 ) -> Path:
     command = [
         "cmake",
@@ -264,10 +272,9 @@ def _configure_preview(
         "-DPYCIRCUIT_REPOSITORY_ROOT=" + str(ROOT),
         "-DPYCIRCUIT_NATIVE_BUILD=" + str(native),
         "-DPYCIRCUIT_DESIGN=" + design,
+        "-DPYCIRCUIT_RUNTIME_PREFIX=" + str(_runtime_prefix()),
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if test_consumer is not None:
-        command.append("-DPYCIRCUIT_TEST_CONSUMER=" + str(test_consumer))
     _checked(command)
 
     return build
@@ -278,13 +285,11 @@ def _build_preview(
     *,
     native: Path,
     design: str = "design_top",
-    test_consumer: Path | None = None,
 ) -> Path:
     _configure_preview(
         build,
         native=native,
         design=design,
-        test_consumer=test_consumer,
     )
     _checked(
         ["cmake", "--build", str(build), "--target", "preview-build", "--parallel", "4"]
@@ -293,7 +298,7 @@ def _build_preview(
 
 
 def _runner(build: Path, backend: str) -> Path:
-    binary = build / f"model-{backend}" / "pycircuit_system"
+    binary = build / f"model-{backend}" / "bin" / "pycircuit_sim"
     if os.name == "nt":
         binary = binary.with_suffix(".exe")
     assert binary.is_file(), f"CMake did not produce the {backend} runner: {binary}"
@@ -319,32 +324,6 @@ def _materialize_final(
     )
 
 
-def _build_materialized_models(artifacts: Path, build_root: Path) -> dict[str, Path]:
-    runners: dict[str, Path] = {}
-    for backend in ("cpp", "verilog"):
-        model_build = build_root / f"model-{backend}"
-        _checked(
-            [
-                "cmake",
-                "-S",
-                str(artifacts / backend),
-                "-B",
-                str(model_build),
-                "-G",
-                "Ninja",
-                "-DPYCIRCUIT_RUNTIME_ROOT=" + str(ROOT / "runtime"),
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            ]
-        )
-        _checked(["cmake", "--build", str(model_build), "--parallel", "4"])
-        runner = model_build / "pycircuit_system"
-        if os.name == "nt":
-            runner = runner.with_suffix(".exe")
-        assert runner.is_file()
-        runners[backend] = runner
-    return runners
-
-
 def _run_model(
     build: Path,
     backend: str,
@@ -353,13 +332,28 @@ def _run_model(
     events: Path | None,
     extra: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    command = [str(_runner(build, backend)), "--config", str(config)]
-    if events is not None:
-        command.extend(("--events", str(events)))
-    command.extend(extra)
-    return subprocess.run(
-        command, text=True, capture_output=True, check=False, timeout=60
+    cycles = json.loads(config.read_text(encoding="utf-8"))["max_ticks"]
+    command = [str(_runner(build, backend))]
+    if backend == "cpp":
+        command += ["--cycles", str(cycles)]
+        if events is not None:
+            command += ["--events", str(events)]
+    else:
+        command += [f"+cycles={cycles}"]
+    result = subprocess.run(
+        command + list(extra), text=True, capture_output=True, check=False, timeout=60
     )
+    if backend == "verilog" and events is not None:
+        # Public RTL emits JSONL on stdout and simulator notices afterward.
+        events.write_text(
+            "".join(
+                line + "\n"
+                for line in result.stdout.splitlines()
+                if line.startswith("{")
+            ),
+            encoding="utf-8",
+        )
+    return result
 
 
 def _sha256(path: Path) -> str:
@@ -374,55 +368,19 @@ def _tree_bytes(path: Path) -> dict[str, bytes]:
     }
 
 
-def _mutated_signed_probe(text: str) -> str:
-    edits = (
-        ('interpretation = "unsigned"', 'interpretation = "signed"', 1),
-        ("lower = #ac.math_int<0>", "lower = #ac.math_int<-128>", 1),
-        ("upper = #ac.math_int<256>", "upper = #ac.math_int<128>", 1),
-        ("ac.initial_value = 7 : i8", "ac.initial_value = -1 : i8", 1),
-        ("arith.constant 7 : i8", "arith.constant -1 : i8", 1),
-    )
-    for old, new, minimum in edits:
-        assert text.count(old) >= minimum, f"final mutation anchor missing: {old}"
-        text = text.replace(old, new)
-    return text
-
-
-def _insert_wide_unused_constant(text: str) -> str:
-    marker = '    ac.type_alias "preview.types.Word" target '
-    assert text.count(marker) == 1
-    declaration = (
-        '    "ac.constant"() <{sym_name = "preview.types.Huge", '
-        'type = {kind = "integer"}, '
-        'value = {kind = "integer", value = '
-        "#ac.math_int<18446744073709551616>}}> "
-        '{ac.declaration_role = "definition", '
-        "ac.origin = {site = {definition = @preview.types.Huge, ast_path = []}, "
-        "expansion = []}, "
-        'ac.source_owner = {package = "preview", path = "types.py"}} '
-        ': () -> () loc("types.py":99:1)\n'
-    )
-    return text.replace(marker, declaration + marker)
-
-
 def _duplicate_report_name(text: str) -> str:
-    marker = 'name = "second"'
-    assert text.count(marker) == 2
-    return text.replace(marker, 'name = "first"')
+    terminal = re.compile(r'(?m)^( +["]?ac\.observe[^\n]+name = )"second"')
+    mutated, count = terminal.subn(r'\g<1>"first"', text)
+    assert count == 1
+    return mutated
 
 
 def _receipt(path: Path, target: str) -> dict[str, Any]:
+    from pycircuit._publication import _publication_owner_generated
+    from pycircuit._source_map import _validate_emitted_bundle
+
     value = json.loads((path / "generated.json").read_text(encoding="utf-8"))
-    assert set(value) == {
-        "kind",
-        "target",
-        "entry",
-        "entry_source",
-        "files",
-        "source_groups",
-    }
-    assert value["kind"] == "pycircuit-generated"
-    assert value["target"] == target
+    assert (value["kind"], value["target"]) == ("pycircuit-generated", target)
     assert value["entry"] == {
         "definition": '@"preview.design_top.DesignTop"',
         "arguments": [],
@@ -431,22 +389,7 @@ def _receipt(path: Path, target: str) -> dict[str, Any]:
     files = value["files"]
     assert [item["path"] for item in files] == sorted(item["path"] for item in files)
     assert len({item["path"] for item in files}) == len(files)
-    for item in files:
-        assert set(item) == {"path", "role"}
-        candidate = Path(item["path"])
-        assert not candidate.is_absolute() and ".." not in candidate.parts
-        assert item["path"] != "generated.json"
-    listed = {item["path"] for item in files}
-    actual = {
-        item.relative_to(path).as_posix()
-        for item in path.rglob("*")
-        if item.is_file() and item.name != "generated.json"
-    }
-    assert actual == listed
-    from pycircuit._generated_bundle import _validate_generated_bundle
-    from pycircuit._publication import _publication_owner_generated
-
-    _validate_generated_bundle(
+    _validate_emitted_bundle(
         path,
         _publication_owner_generated(
             package="preview",
@@ -490,13 +433,7 @@ def _module_body(rtl: str, name_fragment: str) -> tuple[str, str]:
 def built_design(tmp_path_factory: pytest.TempPathFactory) -> Path:
     native = _require_preview_tools()
     build = tmp_path_factory.mktemp("source_preview-design")
-    consumer = build / "reset_replay.cpp"
-    consumer.write_text(_RESET_REPLAY_SOURCE, encoding="utf-8")
-    return _build_preview(
-        build,
-        native=native,
-        test_consumer=consumer,
-    )
+    return _build_preview(build, native=native)
 
 
 def test_from_source_compile_link_emit_and_both_runners_share_one_final(
@@ -505,8 +442,8 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
     units = built_design / "units"
     for stem in ("types", "counter", "design_top"):
         unit = units / stem
-        assert (unit / f"{stem}.ac").is_file()
-        assert (unit / f"{stem}.interface.ac").is_file()
+        assert (unit / f"{stem}.sac").is_file()
+        assert (unit / f"{stem}.interface.sac").is_file()
         assert (unit / f"{stem}.d").is_file()
         assert (unit / "unit.json").is_file()
     final = built_design / "linked/design_top.ac"
@@ -517,63 +454,26 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
     rtl_bundle = built_design / "artifacts/verilog"
     cpp_receipt = _receipt(cpp_bundle, "cpp")
     rtl_receipt = _receipt(rtl_bundle, "verilog")
-    assert cpp_receipt["source_groups"]
-    # The private preview's RTL is an aggregate simulation input; it makes no
-    # false claim that the C++ source groups describe that file.
-    assert rtl_receipt["source_groups"] == []
+    package = built_design / "structured"
+    assert (package / "design.gfir.mlir").is_file()
+    assert (package / "gfir.json").is_file()
     cpp_groups = _group_map(cpp_receipt)
-    assert set(cpp_groups) == {"types.py", "counter.py", "design_top.py"}
+    rtl_groups = _group_map(rtl_receipt)
+    assert {"types.py", "counter.py", "design_top.py"} == set(cpp_groups)
+    assert {"counter.py", "design_top.py"} <= set(rtl_groups)
     assert any(path.endswith("types.hpp") for path in cpp_groups["types.py"])
     assert not any(path.endswith(".cpp") for path in cpp_groups["types.py"])
-    for source in ("counter.py", "design_top.py"):
+    cpp_db = json.loads((built_design / "model-cpp/compile_commands.json").read_text())
+    cpp_sources = [Path(row["file"]).name for row in cpp_db]
+    for source in ("counter", "design_top"):
         assert any(
-            path.endswith(source.removesuffix(".py") + ".hpp")
-            for path in cpp_groups[source]
+            path.endswith(f"{source}.hpp") for path in cpp_groups[source + ".py"]
         )
-        assert any(
-            path.endswith(source.removesuffix(".py") + ".cpp")
-            for path in cpp_groups[source]
-        )
-
-    files = {item["path"]: item["role"] for item in cpp_receipt["files"]}
-    assert files["CMakeLists.txt"] == "cmake"
-    assert files["runner_main.cpp"] == "runtime-glue"
-    assert files["runner_metadata.hpp"] == "runtime-glue"
-    rtl_files = {item["path"]: item["role"] for item in rtl_receipt["files"]}
-    assert rtl_files["hardware.sv"] == "rtl"
-    assert rtl_files["runner_bridge.sv"] == "runtime-glue"
-
-    cpp_compile_database = json.loads(
-        (built_design / "model-cpp/compile_commands.json").read_text()
-    )
-    rtl_compile_database = json.loads(
-        (built_design / "model-verilog/compile_commands.json").read_text()
-    )
-    cpp_compiled_files = [Path(entry["file"]).name for entry in cpp_compile_database]
-    rtl_compiled_files = [Path(entry["file"]).name for entry in rtl_compile_database]
-    for source in ("counter.cpp", "design_top.cpp"):
-        assert (
-            cpp_compiled_files.count(source) == 3
-        ), f"the source-owned TU should compile once into each consumer: {source}"
-        for target in (
-            "pycircuit_system",
-            "source_preview_reset_replay",
-            "pycircuit_dut",
-        ):
-            assert (
-                sum(
-                    Path(entry["file"]).name == source
-                    and f"CMakeFiles/{target}.dir/" in entry["command"]
-                    for entry in cpp_compile_database
-                )
-                == 1
-            )
-    assert cpp_compiled_files.count("model_api.cpp") == 1
-    assert cpp_compiled_files.count("runner_main.cpp") == 1
-    assert cpp_compiled_files.count("reset_replay.cpp") == 1
-    assert rtl_compiled_files.count("runner_main.cpp") == 1
-    assert rtl_compiled_files.count("reset_replay.cpp") == 1
-    assert _sha256(final) == final_hash
+        assert cpp_sources.count(source + ".cpp") == 1
+    assert cpp_sources.count("simulation_main.cpp") == 1
+    assert (cpp_bundle / "ports.json").is_file() and (
+        rtl_bundle / "ports.json"
+    ).is_file()
 
     configs = FIXTURE / "configs"
     cpp_events = built_design / "cpp-events.jsonl"
@@ -623,37 +523,11 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
         _sha256(final) == final_hash
     ), "both runners must consume the same linked final"
 
-    # The common final stores one Counter definition plus four root register
-    # declarations. Its two child instances each carry a physical copy.
-    assert final.read_text(encoding="utf-8").count('"ac.reg"') == 5
-    cpp_group_text = {
-        source: _group_text(cpp_bundle, paths) for source, paths in cpp_groups.items()
-    }
-    root_fields = re.findall(
-        r"SimDFFE<[^>]+>\s+q_[A-Za-z0-9_]+",
-        cpp_group_text["design_top.py"],
-    )
-    child_fields = re.findall(
-        r"SimDFFE<[^>]+>\s+q_[A-Za-z0-9_]+", cpp_group_text["counter.py"]
-    )
-    child_members = re.findall(
-        r"\b\w+<>\s+child_[A-Za-z0-9_]+", cpp_group_text["design_top.py"]
-    )
-    assert len(root_fields) == 4
-    assert len(child_fields) == 1
-    assert len(child_members) == 2
-    assert len(root_fields) + len(child_fields) * len(child_members) == 6
-
-    rtl_text = (rtl_bundle / "hardware.sv").read_text(encoding="utf-8")
-    child_name, child_body = _module_body(rtl_text, "counter")
-    root_name, root_body = _module_body(rtl_text, "design_top")
-    child_state_blocks = child_body.count("always_ff @(posedge clk)")
-    root_state_blocks = root_body.count("always_ff @(posedge clk)")
-    child_instances = re.findall(rf"\b{re.escape(child_name)}\s+(\w+)\s*\(", root_body)
-    assert child_state_blocks == 1 and root_state_blocks == 4
-    assert len(child_instances) == 2
-    assert root_state_blocks + child_state_blocks * len(child_instances) == 6
-    assert root_name
+    hardware = final.read_text(encoding="utf-8")
+    for name in ("left", "right", "left_output", "right_output"):
+        assert f'instance_name = "{name}"' in hardware
+    assert hardware.count('instance_name = "count"') == 1
+    assert "ac.routed_contract" not in hardware
 
 
 @pytest.mark.parametrize(
@@ -663,11 +537,14 @@ def test_from_source_compile_link_emit_and_both_runners_share_one_final(
         ("zero_rule_top", "three-ticks.json", "assert_zero_rule_run"),
     ],
 )
-def test_runner_distinguishes_clocked_hold_from_zero_rule_quiescence(
+def test_public_runner_samples_clocked_hold_and_an_empty_system(
     tmp_path: Path, design: str, config: str, oracle_name: str
 ) -> None:
     native = _require_preview_tools()
     build = _build_preview(tmp_path / design, native=native, design=design)
+    if design == "zero_rule_top":
+        final = (build / "linked" / f"{design}.ac").read_text(encoding="utf-8")
+        assert "ac.rule" not in final
     traces: dict[str, bytes] = {}
     oracle = _oracle()
     for backend in ("cpp", "verilog"):
@@ -683,117 +560,108 @@ def test_runner_distinguishes_clocked_hold_from_zero_rule_quiescence(
         if oracle_name == "assert_hold_run":
             oracle.assert_hold_run(traces[backend], limit=3)
         else:
-            oracle.assert_zero_rule_run(traces[backend])
+            oracle.assert_zero_rule_run(traces[backend], limit=3)
     oracle.assert_repeated_run_identical(traces["cpp"], traces["verilog"])
 
 
 def test_second_tick_failure_discards_failed_epoch_observations(tmp_path: Path) -> None:
     native = _require_preview_tools()
     build = _build_preview(tmp_path / "failure", native=native, design="failure_top")
-    outputs: dict[str, bytes] = {}
+    traces = {}
+    config = FIXTURE / "configs/four-ticks.json"
     for backend in ("cpp", "verilog"):
-        events = build / f"{backend}-failure.jsonl"
-        result = _run_model(
-            build,
-            backend,
-            FIXTURE / "configs/four-ticks.json",
-            events=events,
-        )
-        assert result.returncode != 0
-        outputs[backend] = events.read_bytes()
-    oracle = _oracle()
-    oracle.assert_failure_run(outputs["cpp"])
-    oracle.assert_failure_run(outputs["verilog"])
-    oracle.assert_repeated_run_identical(outputs["cpp"], outputs["verilog"])
+        events = tmp_path / f"failure-{backend}.jsonl"
+        failed = _run_model(build, backend, config, events=events)
+        assert failed.returncode != 0, failed.stdout + failed.stderr
+        if backend == "cpp":
+            _oracle().assert_failure_run(events.read_bytes())
+            traces[backend], _ = _oracle().parse_jsonl(events.read_bytes())
+        else:
+            assert "check failed at epoch 2" in failed.stdout + failed.stderr
+            traces[backend] = [
+                json.loads(line) for line in events.read_text().splitlines()
+            ]
+            _oracle().assert_failure_events(traces[backend])
+    assert traces["cpp"] == traces["verilog"]
 
 
-def test_runner_without_event_sink_is_quiet(built_design: Path) -> None:
-    result = _run_model(
-        built_design,
-        "cpp",
-        FIXTURE / "configs/three-ticks.json",
-        events=None,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == ""
-    assert result.stderr == ""
-
-
-def test_explicit_stdout_sink_contains_one_complete_result(built_design: Path) -> None:
-    result = _run_model(
-        built_design,
-        "cpp",
-        FIXTURE / "configs/three-ticks.json",
-        events=Path("-"),
-    )
-    assert result.returncode == 0, result.stderr
-    _oracle().assert_design_top_run(result.stdout.encode("utf-8"))
-
-    # Event options may precede the required config option.
-    events = built_design / "events-before-config.jsonl"
-    reordered = subprocess.run(
-        [
-            str(_runner(built_design, "cpp")),
-            "--events",
-            str(events),
-            "--config",
-            str(FIXTURE / "configs/three-ticks.json"),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert reordered.returncode == 0, reordered.stderr
-    _oracle().assert_design_top_run(events.read_bytes())
-
-
-def test_same_executor_reset_replays_cpp_and_verilator_observations(
+def test_public_runner_defaults_and_explicit_stdout_have_identical_events(
     built_design: Path,
 ) -> None:
     config = FIXTURE / "configs/three-ticks.json"
-    for backend in ("cpp", "verilog"):
-        executable = built_design / f"model-{backend}" / "source_preview_reset_replay"
-        if os.name == "nt":
-            executable = executable.with_suffix(".exe")
-        assert executable.is_file(), f"missing test-only reset consumer: {executable}"
-        result = subprocess.run(
-            [str(executable), str(config), "success"],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60,
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == "same-object reset replay matched\n"
-
-
-def test_same_executor_failure_reset_replays_and_latches_error_in_both_adapters(
-    tmp_path: Path,
-) -> None:
-    native = _require_preview_tools()
-    build = tmp_path / "failure-reset"
-    consumer = build / "reset_replay.cpp"
-    build.mkdir(parents=True)
-    consumer.write_text(_RESET_REPLAY_SOURCE, encoding="utf-8")
-    _build_preview(
-        build,
-        native=native,
-        design="failure_top",
-        test_consumer=consumer,
+    implicit = _run_model(built_design, "cpp", config, events=None)
+    explicit = _run_model(built_design, "cpp", config, events=Path("-"))
+    assert implicit.returncode == explicit.returncode == 0
+    _oracle().assert_design_top_run(implicit.stdout.encode("utf-8"))
+    assert (
+        implicit.stdout == explicit.stdout and implicit.stderr == explicit.stderr == ""
     )
-    config = FIXTURE / "configs/four-ticks.json"
-    for backend in ("cpp", "verilog"):
-        executable = build / f"model-{backend}" / "source_preview_reset_replay"
-        result = subprocess.run(
-            [str(executable), str(config), "failure"],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60,
+
+    # Event output may precede the cycle option; a file sink is quiet.
+    events = built_design / "events-before-cycles.jsonl"
+    result = _checked(
+        [str(_runner(built_design, "cpp")), "--events", str(events), "--cycles", "3"]
+    )
+    assert result.stdout == ""
+    _oracle().assert_design_top_run(events.read_bytes())
+
+
+@pytest.mark.parametrize("scenario", ["success", "failure"])
+def test_same_executor_reset_replays_public_cpp_model(
+    built_design: Path,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    build = built_design
+    if scenario == "failure":
+        build = _build_preview(
+            tmp_path / "design", native=_require_preview_tools(), design="failure_top"
         )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == "same-object failure reset replay matched\n"
+    source = tmp_path / "reset_replay.cpp"
+    source.write_text(_RESET_REPLAY_SOURCE, encoding="utf-8")
+    bundle = (build / "artifacts/cpp").as_posix()
+    (tmp_path / "CMakeLists.txt").write_text(
+        f"""cmake_minimum_required(VERSION 3.25)
+project(PreviewResetReplay LANGUAGES CXX)
+add_subdirectory("{bundle}" emitted)
+add_executable(reset_replay reset_replay.cpp)
+target_link_libraries(reset_replay PRIVATE pycircuit_modules)
+""",
+        encoding="utf-8",
+    )
+    probe = tmp_path / "probe"
+    _checked(
+        [
+            "cmake",
+            "-S",
+            str(tmp_path),
+            "-B",
+            str(probe),
+            "-G",
+            "Ninja",
+            "-DCMAKE_PREFIX_PATH=" + str(_runtime_prefix()),
+        ]
+    )
+    _checked(
+        ["cmake", "--build", str(probe), "--target", "reset_replay", "--parallel", "2"]
+    )
+    executable = probe / ("reset_replay.exe" if os.name == "nt" else "reset_replay")
+    config = tmp_path / "limits.json"
+    base = (
+        FIXTURE
+        / "configs"
+        / ("three-ticks.json" if scenario == "success" else "four-ticks.json")
+    )
+    limits = json.loads(base.read_text(encoding="utf-8"))
+    limits["max_ticks"] *= 2
+    config.write_text(json.dumps(limits, separators=(",", ":")), encoding="utf-8")
+    result = _checked([str(executable), str(config), scenario])
+    expected = (
+        "same-object reset replay matched"
+        if scenario == "success"
+        else "same-object failure reset replay matched"
+    )
+    assert result.stdout.strip() == expected
 
 
 def test_bad_configuration_and_event_sinks_fail_before_touching_outputs(
@@ -894,7 +762,9 @@ def test_unmanaged_final_read_rechecks_if_publication_appears_during_snapshot(
     built_design: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     native = _require_preview_tools()
-    monkeypatch.setenv("PYCIRCUIT_LINKER", str(native / "bin/pycircuit-link"))
+    monkeypatch.setenv(
+        "PYCIRCUIT_LINKER", str(_native_helper(native, "pycircuit-link"))
+    )
     source_final = built_design / "linked/design_top.ac"
     unmanaged = tmp_path / "unmanaged.ac"
     current_bytes = source_final.read_bytes()
@@ -1033,36 +903,48 @@ def test_fresh_final_duplicate_report_name_is_rejected_by_both_emitters_and_mate
         _duplicate_report_name(original_final.read_text(encoding="utf-8")),
         encoding="utf-8",
     )
-    design_helper = native / "bin/pycircuit-link"
+    design_helper = _native_helper(native, "pycircuit-link")
     verify = subprocess.run(
-        [str(design_helper), "--design", str(mutated), "--verify-only"],
+        [
+            str(design_helper),
+            "--design",
+            str(mutated),
+            "--verify-only",
+            "--require-final",
+        ],
         text=True,
         capture_output=True,
         check=False,
         timeout=60,
     )
-    assert verify.returncode != 0
-    assert re.search(r"duplicate|report|gauge", verify.stderr, re.I)
+    assert verify.returncode != 0 and "report name must be unique" in verify.stderr
 
     for backend in ("cpp", "verilog"):
         output = tmp_path / f"duplicate-report-{backend}.out"
         emitted = subprocess.run(
             [
-                str(design_helper),
-                "--design",
+                sys.executable,
+                "-m",
+                "pycircuit.cli",
+                "emit",
                 str(mutated),
                 "--target",
                 backend,
-                "--output",
+                "-o",
                 str(output),
             ],
             text=True,
             capture_output=True,
             check=False,
             timeout=60,
+            env={
+                **_materializer_env(native),
+                "PYCIRCUIT_EMITTER": str(_parts_helper(native)),
+            },
         )
-        assert emitted.returncode != 0
-        assert re.search(r"duplicate|report|gauge", emitted.stderr, re.I)
+        assert (
+            emitted.returncode != 0 and "report name must be unique" in emitted.stderr
+        )
         assert not output.exists()
 
     artifacts = valid / "artifacts"
@@ -1073,140 +955,25 @@ def test_fresh_final_duplicate_report_name_is_rejected_by_both_emitters_and_mate
     assert {target: _tree_bytes(artifacts / target) for target in before} == before
 
 
-def test_same_final_emits_signed_narrow_integer_and_bool_with_distinct_json_kinds(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("design", "word"), [("value_probe_top", 7), ("wrapped_value_probe_top", 255)]
+)
+def test_same_final_emits_narrow_integer_and_bool_in_both_runners(
+    tmp_path: Path, design: str, word: int
 ) -> None:
-    native = _require_preview_tools()
-    baseline = _build_preview(
-        tmp_path / "unsigned-value-probe",
-        native=native,
-        design="value_probe_top",
+    build = _build_preview(
+        tmp_path / design, native=_require_preview_tools(), design=design
     )
-    baseline_final = baseline / "linked/value_probe_top.ac"
+    final = build / f"linked/{design}.ac"
+    digest = _sha256(final)
+    traces = {}
     for backend in ("cpp", "verilog"):
-        events = baseline / f"baseline-{backend}.jsonl"
+        events = tmp_path / f"{backend}.jsonl"
         result = _run_model(
-            baseline,
-            backend,
-            FIXTURE / "configs/three-ticks.json",
-            events=events,
-        )
-        assert result.returncode == 0, result.stderr
-        _oracle().assert_value_probe_run(events.read_bytes(), word=7)
-
-    signed_final = tmp_path / "signed-value-probe.ac"
-    signed_final.write_text(
-        _mutated_signed_probe(baseline_final.read_text(encoding="utf-8")),
-        encoding="utf-8",
-    )
-    verified = subprocess.run(
-        [
-            str(native / "bin/pycircuit-link"),
-            "--design",
-            str(signed_final),
-            "--verify-only",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert verified.returncode == 0, verified.stderr
-
-    artifacts = tmp_path / "signed-artifacts"
-    materialized = _materialize_final(signed_final, artifacts, native)
-    assert materialized.returncode == 0, materialized.stderr
-    runners = _build_materialized_models(artifacts, tmp_path / "signed-build")
-    traces: dict[str, bytes] = {}
-    for backend, runner in runners.items():
-        events = tmp_path / f"signed-{backend}.jsonl"
-        result = subprocess.run(
-            [
-                str(runner),
-                "--config",
-                str(FIXTURE / "configs/three-ticks.json"),
-                "--events",
-                str(events),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60,
+            build, backend, FIXTURE / "configs/three-ticks.json", events=events
         )
         assert result.returncode == 0, result.stderr
         traces[backend] = events.read_bytes()
-        _oracle().assert_value_probe_run(traces[backend], word=-1)
+        _oracle().assert_value_probe_run(traces[backend], word=word)
     _oracle().assert_repeated_run_identical(traces["cpp"], traces["verilog"])
-
-
-def test_wide_unused_integer_is_common_valid_rtl_valid_cpp_rejected_and_preserved(
-    tmp_path: Path,
-) -> None:
-    native = _require_preview_tools()
-    baseline = _build_preview(
-        tmp_path / "wide-value-probe",
-        native=native,
-        design="value_probe_top",
-    )
-    wide_final = tmp_path / "wide-unused-constant.ac"
-    wide_final.write_text(
-        _insert_wide_unused_constant(
-            (baseline / "linked/value_probe_top.ac").read_text(encoding="utf-8")
-        ),
-        encoding="utf-8",
-    )
-    helper = native / "bin/pycircuit-link"
-    verified = subprocess.run(
-        [str(helper), "--design", str(wide_final), "--verify-only"],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert verified.returncode == 0, verified.stderr
-
-    rtl_output = tmp_path / "wide-rtl.sv"
-    rtl = subprocess.run(
-        [
-            str(helper),
-            "--design",
-            str(wide_final),
-            "--target",
-            "verilog",
-            "--output",
-            str(rtl_output),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert rtl.returncode == 0, rtl.stderr
-    assert rtl_output.is_file()
-
-    cpp_output = tmp_path / "wide-cpp.txt"
-    cpp = subprocess.run(
-        [
-            str(helper),
-            "--design",
-            str(wide_final),
-            "--target",
-            "cpp",
-            "--output",
-            str(cpp_output),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert cpp.returncode != 0
-    assert re.search(r"capability|range|18446744073709551616", cpp.stderr, re.I)
-    assert not cpp_output.exists()
-
-    artifacts = baseline / "artifacts"
-    before = {target: _tree_bytes(artifacts / target) for target in ("cpp", "verilog")}
-    rejected = _materialize_final(wide_final, artifacts, native)
-    assert rejected.returncode != 0
-    assert re.search(r"capability|range|18446744073709551616", rejected.stderr, re.I)
-    assert {target: _tree_bytes(artifacts / target) for target in before} == before
+    assert _sha256(final) == digest

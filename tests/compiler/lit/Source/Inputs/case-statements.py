@@ -1458,8 +1458,8 @@ run(
         repo,
         "--source-compiler",
         args.source_compiler,
-        "--optimizer",
-        args.optimizer,
+        "--linker",
+        args.linker,
         "--scratch",
         capture_directory,
     ]
@@ -1468,7 +1468,7 @@ capture_result = json.loads((capture_directory / "results.json").read_text())
 assert (
     len(capture_result["cases"]) == 12
     and capture_result["base_compile_exit_status"]
-    == capture_result["base_lowered_body_interface_extraction_exit_status"]
+    == capture_result["base_sac_pair_verification_exit_status"]
     == 0
 )
 paths = [

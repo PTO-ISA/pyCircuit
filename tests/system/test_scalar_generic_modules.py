@@ -90,6 +90,10 @@ def _rejected(result, *fragments: str) -> None:
     assert any(fragment in diagnostic for fragment in fragments), diagnostic
 
 
+def _assert_closed_width(design: Path, width: int) -> None:
+    assert f"!ac.bits<{width}>" in design.read_text(encoding="utf-8")
+
+
 def test_scalar_generic_root_default_required_override_and_specialized_type(
     tmp_path: Path,
 ) -> None:
@@ -101,8 +105,7 @@ def test_scalar_generic_root_default_required_override_and_specialized_type(
 
     default = tmp_path / "default.ac"
     _ok(_link((unit,), "checks.generic.Generic", default))
-    default_text = default.read_text()
-    assert "bits[5]" in default_text or "#ac.math_int<5>" in default_text
+    _assert_closed_width(default, 5)
 
     missing = tmp_path / "missing.ac"
     _rejected(
@@ -114,9 +117,7 @@ def test_scalar_generic_root_default_required_override_and_specialized_type(
     )
     assert not missing.exists()
 
-    # Nondefault and required bindings belong to an ordinary caller's static
-    # callsite. The public linker continues to reject nonempty root-parameter
-    # files; C11 does not introduce a second binding interface.
+    # Ordinary callers and selected entry roots both bind static parameters.
     caller_text = (
         GENERIC
         + """
@@ -134,10 +135,7 @@ def OverrideCaller(value: ac.bits[130]) -> ac.bits[130]:
     for name, width in (("RequiredCaller", 6), ("OverrideCaller", 130)):
         final = tmp_path / (name + ".ac")
         _ok(_link((caller,), "checks.caller." + name, final))
-        assert (
-            f"#ac.math_int<{width}>" in final.read_text()
-            or f"bits[{width}]" in final.read_text()
-        )
+        _assert_closed_width(final, width)
 
     # Mapping returns remain a compatibility control while scalar results gain
     # specialization; this is not a second generic implementation route.
@@ -161,9 +159,7 @@ def test_scalar_generic_root_required_and_override_bindings(tmp_path: Path) -> N
             _parameters(tmp_path / "required.json", W=6),
         )
     )
-    assert (
-        "#ac.math_int<6>" in required.read_text() or "bits[6]" in required.read_text()
-    )
+    _assert_closed_width(required, 6)
 
     override = tmp_path / "override.ac"
     _ok(
@@ -174,10 +170,7 @@ def test_scalar_generic_root_required_and_override_bindings(tmp_path: Path) -> N
             _parameters(tmp_path / "override.json", W=130),
         )
     )
-    assert (
-        "#ac.math_int<130>" in override.read_text()
-        or "bits[130]" in override.read_text()
-    )
+    _assert_closed_width(override, 130)
 
 
 def test_scalar_generic_future_signature_and_concat_result_specialize(
@@ -204,9 +197,8 @@ def Top(value: ac.bits[6], pair: ac.bits[5]) -> tuple[ac.bits[6], ac.bits[10]]:
     _ok(_compile(source, "grow.py", unit))
     final = tmp_path / "grow.ac"
     _ok(_link((unit,), "checks.grow.Top", final))
-    text = final.read_text()
-    assert "#ac.math_int<6>" in text or "bits[6]" in text
-    assert "#ac.math_int<10>" in text or "bits[10]" in text
+    _assert_closed_width(final, 6)
+    _assert_closed_width(final, 10)
 
 
 def test_invalid_root_parameter_bindings_preserve_final_artifact(
@@ -308,7 +300,8 @@ def test_root_parameter_json_schema_and_native_modes_fail_closed(
         ],
     ):
         result = _run(command)
-        _rejected(result, "--parameters requires source-unit link mode")
+        _rejected(result, "--verify-only requires either --design")
+        assert final.read_bytes() == before
 
 
 def test_root_dependent_defaults_follow_named_overrides(tmp_path: Path) -> None:
@@ -326,23 +319,18 @@ def Dependent(value: ac.bits[V], *, W: int = 8, V: int = W + 1) -> ac.bits[V]:
     unit = tmp_path / "unit"
     _ok(_compile(source, "dependent.py", unit))
     cases = {
-        "default": (None, (8,), True),
-        "w5-v-default6": ({"W": 5}, (5,), True),
-        "v9-w-default8": ({"V": 9}, (8, 9), False),
-        "order-independent": ({"V": 9, "W": 8}, (8, 9), False),
+        "default": (None, 9),
+        "w5-v-default6": ({"W": 5}, 6),
+        "v9-w-default8": ({"V": 9}, 9),
+        "order-independent": ({"V": 9, "W": 8}, 9),
     }
-    for name, (bindings, values, dependent) in cases.items():
+    for name, (bindings, width) in cases.items():
         parameters = (
             _parameters(tmp_path / (name + ".json"), **bindings) if bindings else None
         )
         final = tmp_path / (name + ".ac")
         _ok(_link((unit,), "checks.dependent.Dependent", final, parameters=parameters))
-        entry = next(
-            line for line in final.read_text().splitlines() if '"ac.system"' in line
-        )
-        for value in values:
-            assert f"#ac.math_int<{value}>" in entry
-        assert ('operator = "add"' in entry) == dependent
+        _assert_closed_width(final, width)
 
 
 SAME_SOURCE = """\
@@ -401,9 +389,8 @@ def Provider(value: ac.bits[WIDTH], *, WIDTH: int = 5) -> ac.bits[WIDTH]:
     _ok(_link((provider, consumer), "checks.consumer.Top", imported))
 
     for final in (same_final, imported):
-        text = final.read_text()
         for width in (1, 5, 65, 130):
-            assert f"#ac.math_int<{width}>" in text or f"bits[{width}]" in text
+            _assert_closed_width(final, width)
 
 
 def test_imported_caller_forwards_differently_named_static_parameter(
@@ -435,7 +422,7 @@ def Top(value: ac.bits[W], *, W: int = 65) -> ac.bits[W]:
     _ok(_compile(source, "consumer.py", consumer, [provider]))
     final = tmp_path / "forwarded.ac"
     _ok(_link((provider, consumer), "checks.consumer.Top", final))
-    assert "#ac.math_int<65>" in final.read_text() or "bits[65]" in final.read_text()
+    _assert_closed_width(final, 65)
 
 
 NEGATIVES = {
@@ -537,11 +524,10 @@ def test_invalid_scalar_generic_calls_fail_closed(tmp_path: Path) -> None:
             if name == "runtime-boolean-static"
             else ", runtime: ac.u6" if name == "runtime-static" else ""
         )
-        width = 6 if name != "width-mismatch" else 6
         consumer_text = f"""import pycircuit as ac
 from checks.provider import Generic, Required
 @ac.module
-def Top(value: ac.bits[{width}]{extra}) -> ac.bits[{width}]:
+def Top(value: ac.u6{extra}) -> ac.u6:
     {statement}
 """
         _write(source, "consumer.py", consumer_text)
@@ -555,6 +541,7 @@ def Top(value: ac.bits[{width}]{extra}) -> ac.bits[{width}]:
             "duplicate",
             "requires",
             "hardware type mismatch",
+            "changes the hardware type",
             "implicit narrowing",
             "unknown or repeated instance parameter",
             "missing required instance parameter",

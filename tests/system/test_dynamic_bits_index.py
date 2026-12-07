@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -55,7 +56,14 @@ def Top(one: ac.u1, five: ac.u5, wide: ac.bits[65], huge: ac.bits[130]) -> \
 """,
     )
     text = final.read_text()
-    assert text.count("#ac.math_int<1>") >= 5
+    assert text.count('opcode = "lshr"') == 5
+    for index in (0, 4, 64, 129):
+        assert f"value = #ac.math_int<{index}>" in text
+    generated = tmp_path / "literal-bits-cpp"
+    _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(generated)))
+    ports = json.loads((generated / "ports.json").read_text(encoding="utf-8"))
+    assert [port["width"] for port in ports["inputs"]] == [1, 5, 65, 130]
+    assert [port["width"] for port in ports["outputs"]] == [1] * 5
 
 
 def test_dynamic_full_range_and_nonpower2_bounded_index_proofs(tmp_path: Path) -> None:
@@ -114,7 +122,7 @@ def Shift(value: Annotated[int, range(1 << 3)]) -> Annotated[int, range(1 << 3)]
                 str(final),
             )
         )
-        assert "#ac.math_int<3>" in final.read_text()
+        assert "(!ac.bits<3>) -> !ac.bits<3>" in final.read_text()
 
 
 @pytest.mark.parametrize(

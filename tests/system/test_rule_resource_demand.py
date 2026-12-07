@@ -7,6 +7,7 @@ import os
 import shutil
 
 import pytest
+from test_source_rule_queues import _refine_queues
 from test_source_system_execution import (
     FIXTURE,
     _cli,
@@ -25,17 +26,12 @@ def test_rule_resources_gate_only_reached_diagnostics(tmp_path):
     source.mkdir()
     shutil.copy2(FIXTURE / "resource_demand_probe.py", source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, "resource_demand_probe.py", unit))
-    final = tmp_path / "resource-demand.ac"
-    _ok(
-        _cli(
-            "link",
-            str(unit),
-            "--top",
-            "checks.resource_demand_probe.ResourceDemandProbe",
-            "-o",
-            str(final),
-        )
+    _ok(_compile(source, "resource_demand_probe.py", unit, ir="sac"))
+    final = _refine_queues(
+        tmp_path,
+        "resource-demand",
+        "checks.resource_demand_probe.ResourceDemandProbe",
+        unit,
     )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"

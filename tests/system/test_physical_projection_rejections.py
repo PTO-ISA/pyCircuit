@@ -32,12 +32,17 @@ def _split_top(text: str) -> list[str]:
 
 
 def _module_span(lines: list[str], symbol: str) -> tuple[int, int]:
-    start = next(i for i, line in enumerate(lines) if f'sym_name = "{symbol}"' in line)
-    end = next(
-        (i for i in range(start + 1, len(lines)) if '"ac.module"()' in lines[i]),
-        len(lines) - 1,
-    )
-    return start, end
+    for start, line in enumerate(lines):
+        if not line.startswith('  "ac.module"()'):
+            continue
+        end = next(
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i].startswith(("  }", '  "ac.module"()', '  "ac.system"()'))
+        )
+        if any(f'sym_name = "{symbol}"' in row for row in lines[start : end + 1]):
+            return start, end + 1
+    raise AssertionError(f"missing final definition of {symbol}")
 
 
 def _block_arguments(line: str) -> list[tuple[str, str]]:
@@ -48,8 +53,7 @@ def _block_arguments(line: str) -> list[tuple[str, str]]:
         assert separator
         # The location attribute contains nested `loc(...)`; its first ` loc(`
         # separator follows the complete type.
-        type_text, separator, _ = type_and_location.partition(" loc(")
-        assert separator
+        type_text, _, _ = type_and_location.partition(" loc(")
         result.append((name, type_text))
     return result
 
@@ -70,7 +74,7 @@ def _instance_operands(line: str) -> list[str]:
 
 def _source_final(tmp_path: Path, top: str = "Pair") -> Path:
     source = tmp_path / "source"
-    source.mkdir()
+    source.mkdir(parents=True)
     (source / "design.py").write_text(SOURCE, encoding="utf-8")
     unit = tmp_path / "unit"
     _ok(_compile(source, "design.py", unit))
@@ -148,12 +152,23 @@ def _mixed_table_mutation(path: Path, *, derived_clock: bool) -> None:
     shift = len(aliases)
     first += shift
     selected_clock = "%test_selected" if derived_clock else clock
-    operations = [
-        '    %test_index = "ac.bits.constant"() {value = #test_w0} : () -> !test_b1',
-        f'    %test_controls = "ac.table.create"({clock}, {reset}) : (!test_b1, !test_b1) -> !test_t2b1',
-        '    %test_selected, %test_range = "ac.table.get"(%test_controls, %test_index) : (!test_t2b1, !test_b1) -> (!test_b1, !test_b1)',
-        '    %test_wide = "ac.bits.resize"(%test_selected) {mode = "zext"} : (!test_b1) -> !test_b8',
-    ]
+    operations = []
+    controls = [clock, reset]
+    if derived_clock:
+        controls = ["%test_gate_left", "%test_gate_right"]
+        for result, (argument, type_) in zip(controls, arguments[2:4], strict=True):
+            operations.append(
+                f'    {result} = "ac.bits.extract"({argument}) {{low = #test_w0}} : '
+                f"({type_}) -> !test_b1"
+            )
+    operations.extend(
+        [
+            '    %test_index = "ac.bits.constant"() {value = #test_w0} : () -> !test_b1',
+            f'    %test_controls = "ac.table.create"({", ".join(controls)}) : (!test_b1, !test_b1) -> !test_t2b1',
+            '    %test_selected, %test_range = "ac.table.get"(%test_controls, %test_index) : (!test_t2b1, !test_b1) -> (!test_b1, !test_b1)',
+            '    %test_wide = "ac.bits.resize"(%test_selected) {mode = "zext"} : (!test_b1) -> !test_b8',
+        ]
+    )
     operands = _instance_operands(lines[first])
     operands[-2] = selected_clock
     prefix = lines[first][: lines[first].index("ac.instance(") + len("ac.instance(")]
@@ -224,7 +239,20 @@ def test_unselected_dynamic_initializer_does_not_poison_safe_root(
     tmp_path: Path,
 ) -> None:
     final = _source_final(tmp_path)
-    _dynamic_initializer_mutation(final, "checks.design.GuardedCell")
+    # Normal linking only retains selected definitions. Include the other
+    # verified module explicitly to exercise physical reachability.
+    other = _source_final(tmp_path / "unselected", "GuardedPair")
+    symbol = "checks.design.GuardedCell"
+    lines = final.read_text(encoding="utf-8").splitlines()
+    target = next(
+        i for i, line in enumerate(lines) if line.startswith('  "ac.system"()')
+    )
+    sibling = other.read_text(encoding="utf-8").splitlines()
+    start, end = _module_span(sibling, symbol)
+    lines[target:target] = sibling[start:end]
+    final.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _ordinary_verified(final)
+    _dynamic_initializer_mutation(final, symbol)
     _ordinary_verified(final)
     output = tmp_path / "physical-safe"
     _ok(

@@ -1,3 +1,6 @@
-from typing import Annotated
+import pycircuit as ac
 
-Word = Annotated[int, range(256)]
+
+@ac.struct
+class Word:
+    value: ac.u8

@@ -1,4 +1,4 @@
-"""Process-level publication recovery through the public compiler driver."""
+"""Process-level publication recovery through the public Structured chain."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ def _environment() -> dict[str, str]:
             "PYCIRCUIT_SOURCE_COMPILER": str(native / "bin/pycircuit-source-unit"),
             "PYCIRCUIT_LINKER": str(native / "bin/pycircuit-link"),
             "PYCIRCUIT_EMITTER": str(native / "bin/pycircuit-emit"),
+            "PYCIRCUIT_OPT": str(native / "bin/pycircuit-opt"),
         }
     )
     package_root = str(ROOT / "python")
@@ -52,6 +53,7 @@ def _environment() -> dict[str, str]:
     for variable, path in (
         ("PYCIRCUIT_SOURCE_COMPILER", native / "bin/pycircuit-source-unit"),
         ("PYCIRCUIT_LINKER", native / "bin/pycircuit-link"),
+        ("PYCIRCUIT_OPT", native / "bin/pycircuit-opt"),
         (
             "PYCIRCUIT_EMITTER",
             native / "bin/pycircuit-emit",
@@ -105,6 +107,8 @@ def _compile(source: Path, destination: Path, *, replace: bool = False) -> list[
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(source / "root.py"),
         "--source-root",
@@ -122,6 +126,10 @@ def _link(unit: Path, destination: Path, *, replace: bool = False) -> list[str]:
     command = _cli(
         "link",
         str(unit),
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         "--top",
         "measurement.root.Root",
         "-o",
@@ -385,6 +393,62 @@ def test_public_compile_link_and_both_emitters_recover_replacement_process_crash
                 # previous backup in place. A later public writer completes it.
                 _checked(_replace(old_command), env=env, cwd=tmp_path)
             _assert_control_clean(destination, lock_identity)
+
+
+def test_saved_structured_program_recovers_policy_replacement_crashes(
+    tmp_path: Path,
+) -> None:
+    env = _environment()
+    source = tmp_path / "source"
+    shutil.copytree(FIXTURE / "old", source)
+    unit = tmp_path / "unit"
+    _checked(_compile(source, unit), env=env, cwd=tmp_path)
+    arguments = (
+        "link",
+        str(unit),
+        "--ir",
+        "structured",
+        "--target",
+        "gfir",
+        "--top",
+        "measurement.root.Root",
+        "--reset-semantics",
+    )
+    destination = tmp_path / "program"
+    expected = tmp_path / "new-policy"
+    old_command = _cli(*arguments, "strict", "-o", str(destination))
+    new_command = _cli(*arguments, "if_one", "-o", str(destination), "--replace")
+    _checked(old_command, env=env, cwd=tmp_path)
+    _checked(_cli(*arguments, "if_one", "-o", str(expected)), env=env, cwd=tmp_path)
+    before, after = _snapshot(destination), _snapshot(expected)
+    assert before is not None and after is not None and before != after
+
+    for point in PUBLICATION_POINTS:
+        _checked(_replace(old_command), env=env, cwd=tmp_path)
+        assert _snapshot(destination) == before
+        lock_identity = _lock_identity(destination)
+        _crash_at(new_command, point, env=env, cwd=tmp_path)
+        _assert_replacement_crash_shape(
+            destination,
+            artifact="structured-program",
+            target=None,
+            point=point,
+            old_bytes=before,
+            new_bytes=after,
+            lock_identity=lock_identity,
+        )
+        _checked(
+            _cli("link", "--from-gfir", str(destination), "--verify-only"),
+            env=env,
+            cwd=tmp_path,
+        )
+        committed = point == "after_journal_committed"
+        assert _snapshot(destination) == (after if committed else before)
+        if committed:
+            assert _snapshot(_control(destination) / "previous") == before
+            _checked(new_command, env=env, cwd=tmp_path)
+            assert _snapshot(destination) == after
+        _assert_control_clean(destination, lock_identity)
 
 
 def test_first_source_unit_publication_restores_absence_before_commit(

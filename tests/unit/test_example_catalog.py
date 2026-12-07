@@ -322,6 +322,14 @@ def test_generated_guide_requires_current_successful_receipt(tool, documented_bu
 def test_verifier_removes_previous_success_before_real_failed_process(documented_build):
     """Exercise subprocess failure bookkeeping, not a DUT or RTL oracle."""
     _, build, source, _ = documented_build
+    unit = build / "units/model"
+    unit.mkdir(parents=True)
+    (unit / "model.sac").write_text("captured source body\n")
+    (unit / "model.interface.sac").write_text("captured source interface\n")
+    package = build / "structured"
+    package.mkdir()
+    (package / "gfir.json").write_text("{}\n")
+    (package / "design.gfir.mlir").write_text("structured candidate design\n")
     result = subprocess.run(
         [
             sys.executable,

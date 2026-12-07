@@ -67,13 +67,17 @@ def _program(tmp_path, conflict=None):
     return provider, consumer
 
 
-def _link(provider, consumer, final, top="ExerciseHierarchicalState"):
+def _link(
+    provider, consumer, final, top="ExerciseHierarchicalState", *, target="final"
+):
     return _cli(
         "link",
         str(provider),
         str(consumer),
         "--top",
         f"checks.hierarchical_state_bench.{top}",
+        "--target",
+        target,
         "-o",
         str(final),
     )
@@ -217,6 +221,22 @@ def test_sequential_child_methods_forward_one_candidate_and_preserve_old_q(tmp_p
     _ordered_hierarchy_four_state_rtl(final, probe_root)
 
 
+def _bind_probe_storage(final, text):
+    allocations = final.read_text(encoding="utf-8").splitlines()
+    for receiver in ("left", "right"):
+        allocation = f"__sac_instance.{receiver}.state"
+        matches = [
+            line
+            for line in allocations
+            if "ac.instance" in line and f'instance_name = "{allocation}"' in line
+        ]
+        assert len(matches) == 1, (receiver, matches)
+        assert "callee = @pycircuit.__builtins__.dffe" in matches[0]
+        name = "pyc_instance_pyc_" + allocation.encode("utf-8").hex()
+        text = text.replace(f"${receiver}_state$", name)
+    return text
+
+
 def test_hierarchical_state_four_state_failure_and_discard_preserve_storage(tmp_path):
     provider, consumer = _program(tmp_path)
     final = tmp_path / "hierarchical-state-probe.ac"
@@ -227,8 +247,7 @@ def test_hierarchical_state_four_state_failure_and_discard_preserve_storage(tmp_
     # conditional-method probe. No calculated oracle is written into DUT state.
     for header in generated.rglob("*.hpp"):
         header.write_text(header.read_text().replace("private:", "public:"))
-    (generated / "hierarchical_probe.cpp").write_text(
-        r"""
+    probe = r"""
 #include "pycircuit_system.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -256,8 +275,6 @@ int main() {
     auto drive = [&](bool clock) { dut.drive({bit(clock), bit(0)}); };
     drive(false); dut.system().Build();
     auto root = dut.root_->pyc_implementation;
-    auto left = root->pyc_instance_left;
-    auto right = root->pyc_instance_right;
     auto snapshot = [&]() {
       std::vector<std::uint64_t> result;
       auto add = [&](const auto &storage) {
@@ -265,8 +282,8 @@ int main() {
         result.insert(result.end(), {q.q.packed().value().value(),
           q.q.packed().knownMask().value(), q.q.packed().zMask().value(), q.clock});
       };
-      add(left->pyc_instance_state_state);
-      add(right->pyc_instance_state_state);
+      add(root->$left_state$_state);
+      add(root->$right_state$_state);
       add(root->pyc_instance_selector_state);
       return result;
     };
@@ -286,7 +303,7 @@ int main() {
           gfsim::FourState<8>::fromMasks(gfsim::Bits<8>{0xa0},
                                        gfsim::Bits<8>{0xf0},
                                        gfsim::Bits<8>{0x0f}));
-      inject(left->pyc_instance_state_state, left->pyc_instance_state_q, payload);
+      inject(root->$left_state$_state, root->$left_state$_q, payload);
       const auto before = snapshot();
       drive(true);
       require(dut.system().Step() == gfsim::SimStepResult::Failed, "unknown reached selector must fail");
@@ -314,7 +331,7 @@ int main() {
   std::cout << "HIERARCHICAL_FOUR_STATE_DISCARD_OK\n";
 }
 """
-    )
+    (generated / "hierarchical_probe.cpp").write_text(_bind_probe_storage(final, probe))
     with (generated / "CMakeLists.txt").open("a") as cmake:
         cmake.write(
             "\nadd_executable(hierarchical_probe hierarchical_probe.cpp)\n"
@@ -358,8 +375,7 @@ int main() {
 def _hierarchical_four_state_rtl(final, tmp_path):
     _, rtl = _emit_branch_probe_rtl(final, tmp_path)
     testbench = tmp_path / "hierarchical_four_state.sv"
-    testbench.write_text(
-        r"""
+    probe = r"""
 module hierarchical_four_state;
   logic clk=0, rst=0, permit=0;
   logic [2:0] phase=0;
@@ -369,8 +385,8 @@ module hierarchical_four_state;
     .pyc_check_complete(complete), .pyc_sampling_error(sampling_error),
     .pyc_local_error(error));
   `define R dut.dut
-  `define LEFT `R.pyc_instance_left.pyc_instance_state
-  `define RIGHT `R.pyc_instance_right.pyc_instance_state
+  `define LEFT `R.$left_state$
+  `define RIGHT `R.$right_state$
   `define SELECTOR `R.pyc_instance_selector
   function automatic logic four(input integer n);
     case(n) 0: four=0; 1: four=1; 2: four=1'bx; 3: four=1'bz; endcase
@@ -432,7 +448,7 @@ module hierarchical_four_state;
   end
 endmodule
 """
-    )
+    testbench.write_text(_bind_probe_storage(final, probe))
     binary = tmp_path / "hierarchical_four_state"
     _ok(
         _run(
@@ -544,7 +560,7 @@ def test_hierarchical_whole_table_writers_keep_each_lane_and_instance(tmp_path):
         _ok(_compile(source, "hierarchical_table_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
-    final = tmp_path / "hierarchical-table-system.ac"
+    package = tmp_path / "hierarchical-table-gfir"
     _ok(
         _cli(
             "link",
@@ -552,9 +568,16 @@ def test_hierarchical_whole_table_writers_keep_each_lane_and_instance(tmp_path):
             str(consumer),
             "--top",
             "checks.hierarchical_table_bench.ExerciseHierarchicalTable",
+            "--target",
+            "gfir",
             "-o",
-            str(final),
+            str(package),
         )
+    )
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "hierarchical-table-system.ac"
+    _ok(
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
     )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     transcripts = []
@@ -603,14 +626,38 @@ def test_hierarchical_whole_table_writers_keep_each_lane_and_instance(tmp_path):
 def test_hierarchical_state_conflicts_reject_without_replacing_output(
     tmp_path, conflict
 ):
-    provider, consumer = _program(tmp_path, conflict)
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    good_provider, good_consumer = _program(valid)
     final = tmp_path / "protected-final.ac"
-    sentinel = b"preexisting output must survive rejected writer composition\n"
-    final.write_bytes(sentinel)
-    result = _link(provider, consumer, final)
-    assert result.returncode != 0
-    assert "multiple outer writers" in result.stdout + result.stderr
-    assert final.read_bytes() == sentinel
+    _ok(_link(good_provider, good_consumer, final))
+    before = final.read_bytes()
+
+    provider, consumer = _program(tmp_path, conflict)
+    package = tmp_path / "conflicting-gfir"
+    _ok(_link(provider, consumer, package, target="gfir"))
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+
+    fresh = tmp_path / "fresh-final.ac"
+    for output, flags in ((fresh, []), (final, ["--replace"])):
+        result = _cli(
+            "link",
+            "--from-gfir",
+            str(package),
+            "--target",
+            "final",
+            "-o",
+            str(output),
+            *flags,
+        )
+        assert result.returncode != 0 and not result.stdout
+        assert "Structured GFIR refinement failed native verification" in result.stderr
+        assert (
+            "unordered writers have a possible field/address collision" in result.stderr
+        )
+        assert 'instance_name = "__sac_instance.left.state"' in result.stderr
+    assert not fresh.exists()
+    assert final.read_bytes() == before
 
 
 @pytest.mark.parametrize("kind", ["rule", "method"])

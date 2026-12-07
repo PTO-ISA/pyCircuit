@@ -150,18 +150,36 @@ def assert_unit(unit, kind):
     header = payload(unit, "interface")
     body_text = body.read_text()
     header_text = header.read_text()
-    assert f'ac.unit_kind = "{kind}"' in body_text, body_text
-    assert 'ac.unit_kind = "interface"' in header_text, header_text
+    assert 'sac.unit_kind = "implementation"' in body_text, body_text
+    assert 'sac.unit_kind = "interface"' in header_text, header_text
     if kind == "declarations":
-        assert (
-            '"ac.module"()' not in body_text and '"ac.module.import"()' not in body_text
-        ), body_text
-    extracted = build / (unit.name + "-extracted.ac")
-    normalized = build / (unit.name + "-header.ac")
-    run([args.optimizer, body, "--ac-extract-source-interface", "-o", extracted])
-    run([args.optimizer, header, "-o", normalized])
-    assert extracted.read_text() == normalized.read_text(), (extracted, normalized)
+        assert not re.search(r"(?m)^  sac\.module(?:\.import)? ", body_text), body_text
+    assert not re.search(r"(?m)^  sac\.module ", header_text), header_text
+    run(
+        [
+            args.linker,
+            "--verify-only",
+            "--body",
+            body,
+            "--header",
+            header,
+            "--unit-owner-out",
+            build / (unit.name + "-verified-owners.json"),
+        ]
+    )
     return body_text, header_text
+
+
+def runtime_library():
+    root = Path(args.source_compiler).resolve().parent.parent
+    libraries = [
+        root / "runtime/libpyc6_runtime.a",
+        *sorted(root.glob("lib*/libpyc6_runtime.a")),
+    ]
+    for library in libraries:
+        if library.is_file():
+            return library
+    raise RuntimeError(f"runtime archive missing below {root}")
 
 
 ENUM_PROVIDER = '''import enum as enum_ns
@@ -599,7 +617,7 @@ shadow_diagnostics = {
     "class-enum-shadow": "nominal declaration shadows an existing binding",
     "parameter-nominal-shadow": "module input shadows a source declaration or namespace",
     "parameter-namespace-shadow": "module input shadows a source declaration or namespace",
-    "local-nominal-shadow": "Module ordinary assignment cannot write a persistent owner, input, imported binding, instance or physical domain",
+    "local-nominal-shadow": "source binding is shadowed in its lexical scope",
 }
 SHADOWS = [(name, text, shadow_diagnostics[name]) for name, text in SHADOWS]
 for category, target in (
@@ -611,7 +629,7 @@ for category, target in (
         (
             "constructor-" + category + "-shadow",
             CONSTRUCTOR_CONTROL.replace("child", target),
-            "Module call result cannot replace a protected binding or instance",
+            "a Module local cannot rebind a declared owner, instance or imported binding",
         )
     )
 sentinel = build / "source-executed"
@@ -668,15 +686,7 @@ if args.case_family == "table-query":
     sys.path.insert(0, str(query_directory))
     from table_query_cases import execution_cases
 
-    runtime_root = Path(args.source_compiler).resolve().parent.parent
-    runtime = next(
-        p
-        for p in (
-            runtime_root / "runtime/libpyc6_runtime.a",
-            runtime_root / "lib/libpyc6_runtime.a",
-        )
-        if p.is_file()
-    )
+    runtime = runtime_library()
     _, execute = execution_tools(
         args=args,
         repo=repo,
@@ -774,7 +784,10 @@ expected_closure = {
     "facade.py",
     "facade2.py",
 }
-assert set(owner_paths(top_header, "ac.interfaces")) == expected_closure, top_header
+assert 'ac.source_owner = {package = "enums", path = "top.py"}' in top_header
+assert set(owner_paths(top_header, "sac.imports")) == expected_closure - {
+    "top.py"
+}, top_header
 assert "unrelated.py" not in top_header and "empty.py" not in top_header, top_header
 assert enum_schema(top_body) == {
     **SCHEMA,
@@ -794,8 +807,10 @@ cli("link", *reversed(closure), "--top", "enums.top.Top", "-o", final)
 run([args.optimizer, final, "--ac-verify-hardware", "-o", build / "verified.ac"])
 final_text = final.read_text()
 assert enum_schema(final_text) == {
-    **SCHEMA,
+    "enums.types.State": SCHEMA["enums.types.State"],
     "enums.peer.State": SCHEMA["enums.types.State"],
+    "enums.types.Wide": SCHEMA["enums.types.Wide"],
+    "enums.types.Huge": SCHEMA["enums.types.Huge"],
 }, final_text
 assert set(owner_paths(final_text, "ac.source_units")) == {
     *declaration_sources,
@@ -821,13 +836,13 @@ for case, supplied, top, diagnostic in (
         "missing-provider",
         [u for u in closure if u != units["types.py"]],
         "enums.top.Top",
-        "ac.interfaces names a dependency without an explicitly supplied header",
+        "source interface names a dependency without an explicitly supplied header",
     ),
     (
         "enum-is-not-top",
         closure,
         "enums.types.State",
-        "link top is not a supplied module definition",
+        "no supplied SAC unit provides @enums.types.State",
     ),
 ):
     absent = build / (case + ".ac")
@@ -918,8 +933,8 @@ for name, text, diagnostic in [*NEGATIVES, *SHADOWS]:
             "fixtures": {
                 str(Path(__file__).resolve()): digest(Path(__file__)),
                 str(
-                    Path(__file__).resolve().parent.parent / "enum-source.test"
-                ): digest(Path(__file__).resolve().parent.parent / "enum-source.test"),
+                    repo / "tests/system/test_structured_historical_oracles.py"
+                ): digest(repo / "tests/system/test_structured_historical_oracles.py"),
             },
             "tools": {
                 str(Path(p).resolve()): digest(Path(p))
@@ -1697,14 +1712,14 @@ B3_CASES = [
         "source": "from enum import Enum\nfrom typing import Annotated\nimport pycircuit as ac\n@ac.encoding(width=2)\nclass State(Enum):\n    ZERO = 0\n    ONE = 1\n@ac.encoding(width=2)\nclass Other(Enum):\n    ZERO = 0\n    ONE = 1\n@ac.encoding(width=2)\nclass NoZero(Enum):\n    FIRST = 1\n    SECOND = 2\n@ac.struct\nclass Entry:\n    state: State = Other.ZERO\n",
         "positive": False,
         "category": "unused invalid declared default",
-        "expected_diagnostic": "unsigned boundary hardware type mismatch",
+        "expected_diagnostic": "invalid static struct field default 'Entry.state'",
     },
     {
         "name": "default-overridden-Other-ZERO",
         "source": "from enum import Enum\nfrom typing import Annotated\nimport pycircuit as ac\n@ac.encoding(width=2)\nclass State(Enum):\n    ZERO = 0\n    ONE = 1\n@ac.encoding(width=2)\nclass Other(Enum):\n    ZERO = 0\n    ONE = 1\n@ac.encoding(width=2)\nclass NoZero(Enum):\n    FIRST = 1\n    SECOND = 2\n@ac.struct\nclass Entry:\n    state: State = Other.ZERO\n@ac.module\ndef Top() -> Entry:\n    return Entry(state=State.ONE)\n",
         "positive": False,
         "category": "overridden invalid declared default",
-        "expected_diagnostic": "unsigned boundary hardware type mismatch",
+        "expected_diagnostic": "invalid static struct field default 'Entry.state'",
     },
     {
         "name": "control-nozero-declaration",
@@ -1858,19 +1873,19 @@ S3C_GUARDS = {
     "return-tuple-call": "enum_from_bits produces fixed results; unpack first into ordinary local Names",
     "field-target": "enum_from_bits targets must be ordinary Names",
     "index-target": "enum_from_bits targets must be ordinary Names",
-    "persistent-owner-target": "enum_from_bits target cannot write an owner or shadow a binding: 'value'",
+    "persistent-owner-target": "fixed-result producer cannot rebind a captured input",
     "readonly-owner-target": "overlapping writable owner aliases",
-    "nonlocal-target": "unsupported Method/Rule statement",
+    "nonlocal-target": "unsupported SAC Rule statement 'Nonlocal'",
     "structural-rebind": "enum_from_bits target cannot write an owner or shadow a binding: 'decoded'",
-    "structural-input-shadow": "enum_from_bits target cannot write an owner or shadow a binding: 'raw'",
+    "structural-input-shadow": "a Module local cannot rebind an input or allocation",
     "partial-carrier-read": "unknown hardware value 'decoded'",
     "partial-member-read": "unknown hardware value 'member'",
     "carrier-nominal-boundary": "binding boundary hardware type mismatch",
     "membership-integer-boundary": "binding boundary requires declared Integer source kind",
     "member-later-kind": "binding boundary requires declared Boolean source kind",
-    "carrier-later-kind": "binding boundary hardware type mismatch",
-    "both-arms-nominal-mismatch": "branch values require identical nominal types",
-    "both-arms-member-kind-mismatch": "conditional branches have different known Boolean and Integer kinds",
+    "carrier-later-kind": "sequential Rule local changed its hardware type",
+    "both-arms-nominal-mismatch": "structured Rule branch local 'decoded' changes its hardware type",
+    "both-arms-member-kind-mismatch": "unsigned boundary requires authoritative bits, Boolean or Integer provenance",
     "atomic-second-boundary": "binding boundary hardware type mismatch",
     "raw-too-narrow": "'ac.enum.from_bits' op enum.from_bits input width must equal 2",
     "raw-too-wide": "'ac.enum.from_bits' op enum.from_bits input width must equal 2",
@@ -1878,8 +1893,8 @@ S3C_GUARDS = {
     "raw-boolean": "enum_from_bits requires authoritative fixed bits",
     "raw-nominal": "enum_from_bits requires authoritative fixed bits",
     "marker-shadow-formal": "module input shadows a source declaration or namespace",
-    "chained-tuple": "unsupported Method/Rule statement",
-    "arbitrary-tuple-producer": "Method/Rule assignment requires a Name or local Struct field",
+    "chained-tuple": "unsupported SAC Rule statement 'Assign'",
+    "arbitrary-tuple-producer": "a tuple assignment requires a matching multi-result call",
     "untyped-producer": "enum_from_bits[Enum] requires exactly one positional bits value",
 }
 
@@ -1982,7 +1997,7 @@ S3C = {
             "guard_intention": "tuple targets cannot be owner table elements",
         },
         "persistent-owner-target": {
-            "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.rule\ndef evaluate(value: State, raw: ac.bits[2]) -> PairResult:\n    value, member = decode[State](raw)\n    return PairResult(raw=ac.enum_to_bits(value), member=member)\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    state: State = State.ZERO\n    return evaluate(state, raw)\n",
+            "source": "import pycircuit as ac\nfrom pycircuit import enum_from_bits as decode\nfrom enums.facade2 import Exported as State\nfrom enums.types import Singleton, Sparse, Wide, Huge\nfrom enums.peer import State as Peer\n@ac.struct\nclass PairResult:\n    raw: ac.bits[2]\n    member: ac.u1\n\n@ac.module\ndef Top(raw: ac.bits[2]) -> PairResult:\n    value: State = State.ZERO\n    @ac.rule\n    def evaluate() -> PairResult:\n        value, member = decode[State](raw)\n        return PairResult(raw=ac.enum_to_bits(value), member=member)\n    return evaluate\n",
             "control": "owner-lifecycle",
             "guard_intention": "an actual persistent owner cannot be a tuple target; later ordinary assignment is legal",
         },
@@ -3831,15 +3846,7 @@ COM_SOURCE = "import pycircuit as ac\nfrom pycircuit import enum_to_bits as raw\
 if args.semantics:
     CLOCK, RESET = "pyc_7079635f636c6b", "pyc_7079635f727374"
     fixtures = Path(__file__).resolve().parent
-    runtime_root = Path(args.source_compiler).resolve().parent.parent
-    runtime = next(
-        p
-        for p in (
-            runtime_root / "runtime/libpyc6_runtime.a",
-            runtime_root / "lib/libpyc6_runtime.a",
-        )
-        if p.is_file()
-    )
+    runtime = runtime_library()
 
     def word(value, width):
         return format(value % (1 << width), f"0{width}b")
@@ -4163,10 +4170,7 @@ if args.semantics:
         (b3_source_archive / filename).write_text(case["source"])
         alias_provider = build / "b3-alias-provider"
         compile_unit(filename, alias_provider)
-        assert (
-            'ac.unit_kind = "declarations"'
-            in payload(alias_provider, "body").read_text()
-        )
+        assert_unit(alias_provider, "declarations")
         (source / filename).unlink()
         b3_receipts.append(
             {
@@ -4227,7 +4231,7 @@ if args.semantics:
                 assert not (source / "alias_provider.py").exists()
                 assert '!ac.enum<"enums.alias_provider.State">' in body, body
                 assert (
-                    "ac.interfaces = " in body and 'path = "alias_provider.py"' in body
+                    "sac.imports = " in body and 'path = "alias_provider.py"' in body
                 ), body
             b3_receipts.append(
                 {

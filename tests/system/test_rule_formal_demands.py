@@ -26,24 +26,28 @@ def test_overwritten_unavailable_formal_rhs_retains_only_owner_demand(tmp_path):
     for filename in ("formal_demand_provider.py", "formal_demand_bench.py"):
         shutil.copy2(FIXTURE / filename, source)
     provider, consumer = tmp_path / "provider", tmp_path / "consumer"
-    _ok(_compile(source, "formal_demand_provider.py", provider))
+    _ok(_compile(source, "formal_demand_provider.py", provider, ir="sac"))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
     hidden = tmp_path / "hidden-provider.ac"
     (source / "formal_demand_provider.py").unlink()
     body.rename(hidden)
     try:
-        _ok(_compile(source, "formal_demand_bench.py", consumer, [provider]))
+        _ok(_compile(source, "formal_demand_bench.py", consumer, [provider], ir="sac"))
     finally:
         hidden.rename(body)
     final = tmp_path / "formal-demand-system.ac"
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(provider),
             str(consumer),
             "--top",
             "checks.formal_demand_bench.ExerciseFormalDemands",
+            "--target",
+            "final",
             "-o",
             str(final),
         )

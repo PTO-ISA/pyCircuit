@@ -65,6 +65,24 @@ def cli(*arguments, accepted=True):
     return run([sys.executable, "-m", "pycircuit.cli", *arguments], accepted)
 
 
+def link_saved(unit, top, final):
+    graph = final.with_suffix(".gfir")
+    cli(
+        "link",
+        "--ir",
+        "structured",
+        "--target",
+        "gfir",
+        unit,
+        "--top",
+        top,
+        "-o",
+        graph,
+    )
+    cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
+    return graph
+
+
 def snapshot(directory):
     return {
         path.relative_to(directory).as_posix(): path.read_bytes()
@@ -320,9 +338,15 @@ fact_negatives["select-boolean-constant-conservative"] = fact_index(
     extent=1,
     inputs="value: ac.u1",
 )
-fact_negatives["select-computed-width-conservative"] = fact_index(
+fact_controls["select-computed-width"] = fact_index(
     "    selected = value if value < 5 else 0\n",
     "selected",
+    inputs="value: ac.bits[4 + 4]",
+)
+fact_negatives["select-computed-width-outside-extent"] = fact_index(
+    "    selected = value if value < 5 else 0\n",
+    "selected",
+    extent=4,
     inputs="value: ac.bits[4 + 4]",
 )
 fact_negatives["select-no-implicit-narrowing"] = fact_index(
@@ -443,7 +467,7 @@ diagnostics.update(
     {
         "scalar-index-out-of-range": "bit index complete width is not proven in range",
         "implicit-narrowing": "unsigned boundary implicit narrowing is unsupported",
-        "slice-write": "indexed assignment requires a table",
+        "slice-write": "assignment path does not admit slices",
         "table-index-complete-width": "table index complete width is not proven in range",
     }
 )
@@ -479,6 +503,8 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
     def compile_source(output, accepted=True, replace=False):
         arguments = [
             "compile",
+            "--ir",
+            "sac",
             "-c",
             design,
             "--source-root",
@@ -525,15 +551,19 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
             "slices",
             "--path",
             "design.py",
+            "--ir",
+            "sac",
             "--body-out",
-            reproduced / "design.ac",
+            reproduced / "design.sac",
             "--interface-out",
-            reproduced / "design.interface.ac",
+            reproduced / "design.interface.sac",
             "--deps-out",
             reproduced / "consumed.json",
         ]
     )
-    for filename in ("design.ac", "design.interface.ac"):
+    receipt = json.loads((unit / "unit.json").read_text())
+    for kind in ("body", "interface"):
+        filename = receipt["files"][kind]
         assert (reproduced / filename).read_bytes() == (
             unit / filename
         ).read_bytes(), filename
@@ -560,7 +590,7 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
         output = build / top
         output.mkdir()
         final = output / "design_top.ac"
-        cli("link", unit, "--top", "slices.design." + top, "-o", final)
+        graph = link_saved(unit, "slices.design." + top, final)
         for target in ("cpp", "verilog"):
             cli("emit", final, "--target", target, "-o", output / target)
         receipt = json.loads((output / "cpp/generated.json").read_text())
@@ -661,7 +691,7 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
         shutil.copyfile(final, root_stages / "design_top.ac")
         for target in ("cpp", "verilog"):
             shutil.copytree(output / target, root_stages / target)
-        products.extend([final, output / "cpp", output / "verilog"])
+        products.extend([graph, final, output / "cpp", output / "verilog"])
 
     for name, content in fact_controls.items():
         design.write_text(content)
@@ -669,13 +699,13 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
         control = build / ("fact-control-" + name)
         compile_source(control)
         final = build / ("fact-control-" + name + ".ac")
-        cli("link", control, "--top", "slices.design.Top", "-o", final)
+        graph = link_saved(control, "slices.design.Top", final)
         control_stages = retained / "fact-controls" / name
         control_stages.mkdir(parents=True)
         shutil.copyfile(design, control_stages / "design.py")
         shutil.copytree(control, control_stages / "unit")
         shutil.copyfile(final, control_stages / "design_top.ac")
-        products.extend([control, final])
+        products.extend([control, graph, final])
     before = snapshot(unit)
     publication_control = unit.parent / ("." + unit.name + ".pycircuit-publication")
     before_publication = snapshot(publication_control)
@@ -721,7 +751,7 @@ with tempfile.TemporaryDirectory(prefix="fixed-slices-", dir=scratch) as tempora
                 "protected_rejections": len(cases) * 2,
                 "icarus_four_state": bool(args.iverilog and args.vvp),
                 "main_capture_transport_native_reproduction": "existing capture/transport API, identical source/package/path/no headers; published body/interface byte equal",
-                "transient_source_import_stage": "not requested for transaction packages; source effects are retained until link, while body/interface reproduction is still byte-compared",
+                "refinement": "verified HWIR read back from the saved Structured GFIR package",
                 "retained_artifacts_sha256": {
                     str(path.relative_to(retained)): hashlib.sha256(
                         path.read_bytes()

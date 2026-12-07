@@ -1,9 +1,6 @@
-# ruff: noqa: N802,F841
-from pycircuit import module
-
-from .types import Word
+from pycircuit import system
 
 
-@module
-def ZeroRuleTop():
-    retained: Word = 9
+@system
+def ZeroRuleTop():  # noqa: N802
+    pass

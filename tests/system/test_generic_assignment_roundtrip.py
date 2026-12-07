@@ -1,341 +1,318 @@
-"""Generic assignment roundtrip: plain register copy and constant assignment.
-
-These cases exercise the existing assignment contract end to end:
-
-    per-source Python capture -> source body/header -> link -> final
-    materialization -> saved .ac -> reparse in a new process -> C++/Verilog
-    emit -> real compile and run
-
-The oracle is the observed register value per phase (``[254, 7, 7]`` for the
-constant assignment and ``[254, 3, 3]`` for the register copy), read from the
-model's own observations on both backends, plus reset/rerun equality. It is never
-derived from the generated code.
-"""
+"""SAC/Structured GFIR register-assignment roundtrips with a reset oracle."""
 
 from __future__ import annotations
 
 import os
 import re
 import shutil
-import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from pycircuit._source_capture import _capture_source_file
-from pycircuit._source_transport import _emit_source_transport
+from test_source_system_execution import _bundle, _cli, _install, _ok, _records, _run
 
 pytestmark = pytest.mark.system
 
-ROOT = Path(__file__).resolve().parents[2]
-GFSIM_INCLUDE = ROOT / "include"
-
 TYPES = """\
-from typing import Annotated
-
-Word = Annotated[int, range(256)]
-Phase = Annotated[int, range(8)]
+INITIAL = 254
+COPY_VALUE = 3
+LITERAL_VALUE = 7
 """
 
-# A child module that writes a parent-owned register through the ordinary
-# assignment contract: no extra storage, the parent's reg is the only physical
-# state.
-COPY_CHILD = """\
-from pycircuit import module, rule
-from .types import Word
+OWNER = """\
+import pycircuit as ac
+from demo.types import INITIAL, LITERAL_VALUE
 
-@module
-def Holder(other: Word, state: Word):
-    @rule
-    def tick():
-        nonlocal state
-        state = other
+@ac.module
+def RegisterOwner() -> ac.u8:
+    state: ac.u8 = INITIAL
 
-    tick()
+    @ac.method
+    def assign(data: ac.u8) -> None:
+        state = data
+
+    return state
 """
 
-CONSTANT_CHILD = """\
-from pycircuit import module, rule
-from .types import Word
-
-@module
-def Holder(state: Word):
-    @rule
-    def tick():
-        nonlocal state
-        state = 7
-
-    tick()
+# Holder receives an explicit reference to the existing owner. Its Rule can
+# propose a write to the same physical register through the owner's Method.
+COPY_CHILD = (
+    OWNER
+    + """
+@ac.module
+def Holder(owner: RegisterOwner, other: ac.u8):
+    @ac.rule
+    def tick() -> None:
+        owner.assign(other)
 """
+)
 
-# The testbench owns the registers, instantiates the DUT and checks the value it
-# reads at each phase. It supplies the oracle, not the design.
+CONSTANT_CHILD = (
+    OWNER
+    + """
+@ac.module
+def Holder(owner: RegisterOwner):
+    @ac.rule
+    def tick() -> None:
+        owner.assign(LITERAL_VALUE)
+"""
+)
+
 BENCH = """\
-from pycircuit import system, rule, log, report
-from .types import Word, Phase
-from .holder import Holder
+import pycircuit as ac
+from demo.types import COPY_VALUE
+from demo.holder import Holder, RegisterOwner
 
-@system
+@ac.system
 def TestHolder():
-    other: Word = 3
-    state: Word = 254
-    phase: Phase = 0
-    dut = Holder({arguments})
+    other: ac.u8 = COPY_VALUE
+    phase: ac.u3 = 0
+    owner, state = RegisterOwner()
+    dut = Holder(owner{arguments})
 
-    @rule
-    def fixture():
-        nonlocal phase
+    @ac.rule
+    def fixture() -> None:
+        assert other == COPY_VALUE, "unmodified sibling state"
         if phase == 0:
             assert state == {reset_value}, "reset value"
-            log("info", "observed", state)
-        elif phase == 1:
-            assert state == {committed_value}, "first commit"
-            log("info", "observed", state)
-        elif phase == 2:
-            assert state == {committed_value}, "second commit"
-            log("info", "observed", state)
-            report("completed", 1)
+        elif phase < 3:
+            assert state == {committed_value}, "committed value"
+        if phase == 2:
+            ac.report("completed", 1)
         if phase < 3:
+            ac.log("info", "observed", state)
             phase = phase + 1
-
-    fixture()
 """
 
-
-@dataclass(frozen=True)
-class SourceUnit:
-    source: Path
-    body: Path
-    header: Path
+TOP = "demo.test_holder.TestHolder"
 
 
-def _tool(env_name: str, name: str) -> str:
-    configured = os.environ.get(env_name)
-    if configured:
-        return configured
-    found = shutil.which(name)
-    if not found:
-        raise AssertionError(f"set {env_name} or put {name} on PATH")
-    return found
-
-
-def _source_harness() -> str:
-    return _tool("PYCIRCUIT_SOURCE_COMPILER", "pycircuit-source-unit")
-
-
-def _design_harness() -> str:
-    return _tool("PYCIRCUIT_LINKER", "pycircuit-link")
-
-
-def _compile(
-    source: Path, *, source_root: Path, output_dir: Path, headers: tuple[Path, ...] = ()
-) -> SourceUnit:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    capture = _capture_source_file(source, source_root=source_root)
-    transport = output_dir / f"{source.stem}.transport.mlir"
-    body = output_dir / f"{source.stem}.body.mlir"
-    header = output_dir / f"{source.stem}.interface.mlir"
-    transport.write_text(_emit_source_transport(capture), encoding="utf-8")
-    command = [
-        _source_harness(),
-        "--capture",
-        str(transport),
-        "--package",
+def _compile(source: Path, *, source_root: Path, output: Path, interfaces=()) -> Path:
+    args = [
+        "compile",
+        "--ir",
+        "sac",
+        "-c",
+        str(source),
+        "--source-root",
+        str(source_root),
+        "--package-prefix",
         "demo",
-        "--path",
-        source.relative_to(source_root).as_posix(),
+        "-o",
+        str(output),
     ]
-    for dependency in headers:
-        command.extend(("--header", str(dependency)))
-    command.extend(("--body-out", str(body), "--interface-out", str(header)))
-    completed = subprocess.run(command, text=True, capture_output=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    return SourceUnit(source, body, header)
+    for unit in interfaces:
+        args.extend(("-I", str(unit)))
+    _ok(_cli(*args))
+    return output
 
 
-def _link(
-    units: list[SourceUnit], output: Path, top: str
-) -> subprocess.CompletedProcess[str]:
-    command = [_design_harness()]
-    for unit in units:
-        command.extend(("--body", str(unit.body), "--header", str(unit.header)))
-    command.extend(
-        (
+def _link(units, output: Path, top: str, *, target="final") -> Path:
+    _ok(
+        _cli(
+            "link",
+            "--ir",
+            "structured",
+            *map(str, units),
             "--top",
             top,
             "--target",
-            "final",
-            "--role",
-            "testbench",
-            "--output",
+            target,
+            "-o",
             str(output),
         )
     )
-    return subprocess.run(command, text=True, capture_output=True, check=False)
+    return output
 
 
-def _emit(design: Path, target: str, output: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            _design_harness(),
-            "--design",
-            str(design),
-            "--target",
-            target,
-            "--role",
-            "testbench",
-            "--output",
-            str(output),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def _build_and_link(tmp_path: Path, child_text: str, bench_text: str) -> Path:
-    """Compile the child and the testbench per source and link the closure."""
+def _build_and_link(tmp_path: Path, child: str, bench: str) -> Path:
     source_root = tmp_path / "source"
     source_root.mkdir()
-    (source_root / "types.py").write_text(TYPES, encoding="utf-8")
-    (source_root / "holder.py").write_text(child_text, encoding="utf-8")
-    (source_root / "test_holder.py").write_text(bench_text, encoding="utf-8")
-    types = _compile(
-        source_root / "types.py",
-        source_root=source_root,
-        output_dir=tmp_path / "units/types",
+    (tmp_path / "units").mkdir()
+    units = []
+    for stem, text in (("types", TYPES), ("holder", child), ("test_holder", bench)):
+        source = source_root / f"{stem}.py"
+        source.write_text(text, encoding="utf-8")
+        units.append(
+            _compile(
+                source,
+                source_root=source_root,
+                output=tmp_path / "units" / stem,
+                interfaces=units,
+            )
+        )
+    gfir = _link(units, tmp_path / "gfir", TOP, target="gfir")
+    hashes = {item.name: item.read_bytes() for item in gfir.iterdir()}
+    shutil.rmtree(source_root)
+    shutil.rmtree(tmp_path / "units")
+    _ok(_cli("link", "--from-gfir", str(gfir), "--verify-only"))
+    final = tmp_path / "test_holder.ac"
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+    assert {item.name: item.read_bytes() for item in gfir.iterdir()} == hashes
+    return final
+
+
+def _run_cpp_probe(final: Path, tmp_path: Path, program: str) -> str:
+    generated, build = tmp_path / "cpp", tmp_path / "build-cpp"
+    _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(generated)))
+    (generated / "probe.cpp").write_text(program, encoding="utf-8")
+    with (generated / "CMakeLists.txt").open("a", encoding="utf-8") as cmake:
+        cmake.write(
+            "\nadd_executable(assignment_probe probe.cpp)\n"
+            "target_link_libraries(assignment_probe PRIVATE pycircuit_modules)\n"
+        )
+    _ok(
+        _run(
+            [
+                "cmake",
+                "-S",
+                str(generated),
+                "-B",
+                str(build),
+                "-G",
+                "Ninja",
+                f"-Dpycircuit_DIR={_install() / 'share/pycircuit/cmake'}",
+            ]
+        )
     )
-    holder = _compile(
-        source_root / "holder.py",
-        source_root=source_root,
-        output_dir=tmp_path / "units/holder",
-        headers=(types.header,),
+    _ok(
+        _run(
+            [
+                "cmake",
+                "--build",
+                str(build),
+                "--target",
+                "assignment_probe",
+                "--parallel",
+                os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "2"),
+            ]
+        )
     )
-    bench = _compile(
-        source_root / "test_holder.py",
-        source_root=source_root,
-        output_dir=tmp_path / "units/test_holder",
-        headers=(types.header, holder.header),
-    )
-    design = tmp_path / "test_holder.ac"
-    linked = _link([types, holder, bench], design, "demo.test_holder.TestHolder")
-    assert linked.returncode == 0, linked.stderr
-    assert design.is_file()
-    return design
+    return _ok(_run([str(next(build.rglob("assignment_probe")))], timeout=30))
 
 
-CPP_DRIVER = """\
-#include "gfsim/SimSystem.h"
-#include "generic_model.hpp"
-#include <iostream>
-
-static int run_once(const char *tag) {
-  FinalSystem model;
-  model.Build();
-  model.Reset();
-  for (int i = 0; i < 4; ++i) {
-    const gfsim::SimStepResult step = model.Step();
-    for (const auto &event : model.Observations().Events())
-      std::cout << tag << " EV " << event.epoch << " " << event.value.bits << "\\n";
-    if (step == gfsim::SimStepResult::Failed ||
-        step == gfsim::SimStepResult::InvalidState)
-      return 5;
-    if (step == gfsim::SimStepResult::Quiescent)
-      break;
-  }
-  return 0;
-}
-
-int main() {
-  if (int first = run_once("A")) return first;
-  if (int second = run_once("B")) return second;
-  std::cout << "DONE\\n";
-  return 0;
-}
-"""
-
-VERILOG_TESTBENCH = """\
-module tb;
-  logic clk = 1'b0;
-  logic reset = 1'b1;
-  FinalModelSim dut(.clk(clk), .reset(reset));
-  task automatic tick;
-    begin #1 clk = 1'b1; #1 clk = 1'b0; #1; end
+RTL_PROBE_RESET = """
+  task automatic probe_reset;
+    pyc_controls = '0; pyc_epoch = 0; pyc_previous_clock = 0;
+    #1; pyc_root_commit_ok = 1; pyc_phase = 4; #1;
+    pyc_phase = 2; #1;
+    pyc_phase = 0; pyc_root_commit_ok = 0; #1;
   endtask
-  initial begin
-    tick();
-    reset = 1'b0;
-    repeat (4) tick();
-    reset = 1'b1;
-    tick();
-    reset = 1'b0;
-    repeat (4) tick();
-    $finish;
-  end
-endmodule
 """
 
 
-def _run_cpp(tmp_path: Path, model: Path) -> str:
-    cxx = _tool("CXX", "clang++")
-    driver = tmp_path / "generic_driver.cpp"
-    driver.write_text(CPP_DRIVER, encoding="utf-8")
-    shutil.copy2(model, tmp_path / "generic_model.hpp")
-    binary = tmp_path / "generic_cpp"
-    compiled = subprocess.run(
-        [cxx, "-std=c++20", "-I", str(GFSIM_INCLUDE), str(driver), "-o", str(binary)],
-        text=True,
-        capture_output=True,
-        check=False,
+def _run_rtl_probe(final: Path, tmp_path: Path, stimulus: str) -> str:
+    generated = tmp_path / "verilog"
+    _ok(_cli("emit", str(final), "--target", "verilog", "-o", str(generated)))
+    harness = (generated / "simulation_top.sv").read_text(encoding="utf-8")
+    # Use the emitted DUT, observation protocol and publication tasks with
+    # a test-owned schedule that can reset a live DUT between runs.
+    prefix, separator, _ = harness.partition("\n  initial begin\n")
+    assert separator and "task automatic pyc_publish_observations" in prefix
+    probe = tmp_path / "probe.sv"
+    probe.write_text(
+        prefix + "\n" + RTL_PROBE_RESET + stimulus + "\nendmodule\n",
+        encoding="utf-8",
     )
-    assert compiled.returncode == 0, compiled.stderr
-    ran = subprocess.run([str(binary)], text=True, capture_output=True, check=False)
-    assert (
-        ran.returncode == 0
-    ), f"cpp run rc={ran.returncode}\n{ran.stdout}\n{ran.stderr}"
-    return ran.stdout
-
-
-def _run_verilog(tmp_path: Path, model: Path) -> str:
-    iverilog = _tool("IVERILOG", "iverilog")
-    vvp = _tool("VVP", "vvp")
-    testbench = tmp_path / "generic_tb.sv"
-    testbench.write_text(VERILOG_TESTBENCH, encoding="utf-8")
-    binary = tmp_path / "generic.vvp"
-    compiled = subprocess.run(
-        [iverilog, "-g2012", "-s", "tb", "-o", str(binary), str(model), str(testbench)],
-        text=True,
-        capture_output=True,
-        check=False,
+    binary = tmp_path / "probe.vvp"
+    runtime = _install() / "include/verilog"
+    _ok(
+        _run(
+            [
+                "iverilog",
+                "-g2012",
+                "-s",
+                "pycircuit_sim",
+                "-o",
+                str(binary),
+                str(runtime / "dff.v"),
+                str(runtime / "dffe.v"),
+                str(generated / "design_top.sv"),
+                *map(str, sorted((generated / "sources").rglob("*.v"))),
+                str(probe),
+            ]
+        )
     )
-    assert compiled.returncode == 0, compiled.stderr
-    ran = subprocess.run(
-        [vvp, str(binary)], text=True, capture_output=True, check=False
-    )
-    assert ran.returncode == 0, ran.stderr
-    return ran.stdout
+    return _ok(_run(["vvp", str(binary)], timeout=30))
 
 
-def _cpp_trace(stdout: str, tag: str) -> list[int]:
+def _observed(rows, kind, name):
+    name_field = "event" if kind == "log" else "name"
     return [
-        int(m.group(1))
-        for m in re.finditer(rf"^{tag} EV \d+ (\d+)$", stdout, re.MULTILINE)
+        (int(row["evaluation_epoch"]), int(row["values"][0]["value"]))
+        for row in rows
+        if row["kind"] == kind and row["spec"][name_field] == name
     ]
 
 
-def _rtl_trace(stdout: str) -> list[int]:
-    values = []
-    for line in stdout.splitlines():
-        fields = line.split()
-        if len(fields) == 8 and fields[0] == "AC_OBS":
-            values.append(int(fields[5]))
-    return values
+def _check_managed_trace(final: Path, tmp_path: Path, expected: list[int]) -> None:
+    tmp_path.mkdir()
+    by_target = []
+    for target in ("cpp", "verilog"):
+        binary = _bundle(final, tmp_path, target)
+        arguments = ["--cycles", "3"] if target == "cpp" else ["+cycles=3"]
+        rows = _records(_ok(_run([str(binary), *arguments], timeout=30)))
+        assert _observed(rows, "log", "observed") == list(
+            enumerate(value for value in expected for _ in range(2))
+        )
+        assert _observed(rows, "report", "completed") == [(4, 1), (5, 1)]
+        assert [row["status"] for row in rows if row["kind"] == "result"] == [
+            "TERMINATED"
+        ]
+        by_target.append([row for row in rows if row["kind"] != "result"])
+    assert by_target[0] == by_target[1]
 
 
-# case -> (child source, DUT instantiation arguments, expected per-phase trace)
+CPP_DRIVER = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+int main() {
+  using Bit = gfsim::wire<gfsim::Bits<1>>;
+  auto bit = [](bool v) { return Bit::known(gfsim::Bits<1>{v}); };
+  pyc_dut dut(2);
+  dut.drive({bit(false),bit(false)});
+  dut.system().Build();
+  for (unsigned run = 0; run < 2; ++run) {
+    dut.drive({bit(false),bit(false)});
+    dut.system().Reset();
+    if (dut.system().cycle() != 0 || !dut.observations().Events().empty())
+      return 1;
+    for (unsigned cycle = 0; cycle < 3; ++cycle) {
+      if (cycle) {
+        dut.drive({bit(false),bit(false)});
+        if (dut.system().Step() != gfsim::SimStepResult::Running) return 2;
+      }
+      dut.drive({bit(true),bit(false)});
+      if (dut.system().Step() != gfsim::SimStepResult::Running) return 3;
+      auto events = dut.observations().Events();
+      if (events.size() != 1) return 4;
+      std::cout << run << " " << events.front().epoch << " "
+                << events.front().value.bits << "\n";
+    }
+    auto gauges = dut.observations().Gauges();
+    if (gauges.size() != 1 || gauges.front().value.bits != 1 ||
+        gauges.front().lastUpdate != dut.system().cycle())
+      return 5;
+  }
+}
+"""
+
+RTL_DRIVER = """
+  initial begin
+    for (integer run = 0; run < 2; run = run + 1) begin
+      probe_reset();
+      $display("RUN %0d", run);
+      for (integer cycle = 0; cycle < 3; cycle = cycle + 1) begin
+        if (cycle != 0) pyc_step(2'b00);
+        pyc_step(2'b10);
+      end
+    end
+    $finish;
+  end
+"""
+
 GENERIC_CASES = {
-    "constant": (CONSTANT_CHILD, "state", [254, 7, 7]),
-    "register-copy": (COPY_CHILD, "other, state", [254, 3, 3]),
+    "constant": (CONSTANT_CHILD, "", [254, 7, 7]),
+    "register-copy": (COPY_CHILD, ", other", [254, 3, 3]),
 }
 
 
@@ -345,148 +322,155 @@ def test_generic_assignment_roundtrip_both_backends(tmp_path: Path, case: str) -
     bench = BENCH.format(
         arguments=arguments, reset_value=expected[0], committed_value=expected[1]
     )
-    design = _build_and_link(tmp_path, child, bench)
+    final = _build_and_link(tmp_path, child, bench)
+    baseline = final.read_bytes()
+    # Holder writes the existing RegisterOwner state. There are three state
+    # cells in the source graph, including the testbench's other and phase.
+    gfir = (tmp_path / "gfir" / "design.gfir.mlir").read_text(encoding="utf-8")
+    assert gfir.count("gfir.var ") == 3
+    registers = re.findall(
+        r"\bac\.instance\(.*\bcallee = @pycircuit\.__builtins__\.dffe?,",
+        baseline.decode("utf-8"),
+    )
+    assert len(registers) == 3
 
-    # Parent/child alias: the DUT writes the register the testbench owns, so the
-    # linked design declares exactly the three registers the testbench holds
-    # (other, state, phase) and the child contributes none. A relay or double
-    # register would raise this count.
-    assert design.read_text().count('"ac.reg"') == 3, "alias must not add state"
-
-    cpp = tmp_path / "generic.cpp"
-    verilog = tmp_path / "generic.sv"
-    assert _emit(design, "cpp", cpp).returncode == 0
-    assert _emit(design, "verilog", verilog).returncode == 0
-
-    cpp_out = _run_cpp(tmp_path, cpp)
-    cpp_first, cpp_second = _cpp_trace(cpp_out, "A"), _cpp_trace(cpp_out, "B")
-    assert cpp_first == expected, cpp_out
-    assert cpp_second == expected, "reset/rerun must reproduce the same trace"
-    assert "DONE" in cpp_out
-
-    # The RTL observation wrapper strobes every observation binding, so each run
-    # yields the three per-phase log records followed by the report gauge that
-    # the fixture submits at phase 2 (`report("completed", 1)`). The C++ side
-    # reads the event channel only, which is why its trace is the log records
-    # alone.
-    per_run = expected + [1]
-    rtl_values = _rtl_trace(_run_verilog(tmp_path, verilog))
-    assert rtl_values[: len(per_run)] == per_run, rtl_values
-    assert rtl_values[len(per_run) : 2 * len(per_run)] == per_run, rtl_values
+    cpp = _run_cpp_probe(final, tmp_path, CPP_DRIVER)
+    assert cpp.splitlines() == [
+        f"{run} {2 * phase + 1} {value}"
+        for run in range(2)
+        for phase, value in enumerate(expected)
+    ]
+    rtl = _run_rtl_probe(final, tmp_path, RTL_DRIVER)
+    runs = rtl.split("RUN ")[1:]
+    assert len(runs) == 2
+    for run in runs:
+        rows = _records(run)
+        assert _observed(rows, "log", "observed") == list(
+            enumerate([expected[0], expected[1], expected[1], expected[2], expected[2]])
+        )
+        assert _observed(rows, "report", "completed") == [(3, 1), (4, 1)]
+    assert final.read_bytes() == baseline
 
 
-GENERIC_NEGATIVES = [
-    (
-        "drop-required-uses",
-        lambda text: text.replace("ac.required_uses = [", "ac.required_unused = [", 1),
-        "proof-scoped rule must retain ac.required_numeric",
-    ),
-    (
-        "redirect-data-operand",
-        lambda text: text.replace(
-            "data_operand = 0 : i32", "data_operand = 2 : i32", 1
-        ),
-        "generic final YieldBinding is stale or redirected",
-    ),
-    (
-        "redirect-enable-operand",
-        lambda text: text.replace(
-            "enable_operand = 1 : i32", "enable_operand = 0 : i32", 1
-        ),
-        "generic final YieldBinding is stale or redirected",
-    ),
-    (
-        "drop-value-use",
-        lambda text: "".join(
-            line
-            for line in text.splitlines(keepends=True)
-            if '"ac.value.use"' not in line
-        ),
-        "generic final binding/use inventory has orphan entries",
-    ),
-]
+@pytest.fixture(scope="module")
+def guarded_assignment_final(tmp_path_factory):
+    root = tmp_path_factory.mktemp("guarded-assignment")
+    holder = (
+        OWNER
+        + """
+@ac.module
+def Holder(owner: RegisterOwner, other: ac.u8, enabled: ac.u1):
+    @ac.rule(guard=lambda: enabled)
+    def tick() -> None:
+        owner.assign(other)
+"""
+    )
+    # A real dynamic guard keeps the candidate witness in final HWIR.
+    bench = BENCH.format(
+        arguments=", other, phase != 2", reset_value=254, committed_value=3
+    )
+    return _build_and_link(root, holder, bench)
 
 
 @pytest.mark.parametrize(
-    "label,apply,diagnostic",
-    GENERIC_NEGATIVES,
-    ids=[case[0] for case in GENERIC_NEGATIVES],
+    ("original", "replacement", "diagnostic"),
+    [
+        (
+            "data = 0 : i64",
+            "data = 1 : i64",
+            "candidate D/E must cover its exact continuous pair",
+        ),
+        (
+            "enable = 1 : i64",
+            "enable = 2 : i64",
+            "candidate D/E must cover its exact continuous pair",
+        ),
+        (
+            "value = 2 : i64",
+            "value = 0 : i64",
+            "StateID terminal owner is missing its matching inventory",
+        ),
+        (
+            None,
+            "candidates = []",
+            "transaction candidate slots must precede fire in exact result layout",
+        ),
+    ],
+    ids=["redirect-data", "redirect-enable", "redirect-owner", "remove-candidate"],
 )
-def test_generic_use_carriers_are_verified(
-    tmp_path: Path, label: str, apply, diagnostic: str
-) -> None:
-    """Generic acceptance must not mean unchecked acceptance: redirecting or
-    dropping the source, use or yield carriers of a generic assignment is
-    rejected with the specific generic-final diagnostic."""
-    child, arguments, expected = GENERIC_CASES["register-copy"]
-    bench = BENCH.format(
-        arguments=arguments, reset_value=expected[0], committed_value=expected[1]
+def test_generic_assignment_final_witnesses_are_verified(
+    tmp_path, guarded_assignment_final, original, replacement, diagnostic
+):
+    text = guarded_assignment_final.read_text(encoding="utf-8")
+    guarded_writers = [
+        match
+        for match in re.finditer(
+            r"candidates = \[\{data = \d+ : i64, enable = \d+ : i64, state = "
+            r".*?instance_path = \[\]\}\}\}\]",
+            text,
+        )
+        if 'kind = "index", value = 2 : i64' in match.group()
+    ]
+    (writer,) = guarded_writers
+    inventory = writer.group()
+    if original is not None:
+        assert inventory.count(original) == 1
+        replacement = inventory.replace(original, replacement)
+    assert replacement != inventory
+    candidate = tmp_path / "invalid.ac"
+    candidate.write_text(
+        text[: writer.start()] + replacement + text[writer.end() :],
+        encoding="utf-8",
     )
-    design = _build_and_link(tmp_path, child, bench)
-    text = design.read_text()
-    mutated = apply(text)
-    assert mutated != text, f"{label}: mutation did not apply"
-
-    candidate = tmp_path / f"{label}.ac"
-    candidate.write_text(mutated, encoding="utf-8")
-    output = tmp_path / f"{label}.sv"
-    result = _emit(candidate, "verilog", output)
-
-    assert result.returncode != 0, f"{label} unexpectedly emitted"
-    assert diagnostic in result.stderr, result.stderr
+    native = _run(
+        [
+            str(_install() / "bin/pycircuit-opt"),
+            str(candidate),
+            "--ac-verify-hardware",
+            "--mlir-print-op-on-diagnostic=false",
+        ]
+    )
+    assert native.returncode != 0 and diagnostic in native.stderr, native.stderr
+    output = tmp_path / "unpublished"
+    public = _cli("emit", str(candidate), "--target", "verilog", "-o", str(output))
+    assert public.returncode != 0 and diagnostic in public.stderr, public.stderr
     assert not output.exists()
 
 
 SYSTEM_GENERIC = """\
-from typing import Annotated
-from pycircuit import rule, system
+import pycircuit as ac
 
-Word = Annotated[int, range(256)]
-
-@system
+@ac.system
 def GenericUses():
-    source: Word = 3
-    direct_out: Word = 0
-    literal_out: Word = 0
+    source: ac.u8 = 3
+    direct_out: ac.u8 = 0
+    literal_out: ac.u8 = 0
 
-    @rule
-    def direct():
-        nonlocal direct_out
+    @ac.rule
+    def direct() -> None:
         direct_out = source
-        return
 
-    @rule
-    def literal():
-        nonlocal literal_out
+    @ac.rule
+    def literal() -> None:
         literal_out = 7
-        return
 
-    direct()
-    literal()
+    @ac.rule
+    def observe() -> None:
+        ac.log("info", "values", direct_out, literal_out)
 """
 
 
 def test_system_root_generic_rules_link_and_emit(tmp_path: Path) -> None:
-    """The system-root generic shape (a system whose own rules copy a register or
-    assign a literal) links and emits on both backends. This makes the packet's
-    third pre-fix baseline row reproducible from the repository instead of only
-    from the localisation probe that found it."""
-    source_root = tmp_path / "source"
-    source_root.mkdir()
-    (source_root / "generic.py").write_text(SYSTEM_GENERIC, encoding="utf-8")
-    unit = _compile(
-        source_root / "generic.py",
-        source_root=source_root,
-        output_dir=tmp_path / "units/generic",
-    )
-    design = tmp_path / "generic.ac"
-
-    linked = _link([unit], design, "demo.generic.GenericUses")
-    assert linked.returncode == 0, linked.stderr
-    assert design.is_file()
-
-    for target, extension in (("cpp", "cpp"), ("verilog", "sv")):
-        output = tmp_path / f"generic.{extension}"
-        emitted = _emit(design, target, output)
-        assert emitted.returncode == 0, f"{target}: {emitted.stderr}"
-        assert output.is_file() and output.stat().st_size > 0, target
+    source = tmp_path / "generic.py"
+    source.write_text(SYSTEM_GENERIC, encoding="utf-8")
+    unit = _compile(source, source_root=tmp_path, output=tmp_path / "unit")
+    final = _link([unit], tmp_path / "generic.ac", "demo.generic.GenericUses")
+    for target in ("cpp", "verilog"):
+        binary = _bundle(final, tmp_path, target)
+        arguments = ["--cycles", "2"] if target == "cpp" else ["+cycles=2"]
+        rows = _records(_ok(_run([str(binary), *arguments], timeout=30)))
+        assert [
+            tuple(int(value["value"]) for value in row["values"])
+            for row in rows
+            if row["kind"] == "log"
+        ] == [(0, 0), (0, 0), (3, 7), (3, 7)]

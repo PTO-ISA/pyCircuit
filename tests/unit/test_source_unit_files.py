@@ -87,20 +87,20 @@ def _write_unit(stage: Path, *, owner: Mapping[str, object] = OWNER) -> None:
     source = owner["source"]
     assert isinstance(source, Mapping)
     receipt = {
-        "kind": "pycircuit-source-unit",
+        "kind": "pycircuit-structured-source-unit",
         "source": dict(source),
         "files": {
-            "body": "leaf.ac",
-            "interface": "leaf.interface.ac",
+            "body": "leaf.sac",
+            "interface": "leaf.interface.sac",
             "depfile": "leaf.d",
         },
     }
     (stage / "unit.json").write_text(json.dumps(receipt), encoding="utf-8")
-    (stage / "leaf.ac").write_text("module { // body\n}\n", encoding="utf-8")
-    (stage / "leaf.interface.ac").write_text(
+    (stage / "leaf.sac").write_text("module { // body\n}\n", encoding="utf-8")
+    (stage / "leaf.interface.sac").write_text(
         "module { // interface\n}\n", encoding="utf-8"
     )
-    (stage / "leaf.d").write_text("leaf.ac: leaf.py\n", encoding="utf-8")
+    (stage / "leaf.d").write_text("leaf.sac: leaf.py\n", encoding="utf-8")
 
 
 def _publish(
@@ -131,7 +131,7 @@ def test_full_source_unit_reads_closed_receipt_and_all_files(tmp_path: Path) -> 
     )
     assert "body" in unit.body
     assert "interface" in unit.interface
-    assert unit.depfile == "leaf.ac: leaf.py\n"
+    assert unit.depfile == "leaf.sac: leaf.py\n"
 
 
 def test_stable_header_view_reads_only_receipt_and_interface(
@@ -151,18 +151,18 @@ def test_stable_header_view_reads_only_receipt_and_interface(
     view = _load_source_unit_header(destination, owner=OWNER)
 
     assert "interface" in view.interface
-    assert reads == ["owner.json", "unit.json", "leaf.interface.ac"]
+    assert reads == ["owner.json", "unit.json", "leaf.interface.sac"]
 
 
 def test_stable_header_view_accepts_header_only_provider(tmp_path: Path) -> None:
     destination = tmp_path / "unit"
     _publish(destination)
-    (destination / "leaf.ac").unlink()
+    (destination / "leaf.sac").unlink()
     (destination / "leaf.d").unlink()
 
     view = _load_source_unit_header(destination, owner=OWNER)
 
-    assert view.receipt.interface == "leaf.interface.ac"
+    assert view.receipt.interface == "leaf.interface.sac"
     with pytest.raises(_PublicationError, match="file set is not closed"):
         _load_full_source_unit(destination, owner=OWNER)
 
@@ -217,7 +217,7 @@ def test_managed_header_projection_rejects_destination_symlink(tmp_path: Path) -
             "file names do not match source stem",
         ),
         (
-            lambda value: value["files"].update(interface="../leaf.interface.ac"),
+            lambda value: value["files"].update(interface="../leaf.interface.sac"),
             "file names do not match source stem",
         ),
         (
@@ -246,10 +246,10 @@ def test_duplicate_json_keys_are_rejected_in_receipt_and_nested_objects(
     destination = tmp_path / "unit"
     _publish(destination)
     (destination / "unit.json").write_text(
-        '{"kind":"pycircuit-source-unit","kind":"pycircuit-source-unit",'
+        '{"kind":"pycircuit-structured-source-unit","kind":"pycircuit-structured-source-unit",'
         '"source":{"package":"demo.units","path":"blocks/leaf.py"},'
-        '"files":{"body":"leaf.ac","interface":"leaf.interface.ac",'
-        '"interface":"leaf.interface.ac","depfile":"leaf.d"}}',
+        '"files":{"body":"leaf.sac","interface":"leaf.interface.sac",'
+        '"interface":"leaf.interface.sac","depfile":"leaf.d"}}',
         encoding="utf-8",
     )
 
@@ -258,7 +258,7 @@ def test_duplicate_json_keys_are_rejected_in_receipt_and_nested_objects(
 
 
 @pytest.mark.parametrize(
-    "missing", ["unit.json", "leaf.ac", "leaf.interface.ac", "leaf.d"]
+    "missing", ["unit.json", "leaf.sac", "leaf.interface.sac", "leaf.d"]
 )
 def test_full_source_unit_rejects_every_missing_file(
     tmp_path: Path, missing: str
@@ -282,9 +282,9 @@ def test_full_source_unit_rejects_extra_files_and_symlinks(tmp_path: Path) -> No
     _publish(linked_destination)
     target = tmp_path / "replacement.ac"
     target.write_text("module {}\n", encoding="utf-8")
-    (linked_destination / "leaf.ac").unlink()
+    (linked_destination / "leaf.sac").unlink()
     try:
-        (linked_destination / "leaf.ac").symlink_to(target)
+        (linked_destination / "leaf.sac").symlink_to(target)
     except (NotImplementedError, OSError):
         pytest.skip("file symlinks are not available")
     with pytest.raises(_PublicationError, match="unsafe"):
@@ -405,6 +405,10 @@ def test_capture_rejects_source_that_changes_during_snapshot(
         value = real_fstat(descriptor)
         if calls == 2:
             source.write_text("value = 2\n", encoding="utf-8")
+            # Distinguish a same-length overwrite on coarse timestamp filesystems.
+            _source_capture.os.utime(
+                source, ns=(value.st_atime_ns, value.st_mtime_ns + 1_000_000_000)
+            )
         return value
 
     monkeypatch.setattr(_source_capture.os, "fstat", unstable)

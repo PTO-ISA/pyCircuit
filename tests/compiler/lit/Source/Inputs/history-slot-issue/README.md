@@ -1,7 +1,9 @@
 These test-owned fixtures preserve the historical mailbox and resident-only issue
 algorithms through the current source-unit route. The six full original sources
 and strong tests are inert under `baseline/`, with revision and SHA256 identities
-in its manifest. The active gate never executes a retired compilation route.
+in its manifest. The gate verifies every published SAC interface against its implementation,
+then links each System to saved Structured GFIR and refines that package
+to final HWIR before emitting both simulators.
 
 The mailbox has two independent instances, each with a real depth-one,
 latency-one input FIFO, distinct persistent valid and Event payload owners, and
@@ -39,10 +41,11 @@ records derive from actual control/head signals, then the independent checker
 compares every row. Native uses the existing public SystemRunner and typed DUT
 with workers one and two. RTL freezes the complete error permission before
 commit. Read-only visibility copies change only access labels in emitted
-headers; they do not establish a public state-inspection API. The owning audit
-compares every native public log sample against the independent controls and
-checks exactly two nested physical register owners and their inferred domains
-in both emitted backends.
+headers; they do not establish a public state-inspection API. The native driver takes the control values from the compiled System's public
+logs on both physical evaluations. The audit also compares every public log
+against the independent controls and checks exactly two nested physical
+register owners. It traces the generated clock and reset through the actual
+C++ kernel inputs and RTL ports.
 
 The original six-cycle mailbox drivers injected a committed token before their
 first cycle. The executable current schedule adds an ordinary physical offer
@@ -56,5 +59,5 @@ restored. Additional independent histories preserve backpressure, old-state
 selection, separate operand updates, full replacement and ignored wakeup flags.
 
 Fixture registration and source emission are not passing simulation evidence.
-The owning lit gate writes `receipt.json` only after all full histories pass and
+The standalone driver writes `receipt.json` only after all full histories pass and
 its source/helper/runtime identities remain unchanged.

@@ -9,19 +9,23 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-import test_cpp_source_parts as native
-import test_source_namespace_bindings as source_bindings
+from pycircuit._source_capture import _capture_source_file
+from pycircuit._source_transport import _emit_source_transport
 from test_source_system_execution import (
     _bundle,
     _cli,
-    _compile,
     _install,
     _ok,
     _records,
     _run,
+)
+from test_source_system_execution import (
+    _compile as _compile_source,
 )
 
 pytestmark = pytest.mark.system
@@ -63,13 +67,99 @@ def _file(unit: Path, role: str) -> Path:
     return unit / json.loads((unit / "unit.json").read_text())["files"][role]
 
 
-def _link(units, final, *extra, top="checks.bench.Exercise"):
-    return _cli("link", *map(str, units), "--top", top, "-o", str(final), *extra)
+def _compile(source, filename, unit, providers=()):
+    return _compile_source(source, filename, unit, providers, ir="sac")
+
+
+def _link(units, output, *, target="final"):
+    return _cli(
+        "link",
+        "--ir",
+        "structured",
+        *map(str, units),
+        "--top",
+        "checks.bench.Exercise",
+        "--target",
+        target,
+        "-o",
+        str(output),
+    )
+
+
+@dataclass(frozen=True)
+class _Unit:
+    source: Path
+    body: Path
+    header: Path
+
+
+def _native_compile(source, output, headers=()):
+    # Use the raw header so the compiler sees the literal rather than an
+    # invalid public-directory digest after a deliberate mutation.
+    output.mkdir(parents=True)
+    transport = output / "capture.mlir"
+    transport.write_text(
+        _emit_source_transport(_capture_source_file(source, source_root=source.parent)),
+        encoding="utf-8",
+    )
+    unit = _Unit(source, output / "body.mlir", output / "interface.mlir")
+    arguments = [
+        str(_install() / "bin/pycircuit-source-unit"),
+        "--ir",
+        "sac",
+        "--capture",
+        str(transport),
+        "--package",
+        "checks",
+        "--path",
+        source.name,
+        "--body-out",
+        str(unit.body),
+        "--interface-out",
+        str(unit.header),
+    ]
+    for header in headers:
+        arguments.extend(("--header", str(header)))
+    return _run(arguments), unit
+
+
+def _raw_source_unit(source, output, headers=()):
+    result, unit = _native_compile(source, output, headers)
+    _ok(result)
+    assert unit.body.is_file() and unit.header.is_file()
+    return unit
+
+
+def _link_raw(units, final, *, top="checks.bench.Top"):
+    # Stage raw pairs separately from final publication. A pre-existing
+    # output must not mask failure to validate the literal declarations.
+    with TemporaryDirectory(dir=final.parent) as staging:
+        program = Path(staging) / "gfir"
+        arguments = [str(_install() / "bin/pycircuit-link"), "--ir", "structured"]
+        for unit in units:
+            arguments.extend(("--body", str(unit.body), "--header", str(unit.header)))
+        arguments.extend(("--top", top, "--output", str(program)))
+        result = _run(arguments)
+        if result.returncode:
+            assert not program.exists()
+            return result
+        return _cli(
+            "link",
+            "--from-gfir",
+            str(program),
+            "--target",
+            "final",
+            "-o",
+            str(final),
+            "--replace",
+        )
 
 
 def _replace(source, unit, providers=()):
     arguments = [
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(source / "bench.py"),
         "--source-root",
@@ -155,7 +245,7 @@ def test_constant_only_provider_publishes_exact_distinct_declarations(tmp_path):
 @pytest.mark.parametrize(
     "spelling", ["local", "direct", "alias", "namespace", "reexport"]
 )
-def test_literal_values_execute_with_widths_defaults_and_source_absent_anchor(
+def test_literal_values_execute_with_widths_defaults_and_source_absent_gfir(
     tmp_path, spelling
 ):
     source, units = tmp_path / "source", []
@@ -219,23 +309,32 @@ def test_literal_values_execute_with_widths_defaults_and_source_absent_anchor(
         _ok(_compile(source, "bench.py", bench))
     units.append(bench)
     snapshots = [_tree(unit) for unit in units]
-    final, anchor = tmp_path / "literal.ac", tmp_path / "anchor"
+    final, gfir = tmp_path / "literal.ac", tmp_path / "gfir"
     _ok(_link(units, final))
-    _ok(_link(units, anchor, "--target", "anchor"))
+    _ok(_link(units, gfir, target="gfir"))
     assert '"ac.constant"' not in final.read_text()
-    assert '"ac.constant"' not in (anchor / "graph.ac").read_text()
-    assert any('"ac.constant"' in path.read_text() for path in anchor.rglob("*.ac"))
+    before = _tree(gfir)
+    assert set(before) == {"gfir.json", "design.gfir.mlir"}
+    assert b'"ac.constant"' not in before["design.gfir.mlir"]
+    expected_sources = {"bench.py"}
+    if spelling != "local":
+        expected_sources.add("provider.py")
+    if spelling == "reexport":
+        expected_sources.add("facade.py")
+    owners = json.loads(before["gfir.json"])["sources"]
+    assert len(owners) == len(expected_sources)
+    assert {owner["source"]["path"] for owner in owners} == expected_sources
+    assert all(owner["source"]["package"] == "checks" for owner in owners)
     assert snapshots == [_tree(unit) for unit in units]
     for directory in (source, *units):
         shutil.rmtree(directory)
-    before = _tree(anchor)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    _ok(_cli("link", "--from-gfir", str(gfir), "--verify-only"))
     restored = tmp_path / "restored.ac"
     _ok(
         _cli(
             "link",
-            "--from-anchor",
-            str(anchor),
+            "--from-gfir",
+            str(gfir),
             "--target",
             "final",
             "-o",
@@ -243,7 +342,7 @@ def test_literal_values_execute_with_widths_defaults_and_source_absent_anchor(
         )
     )
     assert '"ac.constant"' not in restored.read_text()
-    assert _tree(anchor) == before
+    assert _tree(gfir) == before
     expected = {
         "small": 19,
         "same": 19,
@@ -433,12 +532,7 @@ def Exercise():
 def _native_pair(tmp_path):
     source = tmp_path / "source"
     _write(source, "provider.py", "VALUE = 19\nFLAG = True\nUNUSED = 23\n")
-    provider = native._compile_source(
-        source / "provider.py",
-        source_root=source,
-        output_dir=tmp_path / "provider",
-        package="checks",
-    )
+    provider = _raw_source_unit(source / "provider.py", tmp_path / "provider")
     _write(
         source,
         "bench.py",
@@ -449,12 +543,8 @@ def Top() -> ac.u8:
     return VALUE
 """,
     )
-    bench = native._compile_source(
-        source / "bench.py",
-        source_root=source,
-        output_dir=tmp_path / "bench",
-        package="checks",
-        headers=(provider.header,),
+    bench = _raw_source_unit(
+        source / "bench.py", tmp_path / "bench", (provider.header,)
     )
     return provider, bench
 
@@ -463,7 +553,7 @@ def Top() -> ac.u8:
 def test_explicit_provider_closure_preserves_existing_final(tmp_path, failure):
     provider, bench = _native_pair(tmp_path)
     final = tmp_path / "final.ac"
-    _ok(native._link([provider, bench], final, top="checks.bench.Top", role=None))
+    _ok(_link_raw([provider, bench], final))
     before = final.read_bytes()
     if failure == "missing":
         units = [bench]
@@ -471,14 +561,9 @@ def test_explicit_provider_closure_preserves_existing_final(tmp_path, failure):
         units = [provider, bench, provider]
     else:
         provider.source.write_text("VALUE = 20\nFLAG = True\nUNUSED = 23\n")
-        changed = native._compile_source(
-            provider.source,
-            source_root=provider.source.parent,
-            output_dir=tmp_path / "changed",
-            package="checks",
-        )
+        changed = _raw_source_unit(provider.source, tmp_path / "changed")
         units = [changed, bench]
-    rejected = native._link(units, final, top="checks.bench.Top", role=None)
+    rejected = _link_raw(units, final)
     assert rejected.returncode != 0, rejected.stdout
     assert re.search(
         r"provider|closure|definition|duplicate|snapshot|mismatch|interface",
@@ -495,7 +580,7 @@ def test_native_constant_snapshot_mutations_reject_and_preserve_final(
 ):
     provider, bench = _native_pair(tmp_path)
     final = tmp_path / "final.ac"
-    _ok(native._link([provider, bench], final, top="checks.bench.Top", role=None))
+    _ok(_link_raw([provider, bench], final))
     before = final.read_bytes()
     path = getattr(provider, side)
     original = path.read_text()
@@ -521,7 +606,7 @@ def test_native_constant_snapshot_mutations_reject_and_preserve_final(
         )
     assert changed != line, line
     path.write_text(original.replace(line, changed, 1))
-    rejected = native._link([provider, bench], final, top="checks.bench.Top", role=None)
+    rejected = _link_raw([provider, bench], final)
     assert rejected.returncode != 0, rejected.stdout
     assert rejected.stderr.strip()
     assert final.read_bytes() == before
@@ -578,7 +663,7 @@ def test_native_constant_schema_rejects_even_with_matching_snapshots(
         assert changed != line, (mutation, line)
         path.write_text(original.replace(line, changed, 1))
     final = tmp_path / "malformed.ac"
-    rejected = native._link([provider, bench], final, top="checks.bench.Top", role=None)
+    rejected = _link_raw([provider, bench], final)
     assert rejected.returncode != 0, rejected.stdout
     assert re.search(
         r"constant|value|type|kind|owner|envelope|role", rejected.stderr, re.I
@@ -628,7 +713,7 @@ def test_imported_constant_cannot_be_rebound(tmp_path, order):
 def test_owning_body_must_define_every_constant_in_its_header(tmp_path, name):
     provider, bench = _native_pair(tmp_path)
     final = tmp_path / "published.ac"
-    _ok(native._link([provider, bench], final, top="checks.bench.Top", role=None))
+    _ok(_link_raw([provider, bench], final))
     before = final.read_bytes()
     original = provider.body.read_text()
     declaration = next(
@@ -638,7 +723,7 @@ def test_owning_body_must_define_every_constant_in_its_header(tmp_path, name):
     )
     provider.body.write_text(original.replace(declaration + "\n", "", 1))
     assert f'sym_name = "checks.provider.{name}"' in provider.header.read_text()
-    rejected = native._link([provider, bench], final, top="checks.bench.Top", role=None)
+    rejected = _link_raw([provider, bench], final)
     assert rejected.returncode != 0, rejected.stdout
     assert re.search(
         r"constant|definition|missing|body|header", rejected.stderr, re.I
@@ -653,12 +738,7 @@ def test_valid_native_list_constant_is_not_a_frontend_literal(
 ):
     source = tmp_path / "source"
     _write(source, "provider.py", "VALUE = 19\n")
-    provider = native._compile_source(
-        source / "provider.py",
-        source_root=source,
-        output_dir=tmp_path / "provider",
-        package="checks",
-    )
+    provider = _raw_source_unit(source / "provider.py", tmp_path / "provider")
     payload = "#ac.math_int<19>" if element_kind == "integer" else "true"
     static_type = (
         f'{{element = {{kind = "{element_kind}"}}, kind = "list", length = 1 : i64}}'
@@ -711,23 +791,18 @@ def Exercise():
         ac.log("info", "value", {expression})
 """,
     )
-    result = source_bindings._compile(
-        source / "consumer.py",
-        root=source,
-        output=tmp_path / "consumer",
-        headers=(provider.header,),
+    result, consumer = _native_compile(
+        source / "consumer.py", tmp_path / "consumer", (provider.header,)
     )
-    assert result.completed.returncode == 1, (
-        result.completed.stdout + result.completed.stderr
-    )
+    assert result.returncode == 1, result.stdout + result.stderr
     assert re.search(
-        r"unsupported|literal|constant|kind", result.completed.stderr, re.I
-    ), result.completed.stderr
-    assert "Assertion failed" not in result.completed.stderr
-    assert not result.body.exists() and not result.interface.exists()
+        r"unsupported|literal|constant|kind", result.stderr, re.I
+    ), result.stderr
+    assert "Assertion failed" not in result.stderr
+    assert not consumer.body.exists() and not consumer.header.exists()
 
 
-def test_live_static_call_reference_rejects_before_constant_retirement(tmp_path):
+def test_live_static_call_reference_rejects_before_final_publication(tmp_path):
     source = tmp_path / "source"
     _write(
         source,
@@ -739,14 +814,9 @@ def Generic(value: ac.u8, *, UNUSED: int = VALUE) -> ac.u8:
     return value
 """,
     )
-    unit = native._compile_source(
-        source / "provider.py",
-        source_root=source,
-        output_dir=tmp_path / "provider",
-        package="checks",
-    )
+    unit = _raw_source_unit(source / "provider.py", tmp_path / "provider")
     final = tmp_path / "published.ac"
-    _ok(native._link([unit], final, top="checks.provider.Generic", role=None))
+    _ok(_link_raw([unit], final, top="checks.provider.Generic"))
     before = final.read_bytes()
     assert b'"ac.constant"' not in before
     for path in (unit.body, unit.header):
@@ -777,11 +847,8 @@ def Generic(value: ac.u8, *, UNUSED: int = VALUE) -> ac.u8:
             )
         )
     inputs = (unit.body.read_bytes(), unit.header.read_bytes())
-    rejected = native._link([unit], final, top="checks.provider.Generic", role=None)
+    rejected = _link_raw([unit], final, top="checks.provider.Generic")
     assert rejected.returncode == 1, rejected.stdout + rejected.stderr
-    assert (
-        "source constant has a remaining semantic reference after literal materialization"
-        in rejected.stderr
-    )
+    assert "unresolved hardware static expression" in rejected.stderr
     assert final.read_bytes() == before
     assert (unit.body.read_bytes(), unit.header.read_bytes()) == inputs

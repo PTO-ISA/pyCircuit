@@ -75,8 +75,8 @@ function(add_source_unit target stem)
   cmake_parse_arguments(UNIT "" "" "INTERFACE_UNITS" ${ARGN})
   set(_unit_dir "${PYCIRCUIT_OUTPUT_ROOT}/units/${stem}")
   set(_source "${_source_root}/${stem}.py")
-  set(_body "${_unit_dir}/${stem}.ac")
-  set(_interface "${_unit_dir}/${stem}.interface.ac")
+  set(_body "${_unit_dir}/${stem}.sac")
+  set(_interface "${_unit_dir}/${stem}.interface.sac")
   set(_depfile "${_unit_dir}/${stem}.d")
   set(_receipt "${_unit_dir}/unit.json")
 
@@ -86,7 +86,7 @@ function(add_source_unit target stem)
     set(_interface_dir "${PYCIRCUIT_OUTPUT_ROOT}/units/${_interface_unit}")
     list(APPEND _interface_arguments -I "${_interface_dir}")
     list(APPEND _interface_dependencies
-      "${_interface_dir}/${_interface_unit}.interface.ac"
+      "${_interface_dir}/${_interface_unit}.interface.sac"
       "${_interface_dir}/unit.json"
     )
   endforeach()

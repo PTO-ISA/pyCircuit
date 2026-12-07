@@ -6,5 +6,3 @@ def Independent():
     @rule
     def idle():
         return
-
-    idle()

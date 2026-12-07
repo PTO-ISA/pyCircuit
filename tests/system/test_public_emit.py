@@ -41,6 +41,7 @@ def _environment() -> dict[str, str]:
             "PYCIRCUIT_EMITTER": str(native / "bin/pycircuit-emit"),
         }
     )
+    environment.setdefault("PYCIRCUIT_OPT", str(native / "bin/pycircuit-opt"))
     package_root = str(ROOT / "python")
     environment["PYTHONPATH"] = os.pathsep.join(
         item for item in (package_root, environment.get("PYTHONPATH", "")) if item
@@ -82,6 +83,8 @@ def _compile_link(source: Path, output: Path, package: str) -> Path:
     for name in ("types.py", "counter.py", "design_top.py"):
         command = [
             "compile",
+            "--ir",
+            "sac",
             "-c",
             str(source / name),
             "--source-root",
@@ -101,6 +104,10 @@ def _compile_link(source: Path, output: Path, package: str) -> Path:
     final = output / "final.ac"
     _cli(
         "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
         *(str(by_name[name]) for name in ("types.py", "counter.py", "design_top.py")),
         "--top",
         f"{package}.design_top.DesignTop",
@@ -319,6 +326,8 @@ def Top(input: ac.u5, pyc_696e707574: ac.bits[65]) -> tuple[ac.u5, Packet]:
     unit, final = tmp_path / "unit", tmp_path / "final.ac"
     _cli(
         "compile",
+        "--ir",
+        "sac",
         "-c",
         str(source),
         "--source-root",
@@ -328,7 +337,18 @@ def Top(input: ac.u5, pyc_696e707574: ac.bits[65]) -> tuple[ac.u5, Packet]:
         "-o",
         str(unit),
     )
-    _cli("link", str(unit), "--top", "ports.layout.Top", "-o", str(final))
+    _cli(
+        "link",
+        "--ir",
+        "structured",
+        "--target",
+        "final",
+        str(unit),
+        "--top",
+        "ports.layout.Top",
+        "-o",
+        str(final),
+    )
     maps = []
     for target in ("cpp", "verilog"):
         output = tmp_path / target
@@ -438,6 +458,177 @@ def test_public_emit_uses_saved_final_for_both_targets_and_runs_installed_runtim
         # does not infer correctness from cross-backend agreement.
         events.write_text(run.stdout, encoding="utf-8")
         _assert_design_top_events(events.read_bytes())
+
+
+def test_structured_link_publishes_verified_final_for_both_emitters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = ROOT / "examples/hello_counter/hello_counter.py"
+    unit = tmp_path / "counter-unit"
+    _cli(
+        "compile",
+        "--ir",
+        "sac",
+        "-c",
+        str(source),
+        "--source-root",
+        str(source.parent),
+        "--package-prefix",
+        "structured_public",
+        "-o",
+        str(unit),
+    )
+    link = (
+        "link",
+        "--ir",
+        "structured",
+        str(unit),
+        "--top",
+        "structured_public.hello_counter.HelloCounter",
+    )
+    gfir = tmp_path / "gfir"
+    _cli(*link, "--target", "gfir", "-o", str(gfir))
+    design = (gfir / "design.gfir.mlir").read_bytes()
+    manifest = json.loads((gfir / "gfir.json").read_text(encoding="utf-8"))
+    assert manifest["design"]["sha256"] == hashlib.sha256(design).hexdigest()
+
+    final = tmp_path / "final.ac"
+    link_final = (*link, "--target", "final", "-o", str(final))
+    _cli(*link_final)
+    baseline = final.read_bytes()
+    _cli(*link_final, "--replace")
+    assert final.read_bytes() == baseline
+
+    _cli("link", "--from-gfir", str(gfir), "--verify-only")
+    saved_link = ("--target", "final", "-o", str(final), "--replace")
+    _cli("link", "--from-gfir", str(gfir), *saved_link)
+    assert final.read_bytes() == baseline
+
+    portable = tmp_path / "portable-gfir"
+    shutil.copytree(gfir, portable)
+    _cli("link", "--from-gfir", str(portable), "--verify-only")
+    manifest["design"]["sha256"] = "0" * 64
+    (portable / "gfir.json").write_text(json.dumps(manifest), encoding="utf-8")
+    failed = _cli("link", "--from-gfir", str(portable), *saved_link, expected=1)
+    assert "structured design does not match gfir.json" in failed.stderr
+    assert final.read_bytes() == baseline
+
+    for target in ("cpp", "verilog"):
+        output = tmp_path / target
+        _emit(final, target, output)
+        assert _receipt(output)["entry_source"] == {
+            "package": "structured_public",
+            "path": "hello_counter.py",
+        }
+
+    with monkeypatch.context() as selection:
+        selection.setenv("PYCIRCUIT_OPT", str(tmp_path / "missing-optimizer"))
+        failed = _cli(*link_final, "--replace", expected=1)
+        assert "PYCIRCUIT_OPT" in failed.stderr
+        assert final.read_bytes() == baseline
+
+    # A valid GFIR with the same owner cannot impersonate a published final.
+    final.write_bytes(design)
+    failed = _cli(*link_final, "--replace", expected=1)
+    assert "expected a final HWIR file" in failed.stderr
+    assert final.read_bytes() == design
+
+
+@pytest.mark.skipif(os.name == "nt", reason='Windows filenames cannot contain "')
+def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "counter.py").write_text(
+        "import pycircuit as ac\n\n"
+        "@ac.module\n"
+        "def Counter(clock: ac.u1, reset: ac.u1, step: ac.u8) -> ac.u8:\n"
+        "    return step\n",
+        encoding="utf-8",
+    )
+    for name in ('a".py', "a-.py"):
+        (source / name).write_text("# Admitted empty unit.\n", encoding="utf-8")
+    units = []
+    for index, name in enumerate(("counter.py", 'a".py', "a-.py")):
+        unit = tmp_path / f"unit-{index}"
+        _cli(
+            "compile",
+            "--ir", "sac",
+            "-c", str(source / name),
+            "--source-root", str(source),
+            "--package-prefix", "saved",
+            "-o", str(unit),
+        )
+        units.append(str(unit))
+    binding = ("--ir", "structured", "--top", "saved.counter.Counter")
+    package, reversed_order = tmp_path / "gfir", tmp_path / "reversed"
+    for target, inputs in ((package, units), (reversed_order, list(reversed(units)))):
+        _cli("link", *binding, *inputs, "--target", "gfir", "-o", str(target))
+    portable = tmp_path / "portable"
+    shutil.copytree(package, portable)
+    names = {"gfir.json", "design.gfir.mlir"}
+    before = {name: (portable / name).read_bytes() for name in names}
+    assert {name: (reversed_order / name).read_bytes() for name in names} == before
+    owners = json.loads(before["gfir.json"])["sources"]
+    assert owners == [
+        {"source": {"package": "saved", "path": path}}
+        for path in ("a-.py", 'a".py', "counter.py")
+    ]
+    shutil.rmtree(source)
+    for unit in (*map(Path, units), package, reversed_order):
+        shutil.rmtree(unit)
+
+    final = tmp_path / "final.ac"
+    saved = ("link", "--from-gfir", str(portable))
+    _cli(*saved, "--verify-only")
+    _cli(*saved, "--target", "final", "-o", str(final))
+    published = final.read_bytes()
+    for option in (
+        ("--top", "saved.counter.Counter"),
+        ("--target", "final"),
+        ("--reset-semantics", "strict"),
+        ("--parameters", "absent.json"),
+    ):
+        _cli(*saved, "--verify-only", *option, expected=2)
+    assert {name: (portable / name).read_bytes() for name in names} == before
+
+    for change, diagnostic in (
+        ("owners", "source owners do not match"),
+        ("duplicate", "invalid or repeated source owner"),
+        ("root", "structured design does not match"),
+        ("missing", "structured program file set is not closed"),
+        ("extra", "structured program file set is not closed"),
+    ):
+        broken = tmp_path / change
+        shutil.copytree(portable, broken)
+        if change in {"owners", "duplicate", "root"}:
+            record = json.loads(before["gfir.json"])
+            if change == "owners":
+                record["sources"].pop()
+            elif change == "duplicate":
+                record["sources"].append(record["sources"][0])
+            else:
+                record["root"] = "@saved.counter.Other"
+            (broken / "gfir.json").write_text(json.dumps(record), encoding="utf-8")
+        elif change == "missing":
+            (broken / "design.gfir.mlir").unlink()
+        else:
+            (broken / "unlisted.ac").write_text("unlisted", encoding="utf-8")
+        outcome = _cli(
+            "link",
+            "--from-gfir", str(broken),
+            "--target", "final", "-o", str(final), "--replace",
+            expected=1,
+        )
+        assert diagnostic in outcome.stderr
+        native = subprocess.run(
+            [
+                str(_native() / "bin/pycircuit-link"),
+                "--verify-only", "--design", str(broken),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert native.returncode != 0 and diagnostic in native.stderr
+        assert final.read_bytes() == published
 
 
 def test_emit_rejections_preserve_managed_and_unmanaged_outputs(tmp_path: Path) -> None:

@@ -96,7 +96,7 @@ def epoch_number(value):
     return None
 
 
-def verify(source, build, runner, include, verilator, timeout=180, *, ir="acir"):
+def verify(source, build, runner, include, verilator, timeout=180, *, ir="structured"):
     (build / "verification.json").unlink(missing_ok=True)
     if ir == "structured":
         require_structured_inputs(build)
@@ -379,7 +379,7 @@ def compile_system(
 
 
 def verify_system(
-    source, build, driver, include, toolchain, cycles, timeout, *, ir="acir"
+    source, build, driver, include, toolchain, cycles, timeout, *, ir="structured"
 ):
     """Reuse public run and compare complete source observations on both targets.
 
@@ -751,7 +751,9 @@ def main():
         parser.add_argument("--system", action="store_true")
         for name in ("runner", "build", "include", "source", "toolchain"):
             parser.add_argument("--" + name, required=True)
-        parser.add_argument("--ir", choices=("acir", "structured"), default="acir")
+        parser.add_argument(
+            "--ir", choices=("structured", "acir"), default="structured"
+        )
         parser.add_argument("--cycles", type=int, default=None)
         parser.add_argument("--timeout", type=positive_timeout, default=180)
         args = parser.parse_args()
@@ -769,7 +771,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("runner", "build", "include", "verilator", "source"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--ir", choices=("acir", "structured"), default="acir")
+    parser.add_argument("--ir", choices=("structured", "acir"), default="structured")
     parser.add_argument(
         "--timeout",
         type=positive_timeout,

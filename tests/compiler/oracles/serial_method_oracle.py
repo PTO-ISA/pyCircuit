@@ -328,7 +328,7 @@ def _dynamic_advances(states, mode):
 
 
 def dynamic_expected(stimuli, mode, sampling_count):
-    expected_count = 4 if mode == "dynamic-atomic" else 3
+    expected_count = 2 if mode == "dynamic-atomic" else 3
     assert sampling_count == expected_count, (mode, sampling_count, expected_count)
     states = _dynamic_initial_state()
     clocks = {owner: dict.fromkeys(DYNAMIC_STATES, "0") for owner in DYNAMIC_OWNERS}

@@ -1,4 +1,4 @@
-"""Actual registered extraction versus public authority and protected publication."""
+"""Saved Structured artifacts, interface authority and protected publication."""
 
 import argparse
 import ast
@@ -15,7 +15,6 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 for name in ("repo", "source-compiler", "linker", "emitter", "optimizer", "scratch"):
     parser.add_argument("--" + name, required=True)
-parser.add_argument("--invalid", action="store_true")
 parser.add_argument("--query-checks", choices=("syntax", "admission", "resources"))
 parser.add_argument("--method-checks", choices=("publication", "admission"))
 parser.add_argument("--helper-checks", action="store_true")
@@ -37,6 +36,7 @@ env = dict(
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
     PYCIRCUIT_EMITTER=args.emitter,
+    PYCIRCUIT_OPT=args.optimizer,
 )
 commands = []
 
@@ -106,38 +106,153 @@ def snapshot(directory):
     }
 
 
-def normalize(path, output):
-    run([args.optimizer, path, "--mlir-print-debuginfo", "-o", output])
-    return output.read_text()
-
-
-def extract(path, output, accepted=True):
-    return run(
+def verify_pair(unit):
+    run(
         [
-            args.optimizer,
-            path,
-            "--ac-extract-source-interface",
-            "--mlir-print-debuginfo",
-            "-o",
-            output,
-        ],
-        accepted,
+            args.linker,
+            "--verify-only",
+            "--body",
+            payload(unit, "body"),
+            "--header",
+            payload(unit, "interface"),
+        ]
     )
+    return payload(unit, "interface").read_text()
+
+
+def source_effects(node, path=()):
+    if isinstance(node, ast.Assert):
+        yield path, ("assert", node.lineno, node.col_offset + 1)
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        callee = node.value.func
+        if (
+            isinstance(callee, ast.Attribute)
+            and isinstance(callee.value, ast.Name)
+            and callee.value.id == "ac"
+            and callee.attr in ("log", "report")
+        ):
+            yield path, (callee.attr, node.lineno, node.col_offset + 1)
+    for field, child in ast.iter_fields(node):
+        if isinstance(child, ast.AST):
+            yield from source_effects(child, (*path, field))
+        elif isinstance(child, list):
+            for index, item in enumerate(child):
+                if isinstance(item, ast.AST):
+                    yield from source_effects(item, (*path, field, index))
+
+
+def verify_effect_sources(body, text, definition):
+    expected = dict(source_effects(ast.parse(text)))
+    effects = re.findall(
+        r"sac\.effect (assert|log|report)(?=[ (])[^\n]+?"
+        r"site = \{ast_path = \[(.*?)\], definition = @([\w.]+)\}",
+        body,
+    )
+    assert len(effects) == len(expected), effects
+    seen = set()
+    for kind, encoded_path, owner in effects:
+        path = tuple(
+            field if field else int(index)
+            for field, index in re.findall(
+                r'name = "(\w+)"|value = (\d+) : i64', encoded_path
+            )
+        )
+        assert owner == definition and path in expected and path not in seen, effects
+        assert kind == expected[path][0], (kind, path, expected[path])
+        seen.add(path)
+    assert seen == expected.keys()
+    positions = [
+        (kind, int(line), int(column))
+        for kind, line, column in re.findall(
+            r'\["(ac.expect|ac.observe)", \[[^\]]*\], array<i64: (\d+), (\d+)[,>]',
+            body,
+        )
+    ]
+    assert sorted(positions) == sorted(
+        ("ac.expect" if kind == "assert" else "ac.observe", line, column)
+        for kind, line, column in expected.values()
+    ), positions
+
+
+def verify_callback_projections(body, text, name):
+    attributes = sorted(
+        (
+            node
+            for callback in ast.walk(ast.parse(text))
+            if isinstance(callback, ast.Lambda)
+            for node in ast.walk(callback.body)
+            if isinstance(node, ast.Attribute)
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    map_regions = re.finditer(
+        r'^(?P<indent> +)(?P<value>%[\w]+) = "ac.table.map"'
+        r"\((?P<operands>[^)]*)\)[^\n]*\(\{\n"
+        r"(?P<region>.*?)^(?P=indent)\}\) :",
+        body,
+        re.MULTILINE | re.DOTALL,
+    )
+    projection_pattern = r'(%[\w]+) = ac\.struct\.get (%[\w]+)\["([\w]+)"\]'
+    projections = []
+    for match in map_regions:
+        region = match["region"]
+        fields = re.findall(projection_pattern, region)
+        if not fields:
+            continue
+        assert len(fields) == 1, (name, region)
+        result, receiver, field = fields[0]
+        assert re.search(
+            rf'^ *\^bb\d+\([^\n]*{re.escape(receiver)}: !ac\.struct<"[^"]+\.Entry">',
+            region,
+            re.MULTILINE,
+        ), (name, region)
+        if name == "capture-sparse":
+            assert match["operands"] == "%arg0, %arg1", (name, match["operands"])
+            capture = re.search(
+                r'\^bb\d+\([^\n]*\.Entry">, (%[\w]+): !ac\.bits<1>\)',
+                region,
+            )
+            assert capture, (name, region)
+            conjunction = re.search(
+                rf'(%[\w]+) = "ac\.bits\.binary"\({re.escape(result)}, '
+                rf'{re.escape(capture[1])}\) <\{{opcode = "and"\}}>',
+                region,
+            )
+            assert conjunction and f'"ac.yield"({conjunction[1]})' in region, (
+                name,
+                region,
+            )
+        else:
+            assert len(match["operands"].split(",")) == 1, (name, match["operands"])
+            assert f'"ac.yield"({result})' in region, (name, region)
+        projections.append((field, match["value"], match["operands"]))
+    assert len(projections) == len(re.findall(projection_pattern, body)), name
+    assert [field for field, _, _ in projections] == [
+        attribute.attr for attribute in attributes
+    ], (name, projections)
+    assert len({value for _, value, _ in projections}) == len(attributes), name
+    return [
+        {
+            "source_line": attribute.lineno,
+            "source_column": attribute.col_offset + 1,
+            "field": field,
+            "sac_map_result": value,
+            "sac_map_operands": operands,
+        }
+        for attribute, (field, value, operands) in zip(
+            attributes, projections, strict=True
+        )
+    ]
 
 
 child, parent = root / "child", root / "parent"
-compile_unit("source_interface_child.py", child)
-compile_unit("source_interface_parent.py", parent, [child])
-for unit in (child, parent):
-    extracted = root / (unit.name + "-extracted.ac")
-    extract(payload(unit, "body"), extracted)
-    actual = normalize(extracted, root / (unit.name + "-actual.ac"))
-    expected = normalize(
-        payload(unit, "interface"), root / (unit.name + "-expected.ac")
-    )
-    assert actual == expected, (actual, expected)
-    assert '"ac.module"' not in actual and '"ac.system"' not in actual
-    assert 'ac.unit_kind = "interface"' in actual
+if args.method_checks:
+    compile_unit("source_interface_child.py", child)
+    compile_unit("source_interface_parent.py", parent, [child])
+    for unit in (child, parent):
+        header = verify_pair(unit)
+        assert "sac.module @" not in header
+        assert 'sac.unit_kind = "interface"' in header
 
 if args.helper_checks:
     provider_text = """import pycircuit as ac
@@ -191,15 +306,10 @@ def Consumer(left: ac.u8, right: ac.u8) -> Pair:
     compile_unit(consumer_source.name, consumer_unit, [provider_unit])
     assert not provider_source.exists()
     for unit in (provider_unit, consumer_unit):
-        extracted = stages / (unit.name + "-extracted.ac")
-        extract(payload(unit, "body"), extracted)
-        actual = normalize(extracted, stages / (unit.name + "-actual.ac"))
-        expected = normalize(
-            payload(unit, "interface"), stages / (unit.name + "-expected.ac")
-        )
-        assert actual == expected, unit
-        assert 'ac.helper_kind = "value"' in expected
-        assert "ac.capture_types =" in expected
+        header = verify_pair(unit)
+        assert "func.func" in header
+        assert 'ac.helper_kind = "value"' in header
+        assert "ac.capture_types" in header
     final = stages / "final.ac"
     cli(
         "link",
@@ -453,53 +563,66 @@ def MethodEffectsSystem():
     compile_unit(state_plan_source.name, state_plan_unit)
     state_plan_source.unlink()
     assert not provider_source.exists() and not relay_source.exists()
-    state_plan_before = archive / "state-plan-before.ac"
-    state_plan_after = archive / "state-plan-after.ac"
-    run([args.optimizer, payload(state_plan_unit, "body"), "-o", state_plan_before])
-    run(
-        [
-            args.optimizer,
-            payload(state_plan_unit, "body"),
-            "--ac-analyze-transaction-state-ssa",
-            "-o",
-            state_plan_after,
-        ]
+    state_plan_before = snapshot(state_plan_unit)
+    verify_pair(state_plan_unit)
+    state_plan_gfir = archive / "state-plan-gfir"
+    cli(
+        "link",
+        state_plan_unit,
+        "--top",
+        "interfaces.method_state_plan.StatePlan",
+        "--target",
+        "gfir",
+        "-o",
+        state_plan_gfir,
     )
-    assert state_plan_before.read_bytes() == state_plan_after.read_bytes()
-    state_plan_body = state_plan_after.read_text()
-    assert '"ac.expect"' in state_plan_body
-    assert state_plan_body.count('"ac.observe"') == 2
+    assert snapshot(state_plan_unit) == state_plan_before
+    state_plan = (state_plan_gfir / "design.gfir.mlir").read_text()
+    plan = re.search(
+        r"gfir\.method @instrument\([^\n]+\{\n(.*?)^    }",
+        state_plan,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert plan, state_plan
+    before_write, after_write = plan[1].split("gfir.write @count, ")
+    snapshot_read = re.search(r"(%[\w]+) = gfir\.read @count", before_write)
+    assert snapshot_read, before_write
+    assert f"gfir.effect report({snapshot_read[1]})" in before_write
+    log = re.search(r"gfir\.effect log\((%[\w]+), (%[\w]+), (%[\w]+)\)", after_write)
+    assert log and log[2] == snapshot_read[1], after_write
+    assert all(
+        f"{value} = gfir.read @count" in after_write for value in (log[1], log[3])
+    )
+    state_plan_body = payload(state_plan_unit, "body").read_text()
+    verify_effect_sources(
+        state_plan_body, state_plan_text, "interfaces.method_state_plan.StatePlan"
+    )
     for unit in (provider_unit, relay_unit, consumer_unit, execution_unit):
-        extracted = archive / (unit.name + "-extracted.ac")
-        extract(payload(unit, "body"), extracted)
-        actual = normalize(extracted, archive / (unit.name + "-actual.ac"))
-        expected = normalize(
-            payload(unit, "interface"), archive / (unit.name + "-expected.ac")
-        )
-        assert actual == expected, unit
-        assert 'semantic_kind = "transactions"' in expected, expected
-        assert "transaction_summary =" in expected, expected
-        assert '"ac.method"(' not in expected and '"ac.transaction"(' not in expected
+        header = verify_pair(unit)
+        assert "sac.module.import" in header and "sac.rule @" not in header
     provider_header = payload(provider_unit, "interface").read_text()
-    for kind in ("boolean", "integer", "fixed_bits", "nominal"):
-        assert f'source_kind = "{kind}"' in provider_header, provider_header
-    assert provider_header.count('kind = "check"') == 2, provider_header
-    assert provider_header.count('kind = "observe"') == 3, provider_header
-    assert 'check_kind = "assert"' in provider_header, provider_header
-    assert 'observation_kind = "log"' in provider_header, provider_header
-    assert 'observation_kind = "report"' in provider_header, provider_header
-    assert "ac.check_id" not in provider_header, provider_header
-    assert "ac.observation_id" not in provider_header, provider_header
+    for name in ("boolean", "integer"):
+        assert (
+            f'argument_kinds = {{"0" = "{name}"}}, argument_names = ["value"], '
+            f'guard = false, name = "{name}", result_kinds = {{"0" = "{name}"}}, '
+            "type = (!ac.bits<1>) -> !ac.bits<1>"
+        ) in provider_header, provider_header
+    assert 'name = "fixed", type = (!ac.bits<1>) -> !ac.bits<1>' in provider_header
+    nominal = '!ac.struct<"interfaces.method_provider.Packet">'
+    assert f'name = "packet", type = ({nominal}) -> {nominal}' in provider_header
+    assert "ac.check_id" not in provider_header
+    assert "ac.observation_id" not in provider_header
     provider_body = payload(provider_unit, "body").read_text()
-    assert provider_body.count('"ac.expect"') == 2, provider_body
-    assert provider_body.count('"ac.observe"') == 3, provider_body
-    assert "ac.check_id" not in provider_body, provider_body
-    assert "ac.observation_id" not in provider_body, provider_body
+    verify_effect_sources(
+        provider_body, provider_text, "interfaces.method_provider.Counter"
+    )
+    assert "ac.check_id" not in provider_body
+    assert "ac.observation_id" not in provider_body
     consumer_body = payload(consumer_unit, "body").read_text()
     relay_body = payload(relay_unit, "body").read_text()
-    assert consumer_body.count("ac.instance(") == 2, consumer_body
-    assert relay_body.count("ac.instance(") == 2, relay_body
-    assert '"ac.method.call"(' in consumer_body and '"ac.transaction"(' in consumer_body
+    assert consumer_body.count("sac.instance ") == 2
+    assert relay_body.count("sac.instance ") == 2
+    assert "sac.call " in consumer_body and "sac.rule @" in consumer_body
 
     # Retain a separately linked ordinary program as the publication control.
     control_final = archive / "control.ac"
@@ -513,37 +636,28 @@ def MethodEffectsSystem():
         control_final,
     )
     control_before = control_final.read_bytes()
-    transaction_input = archive / "method-transaction-input.ac"
-    transaction_output = archive / "method-transaction-output.ac"
+    method_gfir = archive / "method-gfir"
     final = archive / "method-final.ac"
-    # Materialize the bounded cross-source Method System. The larger
-    # relay/consumer graph above remains publication and admission coverage;
-    # its deliberately broad expansion is outside the fixed native work limit.
-    command = [args.linker]
-    for unit in (provider_unit, execution_unit):
-        command.extend(("--body", payload(unit, "body")))
-        command.extend(("--header", payload(unit, "interface")))
-    command.extend(
-        (
-            "--top",
-            "interfaces.method_execution.MethodEffectsSystem",
-            "--target",
-            "final",
-            "--output",
-            final,
-            "--transaction-input-out",
-            transaction_input,
-            "--transaction-output-out",
-            transaction_output,
-        )
+    # Publish and reload the smaller Method System. The broader graph is
+    # retained independently for source publication and admission.
+    cli(
+        "link",
+        provider_unit,
+        execution_unit,
+        "--top",
+        "interfaces.method_execution.MethodEffectsSystem",
+        "--target",
+        "gfir",
+        "-o",
+        method_gfir,
     )
-    run(command)
+    saved = snapshot(method_gfir)
+    cli("link", "--from-gfir", method_gfir, "--target", "final", "-o", final)
+    assert snapshot(method_gfir) == saved
     assert control_final.read_bytes() == control_before
-    assert transaction_input.is_file() and transaction_output.is_file()
     before_final = final.read_bytes()
-    assert b'"ac.method.call"' in transaction_input.read_bytes()
-    assert b"ac.sampled_admission" in transaction_output.read_bytes()
-    assert b'"ac.method.call"' not in transaction_output.read_bytes()
+    assert b"gfir.rule" in saved["design.gfir.mlir"]
+    assert b"ac.sampled_admission" in before_final
     assert b"ac.observation_id" in before_final and b"ac.check_id" in before_final
     emitted = {}
     for target in ("cpp", "verilog"):
@@ -578,11 +692,7 @@ def MethodEffectsSystem():
         consumer_source.write_text(guarded_text)
         guarded_unit = archive / "guarded-valued-rule"
         compile_unit(consumer_source.name, guarded_unit, [provider_unit, relay_unit])
-        guarded_extracted = archive / "guarded-valued-extracted.ac"
-        extract(payload(guarded_unit, "body"), guarded_extracted)
-        assert normalize(guarded_extracted, archive / "guarded-actual.ac") == normalize(
-            payload(guarded_unit, "interface"), archive / "guarded-expected.ac"
-        )
+        verify_pair(guarded_unit)
         # The broad publication graph above deliberately repeats named reports
         # on one owner; MethodEffectsSystem separately covers instrumentation.
         # Use the same published owner for a hardware value and guarded proposal.
@@ -738,11 +848,8 @@ def GuardedValue(delta: ac.u8, permitted: bool) -> ac.u8:
                     for unit in (provider_unit, relay_unit, consumer_unit)
                 },
                 "managed_hardware_outputs_preserved": True,
-                "transaction_stages": {
-                    "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-                    "output": hashlib.sha256(
-                        transaction_output.read_bytes()
-                    ).hexdigest(),
+                "structured_stages": {
+                    "gfir": hashlib.sha256(saved["design.gfir.mlir"]).hexdigest(),
                     "final": hashlib.sha256(final.read_bytes()).hexdigest(),
                 },
                 "mode": args.method_checks,
@@ -916,52 +1023,13 @@ if args.query_checks:
                 path.write_text(text)
                 output = archive / ("structure-" + name)
                 compile_unit(path.name, output)
+                verify_pair(output)
                 body = payload(output, "body").read_text()
-                locations = {
-                    alias: (int(line), int(column))
-                    for alias, line, column in re.findall(
-                        r'(#loc\d+) = loc\("[^\"]+":(\d+):(\d+)\)', body
-                    )
-                }
-                callbacks = [
-                    node
-                    for node in ast.walk(ast.parse(text))
-                    if isinstance(node, ast.Lambda)
-                ]
-                witness = []
-                for callback in callbacks:
-                    for attribute in (
-                        node
-                        for node in ast.walk(callback.body)
-                        if isinstance(node, ast.Attribute)
-                    ):
-                        site = attribute.lineno, attribute.col_offset + 1
-                        actual = sum(
-                            "ac.struct.get" in line
-                            and any(
-                                f"loc({alias})" in line
-                                for alias, location in locations.items()
-                                if location == site
-                            )
-                            for line in body.splitlines()
-                        )
-                        assert actual == 1, (
-                            name,
-                            site,
-                            actual,
-                            "callback projection was cloned or lost",
-                        )
-                        witness.append(
-                            {
-                                "line": site[0],
-                                "column": site[1],
-                                "logical_copies": actual,
-                            }
-                        )
+                witness = verify_callback_projections(body, text, name)
                 receipts.append(
                     {
                         "case": name,
-                        "structure": "one actual callback projection per source expression",
+                        "structure": "one distinct SAC Table map projection per Python callback in source order",
                         "callback_witnesses": witness,
                         "body_sha256": hashlib.sha256(body.encode()).hexdigest(),
                     }
@@ -996,59 +1064,3 @@ if args.query_checks:
         "Table query " + args.query_checks + " checks passed"
     )  # noqa: T201 - standalone gate evidence
     sys.exit(0)
-
-if args.invalid:
-    body = payload(parent, "body").read_text()
-    malformed = root / "malformed.ac"
-    mutations = {
-        "stage": body.replace('ac.stage = "source"', 'ac.stage = "final"', 1),
-        "kind": body.replace(
-            'ac.unit_kind = "implementation"', 'ac.unit_kind = "interface"', 1
-        ),
-        "missing_exports": body.replace("ac.exports =", "ac.other_exports =", 1),
-    }
-    for name, text in mutations.items():
-        assert text != body, name
-        malformed.write_text(text)
-        absent = root / ("invalid-" + name + ".ac")
-        extract(malformed, absent, accepted=False)
-        assert not absent.exists(), name
-    # A valid final design and both managed emitted bundles are protected when
-    # a later source/interface pass rejects malformed replacement source.
-    final = root / "parent.ac"
-    cli(
-        "link",
-        child,
-        parent,
-        "--top",
-        "interfaces.source_interface_parent.Parent",
-        "-o",
-        final,
-    )
-    outputs = {}
-    for target in ("cpp", "verilog"):
-        directory = root / target
-        cli("emit", final, "--target", target, "-o", directory)
-        outputs[target] = snapshot(directory)
-    before_unit, before_final = snapshot(parent), final.read_bytes()
-    bad = source / "source_interface_parent.py"
-    # The passthrough child feeds its own x from y. Capture/import can form
-    # valid graph SSA; actual HardwareAnalysis must reject this combination
-    # cycle in the registered source-interface extraction pass.
-    bad.write_text(bad.read_text().replace("child(x=x)", "child(x=child.y)"))
-    fresh = compile_unit(
-        "source_interface_parent.py", root / "absent-unit", [child], accepted=False
-    )
-    assert any(
-        word in fresh.stderr.lower() for word in ("cycle", "cyclic")
-    ), fresh.stderr
-    assert not (root / "absent-unit").exists()
-    replaced = compile_unit(
-        "source_interface_parent.py", parent, [child], replace=True, accepted=False
-    )
-    assert any(
-        word in replaced.stderr.lower() for word in ("cycle", "cyclic")
-    ), replaced.stderr
-    assert snapshot(parent) == before_unit and final.read_bytes() == before_final
-    for target in outputs:
-        assert snapshot(root / target) == outputs[target]

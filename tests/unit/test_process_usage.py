@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 USAGE_TOOL = ROOT / "tools/process_usage.py"
 RESOURCE_TOOL = ROOT / "tools/measure_build_resources.py"
 RESOURCE_TOOLS = ROOT / "tools"
-STEMS = ["types", "leaf", "design_top"]
+STEMS = ["leaf", "design_top"]
 
 
 def _usage_tool():
@@ -52,62 +52,32 @@ def _resource_tool():
 
 
 def _backend_files(target: str, stems: list[str]) -> tuple[list[dict], list[dict]]:
+    common = {"CMakeLists.txt": "cmake", "ports.json": "runtime-glue"}
     if target == "cpp":
-        common = [
-            ("CMakeLists.txt", "cmake"),
-            ("dut.h", "header"),
-            ("model_api.cpp", "runtime-glue"),
-            ("pycircuit_support.hpp", "runtime-glue"),
-            ("pycircuit_system.hpp", "runtime-glue"),
-            ("runner_main.cpp", "runtime-glue"),
-            ("runner_metadata.hpp", "runtime-glue"),
-        ]
-        groups = []
-        for stem in stems:
-            paths = [f"sources/measurement/{stem}.source-map.json"]
-            if stem != "types":
-                paths += [
-                    f"sources/measurement/{stem}.cpp",
-                    f"sources/measurement/{stem}.hpp",
-                ]
-            else:
-                paths += [f"sources/measurement/{stem}.hpp"]
-            groups.append(
-                {
-                    "source": {"package": "measurement", "path": f"{stem}.py"},
-                    "files": paths,
-                }
-            )
+        common.update(
+            {
+                "pycircuit_support.hpp": "runtime-glue",
+                "pycircuit_system.hpp": "runtime-glue",
+            }
+        )
     else:
-        common = [
-            ("CMakeLists.txt", "cmake"),
-            ("design_top.sv", "rtl"),
-            ("rtl_system.hpp", "runtime-glue"),
-            ("runner_bridge.sv", "runtime-glue"),
-            ("runner_main.cpp", "runtime-glue"),
-            ("runner_metadata.hpp", "runtime-glue"),
-        ]
-        groups = []
-        for stem in stems:
-            paths = [f"sources/measurement/{stem}.source-map.json"]
-            if stem != "types":
-                paths += [f"sources/measurement/{stem}.sv"]
-            groups.append(
-                {
-                    "source": {"package": "measurement", "path": f"{stem}.py"},
-                    "files": paths,
-                }
-            )
-    files = [{"path": path, "role": role} for path, role in common]
-    for group in groups:
-        for path in group["files"]:
-            if path.endswith(".cpp") or path.endswith(".sv"):
-                role = "source" if path.endswith(".cpp") else "rtl"
-            elif path.endswith(".source-map.json"):
-                role = "source-map"
-            else:
-                role = "header"
-            files.append({"path": path, "role": role})
+        common["design_top.sv"] = "rtl"
+    files = [{"path": path, "role": role} for path, role in common.items()]
+    groups = []
+    for stem in stems:
+        stem_path = f"sources/measurement/{stem}"
+        owned = {stem_path + ".source-map.json": "source-map"}
+        if target == "cpp":
+            owned.update({stem_path + ".cpp": "source", stem_path + ".hpp": "header"})
+        else:
+            owned[stem_path + ".v"] = "rtl"
+        files.extend({"path": path, "role": role} for path, role in owned.items())
+        groups.append(
+            {
+                "source": {"package": "measurement", "path": f"{stem}.py"},
+                "files": list(owned),
+            }
+        )
     return files, groups
 
 
@@ -337,8 +307,8 @@ def test_backend_inventory_rejects_duplicate_or_unlisted_group_paths(
     ("target", "missing_path"),
     [
         ("cpp", "CMakeLists.txt"),
-        ("verilog", "runner_bridge.sv"),
-        ("verilog", "sources/measurement/design_top.sv"),
+        ("verilog", "ports.json"),
+        ("verilog", "sources/measurement/design_top.v"),
     ],
 )
 def test_backend_inventory_rejects_missing_top_level_and_rtl_outputs(
@@ -373,7 +343,7 @@ def test_backend_inventory_rejects_symlinked_receipt_output(tmp_path: Path) -> N
     _write_backend_fixture(build / "cpp", "cpp")
     target = build / "cpp" / "sources/measurement/leaf.source-map.json"
     target.unlink()
-    target.symlink_to(build / "cpp" / "dut.h")
+    target.symlink_to(build / "cpp" / "pycircuit_system.hpp")
 
     with pytest.raises(RuntimeError, match="leaf.source-map.json"):
         tool._validate_backend_inventory(build, STEMS, None)

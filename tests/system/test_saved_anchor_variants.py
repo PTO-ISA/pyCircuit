@@ -1,4 +1,4 @@
-"""Saved graph variants preserve provider identity and compact storage families."""
+"""Saved Structured GFIR preserves provider identity and compact storage."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 import shutil
 
 import pytest
-from test_saved_anchor import _tree
+from test_public_emit import _tree
 from test_source_system_execution import (
     FIXTURE,
     _bundle,
@@ -22,14 +22,12 @@ from test_source_system_execution import (
 pytestmark = pytest.mark.system
 
 
-def _refine_and_observe(anchor, root, event, expected):
-    before = _tree(anchor)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+def _refine_and_observe(package, root, event, expected):
+    before = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
     final = root / "final.ac"
     _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
     )
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     transcripts = []
@@ -58,11 +56,11 @@ def _refine_and_observe(anchor, root, event, expected):
             transcripts.append([row for row in records if row["kind"] != "result"])
     assert transcripts[0] == transcripts[1] == transcripts[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert _tree(anchor) == before
+    assert _tree(package) == before
     return final
 
 
-def test_same_provider_keeps_immutable_source_and_distinct_caller_variants(tmp_path):
+def test_saved_read_and_write_keep_one_provider_definition(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     for filename in (
@@ -72,29 +70,32 @@ def test_same_provider_keeps_immutable_source_and_distinct_caller_variants(tmp_p
     ):
         shutil.copy2(FIXTURE / filename, source)
     provider = tmp_path / "provider"
-    _ok(_compile(source, "anchor_variant_provider.py", provider))
+    _ok(_compile(source, "anchor_variant_provider.py", provider, ir="sac"))
     provider_bytes = _tree(provider)
     provider_receipt = json.loads((provider / "unit.json").read_text())
     provider_body = provider / provider_receipt["files"]["body"]
     # Both consumers compile against the same immutable provider interface.
     (source / "anchor_variant_provider.py").unlink()
-    hidden_body = tmp_path / "hidden-body.ac"
+    hidden_body = tmp_path / "hidden-body.sac"
     provider_body.rename(hidden_body)
     consumers = []
     try:
         for kind in ("read", "write"):
             consumer = tmp_path / (kind + "-unit")
-            _ok(_compile(source, f"anchor_variant_{kind}.py", consumer, [provider]))
+            _ok(
+                _compile(
+                    source, f"anchor_variant_{kind}.py", consumer, [provider], ir="sac"
+                )
+            )
             consumers.append(consumer)
     finally:
         hidden_body.rename(provider_body)
-    anchors = []
-    definitions = []
+    packages = []
     signatures = []
     for kind, top, consumer in zip(
         ("read", "write"), ("ReadCounter", "WriteCounter"), consumers, strict=True
     ):
-        anchor = tmp_path / (kind + "-anchor")
+        package = tmp_path / (kind + "-structured")
         _ok(
             _cli(
                 "link",
@@ -102,95 +103,90 @@ def test_same_provider_keeps_immutable_source_and_distinct_caller_variants(tmp_p
                 str(consumer),
                 "--top",
                 f"checks.anchor_variant_{kind}.{top}",
+                "--ir",
+                "structured",
                 "--target",
-                "anchor",
+                "gfir",
                 "-o",
-                str(anchor),
+                str(package),
             )
         )
         assert _tree(provider) == provider_bytes
-        manifest = json.loads((anchor / "anchor.json").read_text())
-        owned = [
-            row
-            for row in manifest["definitions"]
-            if row["source"]
-            == {"package": "checks", "path": "anchor_variant_provider.py"}
-        ]
-        assert len(owned) == 1
-        definition = owned[0]
-        spec = (anchor / definition["spec"]).read_text()
-        body = (anchor / definition["body"]).read_bytes()
-        assert hashlib.sha256(spec.encode()).hexdigest() == definition["spec_sha256"]
-        assert hashlib.sha256(body).hexdigest() == definition["body_sha256"]
-        signatures.append(
-            tuple(
-                re.search(rf"{name} = (\[[^\]]*\])", spec).group(1)
-                for name in ("input_names", "output_names")
+        manifest = json.loads((package / "gfir.json").read_text())
+        assert (
+            manifest["sources"].count(
+                {"source": {"package": "checks", "path": "anchor_variant_provider.py"}}
             )
+            == 1
         )
-        definitions.append(definition)
-        anchors.append(anchor)
-    assert definitions[0]["definition"] == definitions[1]["definition"]
-    assert (
-        signatures[0] != signatures[1]
-    ), "actual caller demands must change routed ports"
-    for identity in ("variant_id", "spec_sha256", "body_sha256"):
-        assert definitions[0][identity] != definitions[1][identity]
+        assembly_bytes = (package / "design.gfir.mlir").read_bytes()
+        assert (
+            manifest["design"]["sha256"] == hashlib.sha256(assembly_bytes).hexdigest()
+        )
+        assembly = assembly_bytes.decode("utf-8")
+        signatures.extend(
+            line
+            for line in assembly.splitlines()
+            if "gfir.module @checks.anchor_variant_provider.Counter(" in line
+        )
+        assert assembly.count("gfir.var @count ") == 1
+        assert 'gfir.call @owner["read"]' in assembly
+        assert ('gfir.call @owner["add"]' in assembly) == (kind == "write")
+        packages.append(package)
+    assert len(signatures) == 2 and signatures[0] == signatures[1]
     assert _tree(provider) == provider_bytes
     for directory in (source, provider, *consumers):
         shutil.rmtree(directory)
-    for kind, anchor, expected in zip(
+    for kind, package, expected in zip(
         ("read", "write"),
-        anchors,
+        packages,
         ([(7,), (7,), (7,)], [(7, 10, 7), (10, 13, 7), (13, 16, 7)]),
         strict=True,
     ):
         root = tmp_path / (kind + "-reload")
         root.mkdir()
         portable = root / "portable"
-        shutil.copytree(anchor, portable)
-        shutil.rmtree(anchor)
+        shutil.copytree(package, portable)
+        shutil.rmtree(package)
         _refine_and_observe(portable, root, "anchor " + kind, expected)
 
 
-def test_saved_anchor_keeps_table_state_compact_through_refinement(tmp_path):
+def test_saved_gfir_keeps_table_state_compact_through_refinement(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     filename = "anchor_collection_bench.py"
     shutil.copy2(FIXTURE / filename, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit))
-    anchor = tmp_path / "anchor"
+    _ok(_compile(source, filename, unit, ir="sac"))
+    package = tmp_path / "structured"
     _ok(
         _cli(
             "link",
             str(unit),
             "--top",
             "checks.anchor_collection_bench.ExerciseAnchorCollection",
+            "--ir",
+            "structured",
             "--target",
-            "anchor",
+            "gfir",
             "-o",
-            str(anchor),
+            str(package),
         )
     )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert len(manifest["definitions"]) == 1
-    body = (anchor / manifest["definitions"][0]["body"]).read_text()
-    # Routing represents a persistent Table as one logical state. This checks
-    # compact state refinement, not a retained native ac.collection in the anchor.
-    states = [line for line in body.splitlines() if '"gfir.state"(' in line]
+    body = (package / "design.gfir.mlir").read_text()
+    assert body.count("gfir.module ") == 1
+    states = [line for line in body.splitlines() if "gfir.var " in line]
     assert len(states) == 2  # One four-lane state plus the scalar position.
-    table_states = [line for line in states if 'instance_name = "rows"' in line]
+    table_states = [line for line in states if "gfir.var @rows " in line]
     assert len(table_states) == 1
     assert re.search(r"!ac.table<\[.*#ac.math_int<4>", table_states[0])
-    assert not re.search(r'instance_name = "rows[._\[]', body)
     shutil.rmtree(source)
     shutil.rmtree(unit)
     root = tmp_path / "reload"
     root.mkdir()
     portable = root / "portable"
-    shutil.copytree(anchor, portable)
-    shutil.rmtree(anchor)
+    shutil.copytree(package, portable)
+    shutil.rmtree(package)
     expected = [
         (0, 2, 5, 2, 2, 2),
         (1, 2, 5, 5, 2, 2),

@@ -16,7 +16,7 @@ def main():
     p.add_argument("--prefix", type=Path, required=True)
     p.add_argument("--programs", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--ir", choices=["acir", "structured"], default="acir")
+    p.add_argument("--ir", choices=["structured", "acir"], default="structured")
     p.add_argument("--case", action="append")
     p.add_argument("--target", action="append", choices=["cpp", "verilog"])
     p.add_argument("--strategy", action="append", choices=["functional", "timing"])
@@ -27,14 +27,10 @@ def main():
         help="Select existing latency/reset scenarios without changing them",
     )
     a = p.parse_args()
+    strategies = a.strategy or ["timing", "functional"]
+    build_dir = a.output / "build"
     if a.ir == "structured":
-        if a.strategy and "functional" in a.strategy:
-            p.error("structured RV32I verification requires the timing strategy")
-        strategies = ["timing"]
-        build_dir = a.output / "build" / "structured"
-    else:
-        strategies = a.strategy or ["timing", "functional"]
-        build_dir = a.output / "build"
+        build_dir /= "structured"
     targets = a.target or ["cpp", "verilog"]
     a.prefix = a.prefix.resolve()
     a.programs = a.programs.resolve()

@@ -8,7 +8,6 @@ import os
 import shutil
 
 import pytest
-from test_saved_anchor import _save_manifest
 from test_source_system_execution import (
     _assert_closed_observation_identities,
     _bundle,
@@ -408,7 +407,7 @@ def Invalid(value: ac.u8) -> ac.u8:
     assert not (tmp_path / "unit" / "unit.json").exists()
 
 
-def test_retired_after_cannot_return_through_saved_anchor_or_final_metadata(tmp_path):
+def test_retired_after_cannot_return_through_saved_gfir_or_final_metadata(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     (source / "counter.py").write_text(
@@ -424,65 +423,47 @@ def Counter():
         ac.log("info", "current", count)
 """
     )
-    unit, anchor, final = tmp_path / "unit", tmp_path / "anchor", tmp_path / "final.ac"
-    _ok(_compile(source, "counter.py", unit))
+    unit = tmp_path / "unit"
+    package = tmp_path / "gfir"
+    final = tmp_path / "final.ac"
+    _ok(_compile(source, "counter.py", unit, ir="sac"))
     _ok(
         _cli(
             "link",
+            "--ir",
+            "structured",
             str(unit),
             "--top",
             "checks.counter.Counter",
             "--target",
-            "anchor",
+            "gfir",
             "-o",
-            str(anchor),
+            str(package),
         )
     )
     _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
     )
     original = final.read_bytes()
     shutil.rmtree(source)
     shutil.rmtree(unit)
 
-    for location, field in (
-        ("graph", "ac.after"),
-        ("graph", "ac.callable_after"),
-        ("header", "after"),
-        ("header", "callable_after"),
-    ):
-        bad = tmp_path / f"{location}-{field}"
-        shutil.copytree(anchor, bad)
-        manifest = json.loads((bad / "anchor.json").read_text())
-        if location == "graph":
-            relative = "graph.ac"
-            needle = "module attributes {"
-            replacement = needle + f"{field} = [], "
-        else:
-            relative = manifest["sources"][0]["interface"]
-            needle = "registration_entry ="
-            replacement = f"{field} = [], " + needle
-        path = bad / relative
+    for field in ("ac.after", "ac.callable_after"):
+        bad = tmp_path / field
+        shutil.copytree(package, bad)
+        manifest_path = bad / "gfir.json"
+        manifest = json.loads(manifest_path.read_text())
+        path = bad / manifest["design"]["path"]
         text = path.read_text()
+        needle = "module attributes {"
         assert needle in text
-        path.write_text(text.replace(needle, replacement, 1))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        next(row for row in manifest["files"] if row["path"] == relative)[
-            "sha256"
-        ] = digest
-        if location == "graph":
-            manifest["configuration"]["graph_sha256"] = digest
-        else:
-            manifest["sources"][0]["interface_sha256"] = digest
-        # Re-sign the ordinary manifest envelope so rejection proves native
-        # semantic admission, rather than a stale payload checksum.
-        _save_manifest(bad, manifest)
+        path.write_text(text.replace(needle, needle + f"{field} = [], ", 1))
+        manifest["design"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
         for result in (
             _cli(
                 "link",
-                "--from-anchor",
+                "--from-gfir",
                 str(bad),
                 "--target",
                 "final",
@@ -493,21 +474,15 @@ def Counter():
             _run(
                 [
                     os.environ["PYCIRCUIT_LINKER"],
-                    "--from-anchor",
+                    "--design",
                     str(bad),
                     "--verify-only",
                 ]
             ),
         ):
             assert result.returncode != 0, result.stdout + result.stderr
-            # callable_after is an extra autonomous-row key, so the closed
-            # schema rejects it before the retired-ordering semantic check.
-            category = (
-                "transaction summary has missing or extra fields"
-                if location == "header" and field == "callable_after"
-                else "after"
-            )
-            assert category in result.stderr.lower(), result.stderr
+            assert "retired callable order in structured package" in result.stderr
+            assert field in result.stderr
         assert final.read_bytes() == original
 
     text = original.decode()
@@ -521,8 +496,7 @@ def Counter():
         )
         bad = tmp_path / f"final-{field}.ac"
         bad.write_text(text.replace(needle, replacement, 1))
-        # The final package retains its authentic anchor provenance. It must
-        # still revalidate retired scheduling metadata on direct native load.
+        # Direct final admission must also catch obsolete scheduling metadata.
         result = _run(
             [os.environ["PYCIRCUIT_LINKER"], "--design", str(bad), "--verify-only"]
         )

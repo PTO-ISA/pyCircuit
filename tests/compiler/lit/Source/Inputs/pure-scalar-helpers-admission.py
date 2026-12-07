@@ -21,8 +21,8 @@ def Top(value: {value_type}) -> Result:
 def admission_cases():
     cases = []
 
-    def add(name, text, categories):
-        cases.append({"name": name, "text": text, "categories": categories})
+    def add(name, text, categories, *, stage="sac"):
+        cases.append({"name": name, "text": text, "categories": categories, "stage": stage})
 
     identity = "def helper(value: u8) -> u8:\n    return value\n"
     for name, expression, categories in (
@@ -246,6 +246,7 @@ def admission_cases():
         "expanded_body_budget",
         design(dag, "level13(value)"),
         ("budget", "occurrence", "work", "storage"),
+        stage="gfir",
     )
     max_width = 64 * 1048576
     add(
@@ -270,7 +271,7 @@ def admission_cases():
     )
     cases.extend(named_map_admission_cases())
     cases.extend(ordinary_contract_cases())
-    cases.extend(loop_contract_cases())
+    cases.extend(case for case in loop_contract_cases() if not case.get("accepted"))
     cases.extend(aggregate_fact_admission_cases())
     return cases
 
@@ -459,13 +460,14 @@ def positive_controls():
     ):
         controls.append({"name": name, "text": design(identity.replace("return value", body))})
     controls.extend(aggregate_fact_controls())
+    controls.extend(case for case in loop_contract_cases() if case.get("accepted"))
     # Repeated calls register distinct transactions under the current Rule
     # contract. Retain the old rejection fixture as an acceptance/count oracle.
     controls.append({
         "name": "duplicate_autonomous_registration",
         "text": PRELUDE + "@rule\ndef helper(value: u8) -> u8:\n    return value\n@struct\nclass Result:\n    value: u8\n@module\ndef Top(value: u8) -> Result:\n    first = helper(value)\n    second = helper(value)\n    return Result(value=first)\n",
-        "expected_source_transactions": 2,
-        "expected_final_rules": 2,
+        "expected_source_rules": 2,
+        "expected_gfir_rules": 2,
     })
     return controls
 
@@ -626,6 +628,7 @@ def loop_contract_cases():
     ):
         text = design(identity.replace("return value", body + "\n    return value"))
         rows.append({"name": "helper_loop_" + name, "text": text,
+                     "accepted": name in ("nested", "zero_trip_nested"),
                      "categories": ("bounded", "loop", "for", "range", "pure helper", "unsupported", "unresolved", "unknown")})
     for trips in (0, 1):
         rows.append({"name": f"helper_loop_unbound_binder_{trips}",
@@ -638,7 +641,7 @@ def loop_contract_cases():
     # Each loop's body is valid, but the single invocation ledger also accounts
     # for their combined expansion. This is deliberately a small source file.
     repeated = "\n    ".join("for index in range(400):\n        value = value + 1" for _ in range(24))
-    rows.append({"name": "helper_loop_cumulative_budget", "text": design(identity.replace("return value", repeated + "\n    return value")), "categories": ("budget", "occurrence", "work", "storage", "slot", "operation")})
+    rows.append({"name": "helper_loop_cumulative_budget", "stage": "final", "text": design(identity.replace("return value", repeated + "\n    return value")), "categories": ("budget", "occurrence", "work", "storage", "slot", "operation")})
     for name, body, extra in (
         ("zero_trip_rule", "for index in range(0):\n        tick(value)", "@rule\ndef tick(value: u8) -> u8:\n    return value\n"),
         ("zero_trip_allocation", "for index in range(0):\n        allocated = Child(value)", "@module\ndef Child(value: u8) -> u8:\n    return value\n"),
