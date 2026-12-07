@@ -39,6 +39,15 @@ def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
   let hasVerifier = 1;
 }
 
+def GFIR_RegisterOp : GFIR_Op<"register"> {
+  let summary = "Register driven by explicit graph clock and reset pins";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$type_arguments, DictionaryAttr:$occurrence,
+      Variadic<AnyType>:$inputs);
+  let results = (outs AnyType:$q);
+  let hasVerifier = 1;
+}
+
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";

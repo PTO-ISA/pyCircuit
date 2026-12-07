@@ -7,6 +7,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/DenseMap.h"
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -1094,21 +1095,25 @@ FailureOr<uint64_t> getMemoryIncomingPortCount(ModuleOp module,
 LogicalResult verifyQueueResourceWiring(const HardwareAnalysis &analysis,
     ArrayRef<std::pair<ModuleOp, HardwareBindings>> scopes, SourceCheckBudget &budget) {
   QueueDemandInventory demands;
-  SmallVector<const std::pair<ModuleOp, HardwareBindings> *, 0> verifiedRoots;
-  for (const auto &entry : scopes) {
-    const auto &[module, bindings] = entry;
-    if (failed(budget.debit(1, module))) return failure();
+  std::map<Operation *, SmallVector<const HardwareBindings *, 0>> verifiedRoots;
+  for (const auto &[module, bindings] : scopes) {
+    if (failed(budget.debit(
+            SourceCheckBudget::orderedLookupCost(verifiedRoots.size()), module)))
+      return failure();
+    auto found = verifiedRoots.find(module);
     bool verified = false;
-    for (const auto *prior : verifiedRoots) {
-      if (failed(budget.debit(1, module))) return failure();
-      if (prior->first != module) continue;
-      if (failed(budget.debit(SourceCheckBudget::add(
-              SourceCheckBudget::bindings(bindings),
-              SourceCheckBudget::bindings(prior->second)), module)))
-        return failure();
-      if (sameHardwareBindings(prior->second, bindings)) {
-        verified = true;
-        break;
+    if (found != verifiedRoots.end()) {
+      const uint64_t bindingCost = SourceCheckBudget::bindings(bindings);
+      for (const HardwareBindings *prior : found->second) {
+        if (failed(budget.debit(SourceCheckBudget::add(
+                1, SourceCheckBudget::add(
+                       bindingCost, SourceCheckBudget::bindings(*prior))),
+                                module)))
+          return failure();
+        if (sameHardwareBindings(*prior, bindings)) {
+          verified = true;
+          break;
+        }
       }
     }
     if (verified) continue;
@@ -1117,10 +1122,18 @@ LogicalResult verifyQueueResourceWiring(const HardwareAnalysis &analysis,
                                 demands).run())) return failure();
     // Only a complete proof establishes this exact module/binding root.
     // Descendant visits do not establish an independently checked child root.
-    if (failed(budget.debit(SourceCheckBudget::add(
-            1, SourceCheckBudget::bytes(sizeof(&entry))), module)))
+    uint64_t proofCost = SourceCheckBudget::add(
+        1, SourceCheckBudget::bytes(sizeof(&bindings)));
+    if (found == verifiedRoots.end())
+      proofCost = SourceCheckBudget::add(
+          proofCost, SourceCheckBudget::orderedInsertCost(
+                         verifiedRoots.size(),
+                         sizeof(decltype(verifiedRoots)::value_type)));
+    if (failed(budget.debit(proofCost, module)))
       return failure();
-    verifiedRoots.push_back(&entry);
+    if (found == verifiedRoots.end())
+      found = verifiedRoots.try_emplace(module).first;
+    found->second.push_back(&bindings);
   }
   return success();
 }

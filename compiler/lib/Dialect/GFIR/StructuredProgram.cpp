@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/HardwareValueAvailability.h"
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "mlir/IR/Verifier.h"
@@ -27,12 +28,39 @@ LogicalResult verifyAttributes(Operation *op, ArrayRef<StringRef> allowed) {
 bool isCombinational(Operation *op) {
   return ac::detail::isStrictBitsOperation(op) ||
          isa<ac::BitsConstantOp, ac::BitsConstant4Op, ac::BitsSelectOp,
-             ac::StructCreateOp, ac::StructGetOp>(op);
+             ac::StructCreateOp, ac::StructGetOp, ac::EnumCreateOp,
+             ac::EnumToBitsOp, ac::EnumFromBitsOp>(op);
+}
+
+LogicalResult verifyValueOperation(const ac::HardwareAnalysis &hardware,
+                                  Operation *op, StringRef scope) {
+  if (auto view = dyn_cast<ac::TableViewOp>(op)) {
+    auto input = cast<ac::TableType>(view.getInput().getType());
+    if (view.getKind() != "reshape" &&
+        (view.getKind() != "rotate" || input.getShape().size() != 1))
+      return view.emitOpError("structured GFIR supports reshapes and rank-one rotations");
+  } else if (!isCombinational(op) &&
+             !isa<ac::TableCreateOp, ac::TableIndexOp, ac::TableReadOp,
+                  ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp,
+                  ac::TableMatchOp, ac::TableChooseOp>(op)) {
+    return op->emitOpError() << "operation is unavailable in " << scope;
+  }
+  if (failed(hardware.verifyResolvedOperation(op, {})))
+    return failure();
+  if (isa<ac::TableMapOp, ac::TableMatchOp>(op))
+    for (Operation &row : op->getRegion(0).front().without_terminator()) {
+      if (!isCombinational(&row))
+        return row.emitOpError("GFIR Table rows require pure value operations");
+      if (failed(hardware.verifyResolvedOperation(&row, {})))
+        return failure();
+    }
+  return success();
 }
 
 bool isStructuredLeaf(Type type) {
   if (auto table = dyn_cast<ac::TableType>(type))
-    return table.getShape().size() == 1 && isa<ac::BitsType>(table.getElementType());
+    return table.getShape().size() == 1 &&
+           isa<ac::BitsType, ac::StructType, ac::EnumType>(table.getElementType());
   return isa<ac::BitsType, ac::EnumType>(type);
 }
 
@@ -53,7 +81,6 @@ bool matchesSignature(CallOp call, FunctionType type) {
 } // namespace detail
 namespace {
 
-using detail::isCombinational;
 using detail::verifyAttributes;
 
 struct InstancePath {
@@ -318,6 +345,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     }
     instances.try_emplace(instance.getSymName(), instance);
   }
+  llvm::StringSet<> registers;
   for (Operation &op : *body) {
     if (isa<InstanceOp>(op) ||
         (clocked && isa<VarOp, MethodOp, RuleOp, ReadOp>(op)))
@@ -329,6 +357,42 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     }
     if (isa<YieldOp>(op)) {
       if (failed(verifyAttributes(&op, {})))
+        return failure();
+      continue;
+    }
+    if (auto reg = dyn_cast<RegisterOp>(op)) {
+      if (failed(verifyAttributes(reg, {"instance_name", "callee",
+                                        "type_arguments", "occurrence"})))
+        return failure();
+      if (!registers.insert(reg.getInstanceName()).second ||
+          instances.contains(reg.getInstanceName()))
+        return reg.emitOpError("explicit register instance name is repeated");
+      auto imported = dyn_cast_or_null<ac::ModuleImportOp>(
+          hardware.lookupDefinition(reg.getCallee()));
+      if (!ac::detail::isExplicitRegisterImport(imported))
+        return reg.emitOpError("requires a canonical DFF/DFFE declaration");
+      auto signature = imported.getFunctionType();
+      if (reg.getInputs().size() != signature.getNumInputs())
+        return reg.emitOpError("explicit register requires all declared pins");
+      auto bindings = hardware.bindCallee(
+          imported, Builder(reg.getContext()).getArrayAttr({}),
+          reg.getTypeArguments(), {}, reg);
+      if (failed(bindings))
+        return failure();
+      auto check = [&](Type actual, Type formal) -> LogicalResult {
+        auto expected = hardware.resolveType(formal, *bindings, reg);
+        if (failed(expected))
+          return failure();
+        if (!ac::areEquivalentHardwareTypes(actual, *expected))
+          return reg.emitOpError("explicit register pin type differs from its declaration");
+        return success();
+      };
+      for (auto [input, type] :
+           llvm::zip_equal(reg.getInputs(), signature.getInputs()))
+        if (failed(check(input.getType(), type)))
+          return failure();
+      if (failed(check(reg.getQ().getType(), signature.getResult(0))) ||
+          failed(hardware.verifyResolvedOperation(reg, {})))
         return failure();
       continue;
     }
@@ -352,23 +416,9 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return failure();
       continue;
     }
-    if (auto view = dyn_cast<ac::TableViewOp>(op)) {
-      auto input = cast<ac::TableType>(view.getInput().getType());
-      if (view.getKind() != "rotate" || input.getShape().size() != 1 ||
-          !isa<ac::BitsType>(input.getElementType()))
-        return view.emitOpError("structured GFIR supports rank-one rotations of Bits rows");
-    } else if (!isCombinational(&op) &&
-               !isa<ac::TableGetOp, ac::TableSplatOp, ac::TableMapOp>(op))
-      return op.emitOpError("operation is unavailable in the structured GFIR graph");
-    if (failed(hardware.verifyResolvedOperation(&op, {})))
+    if (failed(detail::verifyValueOperation(hardware, &op,
+                                            "the structured GFIR graph")))
       return failure();
-    if (auto map = dyn_cast<ac::TableMapOp>(op))
-      for (Operation &row : map.getBody().front().without_terminator()) {
-        if (!isCombinational(&row))
-          return row.emitOpError("GFIR Table map rows require pure scalar operations");
-        if (failed(hardware.verifyResolvedOperation(&row, {})))
-          return failure();
-      }
   }
   for (auto instance : body->getOps<InstanceOp>())
     if (!bound.contains(instance))
@@ -642,16 +692,38 @@ LogicalResult Analyzer::addValue(StructuredDefinition &definition, Value value) 
   if (failed(leaves) || leaves->empty())
     return failure();
   auto &ids = definition.valueWires[value];
+  auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
   for (const auto &leaf : *leaves) {
     if (!detail::isStructuredLeaf(leaf.type) || leaf.width == 0 ||
         leaf.width > std::numeric_limits<unsigned>::max() - leaf.low)
       return site->emitOpError("structured value has an unsupported packed leaf");
-    if (failed(budget.debit(1 + leaf.path.size(), site)))
+    auto add = [&](ac::FieldPath path, bool tableField) -> LogicalResult {
+      if (failed(budget.debit(1 + path.size(), site)))
+        return failure();
+      ids.push_back(definition.wires.size());
+      definition.wires.push_back(
+          {{value, std::move(path)}, unsigned(leaf.low), unsigned(leaf.width),
+           leaf.type, {}, {}, {}, {}, {}, {}, tableField});
+      return success();
+    };
+    auto table = dyn_cast<ac::TableType>(leaf.type);
+    if (!table || !isa<ac::StructType>(table.getElementType())) {
+      if (failed(add(leaf.path, false)))
+        return failure();
+      continue;
+    }
+    // A Table is one packed value, but the shared dependency rules follow
+    // each logical field within its rows. The packed representation stays
+    // unchanged, including when a Table is itself a field of another Struct.
+    auto fields = hardware.getFieldPaths(table, {}, site, debit);
+    if (failed(fields) || fields->empty())
       return failure();
-    ids.push_back(definition.wires.size());
-    definition.wires.push_back(
-        {{value, leaf.path}, unsigned(leaf.low), unsigned(leaf.width), leaf.type,
-         {}, {}, {}, {}, {}, {}});
+    for (const auto &field : *fields) {
+      ac::FieldPath path = leaf.path;
+      llvm::append_range(path, field);
+      if (failed(add(std::move(path), true)))
+        return failure();
+    }
   }
   return success();
 }
@@ -660,22 +732,22 @@ FailureOr<SmallVector<ac::WireEndpoint>>
 Analyzer::dependencies(ac::WireEndpoint endpoint) {
   auto debit = [&](uint64_t units, Operation *op) { return budget.debit(units, op); };
   auto edges = hardware.getDependencies(endpoint.value, endpoint.path, {}, debit);
-  auto map = endpoint.value.getDefiningOp<ac::TableMapOp>();
-  if (failed(edges) || !map)
+  auto *regionOp = endpoint.value.getDefiningOp();
+  if (failed(edges) || !isa_and_nonnull<ac::TableMapOp, ac::TableMatchOp>(regionOp))
     return edges;
-  // The shared dependency query follows TableMap results to the row SSA.
+  // The shared dependency query follows these results to the row SSA.
   // Walk those endpoints until reaching the enclosing module graph again.
   SmallVector<ac::WireEndpoint> result;
   llvm::DenseMap<Value, SmallVector<ac::FieldPath>> visited;
   while (!edges->empty()) {
     auto edge = edges->pop_back_val();
     auto &paths = visited[edge.value];
-    if (failed(budget.debit(1 + paths.size() + edge.path.size(), map)))
+    if (failed(budget.debit(1 + paths.size() + edge.path.size(), regionOp)))
       return failure();
     if (llvm::is_contained(paths, edge.path))
       continue;
     paths.push_back(edge.path);
-    if (edge.value.getParentBlock() == map->getBlock()) {
+    if (edge.value.getParentBlock() == regionOp->getBlock()) {
       result.push_back(std::move(edge));
       continue;
     }
@@ -901,6 +973,9 @@ LogicalResult Analyzer::analyzeAvailability(
     }
     return success();
   };
+  for (auto reg : body.getOps<RegisterOp>())
+    if (failed(checkInputs(reg, reg.getInputs())))
+      return failure();
   for (auto call : body.getOps<CallOp>()) {
     if (call.getInterfaceAttr()) {
       if (failed(checkInputs(call, call.getInputs())))
@@ -1053,6 +1128,8 @@ LogicalResult Analyzer::analyzeAvailability(
     unsigned port = output.port.port;
     if (!mixedPorts.test(port) || !used->second.test(port))
       continue;
+    if (definition.wires[output.wire].tableField)
+      return module.emitOpError("a partially available Table requires an explicit field projection");
     const auto &sources = wireSources[output.wire];
     if (failed(budget.debit(1 + output.port.path.size() + sources.size(), module)))
       return failure();
@@ -1226,7 +1303,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       unsigned rule = rules.lookup(output.getRuleAttr().getValue());
       wire.ruleResult = std::pair(rule, unsigned(output.getOrdinalAttr().getInt()));
       wire.dependencies.push_back(definition.wires.size() + rule);
-    } else if (op) {
+    } else if (op && !isa<RegisterOp>(op)) {
       auto computed = dependencies(endpoint);
       if (failed(computed))
         return failure();
@@ -1369,8 +1446,29 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
 }
 
 FailureOr<StructuredProgram> Analyzer::run() {
-  if (failed(mlir::verify(package)) || failed(verifyAttributes(package, {"gfir.contract"})))
+  if (failed(mlir::verify(package)) ||
+      failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
+                                        "gfir.execution_model", "ac.source_units"})))
     return failure();
+  if (Attribute raw = package->getAttr("gfir.profile")) {
+    auto profile = dyn_cast<StringAttr>(raw);
+    if (!profile || profile.getValue() != "pycircuit-v1")
+      return package.emitOpError("unsupported structured GFIR profile");
+  }
+  if (Attribute raw = package->getAttr("ac.source_units")) {
+    auto inventory = dyn_cast<ArrayAttr>(raw);
+    if (!inventory)
+      return package.emitOpError("ac.source_units must be an array");
+    for (Attribute entry : inventory) {
+      auto owner = dyn_cast<DictionaryAttr>(entry);
+      if (!owner)
+        return package.emitOpError("ac.source_units must contain SourceOwners");
+      if (failed(budget.debit(1, package)) ||
+          failed(ac::detail::verifySourceOwner(
+              owner, [&] { return package.emitOpError(); })))
+        return failure();
+    }
+  }
   auto contract = package->getAttrOfType<IntegerAttr>("gfir.contract");
   if (!contract || !contract.getType().isSignlessInteger(64) || contract.getInt() != 1)
     return package.emitOpError("structured GFIR requires gfir.contract = 1 : i64");
@@ -1440,6 +1538,11 @@ FailureOr<StructuredProgram> Analyzer::run() {
     } else if (isa<ac::StructOp, ac::EnumOp>(op)) {
       if (failed(hardware.verifyResolvedOperation(&op, {})))
         return failure();
+    } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
+      if (!ac::detail::isExplicitRegisterImport(imported))
+        return imported.emitOpError("only explicit DFF/DFFE declarations are allowed");
+      if (failed(hardware.verifyImport(imported)))
+        return failure();
     } else if (auto primitive = dyn_cast<PrimitiveOp>(op)) {
       if (!detail::hasGeneratedDomain(result.root) && explicitInputs.empty())
         return primitive.emitOpError("native declarations require a clocked root");
@@ -1477,6 +1580,30 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  if (Attribute raw = package->getAttr("gfir.execution_model")) {
+    auto model = dyn_cast<DictionaryAttr>(raw);
+    auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
+    auto stateOutput = model ? model.getAs<IntegerAttr>("state_output")
+                             : IntegerAttr();
+    auto signature = top.getFunctionType();
+    const auto &rootDefinition = result.definitions[result.rootIndex];
+    if (!model || model.size() != 2 || !profile ||
+        profile.getValue() != "clocked_fixedpoint_v1" || !stateOutput ||
+        !stateOutput.getType().isSignlessInteger(64) ||
+        stateOutput.getInt() < 0 || stateOutput.getInt() >= 2 ||
+        result.root.getKind() != "module" ||
+        !detail::hasGeneratedDomain(result.root) || !rootDefinition.clocked ||
+        signature.getNumInputs() != 1 || signature.getNumResults() != 2)
+      return result.root.emitOpError(
+          "inconsistent clocked fixed-point execution model");
+    const auto &states = rootDefinition.clocked->variables;
+    auto *yield = top.getBody().front().getTerminator();
+    auto read = yield->getOperand(stateOutput.getInt()).getDefiningOp<ReadOp>();
+    if (states.size() != 1 || !read ||
+        read.getStateAttr().getValue() != SymbolTable::getSymbolName(states.front()).getValue())
+      return top.emitOpError("fixed-point state output must read the sole whole state cell");
+    result.executionModel = model;
+  }
   if (result.root.getFunctionalStepAttr()) {
     auto plan = analyzeAtomicStep(result.root, result.definitions[result.rootIndex], hardware);
     if (failed(plan))

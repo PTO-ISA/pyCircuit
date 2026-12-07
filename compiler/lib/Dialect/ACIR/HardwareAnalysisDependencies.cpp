@@ -43,6 +43,11 @@ struct Engine {
   // A result depends on the definition and its full binding environment, not on
   // the parent occurrence. Keep it only for this immutable analysis traversal.
   std::multimap<Operation *, CompletedModule> completed;
+  struct CompletedImport {
+    HardwareBindings bindings;
+    SmallVector<OutputDependency> dependencies;
+  };
+  std::multimap<Operation *, CompletedImport> importedSummaries;
   FailureOr<const CompletedModule *>
   findCompleted(ModuleOp module, const HardwareBindings &bindings,
                 Operation *site) const {
@@ -328,6 +333,34 @@ struct Engine {
     }
     return out;
   }
+  FailureOr<ArrayRef<OutputDependency>>
+  boundImportSummary(ModuleImportOp imported, const HardwareBindings &bindings) {
+    if (failed(charge(Budget::orderedLookupCost(importedSummaries.size()),
+                      imported)))
+      return failure();
+    for (auto it = importedSummaries.lower_bound(imported);
+         it != importedSummaries.end() && it->first == imported; ++it) {
+      const auto &cached = it->second;
+      uint64_t cost = Budget::add(Budget::bindings(bindings),
+                                  Budget::bindings(cached.bindings));
+      if (failed(charge(Budget::add(1, cost), imported)))
+        return failure();
+      if (detail::sameHardwareBindings(cached.bindings, bindings))
+        return ArrayRef<OutputDependency>(cached.dependencies);
+    }
+    auto dependencies = summary(imported, bindings);
+    if (failed(dependencies))
+      return failure();
+    using Entry = decltype(importedSummaries)::value_type;
+    uint64_t insert =
+        Budget::orderedInsertCost(importedSummaries.size(), sizeof(Entry));
+    if (failed(charge(Budget::add(insert, Budget::bindings(bindings)), imported)))
+      return failure();
+    auto it = importedSummaries.emplace(
+        imported, CompletedImport{bindings, std::move(*dependencies)});
+    return ArrayRef<OutputDependency>(it->second.dependencies);
+  }
+
   FailureOr<SmallVector<WireEndpoint>>
   dependencies(WireEndpoint endpoint, const HardwareBindings &bindings) {
     if (failed(charge(detail::SourceCheckBudget::add(1, endpoint.path.size()),
@@ -417,14 +450,12 @@ struct Engine {
               : analysis.bindInstance(cast<CollectionOp>(op), bindings);
       if (failed(binding))
         return failure();
-      SmallVector<OutputDependency> importedEntries;
       ArrayRef<OutputDependency> entries;
       if (auto imported = dyn_cast<ModuleImportOp>(binding->owner)) {
-        auto deps = summary(imported, *binding);
+        auto deps = boundImportSummary(imported, *binding);
         if (failed(deps))
           return failure();
-        importedEntries = std::move(*deps);
-        entries = importedEntries;
+        entries = *deps;
       } else {
         auto module = cast<ModuleOp>(binding->owner);
         auto proof = analyze(module, *binding);
@@ -589,7 +620,7 @@ struct Engine {
                ArrayRef<StringAttr>(path) == ArrayRef<StringAttr>(other.path);
       }
     };
-    SmallVector<StoredWire> visiting, done;
+    SmallVector<StoredWire> visiting;
     // A wire endpoint is a Value plus its field path. Index candidate paths by
     // Value, retaining vector order for schedules and the original cycle span.
     using EndpointKey = std::pair<Value, ArrayAttr>;
@@ -620,25 +651,18 @@ struct Engine {
     // Each distinct module input field is interned once. Per-wire dependency
     // caches carry only its index, rather than copying the full field path at
     // every computation and cache lookup.
-    SmallVector<InputIndices> inputsForDone;
+    SmallVector<InputIndices> inputSets(1);
     llvm::DenseSet<Operation *> scheduled;
-    std::function<FailureOr<InputIndices>(WireEndpoint)> visit;
-    visit = [&](WireEndpoint e) -> FailureOr<InputIndices> {
+    std::function<FailureOr<size_t>(WireEndpoint)> visit;
+    visit = [&](WireEndpoint e) -> FailureOr<size_t> {
       if (failed(charge(1, module)))
         return failure();
       if (failed(charge(4 + 3 * e.path.size(), module)))
         return failure();
       SmallVector<Attribute> path(e.path.begin(), e.path.end());
       EndpointKey key{e.value, ArrayAttr::get(module.getContext(), path)};
-      if (auto found = doneEndpoints.find(key); found != doneEndpoints.end()) {
-        const auto &ports = inputsForDone[found->second];
-        if (failed(charge(
-                detail::SourceCheckBudget::bytes(sizeof(InputIndices) +
-                                                 ports.size() * sizeof(size_t)),
-                module)))
-          return failure();
-        return ports;
-      }
+      if (auto found = doneEndpoints.find(key); found != doneEndpoints.end())
+        return found->second;
       auto cycle = visiting.end();
       if (auto found = visitingForValue.find(e.value);
           found != visitingForValue.end()) {
@@ -684,6 +708,7 @@ struct Engine {
         if (found->second.empty())
           visitingForValue.erase(found);
       });
+      size_t firstInputSet = 0;
       InputIndices ports;
       std::optional<llvm::DenseSet<size_t>> portMembership;
       if (auto argument = dyn_cast<BlockArgument>(e.value);
@@ -706,7 +731,22 @@ struct Engine {
           auto nested = visit(dependency);
           if (failed(nested))
             return failure();
-          for (size_t p : *nested) {
+          // Set zero represents no dependencies. Projections and other
+          // aliases can reuse the first nonempty set without copying it.
+          if (!*nested || *nested == firstInputSet)
+            continue;
+          if (!firstInputSet) {
+            firstInputSet = *nested;
+            continue;
+          }
+          if (ports.empty()) {
+            const auto &first = inputSets[firstInputSet];
+            if (failed(charge(Budget::bytes(first.size() * sizeof(size_t)),
+                              module)))
+              return failure();
+            ports.append(first.begin(), first.end());
+          }
+          for (size_t p : inputSets[*nested]) {
             bool present;
             if (ports.size() < 32) {
               if (failed(charge(ports.size() + 1, module)))
@@ -759,22 +799,19 @@ struct Engine {
             result.schedule.push_back(op);
         }
       }
-      uint64_t cacheCost = detail::SourceCheckBudget::add(
-          detail::SourceCheckBudget::add(
-              detail::SourceCheckBudget::bytes(sizeof(StoredWire)),
-              e.path.size()),
-          detail::SourceCheckBudget::bytes(sizeof(InputIndices) +
-                                           ports.size() * sizeof(size_t)));
-      if (failed(charge(detail::SourceCheckBudget::multiply(2, cacheCost),
-                        module)))
-        return failure();
       if (failed(reserveEndpoint(doneEndpoints)))
         return failure();
-      doneEndpoints[key] = done.size();
-      done.push_back(
-          {e.value, SmallVector<StringAttr, 0>(e.path.begin(), e.path.end())});
-      inputsForDone.push_back(ports);
-      return ports;
+      size_t index = firstInputSet;
+      if (!ports.empty()) {
+        uint64_t cacheCost = Budget::bytes(
+            sizeof(InputIndices) + ports.capacity() * sizeof(size_t));
+        if (failed(charge(cacheCost, module)))
+          return failure();
+        index = inputSets.size();
+        inputSets.push_back(std::move(ports));
+      }
+      doneEndpoints.try_emplace(key, index);
+      return index;
     };
     auto yield = cast<YieldOp>(module.getBody().front().back());
     for (auto [port, value] : llvm::enumerate(yield.getValues())) {
@@ -793,7 +830,7 @@ struct Engine {
           return failure();
         OutputDependency dependency;
         dependency.output = {static_cast<unsigned>(port), path};
-        for (size_t index : *inputs) {
+        for (size_t index : inputSets[*inputs]) {
           const auto &input = inputEndpoints[index];
           if (failed(charge(
                   detail::SourceCheckBudget::add(
@@ -871,7 +908,7 @@ struct Engine {
           if (failed(analyze(child, *binding)))
             return failure();
         } else if (auto imported = dyn_cast<ModuleImportOp>(binding->owner)) {
-          if (failed(summary(imported, *binding)))
+          if (failed(boundImportSummary(imported, *binding)))
             return failure();
         }
         if (failed(isa<InstanceOp>(op)

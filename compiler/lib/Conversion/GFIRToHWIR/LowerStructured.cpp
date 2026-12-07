@@ -29,6 +29,28 @@ using namespace mlir;
 namespace acir {
 namespace {
 
+bool supportsAutonomousFifo(const gfir::StructuredProgram &program) {
+  const auto &root = program.definitions[program.rootIndex];
+  auto entry = program.root;
+  if (entry.getKind() != "module" || !root.clocked ||
+      !root.clockedCalls.empty() || root.hasChecks())
+    return false;
+  const auto &plan = *root.clocked;
+  if (!plan.variables.empty() || !plan.methods.empty() || !plan.rules.empty() ||
+      !plan.memories.empty() || plan.fifos.size() != 1)
+    return false;
+  if (llvm::any_of(program.definitions, [](const gfir::StructuredDefinition &def) {
+        auto module = def.module;
+        return !module.getBody().front().getOps<gfir::RegisterOp>().empty();
+      }))
+    return false;
+  // One raw FIFO owns the only state update. Its native edge checks can
+  // reject before commit without coordinating another storage endpoint.
+  const auto &fifo = plan.fifos.front();
+  return fifo.rawInput && fifo.rawOutput && !fifo.producer && !fifo.consumer &&
+         !fifo.localPopCredit;
+}
+
 OwningOpRef<mlir::ModuleOp>
 pruneUnusedAggregates(mlir::ModuleOp package,
                       const gfir::StructuredProgram &program) {
@@ -228,6 +250,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
     StringRef name = operation.getName().getStringRef();
     if (isa<gfir::CallOp>(operation))
       name = ac::InstanceOp::getOperationName();
+    else if (isa<gfir::RegisterOp>(operation))
+      name = ac::InstanceOp::getOperationName();
     else if (isa<gfir::YieldOp>(operation))
       name = ac::YieldOp::getOperationName();
     OperationState state(operation.getLoc(), name);
@@ -261,6 +285,8 @@ LogicalResult materializeDefinition(const gfir::StructuredDefinition &facts,
       state.addTypes(operation.getResultTypes());
       if (!isa<gfir::YieldOp>(operation))
         state.addAttributes(operation.getAttrs());
+      if (isa<gfir::RegisterOp>(operation))
+        state.addAttribute("parameters", builder.getArrayAttr({}));
     }
     for (unsigned index = 0; index < operation.getNumRegions(); ++index)
       state.addRegion();
@@ -462,15 +488,27 @@ materializeStructuredHardware(mlir::ModuleOp package) {
       mlir::ModuleOp::create(package.getLoc());
   OpBuilder builder(package.getContext());
   candidate->getOperation()->setAttr("ac.stage", builder.getStringAttr("final"));
+  if (Attribute inventory = package->getAttr("ac.source_units"))
+    candidate->getOperation()->setAttr("ac.source_units", inventory);
   builder.setInsertionPointToEnd(candidate->getBody());
   for (Operation &operation : *package.getBody())
-    if (isa<ac::StructOp, ac::EnumOp>(operation))
-      builder.clone(operation);
+    if (isa<ac::StructOp, ac::EnumOp, ac::ModuleImportOp>(operation)) {
+      Operation *copy = builder.clone(operation);
+      if (isa<ac::ModuleImportOp>(copy))
+        copy->removeAttr("ac.declaration_role");
+    }
   for (const auto &definition : program->definitions)
     if (failed(definition.clocked
                    ? materializeStructuredClocked(definition, *program, *candidate)
                    : materializeDefinition(definition, *program, *candidate)))
       return failure();
+  if (auto model = program->executionModel) {
+    auto *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
+    root->setAttr("ac.execution_model", model);
+    candidate->getOperation()->setAttr("ac.execution_protocol", model.get("profile"));
+    candidate->getOperation()->setAttr("ac.execution_selection", builder.getStringAttr("timing"));
+    candidate->getOperation()->setAttr("ac.execution_state_output", model.get("state_output"));
+  }
   if (program->root.getKind() == "system") {
     Operation *root = SymbolTable::lookupSymbolIn(*candidate, program->root.getCalleeAttr());
     root->setAttr("ac.root_kind", builder.getStringAttr("system"));
@@ -487,7 +525,8 @@ materializeStructuredHardware(mlir::ModuleOp package) {
   if (auto policy = program->root.getExecutionPolicyAttr())
     system.addAttribute("ac.execution_policy", policy);
   const auto &root = program->definitions[program->rootIndex];
-  if (root.clocked || !root.clockedCalls.empty())
+  if ((root.clocked || !root.clockedCalls.empty()) &&
+      !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
   if (failed(verify(*candidate)) || failed(ac::verifyHardwarePackage(*candidate)))

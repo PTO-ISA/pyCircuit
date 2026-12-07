@@ -1,9 +1,15 @@
 #include "StructuredLink.h"
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "Dialect/ACIR/SourceCheckBudget.h"
 #include "SourceHeaderHelpers.h"
+#include "StructuredHelperInlining.h"
+#include "StructuredNativeResources.h"
 #include "StructuredSource.h"
+#include "StructuredTransactionClosure.h"
+#include "StructuredValueUpdates.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
+#include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -15,6 +21,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -32,17 +40,13 @@ StringRef structuredName(StringRef name) {
   return StringSwitch<StringRef>(name)
       .Case("sac.module", "gfir.module")
       .Case("sac.state", "gfir.var")
-      .Case("sac.queue", "gfir.queue")
-      .Case("sac.memory", "gfir.memory")
       .Case("sac.instance", "gfir.instance")
+      .Case("sac.register", "gfir.register")
       .Case("sac.call", "gfir.call")
       .Case("sac.result", "gfir.result")
       .Case("sac.load", "gfir.read")
       .Case("sac.store", "gfir.write")
-      .Case("sac.struct.set", "gfir.struct.set")
-      .Case("sac.table.set", "gfir.table.set")
       .Case("sac.if", "gfir.if")
-      .Case("sac.match", "gfir.switch")
       .Case("sac.loop", "gfir.loop")
       .Case("sac.step", "gfir.step")
       .Case("sac.ordinal", "gfir.ordinal_bits")
@@ -88,7 +92,8 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
     bool allowed = isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op);
     if (kind == "implementation")
       allowed |= isa<ac::ConstantOp, func::FuncOp, sac::ModuleOp,
-                     sac::ModuleImportOp>(op);
+                     sac::ModuleImportOp>(op) ||
+                 ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op));
     else
       allowed |= isa<sac::ModuleImportOp, func::FuncOp>(op);
     if (!allowed)
@@ -104,37 +109,6 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
         }).wasInterrupted())
       return failure();
   return success();
-}
-
-FailureOr<DictionaryAttr> asOccurrence(Builder &builder, Attribute value) {
-  auto dictionary = dyn_cast_or_null<DictionaryAttr>(value);
-  if (!dictionary)
-    return failure();
-  if (dictionary.getAs<DictionaryAttr>("site") &&
-      dictionary.getAs<ArrayAttr>("expansion"))
-    return dictionary;
-  if (dictionary.getAs<FlatSymbolRefAttr>("definition") &&
-      dictionary.getAs<ArrayAttr>("ast_path"))
-    return builder.getDictionaryAttr(
-        {builder.getNamedAttr("site", dictionary),
-         builder.getNamedAttr("expansion", builder.getArrayAttr({}))});
-  return failure();
-}
-
-DictionaryAttr syntheticOccurrence(Builder &builder, StringRef definition,
-                                   int64_t ordinal = -1) {
-  SmallVector<Attribute> path;
-  if (ordinal >= 0)
-    path.push_back(builder.getDictionaryAttr(
-        {builder.getNamedAttr("kind", builder.getStringAttr("index")),
-         builder.getNamedAttr("value", builder.getI64IntegerAttr(ordinal))}));
-  auto site = builder.getDictionaryAttr(
-      {builder.getNamedAttr("definition", FlatSymbolRefAttr::get(
-                                             builder.getContext(), definition)),
-       builder.getNamedAttr("ast_path", builder.getArrayAttr(path))});
-  return builder.getDictionaryAttr(
-      {builder.getNamedAttr("site", site),
-       builder.getNamedAttr("expansion", builder.getArrayAttr({}))});
 }
 
 void walkNominalTypes(Operation &op,
@@ -163,175 +137,395 @@ void walkNominalTypes(Operation &op,
   walkAttribute(op.getPropertiesAsAttribute());
 }
 
-// Clone just the declaration vocabulary, changing operation names but keeping
-// source locations, attributes, regions and SSA structure. Guarded callables
-// need one combined destination block and are handled by cloneGuardedBody.
+bool isStructuredHandle(Type type) {
+  return isa<ac::StateType, ac::ModuleRefType, ac::QueueType,
+             ac::PrimitiveType>(type);
+}
+
+// SAC captures resource identities as SSA handles. The upstream GFIR schema
+// refers to those same declarations by symbol, including in isolated Rules.
 class StructuredCloner {
 public:
-  StructuredCloner(MLIRContext *context, IRMapping &mapping)
-      : context(context), mapping(mapping) {}
+  StructuredCloner(ModuleOp package, IRMapping &mapping)
+      : package(package), context(package.getContext()), mapping(mapping) {
+    captureBudget.setPhase("structured Method data captures");
+  }
 
-  FailureOr<Operation *> clone(Operation &source) {
-    StringRef target = structuredName(source.getName().getStringRef());
-    if (source.getDialect() && source.getDialect()->getNamespace() == "sac" &&
-        target == source.getName().getStringRef())
-      return source.emitOpError() << "SAC operation has no Structured GFIR mapping";
-    if (isa<sac::ModuleImportOp>(source))
-      return source.emitOpError("an import cannot be cloned into a closed package");
+  FailureOr<Operation *> clone(Operation &source, Block *destination = nullptr,
+                               bool guardYield = false) {
+    Builder builder(context);
+    if (isa<sac::QueueOp, sac::MemoryOp>(source)) {
+      auto declarations = materializeStructuredResource(source, package);
+      if (failed(declarations))
+        return failure();
+      return insertPrefixes(*declarations, destination, declarations->back());
+    }
+
+    StringRef old = source.getName().getStringRef();
+    StringRef target = guardYield ? "gfir.guard" : structuredName(old);
+    if (old.starts_with("sac.") && target == old &&
+        !isa<sac::StructSetOp, sac::TableSetOp, sac::MatchOp>(source))
+      return source.emitOpError("SAC operation has no Structured GFIR mapping");
 
     OperationState state(source.getLoc(), OperationName(target, context));
-    state.addOperands(source.getOperands());
-    state.addTypes(source.getResultTypes());
-    NamedAttrList attributes(source.getAttrs());
-    if (isa<sac::ModuleOp>(source)) {
-      attributes.erase("parameters");
-      attributes.erase("root_kind");
+    NamedAttrList attrs(source.getAttrs());
+    attrs.erase("ac.origin");
+    if (!isa<sac::RegisterOp>(source))
+      attrs.erase("occurrence");
+    if (isa<ac::ModuleImportOp>(source))
+      attrs.erase("ac.declaration_role");
+    SmallVector<Value> operands(source.getOperands());
+    SmallVector<Type> results(source.getResultTypes());
+    if (auto module = dyn_cast<sac::ModuleOp>(source)) {
+      attrs.erase("parameters");
+      attrs.erase("root_kind");
+      attrs.erase("execution_model");
+      attrs.erase("system_samples");
+      attrs.erase("ac.declaration_role");
     }
-    if (isa<sac::StateOp>(source))
-      attributes.erase("source_kind");
+    if (isa<sac::StateOp>(source)) {
+      attrs.erase("source_kind");
+      results.clear();
+    }
+    if (auto instance = dyn_cast<sac::InstanceOp>(source)) {
+      if (!instance.getParams().empty())
+        return instance.emitOpError("symbolic GFIR requires a statically specialized instance");
+      results.clear();
+    }
+    if (auto load = dyn_cast<sac::LoadOp>(source)) {
+      auto owner = resolveHandle(load.getState());
+      if (failed(owner))
+        return load.emitOpError("state handle must resolve to a local declaration");
+      attrs.clear();
+      attrs.set("state", reference(*owner));
+      results = {load.getState().getType().getPayload()};
+      operands.clear();
+    }
+    if (auto store = dyn_cast<sac::StoreOp>(source)) {
+      auto owner = resolveHandle(store.getState());
+      if (failed(owner))
+        return store.emitOpError("state handle must resolve to a local declaration");
+      if (store.getIndices().size() > 1)
+        return store.emitOpError("symbolic GFIR state updates require a rank-one index");
+      attrs.set("state", reference(*owner));
+      operands.erase(operands.begin());
+    }
+    if (auto call = dyn_cast<sac::CallOp>(source)) {
+      Operation *receiver = nullptr;
+      if (Value handle = call.getReceiver()) {
+        auto owner = resolveHandle(handle);
+        if (failed(owner))
+          return call.emitOpError("call receiver has no static GFIR symbol");
+        receiver = *owner;
+      }
+      if (isa_and_nonnull<sac::QueueOp, sac::MemoryOp>(receiver)) {
+        auto operations =
+            materializeStructuredResourceCall(call, *receiver, package);
+        if (failed(operations))
+          return failure();
+        Operation *copy = operations->back();
+        for (auto [oldResult, newResult] :
+             llvm::zip(source.getResults(), copy->getResults()))
+          mapping.map(oldResult, newResult);
+        return insertPrefixes(*operations, destination, copy);
+      }
+      attrs.clear();
+      if (receiver)
+        attrs.set("receiver", reference(receiver));
+      if (auto interface = call.getInterfaceAttr())
+        attrs.set("interface", interface);
+      operands.assign(call.getInputs().begin(), call.getInputs().end());
+      if (!receiver && failed(appendLocalCallCaptures(call, operands)))
+        return failure();
+    }
+    if (isa<sac::RuleOp, sac::MethodOp>(source)) {
+      if (failed(bindDataCaptures(source, operands, attrs, builder)))
+        return failure();
+    }
     if (isa<sac::EffectOp>(source)) {
-      attributes.erase("check_id");
-      attributes.erase("observation_id");
+      for (StringRef name : {"check_id", "observation_id", "site", "location"})
+        attrs.erase(name);
     }
-    state.addAttributes(attributes.getAttrs());
-    bool guarded = (isa<sac::RuleOp, sac::MethodOp>(source) &&
-                    source.getNumRegions() == 2);
-    for (unsigned index = 0; index < source.getNumRegions(); ++index) {
-      if (guarded && index == 1)
-        continue;
-      state.addRegion();
+    if (guardYield) {
+      results.clear();
+      attrs.clear();
     }
+    state.addOperands(operands);
+    state.addTypes(results);
+    state.addAttributes(attrs.getAttrs());
+    bool guarded = isa<sac::RuleOp, sac::MethodOp>(source) &&
+                   source.getNumRegions() == 2;
+    for (unsigned index = 0; index < source.getNumRegions(); ++index)
+      if (!guarded || index != 1)
+        state.addRegion();
     Operation *copy = Operation::create(state);
-    for (auto [oldResult, newResult] :
-         llvm::zip(source.getResults(), copy->getResults()))
-      mapping.map(oldResult, newResult);
     if (failed(cloneRegions(source, *copy, guarded))) {
       copy->destroy();
       return failure();
     }
+    if (auto load = dyn_cast<sac::LoadOp>(source)) {
+      auto projected = projectLoad(load, copy, destination);
+      if (failed(projected))
+        return failure();
+      copy = *projected;
+    }
+    for (auto [oldResult, newResult] :
+         llvm::zip(source.getResults(), copy->getResults()))
+      mapping.map(oldResult, newResult);
     return copy;
   }
 
 private:
+  sac::MethodOp localMethod(sac::CallOp call) {
+    if (call.getReceiver() || !call.getInterfaceAttr())
+      return {};
+    return sac::findMethod(call->getParentOfType<sac::ModuleOp>(),
+                           call.getInterfaceAttr());
+  }
+
+  FailureOr<SmallVector<Value>> dataCaptures(Operation &owner) {
+    if (auto found = capturedValues.find(&owner); found != capturedValues.end())
+      return found->second;
+    if (activeCaptures.size() == 256 || !activeCaptures.insert(&owner).second)
+      return owner.emitOpError("recursive or excessively nested Method capture");
+    auto leave = llvm::scope_exit([&] { activeCaptures.erase(&owner); });
+    ValueRange direct = isa<sac::RuleOp>(owner)
+                            ? ValueRange(cast<sac::RuleOp>(owner).getCaptures())
+                            : ValueRange(cast<sac::MethodOp>(owner).getCaptures());
+    llvm::SetVector<Value> values;
+    for (Value value : direct)
+      if (!isStructuredHandle(value.getType()))
+        values.insert(value);
+    if (owner.walk([&](sac::CallOp call) {
+          auto callee = localMethod(call);
+          if (!callee)
+            return WalkResult::advance();
+          auto inherited = dataCaptures(*callee);
+          if (failed(inherited) ||
+              failed(captureBudget.debit(1 + inherited->size(), call)))
+            return WalkResult::interrupt();
+          values.insert(inherited->begin(), inherited->end());
+          return WalkResult::advance();
+        }).wasInterrupted())
+      return failure();
+    auto result = values.takeVector();
+    capturedValues.try_emplace(&owner, result.begin(), result.end());
+    return SmallVector<Value>(result.begin(), result.end());
+  }
+
+  LogicalResult bindDataCaptures(Operation &owner, SmallVectorImpl<Value> &operands,
+                                 NamedAttrList &attrs, Builder &builder) {
+    auto captures = dataCaptures(owner);
+    if (failed(captures))
+      return failure();
+    auto signature = cast<FunctionType>(
+        owner.getAttrOfType<TypeAttr>("function_type").getValue());
+    SmallVector<Type> signatureInputs;
+    if (isa<sac::MethodOp>(owner)) {
+      llvm::append_range(signatureInputs, signature.getInputs());
+      attrs.erase("argument_names");
+      operands.clear();
+    } else {
+      attrs.erase("template");
+      operands.assign(captures->begin(), captures->end());
+    }
+    llvm::append_range(signatureInputs, ValueRange(*captures).getTypes());
+    attrs.set("function_type",
+              TypeAttr::get(builder.getFunctionType(signatureInputs, signature.getResults())));
+    return success();
+  }
+
+  LogicalResult appendLocalCallCaptures(sac::CallOp call,
+                                        SmallVectorImpl<Value> &operands) {
+    auto callee = localMethod(call);
+    if (!callee)
+      return success();
+    auto captures = dataCaptures(*callee);
+    if (failed(captures))
+      return failure();
+    if (captures->empty())
+      return success();
+    Operation *caller = call->getParentOfType<sac::RuleOp>();
+    if (!caller)
+      caller = call->getParentOfType<sac::MethodOp>();
+    auto bindings = captureArguments.find(caller);
+    if (bindings == captureArguments.end())
+      return call.emitOpError("Method data capture requires an ordered caller");
+    for (Value capture : *captures) {
+      Value argument = bindings->second.lookup(capture);
+      if (!argument)
+        return call.emitOpError("unbound Method capture at the call site");
+      operands.push_back(argument);
+    }
+    return success();
+  }
+
+  FailureOr<Operation *> resolveHandle(Value handle) {
+    while (auto argument = dyn_cast<BlockArgument>(handle)) {
+      Operation *owner = argument.getOwner()->getParentOp();
+      unsigned ordinal = argument.getArgNumber();
+      if (auto rule = dyn_cast<sac::RuleOp>(owner)) {
+        if (ordinal >= rule.getCaptures().size())
+          return failure();
+        handle = rule.getCaptures()[ordinal];
+      } else if (auto method = dyn_cast<sac::MethodOp>(owner)) {
+        unsigned arguments = method.getFunctionType().getNumInputs();
+        if (ordinal < arguments || ordinal - arguments >= method.getCaptures().size())
+          return failure();
+        handle = method.getCaptures()[ordinal - arguments];
+      } else {
+        return failure();
+      }
+    }
+    Operation *definition = handle.getDefiningOp();
+    if (!definition || !SymbolTable::getSymbolName(definition))
+      return failure();
+    return definition;
+  }
+
+  FlatSymbolRefAttr reference(Operation *op) {
+    return FlatSymbolRefAttr::get(SymbolTable::getSymbolName(op));
+  }
+
+  Operation *insertPrefixes(ArrayRef<Operation *> operations, Block *destination,
+                            Operation *last) {
+    for (Operation *prefix : operations.drop_back()) {
+      destination->push_back(prefix);
+      for (Value value : prefix->getResults())
+        mapping.map(value, value);
+    }
+    return last;
+  }
+
+  FailureOr<Operation *> projectLoad(sac::LoadOp load, Operation *read,
+                                    Block *destination) {
+    SmallVector<Operation *> chain{read};
+    auto refuse = [&]() -> FailureOr<Operation *> {
+      for (auto *op : llvm::reverse(chain))
+        op->destroy();
+      return load.emitOpError("cannot project the state path into symbolic GFIR");
+    };
+    Type type = read->getResult(0).getType();
+    if (auto fields = load.getFieldsAttr()) {
+      ac::HardwareAnalysis hardware(package);
+      for (Attribute raw : fields) {
+        auto record = dyn_cast<ac::StructType>(type);
+        auto declaration = record ? hardware.lookupStruct(record) : ac::StructOp{};
+        if (!declaration)
+          return refuse();
+        auto declared = declaration.getFields();
+        auto field = llvm::find_if(declared, [&](Attribute entry) {
+          return cast<DictionaryAttr>(entry).get("name") == raw;
+        });
+        if (field == declared.end())
+          return refuse();
+        type = cast<DictionaryAttr>(*field).getAs<TypeAttr>("type").getValue();
+        OperationState state(load.getLoc(), ac::StructGetOp::getOperationName());
+        state.addOperands(chain.back()->getResult(0));
+        state.addTypes(type);
+        state.addAttribute("field", raw);
+        chain.push_back(Operation::create(state));
+      }
+    }
+    if (!load.getIndices().empty()) {
+      auto table = dyn_cast<ac::TableType>(type);
+      if (!table || load.getIndices().size() != 1 || table.getShape().size() != 1)
+        return refuse();
+      OperationState state(load.getLoc(), ac::TableGetOp::getOperationName());
+      state.addOperands({chain.back()->getResult(0), load.getIndices().front()});
+      Builder builder(context);
+      state.addTypes({table.getElementType(), ac::BitsType::get(
+          context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(1)))});
+      chain.push_back(Operation::create(state));
+    }
+    return insertPrefixes(chain, destination, chain.back());
+  }
+
   Block *cloneBlockArguments(Block &source, Region &destination) {
     auto *block = new Block();
     destination.push_back(block);
-    for (BlockArgument argument : source.getArguments()) {
-      BlockArgument copy = block->addArgument(argument.getType(), argument.getLoc());
-      mapping.map(argument, copy);
+    Operation *owner = source.getParentOp();
+    auto method = dyn_cast<sac::MethodOp>(owner);
+    auto rule = dyn_cast<sac::RuleOp>(owner);
+    unsigned explicitArguments = method ? method.getFunctionType().getNumInputs()
+                                        : rule ? 0 : source.getNumArguments();
+    for (BlockArgument argument : source.getArguments().take_front(explicitArguments))
+      mapping.map(argument, block->addArgument(argument.getType(), argument.getLoc()));
+    if (method || rule) {
+      auto &arguments = captureArguments[owner];
+      for (Value capture : capturedValues.find(owner)->second) {
+        auto argument = block->addArgument(capture.getType(), capture.getLoc());
+        arguments.try_emplace(capture, argument);
+        mapping.map(argument, argument);
+      }
+      ValueRange direct = method ? ValueRange(method.getCaptures())
+                                 : ValueRange(rule.getCaptures());
+      for (auto [argument, capture] :
+           llvm::zip_equal(source.getArguments().drop_front(explicitArguments), direct))
+        if (Value actual = arguments.lookup(capture))
+          mapping.map(argument, actual);
     }
     return block;
   }
 
-  LogicalResult cloneOrdinaryRegion(Region &source, Region &destination) {
-    SmallVector<std::pair<Block *, Block *>> blocks;
-    for (Block &block : source)
-      blocks.push_back({&block, cloneBlockArguments(block, destination)});
-    for (auto [oldBlock, newBlock] : blocks)
-      if (failed(cloneBlock(*oldBlock, *newBlock)))
-        return failure();
-    return success();
-  }
-
-  LogicalResult cloneGuardedBody(Operation &source, Operation &copy) {
-    Region &body = source.getRegion(0);
-    Region &guard = source.getRegion(1);
-    if (!body.hasOneBlock() || !guard.hasOneBlock())
-      return source.emitOpError("guarded callable requires single-block regions");
-    Block &oldBody = body.front();
-    Block &oldGuard = guard.front();
-    Block *newBody = cloneBlockArguments(oldBody, copy.getRegion(0));
-    if (oldGuard.getNumArguments() != newBody->getNumArguments())
-      return source.emitOpError("guard arguments differ from body arguments");
-    for (auto [argument, replacement] :
-         llvm::zip(oldGuard.getArguments(), newBody->getArguments()))
-      mapping.map(argument, replacement);
-
-    SmallVector<std::pair<Operation *, Operation *>> operations;
-    auto append = [&](Operation &op, bool guardYield) -> LogicalResult {
-      StringRef target = guardYield ? StringRef("gfir.guard")
-                                    : structuredName(op.getName().getStringRef());
-      OperationState state(op.getLoc(), OperationName(target, context));
-      state.addOperands(op.getOperands());
-      if (!guardYield)
-        state.addTypes(op.getResultTypes());
-      NamedAttrList attributes(op.getAttrs());
-      if (isa<sac::EffectOp>(op)) {
-        attributes.erase("check_id");
-        attributes.erase("observation_id");
-      }
-      state.addAttributes(attributes.getAttrs());
-      for (unsigned index = 0; index < op.getNumRegions(); ++index)
-        state.addRegion();
-      Operation *cloned = Operation::create(state);
-      newBody->push_back(cloned);
-      for (auto [oldResult, newResult] :
-           llvm::zip(op.getResults(), cloned->getResults()))
-        mapping.map(oldResult, newResult);
-      operations.push_back({&op, cloned});
-      return success();
-    };
-    for (Operation &op : oldGuard) {
-      if (op.hasTrait<OpTrait::IsTerminator>()) {
-        if (failed(append(op, true)))
-          return failure();
-      } else if (failed(append(op, false)))
-        return failure();
-    }
-    for (Operation &op : oldBody)
-      if (failed(append(op, false)))
-        return failure();
-
-    for (auto [oldOp, newOp] : operations) {
-      if (failed(remapOperands(*oldOp, *newOp)))
-        return failure();
-      // The guard's sac.yield became a resultless gfir.guard and has no regions.
-      for (unsigned index = 0; index < oldOp->getNumRegions(); ++index)
-        if (failed(cloneOrdinaryRegion(oldOp->getRegion(index),
-                                       newOp->getRegion(index))))
-          return failure();
-    }
-    return success();
-  }
-
-  LogicalResult cloneBlock(Block &source, Block &destination) {
-    SmallVector<std::pair<Operation *, Operation *>> operations;
+  LogicalResult appendBlock(Block &source, Block &destination, bool guard = false) {
     for (Operation &op : source) {
-      auto copy = clone(op);
+      auto copy = clone(op, &destination, guard && op.hasTrait<OpTrait::IsTerminator>());
       if (failed(copy))
         return failure();
       destination.push_back(*copy);
-      operations.push_back({&op, *copy});
     }
-    for (auto [oldOp, newOp] : operations)
-      if (failed(remapOperands(*oldOp, *newOp)))
-        return failure();
     return success();
   }
 
-  LogicalResult remapOperands(Operation &source, Operation &copy) {
-    for (unsigned index = 0; index < source.getNumOperands(); ++index) {
-      Value mapped = mapping.lookupOrNull(source.getOperand(index));
-      if (!mapped)
-        return source.emitOpError()
-               << "operand is outside the selected definition closure";
-      copy.setOperand(index, mapped);
-    }
+  LogicalResult remapBlock(Block &block) {
+    for (Operation &op : block)
+      for (OpOperand &operand : op.getOpOperands()) {
+        Value mapped = mapping.lookupOrNull(operand.get());
+        if (!mapped)
+          return op.emitOpError("operand is outside the selected definition closure");
+        operand.set(mapped);
+      }
     return success();
   }
 
   LogicalResult cloneRegions(Operation &source, Operation &copy, bool guarded) {
-    if (guarded)
-      return cloneGuardedBody(source, copy);
-    for (unsigned index = 0; index < source.getNumRegions(); ++index)
-      if (failed(cloneOrdinaryRegion(source.getRegion(index),
-                                     copy.getRegion(index))))
+    if (guarded) {
+      Block &body = source.getRegion(0).front();
+      Block &guard = source.getRegion(1).front();
+      Block *destination = cloneBlockArguments(body, copy.getRegion(0));
+      if (guard.getNumArguments() != body.getNumArguments())
+        return source.emitOpError("guard arguments differ from body arguments");
+      for (auto [argument, original] : llvm::zip(guard.getArguments(), body.getArguments()))
+        if (Value mapped = mapping.lookupOrNull(original))
+          mapping.map(argument, mapped);
+      if (failed(appendBlock(guard, *destination, true)) ||
+          failed(appendBlock(body, *destination)))
         return failure();
+      return remapBlock(*destination);
+    }
+    for (auto [oldRegion, newRegion] :
+         llvm::zip(source.getRegions(), copy.getRegions())) {
+      for (Block &block : oldRegion)
+        cloneBlockArguments(block, newRegion);
+      for (auto [oldBlock, newBlock] :
+           llvm::zip(oldRegion, newRegion))
+        if (failed(appendBlock(oldBlock, newBlock)))
+          return failure();
+      for (Block &block : newRegion)
+        if (failed(remapBlock(block)))
+          return failure();
+    }
     return success();
   }
 
+  ModuleOp package;
   MLIRContext *context;
   IRMapping &mapping;
+  ac::detail::SourceCheckBudget captureBudget{ac::HardwareSourceCheckLimits{}};
+  DenseSet<Operation *> activeCaptures;
+  DenseMap<Operation *, SmallVector<Value>> capturedValues;
+  DenseMap<Operation *, DenseMap<Value, Value>> captureArguments;
 };
 
 class Linker {
@@ -439,6 +633,12 @@ private:
         } else if (auto constant = dyn_cast<ac::ConstantOp>(op)) {
           constantSymbols_.insert(
               FlatSymbolRefAttr::get(context, constant.getSymName()));
+        } else if (auto imported = dyn_cast<ac::ModuleImportOp>(op)) {
+          auto [existing, inserted] = registerImports_.try_emplace(imported.getSymName(), &op);
+          if (!inserted &&
+              !OperationEquivalence::isEquivalentTo(existing->second, &op,
+                                                     OperationEquivalence::IgnoreLocations))
+            return imported.emitOpError("conflicting explicit register declaration");
         }
       }
     }
@@ -504,6 +704,13 @@ private:
       if (auto instance = dyn_cast<sac::InstanceOp>(op))
         if (failed(requestModule(instance.getCallee(), *instance.getOperation())))
           status = failure();
+      if (auto reg = dyn_cast<sac::RegisterOp>(op)) {
+        Operation *imported = registerImports_.lookup(reg.getCallee());
+        if (!imported)
+          status = reg.emitOpError("explicit register has no imported primitive definition");
+        else
+          request(imported);
+      }
       if (auto call = dyn_cast<sac::CallOp>(op))
         if (Value receiver = call.getReceiver())
           if (auto reference = dyn_cast<ac::ModuleRefType>(receiver.getType()))
@@ -568,11 +775,11 @@ private:
   }
 
   LogicalResult emitDeclaration(Operation *declaration) {
-    unsigned &state = emissionState_[declaration];
+    unsigned state = emissionState_.lookup(declaration);
     if (state == 2) return success();
     if (state == 1)
       return declaration->emitOpError("nominal type declaration cycle");
-    state = 1;
+    emissionState_[declaration] = 1;
     auto dependency = [&](StringRef name) {
       Operation *declarationDependency = declarations_.lookup(name);
       if (declarationDependency && declarationDependency != declaration &&
@@ -586,23 +793,23 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(context, mapping);
+    StructuredCloner cloner(*package_, mapping);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
-    state = 2;
+    emissionState_[declaration] = 2;
     return success();
   }
 
   LogicalResult emitDefinition(Operation *definition) {
-    unsigned &state = emissionState_[definition];
+    unsigned state = emissionState_.lookup(definition);
     if (state == 2) return success();
     if (state == 1) {
       if (isa<sac::ModuleOp>(definition))
         return definition->emitOpError("module instance graph is cyclic");
       return definition->emitOpError("pure helper call graph is cyclic");
     }
-    state = 1;
+    emissionState_[definition] = 1;
     SmallVector<Operation *> dependencies;
     if (isa<sac::ModuleOp>(definition)) {
       definition->walk([&](sac::InstanceOp instance) {
@@ -617,7 +824,7 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(context, mapping);
+    StructuredCloner cloner(*package_, mapping);
     auto copy = cloner.clone(*definition);
     if (failed(copy)) return failure();
     if (auto module = dyn_cast<sac::ModuleOp>(definition)) {
@@ -626,62 +833,50 @@ private:
       (*copy)->setAttr("source_owner", owner);
     }
     package_->getBody()->push_back(*copy);
-    state = 2;
+    emissionState_[definition] = 2;
     return success();
   }
 
-  LogicalResult assignEffects() {
-    Builder &b = builder;
+  void selectClockedDefinitions() {
+    DenseSet<Operation *> clocked;
     for (auto module : package_->getOps<gfir::ModuleOp>()) {
-      for (Operation &operation : module.getBody().front()) {
-        if (!isa<gfir::RuleOp, gfir::MethodOp>(operation)) continue;
-        StringAttr symbol = SymbolTable::getSymbolName(&operation);
-        std::string qualified = (module.getSymName() + "." + symbol.getValue()).str();
-        DictionaryAttr registration;
-        if (auto occurrence = operation.getAttrOfType<DictionaryAttr>("occurrence"))
-          registration = occurrence;
-        if (!registration)
-          registration = syntheticOccurrence(b, qualified);
-        int64_t observationOrdinal = 0;
-        int64_t assertionOrdinal = 0;
-        int64_t effectOrdinal = 0;
-        WalkResult walk = operation.walk([&](gfir::EffectOp effect) -> WalkResult {
-          DictionaryAttr occurrence;
-          if (auto site = effect->getAttrOfType<DictionaryAttr>("site")) {
-            auto converted = asOccurrence(b, site);
-            if (succeeded(converted)) occurrence = *converted;
-          }
-          if (!occurrence)
-            occurrence = syntheticOccurrence(b, qualified, effectOrdinal);
-          ++effectOrdinal;
-          if (effect.getKind() == "assert") {
-            auto identity = b.getDictionaryAttr(
-                {b.getNamedAttr("registration", registration),
-                 b.getNamedAttr("check", occurrence),
-                 b.getNamedAttr("obligation",
-                                b.getI64IntegerAttr(assertionOrdinal++))});
-            effect->setAttr("check_id", identity);
-            effect->removeAttr("observation_id");
-          } else {
-            auto owner = b.getDictionaryAttr(
-                {b.getNamedAttr("instance_path", b.getArrayAttr({}))});
-            auto identity = b.getDictionaryAttr(
-                {b.getNamedAttr("registration", registration),
-                 b.getNamedAttr("site", occurrence),
-                 b.getNamedAttr("ordinal",
-                                b.getI64IntegerAttr(observationOrdinal++)),
-                 b.getNamedAttr("invocation", b.getArrayAttr({})),
-                 b.getNamedAttr("owner", owner)});
-            effect->setAttr("observation_id", identity);
-            effect->removeAttr("check_id");
-          }
-          effect->removeAttr("site");
-          return WalkResult::advance();
-        });
-        if (walk.wasInterrupted()) return failure();
+      if (module.getSymName() == root_.getSymName() && root_.getRootKindAttr() &&
+          root_.getRootKindAttr().getValue() == "system")
+        clocked.insert(module);
+      for (Operation &op : module.getBody().front()) {
+        if (isa<gfir::VarOp, gfir::RuleOp, gfir::MethodOp>(op))
+          clocked.insert(module);
+        if (auto instance = dyn_cast<gfir::InstanceOp>(op))
+          if (isa_and_nonnull<gfir::PrimitiveOp>(SymbolTable::lookupSymbolIn(
+                  *package_, instance.getCalleeAttr())))
+            clocked.insert(module);
       }
     }
-    return success();
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (auto module : package_->getOps<gfir::ModuleOp>()) {
+        if (clocked.contains(module))
+          continue;
+        for (auto instance : module.getBody().front().getOps<gfir::InstanceOp>())
+          if (clocked.contains(SymbolTable::lookupSymbolIn(
+                  *package_, instance.getCalleeAttr()))) {
+            changed |= clocked.insert(module).second;
+            break;
+          }
+      }
+    }
+    for (auto module : package_->getOps<gfir::ModuleOp>()) {
+      auto domains = module->getAttrOfType<ArrayAttr>("domains");
+      if (domains && llvm::any_of(domains, [](Attribute attr) {
+            return cast<StringAttr>(attr).getValue() != "default";
+          }))
+        continue;
+      if (clocked.contains(module))
+        module->setAttr("domains", builder.getArrayAttr({builder.getStringAttr("default")}));
+      else
+        module->removeAttr("domains");
+    }
   }
 
   LogicalResult rejectConstantReferences() {
@@ -732,7 +927,10 @@ private:
     OperationState state(root_.getLoc(), gfir::RootOp::getOperationName());
     state.addAttribute("callee", FlatSymbolRefAttr::get(context, root_.getSymName()));
     state.addAttribute("kind", builder.getStringAttr(kind));
-    ArrayAttr declaredDomains = root_.getDomainsAttr();
+    auto *canonical = SymbolTable::lookupSymbolIn(*package_, root_.getSymNameAttr());
+    if (!canonical)
+      return root_.emitOpError("missing converted GFIR root");
+    auto declaredDomains = canonical->getAttrOfType<ArrayAttr>("domains");
     SmallVector<Attribute> domains;
     if (declaredDomains) {
       for (Attribute raw : declaredDomains) {
@@ -747,25 +945,13 @@ private:
                  {builder.getNamedAttr("generated",
                                        builder.getStringAttr("pyc_rst"))}))}));
       }
-    } else {
-      domains.push_back(builder.getDictionaryAttr(
-          {builder.getNamedAttr("name", builder.getStringAttr("default")),
-           builder.getNamedAttr("edge", builder.getStringAttr("rising")),
-           builder.getNamedAttr("clock", builder.getDictionaryAttr(
-               {builder.getNamedAttr("generated",
-                                     builder.getStringAttr("pyc_clk"))})),
-           builder.getNamedAttr("reset", builder.getDictionaryAttr(
-               {builder.getNamedAttr("generated",
-                                     builder.getStringAttr("pyc_rst"))}))}));
     }
     state.addAttribute("domains", builder.getArrayAttr(domains));
     SmallVector<NamedAttribute> policy;
     policy.push_back(builder.getNamedAttr(
         "reset", builder.getStringAttr(resetSemantics)));
     if (DictionaryAttr model = root_.getExecutionModelAttr())
-      for (StringRef key : {"profile", "state_output"})
-        if (Attribute value = model.get(key))
-          policy.push_back(builder.getNamedAttr(key, value));
+      (*package_)->setAttr("gfir.execution_model", model);
     state.addAttribute("execution_policy", builder.getDictionaryAttr(policy));
     if (DictionaryAttr samples = root_.getSystemSamplesAttr())
       state.addAttribute("system_samples", samples);
@@ -783,16 +969,31 @@ private:
     });
     (*package_)->setAttr("ac.source_units", builder.getArrayAttr(owners));
     for (Operation *definition : worklist_)
-      if (isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(definition) &&
+      if (isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, ac::ModuleImportOp>(definition) &&
           failed(emitDeclaration(definition)))
         return failure();
     emissionState_.clear();
-    for (Operation *definition : worklist_)
-      if (isa<sac::ModuleOp, func::FuncOp>(definition) &&
+    bool closeTransactions = llvm::any_of(worklist_, [](Operation *op) {
+      auto module = dyn_cast<sac::ModuleOp>(op);
+      return module && needsStructuredTransactionClosure(module);
+    });
+    for (Operation *definition : worklist_) {
+      if ((isa<func::FuncOp>(definition) ||
+           (!closeTransactions && isa<sac::ModuleOp>(definition))) &&
           failed(emitDefinition(definition)))
         return failure();
-    if (failed(buildRoot(resetSemantics)) || failed(assignEffects()) ||
-        failed(rejectConstantReferences()))
+    }
+    if (closeTransactions) {
+      auto closed = closeStructuredTransactions(root_, modules_);
+      if (failed(closed) || failed(emitDefinition(closed->get().getOperation())))
+        return failure();
+    }
+    if (failed(inlineStructuredHelpers(*package_)) ||
+        failed(lowerStructuredValueUpdates(*package_)) ||
+        failed(pruneUnusedStructuredRuleValues(*package_)))
+      return failure();
+    selectClockedDefinitions();
+    if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
       return failure();
     stripStructuredProvenance(*package_);
     if (failed(verify(*package_)))
@@ -817,6 +1018,7 @@ private:
   llvm::StringMap<Operation *> functions_;
   SmallVector<func::FuncOp> helperSnapshots_;
   llvm::StringMap<Operation *> declarations_;
+  llvm::StringMap<Operation *> registerImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
   DenseSet<Attribute> constantSymbols_;
   DenseSet<Operation *> selected_;
@@ -874,7 +1076,8 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   StringSet<> nominalDeclarations;
   for (Operation &op : package.getBody()->getOperations()) {
     if (!isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp, func::FuncOp,
-             gfir::ModuleOp, gfir::RootOp>(op))
+             gfir::ModuleOp, gfir::PrimitiveOp, gfir::RootOp>(op) &&
+        !ac::detail::isExplicitRegisterImport(dyn_cast<ac::ModuleImportOp>(op)))
       return op.emitOpError("operation is not part of a structured package");
     if (auto function = dyn_cast<func::FuncOp>(op))
       if (function.isExternal())
@@ -907,14 +1110,6 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
         status = call.emitOpError("helper call is not closed in the package");
         return WalkResult::interrupt();
       }
-    if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-      StringRef identity =
-          effect.getKind() == "assert" ? "check_id" : "observation_id";
-      if (!effect->getAttrOfType<DictionaryAttr>(identity)) {
-        status = effect.emitOpError() << "linked effect requires " << identity;
-        return WalkResult::interrupt();
-      }
-    }
     walkNominalTypes(
         *op,
         [&](ac::StructType type) {

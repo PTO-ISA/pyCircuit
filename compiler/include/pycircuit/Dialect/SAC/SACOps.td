@@ -123,6 +123,15 @@ def SAC_InstanceOp : SAC_Op<"instance"> {
   let hasVerifier = 1;
 }
 
+def SAC_RegisterOp : SAC_Op<"register"> {
+  let summary = "Retain the explicit pins and sampled Q of a DFF or DFFE";
+  let arguments = (ins StrAttr:$instance_name, FlatSymbolRefAttr:$callee,
+      ArrayAttr:$type_arguments, DictionaryAttr:$occurrence,
+      Variadic<AnyType>:$inputs);
+  let results = (outs AnyType:$q);
+  let hasVerifier = 1;
+}
+
 def SAC_CallOp : SAC_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>, AttrSizedOperandSegments]> {
   let summary = "Invoke a method, evaluate a child module or access a resource";

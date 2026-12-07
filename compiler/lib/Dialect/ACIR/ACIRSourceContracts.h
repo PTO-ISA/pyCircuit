@@ -67,6 +67,9 @@ inline constexpr unsigned staticGrammarInlineBuckets = 16;
 mlir::Operation *findUnloweredTransaction(mlir::Operation *root);
 mlir::LogicalResult verifyNoUnloweredTransactions(mlir::Operation *root);
 bool isCombinationalHardwareOperation(mlir::Operation *operation);
+// The source circuit can explicitly instantiate these two catalog registers.
+// Verify the resolved pin contract separately before lowering.
+bool isExplicitRegisterImport(ModuleImportOp imported);
 // Validate every closed layout constraint while retaining only well-scoped
 // Integer-formal dependencies until occurrence binding. Reports concreteness
 // separately so a template declaration cannot establish executable validity.

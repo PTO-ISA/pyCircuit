@@ -21,6 +21,8 @@ for name in (
     "verilator",
 ):
     parser.add_argument("--" + name, required=True)
+parser.add_argument("--ir", choices=("acir", "structured"), default="acir")
+parser.add_argument("--opt")
 parser.add_argument("--main-build")
 for name in ("iverilog", "vvp"):
     parser.add_argument("--" + name, default=shutil.which(name))
@@ -29,6 +31,8 @@ if not args.iverilog or not args.vvp:
     parser.error(
         "complete clock/encoder four-state evidence requires genuine iverilog and vvp"
     )
+if args.ir == "structured" and not args.opt:
+    parser.error("structured clock/encoder verification requires --opt")
 source, unit, build = (
     Path(getattr(args, name)).resolve() for name in ("source", "unit", "build")
 )
@@ -96,19 +100,34 @@ test_inputs = {
     )
 }
 final = build / "digital_clock.ac"
+structured = build / "structured"
 run(
     [
         args.driver,
         "link",
         unit,
+        "--ir",
+        args.ir,
         "--top",
         "example_digital_clock.digital_clock.EncodeBcd",
         "-o",
-        final,
+        structured if args.ir == "structured" else final,
         "--replace",
     ],
     "link",
 )
+if args.ir == "structured":
+    run(
+        [
+            args.opt,
+            structured / "design.gfir.mlir",
+            "--gfir-to-hwir",
+            "--ac-verify-hardware",
+            "-o",
+            final,
+        ],
+        "lower",
+    )
 for target in ("cpp", "verilog"):
     run(
         [
@@ -241,6 +260,10 @@ proof.write_text(
     json.dumps(
         {
             "source_unit": str(unit),
+            "ir": args.ir,
+            "structured_inputs": (
+                inventory(structured) if args.ir == "structured" else {}
+            ),
             "source_unit_inputs": unit_before,
             "test_inputs": test_inputs,
             "final_sha256": digest(final),
