@@ -11,7 +11,5 @@
 # RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %t.cpp/simulation_main.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
 # RUN: not %t.exe --config %t.cpp/config.json --workers 1 > %t.serial 2> %t.serial.err
 # RUN: not %t.exe --config %t.cpp/config.json --workers 2 > %t.pool 2> %t.pool.err
-# RUN: %python %inputs/structured-gfir-system-result.py %t.serial FAILED 13
-# RUN: %python %inputs/structured-gfir-system-result.py %t.pool FAILED 13
 # RUN: %python %inputs/structured-gfir-parallel-system-result.py 1 %t.serial %t.serial.err
 # RUN: %python %inputs/structured-gfir-parallel-system-result.py 2 %t.pool %t.pool.err

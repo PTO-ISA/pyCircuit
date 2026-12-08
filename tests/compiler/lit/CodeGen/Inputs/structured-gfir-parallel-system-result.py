@@ -66,6 +66,7 @@ def known_value(value):
 
 workers, events, diagnostics = sys.argv[1:]
 actual = []
+results = []
 for line in Path(events).read_text().splitlines():
     if not line.startswith("{"):
         continue
@@ -79,7 +80,10 @@ for line in Path(events).read_text().splitlines():
                 [known_value(value) for value in row["values"]],
             )
         )
+    elif row.get("kind") == "result":
+        results.append((row["status"], int(row["epoch_time"])))
 assert actual == expected, (actual, expected)
+assert results == [("FAILED", active_edges[-1] - 1)], results
 trace = Path(diagnostics).read_text()
 dispatch = [
     int(n) for n in re.findall(r"^worker batch sample=(\d+)$", trace, re.MULTILINE)

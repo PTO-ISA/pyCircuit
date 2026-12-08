@@ -5,5 +5,5 @@
 # RUN: %pycircuit_emit %t.hwir --target cpp > %t.final.json
 # RUN: for kind in behavior final; do %python %inputs/unpack_bundle.py %t.$kind.json %t.$kind || exit; %cxx -std=c++20 -pthread -I%include -I%t.$kind %inputs/structured-gfir-table-state.cpp @%t.$kind/sources.rsp -o %t.$kind.exe || exit; %t.$kind.exe || exit; done
 # RUN: %pycircuit_emit %t.hwir --target verilog --format source --rtl-mode physical > %t.sv
-# RUN: %iverilog -g2012 -s tb -o %t.vvp %t.sv %include/verilog/dffe.v %inputs/structured-gfir-table-state.sv
+# RUN: %iverilog -g2012 -s tb -o %t.vvp %t.sv %include/verilog/dff.v %include/verilog/dffe.v %inputs/structured-gfir-table-state.sv
 # RUN: %vvp %t.vvp
