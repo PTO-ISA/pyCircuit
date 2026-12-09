@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -1535,3 +1536,60 @@ def test_link_accepts_omitted_and_empty_parameter_bindings(
     assert first.code == 0, first.stderr
     assert second.code == 0, second.stderr
     assert omitted.read_bytes() == explicit.read_bytes() == b"// linked\n"
+
+
+def test_emit_reports_owner_verifier_signal_without_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed final must retain its bytes when its verifier process dies."""
+    _, units = _two_units(tmp_path, monkeypatch)
+    harness = _fake_design(
+        tmp_path, tmp_path / "record.json", _design_ok("// final\n", _OWNER_REPORT)
+    )
+    monkeypatch.setenv("PYCIRCUIT_LINKER", str(harness))
+    final = tmp_path / "final.ac"
+    linked = _cli(
+        "link",
+        str(units / "types"),
+        str(units / "counter"),
+        "--top",
+        "demo.counter.Counter",
+        "-o",
+        str(final),
+    )
+    assert linked.code == 0, linked.stderr
+    before = final.read_bytes()
+    failing = _executable(
+        tmp_path / "failing-verifier",
+        "import os, resource, signal, sys\n"
+        "assert '--design' in sys.argv and '--verify-only' in sys.argv\n"
+        "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+        "os.kill(os.getpid(), signal.SIGSEGV)\n",
+    )
+    monkeypatch.setenv("PYCIRCUIT_LINKER", str(failing))
+    monkeypatch.setenv("PYCIRCUIT_EMITTER", str(harness))
+    output = tmp_path / "bundle"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pycircuit.cli",
+            "emit",
+            str(final),
+            "--target",
+            "cpp",
+            "-o",
+            str(output),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "published program" in result.stderr
+    assert "SIGSEGV" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+    assert not output.exists()
+    assert final.read_bytes() == before

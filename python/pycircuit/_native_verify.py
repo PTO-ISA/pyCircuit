@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -61,6 +62,24 @@ def _owner_object(value: object, what: str) -> dict[str, str]:
     return {"package": package, "path": path}
 
 
+def _native_failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
+    """Describe helper termination without echoing machine-readable stdout."""
+    status = completed.returncode
+    if os.name == "posix" and status < 0:
+        number = -status
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            termination = f"terminated by signal {number}"
+        else:
+            termination = f"terminated by {name} (signal {number})"
+    else:
+        termination = f"exit status {status}"
+    # Native diagnostics may span lines; public driver errors occupy one line.
+    detail = " ".join(completed.stderr.split())
+    return f"{termination}: {detail}" if detail else termination
+
+
 def _run(
     arguments: list[str],
     what: str,
@@ -76,11 +95,7 @@ def _run(
             raise _PublicationError(
                 "source-unit internal owner does not match its receipt"
             )
-        # The native tools report over several lines; the driver's diagnostic
-        # contract is one line, so the detail is folded into one.
-        detail = " ".join(
-            (completed.stderr.strip() or completed.stdout.strip()).split()
-        )
+        detail = _native_failure_detail(completed)
         raise _PublicationError(f"{what} failed native verification: {detail}")
 
 

@@ -61,6 +61,9 @@ The [compiler pipeline](../architecture/compiler-pipeline.md#ir-stages-and-libra
 maps source ACIR, routed GFIR and final HWIR to their library boundaries.
 Public `anchor` and `final` targets select GFIR and HWIR respectively.
 
+When a native subprocess fails, `pycircuit emit` reports the failing stage and
+the exit status or signal, followed by any native diagnostic from stderr.
+
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
 example, admitting a Table-valued Struct field requires a matching declaration,
@@ -417,6 +420,9 @@ as well as repeated simulation time. This representation adds no hardware state
 or source API.
 
 ## Large C++ evaluation functions
+
+The C++ emitter uses an explicit work stack for SSA value and field
+dependencies during Work emission.
 
 C++ emission preserves the verified field evaluation order while outlining
 large `Work()` bodies into ordered, non-inlined helpers. Each emitted module
