@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ._driver import _DriverError, _validate_published_program
 from ._generated_bundle import _execution_metadata, _relative_file_path
-from ._native_verify import native_helper, verify_program_owner
+from ._native_verify import _native_failure_detail, native_helper, verify_program_owner
 from ._publication import (
     _paths_conflict,
     _paths_for,
@@ -320,8 +320,13 @@ def emit_command(
                     check=False,
                 )
                 if emitted.returncode:
-                    detail = " ".join((emitted.stderr or emitted.stdout).split())
-                    raise _DriverError(f"native emit rejected final design: {detail}")
+                    detail = _native_failure_detail(emitted)
+                    stage = (
+                        "native emit rejected final design"
+                        if emitted.returncode == 1 and emitted.stderr.strip()
+                        else "native emit failed"
+                    )
+                    raise _DriverError(f"{stage}: {detail}")
                 payload = json.loads(emitted.stdout)
                 files, receipt = _target_files(payload, target)
                 owner = _publication_owner_generated(

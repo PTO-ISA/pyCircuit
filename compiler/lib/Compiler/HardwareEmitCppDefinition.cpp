@@ -11,9 +11,12 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include <array>
+#include <coroutine>
+#include <exception>
 #include <deque>
 #include <set>
 #include <tuple>
+#include <utility>
 using namespace mlir;
 namespace acir::compiler {
 namespace {
@@ -62,12 +65,6 @@ struct Scope {
   Scope *regionParent = nullptr;
   ac::TableMapOp regionMap;
 };
-struct Node {
-  Scope *scope;
-  Value value;
-  Path path;
-  std::string name;
-};
 struct Leaf {
   Scope *scope;
   Operation *op;
@@ -78,6 +75,51 @@ struct Leaf {
   std::array<bool, 4> queueRead{};
 };
 class WorkEmitter {
+  // Every suspension is resumed by emit()'s explicit stack. A frame never
+  // resumes or owns another enqueued frame, including during failure cleanup.
+  struct [[nodiscard]] Emission {
+    struct promise_type;
+    using Handle = std::coroutine_handle<promise_type>;
+    struct Awaiter {
+      Handle frame;
+      FailureOr<std::string> result = failure();
+      bool await_ready() const noexcept { return false; }
+      void await_suspend(Handle parent) noexcept {
+        frame.promise().destination = &result;
+        parent.promise().next = frame;
+      }
+      FailureOr<std::string> await_resume() { return std::move(result); }
+    };
+    struct promise_type {
+      Handle next;
+      FailureOr<std::string> *destination = nullptr;
+      Emission get_return_object() {
+        return Emission(Handle::from_promise(*this));
+      }
+      std::suspend_always initial_suspend() noexcept { return {}; }
+      std::suspend_always final_suspend() noexcept { return {}; }
+      template <typename T> void return_value(T &&value) {
+        *destination = FailureOr<std::string>(std::forward<T>(value));
+      }
+      void unhandled_exception() { std::terminate(); }
+    };
+    explicit Emission(Handle frame) : frame(frame) {}
+    Emission(const Emission &) = delete;
+    Emission &operator=(const Emission &) = delete;
+    Emission(Emission &&other) noexcept
+        : frame(std::exchange(other.frame, {})) {}
+    ~Emission() {
+      // Only a never-enqueued lazy frame remains owned by this wrapper.
+      if (frame)
+        frame.destroy();
+    }
+    Handle release() && { return std::exchange(frame, {}); }
+    Awaiter operator co_await() && { return {std::move(*this).release()}; }
+
+  private:
+    Handle frame;
+  };
+  using ConstantKey = std::tuple<Scope *, Value, ArrayAttr>;
 public:
   WorkEmitter(HardwareEmitContext &context, ac::ModuleOp definition,
               raw_ostream &stream, bool resetting = false,
@@ -638,32 +680,56 @@ private:
   }
   std::string name() { return "pyc_value_" + std::to_string(nextName++); }
   void memoize(Scope &s, Value v, Path p, std::string text) {
-    memo.push_back({&s, v, p, std::move(text)});
+    memo[constantKey(s, v, p)] = std::move(text);
   }
   FailureOr<std::string> emit(Scope &s, Value v, Path path = {}) {
-    if (probeSize && out.tell() > CppWorkOutlining::outlineTriggerBytes) {
-      exceededSize = true;
-      return failure();
+    FailureOr<std::string> result = failure();
+    SmallVector<Emission::Handle> stack;
+    auto root = emitValue(s, v, std::move(path)).release();
+    root.promise().destination = &result;
+    stack.push_back(root);
+    while (!stack.empty()) {
+      if (probeSize && out.tell() > CppWorkOutlining::outlineTriggerBytes) {
+        exceededSize = true;
+        break;
+      }
+      auto frame = stack.back();
+      frame.resume();
+      if (frame.done()) {
+        stack.pop_back();
+        frame.destroy();
+      } else {
+        auto next = std::exchange(frame.promise().next, {});
+        assert(next && "emission must suspend on a dependency");
+        stack.push_back(next);
+      }
     }
+    // Descendants go first: their await destinations and captured callbacks
+    // belong to still-live parent frames. Destruction never resumes a frame.
+    while (!stack.empty()) {
+      auto frame = stack.pop_back_val();
+      frame.destroy();
+    }
+    return exceededSize ? FailureOr<std::string>(failure()) : result;
+  }
+  Emission emitValue(Scope &s, Value v, Path path = {}) {
     // Callers finish their generated C++ block before requesting another
     // value. Capture that code even when this request hits the memo.
     statement();
-    for (auto &n : memo)
-      if (n.scope == &s && n.value == v && n.path == path) {
-        recordReuse(n.name);
-        return n.name;
-      }
-    for (auto &n : active)
-      if (n.scope == &s && n.value == v && n.path == path)
-        return s.definition.emitOpError()
-               << "static field schedule has an unresolved cycle";
-    active.push_back({&s, v, path, {}});
-    llvm::scope_exit cleanup([&] { active.pop_back(); });
+    auto key = constantKey(s, v, path);
+    if (auto cached = memo.find(key); cached != memo.end()) {
+      recordReuse(cached->second);
+      co_return cached->second;
+    }
+    if (!active.insert(key).second)
+      co_return s.definition.emitOpError()
+             << "static field schedule has an unresolved cycle";
+    llvm::scope_exit cleanup([&] { active.erase(key); });
     auto selected =
         fieldType(v.getType(), path, s,
                   v.getDefiningOp() ? v.getDefiningOp() : s.definition);
     if (failed(selected))
-      return failure();
+      co_return failure();
     FailureOr<std::string> result = failure();
     if (isa<ac::StructType>(*selected)) {
       auto leaves =
@@ -671,14 +737,14 @@ private:
       auto temp = declarePlane(s, v, path);
       auto count = planeCount(v.getType(), s, s.definition, path);
       if (failed(leaves) || failed(temp) || failed(count))
-        return failure();
+        co_return failure();
       for (auto suffix : *leaves) {
         Path full = path;
         llvm::append_range(full, suffix);
-        auto field = emit(s, v, full);
+        auto field = co_await emitValue(s, v, full);
         auto relative = fieldPlane(*selected, suffix, s, s.definition);
         if (failed(field) || failed(relative))
-          return failure();
+          co_return failure();
         out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << *count
             << "; ++pyc_lane) for (std::size_t pyc_field = 0; pyc_field < ("
             << relative->count << "); ++pyc_field) " << *temp
@@ -686,15 +752,16 @@ private:
             << relative->low("pyc_field") << ", " << *field
             << ".element(pyc_lane * (" << relative->count
             << ") + pyc_field).packed());\n";
+        statement();
       }
       result = *temp;
     } else
-      result = build(s, v, path);
+      result = co_await build(s, v, path);
     if (failed(result))
-      return failure();
+      co_return failure();
     memoize(s, v, path, *result);
     statement();
-    return *result;
+    co_return *result;
   }
   FailureOr<std::string> projectPlane(Scope &s, Value v, Path path,
                                       StringRef source) {
@@ -777,52 +844,51 @@ private:
     return "gfsim::FourState<" + *w + ">::fromMasks(" + bits(value) + ", " +
            bits(known) + ", " + bits(z) + ")";
   }
-  FailureOr<std::string>
-  scalarExpression(Scope &s, Value value, Path path,
-                   function_ref<FailureOr<std::string>(Value, Path)> operand) {
+  Emission scalarExpression(Scope &s, Value value, Path path,
+                            function_ref<Emission(Value, Path)> operand) {
     Operation *op = value.getDefiningOp();
     if (!op)
-      return failure();
+      co_return failure();
     if (isa<ac::ValueZeroOp>(op)) {
       auto plan = fieldPlane(value.getType(), path, s, op);
       if (failed(plan))
-        return failure();
+        co_return failure();
       auto type = payload(plan->element, s, op);
       if (failed(type))
-        return failure();
+        co_return failure();
       auto width = "gfsim::hardware_traits<" + *type + ">::width";
-      return wordType(width) + "::known(gfsim::Bits<" + width +
+      co_return wordType(width) + "::known(gfsim::Bits<" + width +
              ">{0})";
     }
     if (auto pattern = dyn_cast<ac::BitsConstant4Op>(op)) {
       if (known)
-        return failure();
-      return constant4(pattern, s);
+        co_return failure();
+      co_return constant4(pattern, s);
     }
     if (auto constantOp = dyn_cast<ac::BitsConstantOp>(op))
-      return constant(constantOp, s);
+      co_return constant(constantOp, s);
     if (auto create = dyn_cast<ac::EnumCreateOp>(op)) {
       auto definition =
           ctx.analysis.resolveEnum(create.getResult().getType(), op);
       if (failed(definition))
-        return failure();
+        co_return failure();
       for (const auto &member : definition->members)
         if (member.name == create.getMemberAttr())
-          return knownInteger(member.code, std::to_string(definition->width));
-      return op->emitOpError() << "unresolved enum member during C++ emission";
+          co_return knownInteger(member.code, std::to_string(definition->width));
+      co_return op->emitOpError() << "unresolved enum member during C++ emission";
     }
     if (auto toBits = dyn_cast<ac::EnumToBitsOp>(op))
-      return operand(toBits.getInput(), {});
+      co_return co_await operand(toBits.getInput(), {});
     if (auto fromBits = dyn_cast<ac::EnumFromBitsOp>(op)) {
-      auto raw = operand(fromBits.getInput(), {});
+      auto raw = co_await operand(fromBits.getInput(), {});
       if (failed(raw))
-        return failure();
+        co_return failure();
       if (cast<OpResult>(value).getResultNumber() == 0)
-        return *raw;
+        co_return *raw;
       auto definition =
           ctx.analysis.resolveEnum(fromBits.getValue().getType(), op);
       if (failed(definition))
-        return failure();
+        co_return failure();
       SmallVector<std::string> membership;
       for (const auto &member : definition->members) {
         auto code =
@@ -843,12 +909,12 @@ private:
                                membership[i + 1] + ")");
         membership = std::move(combined);
       }
-      return membership.front();
+      co_return membership.front();
     }
     if (auto get = dyn_cast<ac::StructGetOp>(op)) {
       Path p{get.getFieldAttr()};
       llvm::append_range(p, path);
-      return operand(get.getValue(), p);
+      co_return co_await operand(get.getValue(), p);
     }
     if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
       auto fields =
@@ -857,99 +923,99 @@ private:
         for (auto [i, raw] : llvm::enumerate(fields))
           if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
               path.front())
-            return operand(create.getValues()[i],
+            co_return co_await operand(create.getValues()[i],
                            Path(path.begin() + 1, path.end()));
       std::string text;
       for (auto v : create.getValues()) {
-        auto e = operand(v, {});
+        auto e = co_await operand(v, {});
         if (failed(e))
-          return failure();
+          co_return failure();
         text =
             text.empty() ? *e : valueApi() + "concat(" + text + ", " + *e + ")";
       }
-      return text;
+      co_return text;
     }
     if (auto merge = dyn_cast<ac::ValueMergeOp>(op)) {
       unsigned result = cast<OpResult>(value).getResultNumber();
       if (result) {
         std::string en = "pyc_work_bit<" + wordType("1") + ", false>()";
         for (auto guard : merge.getGuards()) {
-          auto g = operand(guard, {});
+          auto g = co_await operand(guard, {});
           if (failed(g))
-            return failure();
+            co_return failure();
           en = valueApi() + "bit_or(" + en + ", " + *g + ")";
         }
-        return en;
+        co_return en;
       }
       auto baseType = type(merge.getBase().getType(), s, op);
       if (failed(baseType))
-        return failure();
+        co_return failure();
       if (merge.getValues().empty())
-        return operand(merge.getBase(), path);
+        co_return co_await operand(merge.getBase(), path);
       // Whole-Table merges use the same leaf planes as Tables elsewhere.
       // scalarPlane broadcasts the scalar guard across the Table's lanes.
       if (!path.empty() ||
           isa<ac::BitsType, ac::EnumType, ac::TypeParamType,
               ac::TableType>(*baseType)) {
-        auto base = operand(merge.getBase(), path);
+        auto base = co_await operand(merge.getBase(), path);
         if (failed(base))
-          return failure();
+          co_return failure();
         for (auto [i, raw] : llvm::enumerate(merge.getPaths())) {
           Path selected;
           for (auto n : cast<ArrayAttr>(raw))
             selected.push_back(cast<StringAttr>(n));
           if (selected.size() <= path.size() &&
               std::equal(selected.begin(), selected.end(), path.begin())) {
-            auto g = operand(merge.getGuards()[i], {}),
+            auto g = co_await operand(merge.getGuards()[i], {}),
                  candidate =
-                     operand(merge.getValues()[i],
+                     co_await operand(merge.getValues()[i],
                              Path(path.begin() + selected.size(), path.end()));
             if (failed(g) || failed(candidate))
-              return failure();
+              co_return failure();
             if (*candidate == *base)
-              return *base;
-            return valueApi() + "select(" + *g + ", " + *candidate + ", " +
+              co_return *base;
+            co_return valueApi() + "select(" + *g + ", " + *candidate + ", " +
                    *base + ")";
           }
         }
-        return *base;
+        co_return *base;
       }
       auto leaves = ctx.analysis.getFieldPaths(value.getType(), s.bindings, op);
       if (failed(leaves))
-        return failure();
+        co_return failure();
       std::string text;
       for (auto p : *leaves) {
-        auto e = scalarExpression(s, value, p, operand);
+        auto e = co_await scalarExpression(s, value, p, operand);
         if (failed(e))
-          return failure();
+          co_return failure();
         text =
             text.empty() ? *e : valueApi() + "concat(" + text + ", " + *e + ")";
       }
-      return text;
+      co_return text;
     }
     if (auto require = dyn_cast<ac::ValueRequireOp>(op)) {
       // Payload retains source provenance, but is not evaluated by admission.
-      auto available = operand(require.getAvailability(), {});
-      auto path = operand(require.getPath(), {});
+      auto available = co_await operand(require.getAvailability(), {});
+      auto path = co_await operand(require.getPath(), {});
       if (failed(available) || failed(path))
-        return failure();
-      return valueApi() + "select(" + *path + ", " + *available +
+        co_return failure();
+      co_return valueApi() + "select(" + *path + ", " + *available +
              ", pyc_work_bit<" + wordType("1") + ", true>())";
     }
     auto w = width(value.getType(), s, op);
     if (failed(w))
-      return failure();
+      co_return failure();
     if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
       auto low = ctx.staticValue(extract.getLow(), s.bindings, op);
       auto input = extract.getInput();
       if (failed(low))
-        return failure();
+        co_return failure();
       if (*low == "0") {
         auto inputWidth = width(input.getType(), s, op);
         if (failed(inputWidth))
-          return failure();
+          co_return failure();
         if (*inputWidth == *w)
-          return operand(input, {});
+          co_return co_await operand(input, {});
       }
       // Request the original operands before scheduling a full-width shift.
       auto shift = input.getDefiningOp<ac::BitsBinaryOp>();
@@ -958,38 +1024,38 @@ private:
         if (auto extend = amount.getDefiningOp<ac::BitsResizeOp>();
             extend && extend.getMode() == "zext")
           amount = extend.getInput();
-        auto row = operand(shift.getLhs(), {});
-        auto offset = operand(amount, {});
+        auto row = co_await operand(shift.getLhs(), {});
+        auto offset = co_await operand(amount, {});
         if (failed(row) || failed(offset))
-          return failure();
-        return valueApi() + "extract_lshr<" + *w + ">(" + *row + ", " +
+          co_return failure();
+        co_return valueApi() + "extract_lshr<" + *w + ">(" + *row + ", " +
                *offset + ", " + *low + ")";
       }
-      auto source = operand(input, {});
+      auto source = co_await operand(input, {});
       if (failed(source))
-        return failure();
-      return valueApi() + "extract<" + *w + ">(" + *source + ", " + *low + ")";
+        co_return failure();
+      co_return valueApi() + "extract<" + *w + ">(" + *source + ", " + *low + ")";
     }
     SmallVector<std::string> operands;
     for (auto v : op->getOperands()) {
-      auto e = operand(v, {});
+      auto e = co_await operand(v, {});
       if (failed(e))
-        return failure();
+        co_return failure();
       operands.push_back(*e);
     }
     if (isa<ac::BitsUnaryOp>(op))
-      return valueApi() + "bit_not(" + operands[0] + ")";
+      co_return valueApi() + "bit_not(" + operands[0] + ")";
     if (auto binary = dyn_cast<ac::BitsBinaryOp>(op)) {
       // Division and remainder may produce X for known operands.
       if (known &&
           (binary.getOpcode() == "udiv" || binary.getOpcode() == "urem"))
-        return failure();
+        co_return failure();
       auto opcode = llvm::StringSwitch<StringRef>(binary.getOpcode())
                         .Case("and", "bit_and")
                         .Case("or", "bit_or")
                         .Case("xor", "bit_xor")
                         .Default(binary.getOpcode());
-      return valueApi() + opcode.str() + "(" + operands[0] + ", " +
+      co_return valueApi() + opcode.str() + "(" + operands[0] + ", " +
              operands[1] + ")";
     }
     if (auto compare = dyn_cast<ac::BitsCompareOp>(op)) {
@@ -1006,21 +1072,21 @@ private:
                            .Case("sgt", "SGT")
                            .Case("sge", "SGE")
                            .Default("");
-      return valueApi() +
+      co_return valueApi() +
              "compare<gfsim::ComparePredicate::" + predicate.str() + ">(" +
              operands[0] + ", " + operands[1] + ")";
     }
     if (isa<ac::BitsSelectOp>(op)) {
       if (operands[1] == operands[2])
-        return operands[1];
-      return valueApi() + "select(" + operands[0] + ", " + operands[1] + ", " +
+        co_return operands[1];
+      co_return valueApi() + "select(" + operands[0] + ", " + operands[1] + ", " +
              operands[2] + ")";
     }
     if (isa<ac::BitsConcatOp>(op)) {
       std::string text = operands[0];
       for (unsigned i = 1; i < operands.size(); ++i)
         text = valueApi() + "concat(" + text + ", " + operands[i] + ")";
-      return text;
+      co_return text;
     }
     if (auto resize = dyn_cast<ac::BitsResizeOp>(op)) {
       auto mode = llvm::StringSwitch<StringRef>(resize.getMode())
@@ -1028,11 +1094,11 @@ private:
                       .Case("zext", "zero_extend")
                       .Case("sext", "sign_extend")
                       .Default("");
-      return valueApi() + mode.str() + "<" + *w + ">(" + operands[0] + ")";
+      co_return valueApi() + mode.str() + "<" + *w + ">(" + operands[0] + ")";
     }
-    return op->emitOpError() << "operation lacks scalar C++ hardware emission";
+    co_return op->emitOpError() << "operation lacks scalar C++ hardware emission";
   }
-  FailureOr<std::string> regionExpression(
+  Emission regionExpression(
       Scope &s, Region &region, Value result, Path path,
       function_ref<FailureOr<std::string>(BlockArgument, Path)> argument) {
     struct ScalarNode {
@@ -1041,29 +1107,27 @@ private:
       std::string text;
     };
     SmallVector<ScalarNode> local;
-    std::function<FailureOr<std::string>(Value, Path)> visit;
-    visit = [&](Value v, Path p) -> FailureOr<std::string> {
+    std::function<Emission(Value, Path)> visit;
+    visit = [&](Value v, Path p) -> Emission {
       for (auto &n : local)
         if (n.value == v && n.path == p)
-          return n.text;
+          co_return n.text;
       FailureOr<std::string> expr = failure();
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         if (arg.getOwner() != &region.front())
-          return failure();
+          co_return failure();
         expr = argument(arg, p);
       } else
-        expr = scalarExpression(s, v, p,
-                                [&](Value x, Path q) { return visit(x, q); });
+        expr = co_await scalarExpression(s, v, p, visit);
       if (failed(expr))
-        return failure();
+        co_return failure();
       auto temp = name();
       out << "      auto " << temp << " = " << *expr << ";\n";
       local.push_back({v, p, temp});
-      return temp;
+      co_return temp;
     };
-    return visit(result, path);
+    co_return co_await visit(result, path);
   }
-  using ConstantKey = std::tuple<Scope *, Value, ArrayAttr>;
   enum class ConstantState { Visiting, Constant, Dynamic };
   struct ConstantFrame {
     ConstantKey key;
@@ -1297,12 +1361,12 @@ private:
       constantScalars.insert(view);
     return view;
   }
-  FailureOr<std::string> scalarPlane(Scope &s, Value v, Path path) {
+  Emission scalarPlane(Scope &s, Value v, Path path) {
     Operation *op = v.getDefiningOp();
     auto resultPlan = fieldPlane(v.getType(), path, s, op);
     auto count = planeCount(v.getType(), s, op, path);
     if (failed(resultPlan) || failed(count))
-      return failure();
+      co_return failure();
     struct ScalarInput {
       Value value;
       Path path;
@@ -1311,18 +1375,18 @@ private:
       bool sameCount;
     };
     SmallVector<ScalarInput> inputs;
-    auto gather = [&](Value input, Path p) -> FailureOr<std::string> {
+    auto gather = [&](Value input, Path p) -> Emission {
       for (const auto &entry : inputs)
         if (entry.value == input && entry.path == p) {
           recordReuse(entry.plane);
-          return entry.packed;
+          co_return entry.packed;
         }
       auto inputPlan = fieldPlane(input.getType(), p, s, op);
       if (failed(inputPlan))
-        return failure();
-      auto text = emit(s, input, p);
+        co_return failure();
+      auto text = co_await emitValue(s, input, p);
       if (failed(text))
-        return failure();
+        co_return failure();
       bool sameCount = resultPlan->count == inputPlan->count;
       if (!sameCount || isa<ac::EnumFromBitsOp>(op))
         recordReuse(*text);
@@ -1333,22 +1397,22 @@ private:
       auto packed = *text + ".element(" + lane + ").packed()";
       inputs.push_back({input, std::move(p), std::move(*text), packed,
                         inputPlan->element, sameCount});
-      return packed;
+      co_return packed;
     };
-    auto expr = scalarExpression(s, v, path, gather);
+    auto expr = co_await scalarExpression(s, v, path, gather);
     if (failed(expr))
-      return failure();
+      co_return failure();
     auto p = payload(resultPlan->element, s, op);
     if (failed(p))
-      return failure();
+      co_return failure();
     for (const auto &input : inputs) {
       if (!input.sameCount || *expr != input.packed)
         continue;
       auto inputPayload = payload(input.element, s, op);
       if (failed(inputPayload))
-        return failure();
+        co_return failure();
       if (*inputPayload == *p)
-        return input.plane;
+        co_return input.plane;
     }
     auto type = wireType("gfsim::table<" + *p + ", " + *count + ">");
     // Use the resolved plane references and lane layout. Distinct IR values
@@ -1356,7 +1420,7 @@ private:
     auto [entry, inserted] = scalarPlanes.try_emplace(type + "\n" + *expr);
     if (!inserted) {
       recordReuse(entry->second);
-      return entry->second;
+      co_return entry->second;
     }
     // scalarExpression admits only pure computations. Literal roots and
     // already-proved inputs cannot observe any port, storage or per-Step state.
@@ -1377,7 +1441,7 @@ private:
       entry->second = "pyc_work_expression_view{[&](std::size_t pyc_lane) "
                       "noexcept { return " +
                       wireType(*p) + "::fromPacked(" + *expr + "); }}";
-      return entry->second;
+      co_return entry->second;
     }
     bool localConstant = constant && !outline;
     auto result = localConstant ? "pyc_scalar_" + std::to_string(nextName++)
@@ -1407,60 +1471,60 @@ private:
     if (sharedScalars && !outline)
       scalarProducers.try_emplace(result, v);
     entry->second = result;
-    return result;
+    co_return result;
   }
-  FailureOr<std::string> build(Scope &s, Value v, Path path) {
+  Emission build(Scope &s, Value v, Path path) {
     if (auto arg = dyn_cast<BlockArgument>(v)) {
       if (s.regionMap && arg.getOwner() == &s.regionMap.getBody().front()) {
         auto map = s.regionMap;
         auto n = ctx.shapeSize(map.getShape(), map, false, s.bindings);
         if (failed(n))
-          return failure();
+          co_return failure();
         if (!arg.getArgNumber()) {
           auto result = declarePlane(s, v, path);
           auto p = payload(arg.getType(), s, map);
           if (failed(result) || failed(p))
-            return failure();
+            co_return failure();
           out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
               << "; ++pyc_lane) " << *result
               << ".element(pyc_lane) = " << wireType(*p) << "::known(" << *p
               << "{pyc_lane % (" << *n << ")});\n";
-          return *result;
+          co_return *result;
         }
         unsigned operand = arg.getArgNumber() - 1;
-        auto source = emit(*s.regionParent, map->getOperand(operand), path);
+        auto source = co_await emitValue(*s.regionParent, map->getOperand(operand), path);
         if (failed(source))
-          return failure();
+          co_return failure();
         if (operand < map.getTables().size())
-          return *source;
+          co_return *source;
         auto plan = fieldPlane(v.getType(), path, s, map);
         if (failed(plan))
-          return failure();
-        return broadcastPlane(*source, "(" + *n + ") * (" + plan->count + ")",
+          co_return failure();
+        co_return broadcastPlane(*source, "(" + *n + ") * (" + plan->count + ")",
                               plan->count);
       }
       if (auto rule = dyn_cast<ac::RuleOp>(arg.getOwner()->getParentOp()))
-        return emit(s, rule.getCaptures()[arg.getArgNumber()], path);
+        co_return co_await emitValue(s, rule.getCaptures()[arg.getArgNumber()], path);
       unsigned port = arg.getArgNumber();
       if (s.parent) {
         // This occurrence is evaluated in the parent's field schedule. Work
         // items that actually run separately receive their pins in run().
-        return emit(*s.parent, s.occurrence->getOperand(port), path);
+        co_return co_await emitValue(*s.parent, s.occurrence->getOperand(port), path);
       }
       auto pin =
           id(cast<StringAttr>(s.definition.getInputNames()[port]).getValue(),
              s.definition);
       if (failed(pin))
-        return failure();
-      return projectPlane(s, v, path, s.object + *pin);
+        co_return failure();
+      co_return projectPlane(s, v, path, s.object + *pin);
     }
     auto *op = v.getDefiningOp();
     if (!op)
-      return failure();
+      co_return failure();
     if (auto source = dyn_cast<ac::ClockSourceOp>(op))
-      return emit(s, source.getInput(), path);
+      co_return co_await emitValue(s, source.getInput(), path);
     if (auto rule = dyn_cast<ac::RuleOp>(op))
-      return emit(s,
+      co_return co_await emitValue(s,
                   cast<ac::YieldOp>(rule.getBody().front().back())
                       .getValues()[cast<OpResult>(v).getResultNumber()],
                   path);
@@ -1473,58 +1537,63 @@ private:
         if (!leaf.queueRead[port]) {
           auto config = ac::getQueueConfiguration(queue);
           if (failed(config))
-            return failure();
+            co_return failure();
           if (port == 0 &&
               config->getAs<StringAttr>("ready_policy").getValue() == "downstream_pop") {
-            auto ready = emit(s, queue->getOperand(4));
-            if (failed(ready) || failed(setPort(s, op, 4, {}, *ready)))
-              return failure();
+            auto ready = co_await emitValue(s, queue->getOperand(4));
+            if (failed(ready))
+              co_return failure();
+            if (!leaf.queueRead[port] &&
+                failed(setPort(s, op, 4, {}, *ready)))
+              co_return failure();
           }
-          out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << leaf.count
-              << "; ++pyc_lane) " << leaf.prefix;
-          if (port == 2)
-            out << "output_tokens[pyc_lane] = " << leaf.kernel << "::readData(";
-          else
-            out << queuePinNames(true)[port]
-                << ".element(pyc_lane) = " << leaf.kernel
-                << (port == 0 || port == 3 ? "::readReady(" : "::readValid(");
-          out << leaf.prefix << "state->current(pyc_lane)";
-          if (port == 0)
-            out << ", " << leaf.prefix << "out_ready.element(pyc_lane)";
-          else if (port == 3)
-            out << ", gfsim::wire<gfsim::Bits<1>>::fromPacked("
-                   "gfsim::FourState<1>::known(gfsim::Bits<1>{0}))";
-          out << ");\n";
-          if (port == 2 && failed(queueTokenCopy(leaf, false)))
-            return failure();
-          leaf.queueRead[port] = true;
+          if (!leaf.queueRead[port]) {
+            out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << leaf.count
+                << "; ++pyc_lane) " << leaf.prefix;
+            if (port == 2)
+              out << "output_tokens[pyc_lane] = " << leaf.kernel << "::readData(";
+            else
+              out << queuePinNames(true)[port]
+                  << ".element(pyc_lane) = " << leaf.kernel
+                  << (port == 0 || port == 3 ? "::readReady(" : "::readValid(");
+            out << leaf.prefix << "state->current(pyc_lane)";
+            if (port == 0)
+              out << ", " << leaf.prefix << "out_ready.element(pyc_lane)";
+            else if (port == 3)
+              out << ", gfsim::wire<gfsim::Bits<1>>::fromPacked("
+                     "gfsim::FourState<1>::known(gfsim::Bits<1>{0}))";
+            out << ");\n";
+            if (port == 2 && failed(queueTokenCopy(leaf, false)))
+              co_return failure();
+            leaf.queueRead[port] = true;
+          }
         }
         auto pin = pinObject(s, op, port, true);
         if (failed(pin))
-          return failure();
-        return projectPlane(s, v, path, *pin);
+          co_return failure();
+        co_return projectPlane(s, v, path, *pin);
       }
-      return queue.emitOpError() << "missing queue storage scope";
+      co_return queue.emitOpError() << "missing queue storage scope";
     }
     if (isa<ac::InstanceOp, ac::CollectionOp>(op)) {
       auto b = bind(op, s);
       if (failed(b))
-        return failure();
+        co_return failure();
       unsigned port = cast<OpResult>(v).getResultNumber();
       if (ctx.analysis.getPrimitiveKind(b->owner).empty()) {
         if (tasksFinished && &s == &scopes.front() &&
             llvm::is_contained(delegated, op)) {
           auto pin = pinObject(s, op, port, true);
           if (failed(pin))
-            return failure();
-          return projectPlane(s, v, path, *pin);
+            co_return failure();
+          co_return projectPlane(s, v, path, *pin);
         }
         auto *nested = childScope(s, op);
         if (!nested)
-          return op->emitOpError() << "missing hardware occurrence scope";
+          co_return op->emitOpError() << "missing hardware occurrence scope";
         auto yield =
             cast<ac::YieldOp>(nested->definition.getBody().front().back());
-        return emit(*nested, yield.getValues()[port], path);
+        co_return co_await emitValue(*nested, yield.getValues()[port], path);
       }
       if (ctx.analysis.getPrimitiveKind(b->owner) == "byte_mem")
         for (auto &leaf : storage)
@@ -1533,12 +1602,16 @@ private:
             // The existing sampling loop still invokes Work once, after all
             // write pins are ready, to validate and stage the pending update.
             if (!leaf.readComputed) {
-              auto address = emit(s, op->getOperand(2));
-              if (failed(address) || failed(setPort(s, op, 2, {}, *address)))
-                return failure();
+              auto address = co_await emitValue(s, op->getOperand(2));
+              if (failed(address))
+                co_return failure();
+              if (leaf.readComputed)
+                break;
+              if (failed(setPort(s, op, 2, {}, *address)))
+                co_return failure();
               auto pins = kernelOutputs(leaf, "pyc_lane");
               if (failed(pins))
-                return failure();
+                co_return failure();
               out << "    for (std::size_t pyc_lane = 0; pyc_lane < "
                   << leaf.count << "; ++pyc_lane) " << leaf.kernel << "::read("
                   << leaf.prefix << "state->current(pyc_lane), " << leaf.prefix
@@ -1548,8 +1621,8 @@ private:
           }
       auto pin = pinObject(s, op, port, true);
       if (failed(pin))
-        return failure();
-      return projectPlane(s, v, path, *pin);
+        co_return failure();
+      co_return projectPlane(s, v, path, *pin);
     }
     if (auto create = dyn_cast<ac::StructCreateOp>(op);
         create && !path.empty()) {
@@ -1557,23 +1630,24 @@ private:
                ctx.analysis.lookupStruct(create.getResult().getType())
                    .getFields()))
         if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == path.front())
-          return emit(s, create.getValues()[i],
+          co_return co_await emitValue(s, create.getValues()[i],
                       Path(path.begin() + 1, path.end()));
     }
     if (auto get = dyn_cast<ac::StructGetOp>(op)) {
       Path p{get.getFieldAttr()};
       llvm::append_range(p, path);
-      return emit(s, get.getValue(), p);
+      co_return co_await emitValue(s, get.getValue(), p);
     }
     if (isa<ac::TableCreateOp, ac::TableSplatOp, ac::TableViewOp,
             ac::TableMapOp, ac::TableIndexOp, ac::TableReadOp, ac::TableGetOp, ac::TableMatchOp,
             ac::TableChooseOp, ac::TableFoldOp>(op))
-      return tableOperation(s, v, path);
-    return scalarPlane(s, v, path);
+      co_return co_await tableOperation(s, v, path);
+    co_return co_await scalarPlane(s, v, path);
   }
   struct RegionInput {
     unsigned argument;
     Path path;
+    Value outerOperand;
     std::string plane;
   };
   FailureOr<SmallVector<RegionInput>> regionInputs(Scope &s, Region &r,
@@ -1593,10 +1667,7 @@ private:
         if (ordinal && !i)
           return success();
         unsigned operand = ordinal ? i - 1 : i;
-        auto text = emit(s, operands[operand], p);
-        if (failed(text))
-          return failure();
-        inputs.push_back({i, p, *text});
+        inputs.push_back({i, p, operands[operand], {}});
         return success();
       }
       auto deps = ctx.analysis.getDependencies(v, p, s.bindings);
@@ -1611,12 +1682,12 @@ private:
       return failure();
     return inputs;
   }
-  FailureOr<std::string> tableOperation(Scope &s, Value v, Path path) {
+  Emission tableOperation(Scope &s, Value v, Path path) {
     auto *op = v.getDefiningOp();
     if (auto map = dyn_cast<ac::TableMapOp>(op)) {
       auto n = ctx.shapeSize(map.getShape(), op, false, s.bindings);
       if (failed(n))
-        return failure();
+        co_return failure();
       // The leading Table extent is the region's lane multiplier, so its
       // yielded plane already has the lane order of the result.
       regionScopes.push_back({s.definition, s.bindings, nullptr, nullptr,
@@ -1624,51 +1695,51 @@ private:
                               &s, map});
       auto yielded = cast<ac::YieldOp>(map.getBody().front().back())
                          .getValues()[cast<OpResult>(v).getResultNumber()];
-      return emit(regionScopes.back(), yielded, path);
+      co_return co_await emitValue(regionScopes.back(), yielded, path);
     }
     if (auto splat = dyn_cast<ac::TableSplatOp>(op)) {
-      auto source = emit(s, splat.getInput(), path);
+      auto source = co_await emitValue(s, splat.getInput(), path);
       auto inputPlan = fieldPlane(splat.getInput().getType(), path, s, op);
       auto resultPlan = fieldPlane(v.getType(), path, s, op);
       if (failed(source) || failed(inputPlan) || failed(resultPlan))
-        return failure();
-      return broadcastPlane(*source, resultPlan->count, inputPlan->count);
+        co_return failure();
+      co_return broadcastPlane(*source, resultPlan->count, inputPlan->count);
     }
     if (known && !isa<ac::TableCreateOp, ac::TableViewOp, ac::TableReadOp,
                       ac::TableGetOp>(op))
-      return failure();
+      co_return failure();
     if (promoteConstantPlanes && !known && !resetting && !s.regionParent &&
         isa<ac::TableCreateOp>(op)) {
       auto selected = fieldType(v.getType(), path, s, op);
       if (failed(selected))
-        return failure();
+        co_return failure();
       if (isa<ac::BitsType, ac::EnumType>(*selected)) {
         auto eligible = constantPlaneEligible(s, v, path);
         if (failed(eligible))
-          return failure();
+          co_return failure();
         if (*eligible)
-          return constantPlane(s, v, path);
+          co_return constantPlane(s, v, path);
       }
     }
     auto result = declarePlane(s, v, path);
     if (failed(result))
-      return failure();
+      co_return failure();
     auto e = fieldType(v.getType(), path, s, op);
     auto p = failed(e) ? FailureOr<std::string>(failure()) : payload(*e, s, op);
     if (failed(p))
-      return failure();
+      co_return failure();
     auto resultCount = planeCount(v.getType(), s, op, path);
     if (failed(resultCount))
-      return failure();
+      co_return failure();
     auto resultPlan = fieldPlane(v.getType(), path, s, op);
     if (failed(resultPlan))
-      return failure();
+      co_return failure();
     if (auto create = dyn_cast<ac::TableCreateOp>(op)) {
       for (auto [i, input] : llvm::enumerate(create.getInputs())) {
-        auto text = emit(s, input, path);
+        auto text = co_await emitValue(s, input, path);
         auto inputPlan = fieldPlane(input.getType(), path, s, op);
         if (failed(text) || failed(inputPlan))
-          return failure();
+          co_return failure();
         out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
             << "; ++pyc_lane) for (std::size_t pyc_field = 0; pyc_field < ("
             << inputPlan->count << "); ++pyc_field) " << *result
@@ -1676,27 +1747,28 @@ private:
             << i << ") * (" << inputPlan->count << ") + pyc_field) = "
             << *text << ".element(pyc_lane * (" << inputPlan->count
             << ") + pyc_field);\n";
+        statement();
       }
-      return *result;
+      co_return *result;
     }
     if (auto view = dyn_cast<ac::TableViewOp>(op)) {
-      auto input = emit(s, view.getInput(), path);
+      auto input = co_await emitValue(s, view.getInput(), path);
       auto in = fieldPlane(view.getInput().getType(), path, s, op);
       auto n = cardinality(v.getType(), s, op);
       if (failed(input) || failed(in) || failed(n))
-        return failure();
+        co_return failure();
       auto suffix = "(" + resultPlan->count + ") / (" + *n + ")";
       auto index = ctx.viewIndex(
           view, "((pyc_lane / (" + suffix + ")) % (" + *n + "))",
           false, s.bindings);
       if (failed(index))
-        return failure();
+        co_return failure();
       out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << *resultCount
           << "; ++pyc_lane) " << *result << ".element(pyc_lane) = " << *input
           << ".element((pyc_lane / (" << resultPlan->count << ")) * ("
           << in->count << ") + (" << *index << ") * ("
           << suffix << ") + pyc_lane % (" << suffix << "));\n";
-      return *result;
+      co_return *result;
     }
     if (auto match = dyn_cast<ac::TableMatchOp>(op)) {
       auto yielded =
@@ -1705,13 +1777,19 @@ private:
                                  match.getOperands(), false);
       auto n = cardinality(match.getInput().getType(), s, op);
       if (failed(inputs) || failed(n))
-        return failure();
+        co_return failure();
+      for (auto &input : *inputs) {
+        auto plane = co_await emitValue(s, input.outerOperand, input.path);
+        if (failed(plane))
+          co_return failure();
+        input.plane = std::move(*plane);
+      }
       out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
           << "; ++pyc_lane) {\n      " << *result
           << ".element(pyc_lane) = gfsim::wire<" << *p << ">::known(" << *p
           << "{0});\n      for (std::size_t pyc_element = 0; pyc_element < "
           << *n << "; ++pyc_element) {\n";
-      auto expr = regionExpression(
+      auto expr = co_await regionExpression(
           s, match.getBody(), yielded, {},
           [&](BlockArgument a, Path q) -> FailureOr<std::string> {
             for (auto &input : *inputs)
@@ -1724,19 +1802,19 @@ private:
             return failure();
           });
       if (failed(expr))
-        return failure();
+        co_return failure();
       out << "        " << *result
           << ".element(pyc_lane).assignSlice(pyc_element, " << *expr
           << ");\n      }\n    }\n";
-      return *result;
+      co_return *result;
     }
     if (isa<ac::TableReadOp, ac::TableGetOp>(op)) {
       Value tableInput = op->getOperand(0), indexValue = op->getOperand(1);
-      auto index = emit(s, indexValue);
+      auto index = co_await emitValue(s, indexValue);
       auto n = cardinality(cast<ac::TableType>(tableInput.getType()), s, op);
       auto iw = width(indexValue.getType(), s, op);
       if (failed(index) || failed(n) || failed(iw))
-        return failure();
+        co_return failure();
       if (known) {
         // An out-of-range lookup yields X. Admit this plan only when the
         // closed extent covers every value representable by the index.
@@ -1747,11 +1825,11 @@ private:
               << "; ++pyc_lane) " << *result
               << ".element(pyc_lane) = " << wireType(*p) << "::known(" << *p
               << "{1});\n";
-          return *result;
+          co_return *result;
         }
-        auto input = emit(s, tableInput, path);
+        auto input = co_await emitValue(s, tableInput, path);
         if (failed(input))
-          return failure();
+          co_return failure();
         out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
             << "; ++pyc_lane) for (std::size_t pyc_field = 0; pyc_field < ("
             << resultPlan->count << "); ++pyc_field) " << *result
@@ -1760,7 +1838,7 @@ private:
             << ") + " << *index
             << ".element(pyc_lane).packed().value().value()) * ("
             << resultPlan->count << ") + pyc_field);\n";
-        return *result;
+        co_return *result;
       }
       std::string compareWidth =
           "std::max<unsigned>(" + *iw +
@@ -1775,11 +1853,11 @@ private:
             << "; ++pyc_lane) " << *result
             << ".element(pyc_lane) = gfsim::wire<" << *p << ">::fromPacked("
             << range << ");\n";
-        return *result;
+        co_return *result;
       }
-      auto input = emit(s, tableInput, path);
+      auto input = co_await emitValue(s, tableInput, path);
       if (failed(input))
-        return failure();
+        co_return failure();
       out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
           << "; ++pyc_lane) {\n      auto pyc_range = " << range
           << ";\n      for (std::size_t pyc_field = 0; pyc_field < ("
@@ -1793,19 +1871,19 @@ private:
           << ".element((pyc_lane * (" << *n << ") + " << *index
           << ".element(pyc_lane).packed().value().value()) * ("
           << resultPlan->count << ") + pyc_field);\n      }\n    }\n";
-      return *result;
+      co_return *result;
     }
     if (auto index = dyn_cast<ac::TableIndexOp>(op)) {
       auto n = ctx.shapeSize(index.getShape(), op, false, s.bindings);
       auto w = width(v.getType(), s, op);
       if (failed(n) || failed(w))
-        return failure();
+        co_return failure();
       SmallVector<std::string> coords, widths, extents;
       for (auto c : index.getCoords()) {
-        auto text = emit(s, c);
+        auto text = co_await emitValue(s, c);
         auto bits = width(c.getType(), s, op);
         if (failed(text) || failed(bits))
-          return failure();
+          co_return failure();
         coords.push_back(*text);
         widths.push_back(*bits);
       }
@@ -1813,7 +1891,7 @@ private:
         auto text =
             ctx.staticValue(cast<ac::StaticExprAttr>(raw), s.bindings, op);
         if (failed(text))
-          return failure();
+          co_return failure();
         extents.push_back(*text);
       }
       std::string sumWidth = "(std::max<unsigned>({" + join(widths, ", ") +
@@ -1850,15 +1928,15 @@ private:
           << ">::fromPacked(gfsim::select(pyc_bounds, gfsim::truncate<" << *w
           << ">(pyc_sum), gfsim::FourState<" << *w << ">::known(gfsim::Bits<"
           << *w << ">{" << *n << "})));\n    }\n";
-      return *result;
+      co_return *result;
     }
     if (auto choose = dyn_cast<ac::TableChooseOp>(op)) {
-      auto mask = emit(s, choose.getMask());
+      auto mask = co_await emitValue(s, choose.getMask());
       auto n = cardinality(choose.getInput().getType(), s, op);
       auto iw = width(choose.getResult(0).getType(), s, op);
       auto mw = width(choose.getMask().getType(), s, op);
       if (failed(mask) || failed(n) || failed(iw) || failed(mw))
-        return failure();
+        co_return failure();
       SmallVector<std::string> results;
       for (Value output : choose.getResults()) {
         if (output == v)
@@ -1866,7 +1944,7 @@ private:
         else {
           auto text = declarePlane(s, output);
           if (failed(text))
-            return failure();
+            co_return failure();
           results.push_back(*text);
         }
         memoize(s, output, {}, results.back());
@@ -1913,21 +1991,21 @@ private:
       for (unsigned i = 0; i < results.size(); ++i) {
         auto pt = payload(choose.getResult(i).getType(), s, op);
         if (failed(pt))
-          return failure();
+          co_return failure();
         out << "      " << results[i] << ".element(pyc_lane) = gfsim::wire<"
             << *pt << ">::fromPacked("
             << (i < uint64_t(c) ? "pyc_indices[" : "pyc_valids[")
             << (i % uint64_t(c)) << "].packed());\n";
       }
       out << "    }\n";
-      return results[cast<OpResult>(v).getResultNumber()];
+      co_return results[cast<OpResult>(v).getResultNumber()];
     }
     if (auto fold = dyn_cast<ac::TableFoldOp>(op)) {
-      auto input = emit(s, fold.getInput());
+      auto input = co_await emitValue(s, fold.getInput());
       auto n = cardinality(fold.getInput().getType(), s, op);
       auto w = width(v.getType(), s, op);
       if (failed(input) || failed(n) || failed(w))
-        return failure();
+        co_return failure();
       std::string combine;
       if (fold.getKind() == "min" || fold.getKind() == "max")
         combine = "gfsim::select(gfsim::compare<gfsim::ComparePredicate::" +
@@ -1961,9 +2039,9 @@ private:
              "= pyc_tree[pyc_nodes - 1];\n      }\n      "
           << *result << ".element(pyc_lane) = gfsim::wire<" << *p
           << ">::fromPacked(pyc_tree[0].packed());\n    }\n";
-      return *result;
+      co_return *result;
     }
-    return op->emitOpError() << "operation lacks table C++ emission";
+    co_return op->emitOpError() << "operation lacks table C++ emission";
   }
   LogicalResult outputs(Scope &s) {
     auto yield = cast<ac::YieldOp>(s.definition.getBody().front().back());
@@ -1998,7 +2076,8 @@ private:
   SmallVector<Operation *> delegated;
   std::deque<Scope> scopes, regionScopes;
   SmallVector<Leaf> storage;
-  SmallVector<Node> memo, active;
+  llvm::DenseMap<ConstantKey, std::string> memo;
+  llvm::DenseSet<ConstantKey> active;
   unsigned nextName = 0;
 };
 struct ChildInfo {
