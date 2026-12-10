@@ -24,7 +24,7 @@ def materialize(source: Path, destination: Path) -> None:
         module.args.kw_defaults.clear()
 
         class FixedLayout(ast.NodeTransformer):
-            def visit_Name(self, node):
+            def visit_Name(self, node):  # noqa: N802
                 if node.id in LAYOUT and isinstance(node.ctx, ast.Load):
                     return ast.copy_location(ast.Constant(LAYOUT[node.id]), node)
                 return node

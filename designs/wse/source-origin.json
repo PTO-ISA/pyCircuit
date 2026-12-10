@@ -324,8 +324,9 @@
     },
     "note": "Per-node shard instantiation: 40 NodeBank + 40 NodeStaging modules, 85 delegatable tasks.",
     "format_adjusted": [
-      "docs/parallel/wse-node-parallel.md"
+      "docs/parallel/wse-node-parallel.md",
+      "tools/fixed_timed_ledger.py"
     ],
-    "format_note": "该文件按仓库 markdownlint 规则修正格式，正文内容未改；其余文件与源目录逐字节一致。"
+    "format_note": "为通过仓库 pre-commit：前者按 markdownlint 修正格式并补末尾换行，后者为 AST visitor 回调名 `visit_Name` 加 `# noqa: N802`；正文与逻辑均未改。"
   }
 }
