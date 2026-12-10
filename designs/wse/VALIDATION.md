@@ -33,3 +33,20 @@
 
 原因：本次范围是源码整理发布。两套模型各自的历史编译器依赖随项目保留，
 历史结果单独标注；没有复用旧二进制作为本候选的执行证据。
+
+## 追加导入：`wse_node40`
+
+`wse_node40` 由分支 `feat/parallel-subtrees`（基点 `6fbdc0bbcc0a610c9b2dbc2721638dac0be15c26`）
+的 `designs/wse_model` 逐字节复制，未修改任何源码。该版本把每个节点的存储拆成独立子模块实例，
+生成代码含 85 个可委派任务（40 `NodeBank` + 40 `NodeStaging` + 5）。
+
+本次导入执行的检查（Python 3.11，退出码均为 0）：
+
+| 检查 | 结果 |
+| --- | --- |
+| `python3 tools/build_wse_machine.py --output <out> --model node --optimization O1` | 退出码 0；`link` 144.64 s、`emit-cpp` 187.69 s、C++ `build` 1176.74 s |
+| `python3 tools/run_timed_wse_machine.py --simulator <runner> --output <out> --suite smoke` | 8/8 PASS（431 / 431 / 432 / 631 / 438 / 433 / 1253 / 434 NoC cycles） |
+| 输出比对 | 8 个用例的 `output.bin` 与 `events.jsonl` 与既有基线快照逐字节一致 |
+
+未运行项见 [wse_node40/VALIDATION.md](wse_node40/VALIDATION.md)：allgather 套件、Verilog 后端、
+仓库 API/example gate 与 nightly，以及 40 节点上的多线程加速比测量。
