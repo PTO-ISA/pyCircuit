@@ -1,4 +1,4 @@
-# WSE Calendar model and compiler reproducer
+# WSE 实现：来自 PR #393
 
 本项目发布当前基于 pyCircuit 的 WSE Calendar 控制、路由和接收模型，供编译器维护者复现大型 System 的链接、代码生成和宿主 C++ 构建问题。导入来源为 [PTO-ISA/wse-model](https://github.com/PTO-ISA/wse-model) 的迁移工作树，原始文件摘要见 [source-origin.json](reproduction/source-origin.json)，许可证见 [LICENSE](LICENSE)。
 
@@ -19,7 +19,7 @@
 纯 Python 检查不需要编译器工具链：
 
 ```bash
-cd designs/wse/calendar
+cd designs/wse/wse_pr393
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -e '.[dev]'

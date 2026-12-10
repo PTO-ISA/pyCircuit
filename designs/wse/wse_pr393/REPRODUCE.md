@@ -11,7 +11,7 @@
 以下命令从 pyCircuit 仓库根目录执行，输出目录必须不存在：
 
 ```bash
-python3 designs/wse/calendar/reproduction/prepare_compiler.py \
+python3 designs/wse/wse_pr393/reproduction/prepare_compiler.py \
   --repository "$PWD" \
   --output "$PWD/.pycircuit_out/wse-historical-source"
 ```
@@ -56,7 +56,7 @@ ulimit -s 65520
 export CMAKE_BUILD_PARALLEL_LEVEL=1
 export WSE_OUTPUT="$PWD/.pycircuit_out/wse-repro-$(date +%Y%m%d-%H%M%S)"
 
-python3 designs/wse/calendar/reproduction/reproduce.py \
+python3 designs/wse/wse_pr393/reproduction/reproduce.py \
   --toolchain "$WSE_COMPILER_INSTALL" \
   --output "$WSE_OUTPUT" \
   --suite allgather-control \

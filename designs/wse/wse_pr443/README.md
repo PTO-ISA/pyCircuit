@@ -1,8 +1,8 @@
-# WSE 任务驱动通信实验
+# WSE 实现：基于 PR #443 编译器
 
 从 Node 接收通信任务开始，用 pyCircuit 描述报到、按域对齐、接收登记、
 发送、载荷写入和任务完成，不实现处理核。设计依据是
-[Calendar 方案](../calendar/docs/design/wse-calendar-scheme.md) 的 Step0–Step6。
+[Calendar 方案](../wse_pr393/docs/design/wse-calendar-scheme.md) 的 Step0–Step6。
 
 ## 模型范围
 
@@ -44,7 +44,7 @@ export PYC_LOCAL_ROOT=/path/to/pinned-pycircuit
 export PYC_BUILD_DIR="$PYC_LOCAL_ROOT/.pycircuit_out/build"
 export PYC_LOCAL_PYTHON=python3
 export CXX=clang++
-cd designs/wse/task_engine
+cd designs/wse/wse_pr443
 bash test.sh
 bash test.sh --no-build --tasks tasks.tsv
 bash test.sh --no-build --tasks tasks-source0-max.tsv

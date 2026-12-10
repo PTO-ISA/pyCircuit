@@ -8,7 +8,7 @@ in this gallery does not register it in the compiler's example smoke gates.
 | Project | Design | Start here |
 | --- | --- | --- |
 | [RV32I core](rv32i_core/README.md) | PyCircuit 项目 demo：以五级 CPU 展示 NDF → Spec → PyCircuit → C++/RTL 开发与验证流程；[中文实验报告](rv32i_core/EXPERIMENT.md) | [NDF specification](rv32i_core/spec/README.md), [verification tools](rv32i_core/verification/TOOLS.md) |
-| [WSE 通信模型](wse/README.md) | 任务驱动 3×3 NoC 与 PR #393 Calendar 模型；保留各自编译器依赖 | [任务引擎](wse/task_engine/README.md), [Calendar](wse/calendar/README.md) |
+| [WSE 通信模型](wse/README.md) | 任务驱动 3×3 NoC 与 PR #393 Calendar 模型；保留各自编译器依赖 | [WSE PR443 实现](wse/wse_pr443/README.md), [WSE PR393 实现](wse/wse_pr393/README.md) |
 | [New project template](template/README.md) | Generate compute, stateful or backpressure models with L0–L3 NDF documents | `pycircuit init designs/my_design --template stateful` |
 
 ## Add a design

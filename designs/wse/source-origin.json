@@ -1,5 +1,5 @@
 {
-  "calendar": {
+  "wse_pr393": {
     "repository": "https://github.com/PTO-ISA/pyCircuit",
     "pull_request": 393,
     "revision": "e4abd8baa054191a20ff4494605875faf482dec1",
@@ -102,7 +102,7 @@
       "tools/verify_receive.py": "fe66cdad5aebe192ce73ec07a9deec86f0680e32306925e67adaccedbb010c1f"
     }
   },
-  "task_engine": {
+  "wse_pr443": {
     "source_directory": "/home/lc/tmp/wse-task-engine",
     "original_sha256": {
       "README.md": "d587d5121683780ad409a87954187c81d27f119506b57718d9199f43dbfec8aa",
