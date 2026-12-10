@@ -709,7 +709,9 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
     return failure();
   // Building the plan includes full package verification. Retain that result
   // instead of verifying and expanding the same occurrence closure twice.
-  auto checks = analysis.getSourceCheckPlan();
+  auto inventory = physical_ ? ac::HardwareOccurrenceInventory::AllReachable
+                             : ac::HardwareOccurrenceInventory::Required;
+  auto checks = analysis.getSourceCheckPlan({}, inventory);
   if (failed(checks))
     return failure();
   namedDomains_ = ac::usesNamedHardwareDomains(package);

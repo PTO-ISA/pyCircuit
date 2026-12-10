@@ -1208,19 +1208,22 @@ HardwareAnalysis::verifyDefinitionSourceChecks(ModuleOp definition) const {
 }
 
 FailureOr<HardwareSourceCheckPlan>
-HardwareAnalysis::getSourceCheckPlan(HardwareSourceCheckLimits limits) const {
-  return detail::buildSourceCheckPlan(*this, limits);
+HardwareAnalysis::getSourceCheckPlan(
+    HardwareSourceCheckLimits limits,
+    HardwareOccurrenceInventory inventory) const {
+  return detail::buildSourceCheckPlan(
+      *this, limits, detail::PackageStagePolicy::hardware(), inventory);
 }
 
 LogicalResult HardwareAnalysis::verifySourceCheckPlan(
-    const HardwareSourceCheckPlan &plan,
-    HardwareSourceCheckLimits limits) const {
+    const HardwareSourceCheckPlan &plan, HardwareSourceCheckLimits limits,
+    HardwareOccurrenceInventory inventory) const {
   if (!package)
     return failure();
   // Recompute from current SSA, attributes and bindings; no saved plan grants
   // authority to an edited package or a removed check/commit endpoint.
   HardwareAnalysis current(package);
-  auto fresh = current.getSourceCheckPlan(limits);
+  auto fresh = current.getSourceCheckPlan(limits, inventory);
   if (failed(fresh))
     return failure();
   auto mismatch = [&] {

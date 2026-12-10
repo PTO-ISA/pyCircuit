@@ -32,7 +32,8 @@ closed literal/constructor DAG under every actual binding. Typed elaboration
 constants feed a physical-only primitive parameter; startup does not sample a
 live initializer wire, add delays or inject reset pulses. Ordinary managed and
 autonomous primitive defaults retain their existing initialization policy.
-Dynamic primitive initializers require managed execution.
+Dynamic register initializers require managed execution. A native FIFO's
+outputs remain unknown until its first successful synchronous reset.
 
 ## Common analysis and existing owners
 
@@ -40,7 +41,8 @@ A read-only physical projection of `HardwareSourceCheckPlan` must establish:
 
 - ordinary root with one actual clock/reset pair, proved through real instance
   and Collection bindings, not port names;
-- all state endpoints are existing DFF/DFFE leaves, including Collections;
+- state endpoints are existing DFF/DFFE leaves, including Collections, or
+  verified native FIFO instances on the ordinary single-domain path;
 - no data/combinational use of clock and no derived clocks;
 - residual checks are guard-known checks; other checks must be proved nonfailing
   by common SSA/binding analysis or rejected as requiring managed execution;
@@ -60,15 +62,19 @@ Guard-known controls include both callable guards and branch selectors from the
 current authenticated controls schema. Preserve actual raw/reached operands and
 ordered paths; do not infer them from generated enables. Any other check may be
 discharged only with a common proof covering every applicable input and X/Z case.
+On the ordinary single-domain path, verified FIFO resource availability uses
+the existing reached guard-known checks. The common queue proof verifies the
+committed response, prospective pop credit and transfer wiring before emission.
 
 Reuse `dff.v::next_q` and `dffe.v::next_q/edge_control_error` in a checked-autonomous
 selection distinct from managed phases. Each leaf exposes prospective rising-edge
 control error and commits only if `clk === 1'b1` and internal root permission is
 exactly one. Internal permission is independent of clock level and combines all
 errors before any NBA storage update.
-Prospective error depends on reset/enable and retained check operands, never on
-permission, sticky state or clock level. Functional fire and D/E must also remain
-independent of diagnostic permission, avoiding combinational feedback.
+Prospective error depends on reset, enable, effective FIFO transfers and retained
+check operands. Functional fire, data, enables and diagnostic errors are
+independent of commit permission, avoiding combinational feedback. Asserted
+reset masks FIFO transfer errors.
 
 One root verification-only sticky flag records source/primitive faults on rising
 edges and clock transitions to X/Z. Every leaf also checks known-one clock, so
@@ -99,7 +105,7 @@ Time uses `$realtime / 1s` without changing the caller's time format or precisio
 | --- | --- |
 | `root_clock` / `root_reset` | `endpoint` identifies the physical input. Reasons are `clock_unknown` / `reset_unknown`; reset checks use the final artifact's interpreted reset policy. |
 | `source_check` | `check_id`, `check_kind`, `rule` and optional `message` retain the verified source-check identity. Reasons distinguish `reachability_unknown` and `predicate_unknown`. |
-| `primitive_control` | `endpoint` identifies the allocation and `reset` or `enable` role; `primitive` identifies DFF/DFFE. Reasons are `reset_unknown` / `enable_unknown`. |
+| `primitive_control` | `endpoint` identifies the allocation and `reset`, `enable` or `transfer` role. Reasons include `reset_unknown`, `enable_unknown` and FIFO `transfer_unknown`. FIFO records include the effective push and pop values. |
 | `diagnostic_gap` | `unattributed_error` and `attribution_complete: false` indicate that a triggered aggregate error could not be attributed. The simulation remains failed. |
 
 A source-check's `source` is its verified source span. A primitive's `source` is
@@ -147,8 +153,9 @@ run acceptance simulations with SYNTHESIS defined to suppress failures.
 5. Independent tests, active docs and benchmark runner select physical mode for
    its edge-driven oracle. No benchmark-specific compiler decisions.
 
-FIFO/memory fault aggregation is additional existing-primitive work, not silently
-admitted by this first projection. Track that limit explicitly.
+Native FIFO instances on the ordinary single-domain path participate in the
+same checked-autonomous root commit decision. Memory fault aggregation requires
+managed execution.
 
 ## Required acceptance
 

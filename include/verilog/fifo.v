@@ -5,7 +5,8 @@ module fifo #(
     parameter longint signed DEPTH = 0,
     parameter int READY_POLICY = -1,
     parameter [63:0] AVAILABILITY_LATENCY = 64'd0,
-    parameter bit pyc_managed = 0
+    parameter bit pyc_managed = 0,
+    parameter bit pyc_physical = 0
 ) (
     input wire clk,
     input wire rst,
@@ -109,6 +110,10 @@ module fifo #(
         end
     endfunction
 
+    function automatic bit [1:0] pyc_physical_control_errors();
+        return edge_control_error(1'b1, rst, do_push, do_pop);
+    endfunction
+
     T payload_x_check;
     logic [PAYLOAD_BITS-1:0] packed_x_check;
     initial begin
@@ -209,6 +214,14 @@ module fifo #(
                         end
                         default: begin end
                     endcase
+                end
+            end else if (pyc_physical) begin : checked_physical
+                assign pyc_local_error = |edge_control_error(1'b1, rst, do_push, do_pop);
+                always @(posedge clk) begin
+                    if (clk === 1'b1 && pyc_root_commit_ok === 1'b1) begin
+                        prepare_transition(1'b1, rst, do_push, do_pop, in_data);
+                        commit_transition();
+                    end
                 end
             end else begin : autonomous
                 bit [1:0] control_error;
@@ -376,6 +389,14 @@ module fifo #(
                         end
                         default: begin end
                     endcase
+                end
+            end else if (pyc_physical) begin : checked_physical
+                assign pyc_local_error = |edge_control_error(1'b1, rst, do_push, do_pop);
+                always @(posedge clk) begin
+                    if (clk === 1'b1 && pyc_root_commit_ok === 1'b1) begin
+                        prepare_transition(1'b1, rst, do_push, do_pop, in_data);
+                        commit_transition();
+                    end
                 end
             end else begin : autonomous
                 bit [1:0] control_error;

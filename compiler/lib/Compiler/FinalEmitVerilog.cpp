@@ -1200,7 +1200,8 @@ emitVerilogSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis,
   const bool system = context.isSystem();
   if (failed(context.prepareNativeChecks()))
     return failure();
-  if (failed(analysis.verifySourceCheckPlan(context.sourceChecks())))
+  // Physical projection has already verified the full occurrence inventory.
+  if (!physical && failed(analysis.verifySourceCheckPlan(context.sourceChecks())))
     return failure();
   auto root = rootModule(context);
   if (failed(root))

@@ -199,7 +199,7 @@ No source unit, per-instance setting or emission option overrides the final poli
 Generated receipts and simulation results record `reset_semantics`; legacy final
 artifacts without the attribute have strict semantics.
 
-For ordinary single-domain register hierarchies, `emit --target verilog
+For ordinary single-domain register and native FIFO hierarchies, `emit --target verilog
 --rtl-mode physical` selects physical-edge execution. The default remains
 managed execution. Physical mode keeps data and compiler domain ports public;
 checks aggregate internally before any edge commits. It preserves declared
@@ -210,11 +210,12 @@ that diagnostic even if a testbench later prints success. First-failure
 `PYCIRCUIT_FAULT_DETAIL` JSON lines identify time, actual instance, check or
 primitive control, reason and retained source locations; related control values
 are evidence rather than unique causal attribution. Details preserve the same
-failure and commit policy. This is not a host
-Work/Discard interface. Residual non-guard checks, observations, non-register
-resources, multiple domains, clock-data use and dynamic initializers require
-managed execution. See [physical export](physical-rtl-export.md) for the precise
-timing and verification policy.
+failure and commit policy. Verified FIFO Rule controls use the same admission
+conditions as the final HWIR, including the queue's declared ready policy.
+FIFO transfers and state writes share the root commit decision. Unsupported
+resources and source effects retain the managed execution requirement. See
+[physical export](physical-rtl-export.md) for the precise timing and verification
+policy.
 
 Likewise, a pure region's admitted operations must be supported by both target
 emitters. Nested Table construction and mapping inside an existing TableMap

@@ -1008,7 +1008,7 @@ public:
                 ? 0
                 : 1;
         std::string error;
-        if (context.managesChecks()) {
+        if (context.managesChecks() || context.isPhysical()) {
           error = "pyc_child_error_" + std::to_string(localErrors.size());
           out << "  wire " << error << ";\n";
           localErrors.push_back(error);
@@ -1016,7 +1016,9 @@ public:
         out << "  fifo #(.T(" << *payload << "), .DEPTH(" << *depth
             << "), .READY_POLICY(" << policy << "), .AVAILABILITY_LATENCY("
             << *latency;
-        if (context.managesChecks())
+        if (context.isPhysical())
+          out << "), .pyc_physical(1'b1";
+        else if (context.managesChecks())
           out << "), .pyc_managed(1'b1";
         out << ")) pyc_instance_" << *name << " (\n";
         const StringRef ports[] = {"clk",       "rst",       "in_valid",
@@ -1025,16 +1027,15 @@ public:
         pins[1] = context.rtlReset(pins[1]);
         for (auto [index, port] : llvm::enumerate(ports))
           out << "    ." << port << "(" << pins[index] << ")"
-              << (index + 1 == std::size(ports) && !context.managesChecks()
-                      ? "\n"
-                      : ",\n");
+              << (index + 1 == std::size(ports) && error.empty() ? "\n"
+                                                               : ",\n");
         if (context.managesChecks())
-          out << "    .pyc_phase(pyc_phase),\n"
-                 "    .pyc_root_commit_ok(pyc_root_commit_ok),\n"
+          out << "    .pyc_phase(pyc_phase),\n";
+        if (!error.empty())
+          out << "    .pyc_root_commit_ok(pyc_root_commit_ok),\n"
                  "    .pyc_local_error("
-              << error << ")\n  );\n";
-        else
-          out << "  );\n";
+              << error << ")\n";
+        out << "  );\n";
         continue;
       }
       if (!isa<ac::InstanceOp, ac::CollectionOp>(operation))

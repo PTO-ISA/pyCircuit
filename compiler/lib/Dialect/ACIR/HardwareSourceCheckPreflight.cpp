@@ -46,7 +46,8 @@ public:
   Builder(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
           const PackageStagePolicy &policy)
       : analysis(analysis), policy(policy), budget(budget), validation(analysis, budget) {}
-  FailureOr<HardwareSourceCheckPlan> build() {
+  FailureOr<HardwareSourceCheckPlan>
+  build(HardwareOccurrenceInventory inventory) {
     auto package = analysis.getPackage();
     budget.setPhase("raw preflight");
     if (!package)
@@ -148,7 +149,8 @@ public:
     // physical event batches and public port metadata share one inventory.
     bool finalEvents = usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
-    if (!plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
+    if (inventory == HardwareOccurrenceInventory::Required &&
+        !plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))
       return std::move(plan);
     budget.setPhase("occurrence summary");
@@ -1886,13 +1888,15 @@ private:
 FailureOr<HardwareSourceCheckPlan>
 buildSourceCheckPlan(const HardwareAnalysis &analysis,
                      HardwareSourceCheckLimits limits,
-                     const PackageStagePolicy &policy) {
+                     const PackageStagePolicy &policy,
+                     HardwareOccurrenceInventory inventory) {
   SourceCheckBudget budget(limits);
-  return buildSourceCheckPlan(analysis, budget, policy);
+  return buildSourceCheckPlan(analysis, budget, policy, inventory);
 }
 FailureOr<HardwareSourceCheckPlan>
 buildSourceCheckPlan(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
-                     const PackageStagePolicy &policy) {
-  return Builder(analysis, budget, policy).build();
+                     const PackageStagePolicy &policy,
+                     HardwareOccurrenceInventory inventory) {
+  return Builder(analysis, budget, policy).build(inventory);
 }
 } // namespace acir::ac::detail

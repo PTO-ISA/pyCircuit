@@ -14,7 +14,8 @@ namespace acir::ac {
 FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
     const HardwareSourceCheckPlan &plan,
     HardwareSourceCheckLimits limits) const {
-  if (failed(verifySourceCheckPlan(plan, limits)))
+  if (failed(verifySourceCheckPlan(plan, limits,
+                                   HardwareOccurrenceInventory::AllReachable)))
     return failure();
   if (usesNamedHardwareDomains(package))
     return detail::getBatchedPhysicalProjection(*this, plan, limits);
@@ -147,16 +148,32 @@ FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
       if (failed(view) ||
           failed(pair(view->clock, view->legacyReset, owner, rule)))
         return failure();
+      // The verified source-check plan has authenticated the Queue response,
+      // prospective credit and transfer wiring. Physical RTL can evaluate
+      // these reached guard-known checks against the same committed FIFO
+      // state before the root grants the storage edge.
+      const bool queueResourcesOnly =
+          llvm::all_of(view->resources, [](const auto &resource) {
+            return resource.kind.getValue() == "queue_ready" ||
+                   resource.kind.getValue() == "queue_valid";
+          });
       for (const auto &control : view->controls)
         if (control.kind != detail::SampledControlKind::CallableGuard &&
             control.kind != detail::SampledControlKind::OrderedGuard &&
-            control.kind != detail::SampledControlKind::BranchSelect)
+            control.kind != detail::SampledControlKind::BranchSelect &&
+            !(control.kind == detail::SampledControlKind::ResourceAvailable &&
+              queueResourcesOnly))
           return rule.emitOpError() << "physical RTL requires managed "
                                        "execution for non-guard controls";
     }
     for (Operation &op : definition.getBody().front()) {
       if (!isa<InstanceOp, CollectionOp>(op))
         continue;
+      if (auto queue = dyn_cast<InstanceOp>(op); isQueueInstance(queue)) {
+        if (failed(pair(op.getOperand(0), op.getOperand(1), owner, &op)))
+          return failure();
+        continue;
+      }
       auto *callee = isa<InstanceOp>(op)
                          ? resolveCallee(cast<InstanceOp>(op))
                          : resolveCallee(cast<CollectionOp>(op));
@@ -165,7 +182,7 @@ FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
         continue;
       if (primitive != "dff" && primitive != "dffe")
         return op.emitOpError()
-               << "physical RTL supports only DFF/DFFE storage primitives";
+               << "physical RTL supports DFF/DFFE and native FIFO storage";
       if (op.getNumOperands() < 2 ||
           failed(pair(op.getOperand(0), op.getOperand(1), owner, &op)))
         return failure();
@@ -212,14 +229,18 @@ FailureOr<HardwarePhysicalProjection> HardwareAnalysis::getPhysicalProjection(
           transport = capture && index == capture.getValue().getZExtValue();
         }
         if (isa<InstanceOp, CollectionOp>(op)) {
-          auto *callee = isa<InstanceOp>(op)
-                             ? resolveCallee(cast<InstanceOp>(op))
-                             : resolveCallee(cast<CollectionOp>(op));
-          auto primitive = getPrimitiveKind(callee);
-          // Ordinary child arguments are checked in their actual occurrence.
-          transport =
-              primitive.empty() ||
-              ((primitive == "dff" || primitive == "dffe") && index == 0);
+          if (isQueueInstance(dyn_cast<InstanceOp>(op))) {
+            transport = index == 0;
+          } else {
+            auto *callee = isa<InstanceOp>(op)
+                               ? resolveCallee(cast<InstanceOp>(op))
+                               : resolveCallee(cast<CollectionOp>(op));
+            auto primitive = getPrimitiveKind(callee);
+            // Ordinary child arguments are checked in their actual occurrence.
+            transport = primitive.empty() ||
+                        ((primitive == "dff" || primitive == "dffe") &&
+                         index == 0);
+          }
         }
         if (auto expect = dyn_cast<SourceExpectOp>(op))
           transport = expect.getKind() == "guard_known" && index == 2;

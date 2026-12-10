@@ -87,9 +87,12 @@ struct MetadataPool {
 };
 // Metadata is escaped before adding format slots: authored '%' is literal.
 struct Record {
+  struct Fragment {
+    std::string format;
+    std::string arguments;
+  };
   MetadataPool &pool;
-  SmallVector<std::string, 1> format{1};
-  std::string arguments;
+  SmallVector<Fragment, 1> fragments{1};
   explicit Record(MetadataPool &pool) : pool(pool) {
     literal("{\"schema_version\":1,\"event\":\"physical_fault\"");
   }
@@ -97,14 +100,15 @@ struct Record {
     // Keep individual string tokens small on simulators with a lexer limit.
     // Append whole escaped fragments, so neither an escape nor a format
     // specifier is split between literals.
-    if (!format.back().empty() && format.back().size() + escaped.size() > 512)
-      format.emplace_back();
-    format.back() += escaped.str();
+    if (!fragments.back().format.empty() &&
+        fragments.back().format.size() + escaped.size() > 512)
+      fragments.emplace_back();
+    fragments.back().format += escaped.str();
   }
   void literal(StringRef text) { appendFormat(displayLiteral(text)); }
   void slot(StringRef spec, StringRef expression) {
     appendFormat(spec);
-    arguments += ",\n        " + expression.str();
+    fragments.back().arguments += ",\n        " + expression.str();
   }
   void key(StringRef name) { literal("," + jsonString(name) + ":"); }
   void json(StringRef value) {
@@ -127,16 +131,31 @@ struct Record {
   }
   void emit(raw_ostream &out) {
     literal("}");
-    out << "      $display(";
-    bool multiple = format.size() > 1;
-    if (multiple)
-      out << '{';
-    out << "\"PYCIRCUIT_FAULT_DETAIL " << format.front() << '"';
-    for (StringRef part : llvm::drop_begin(format))
-      out << ",\n        \"" << part << '"';
-    if (multiple)
-      out << '}';
-    out << arguments << ");\n      pyc_details = pyc_details + 1;\n";
+    auto emitFormat = [&](const Fragment &fragment, bool first) {
+      out << '"';
+      if (first)
+        out << "PYCIRCUIT_FAULT_DETAIL ";
+      out << fragment.format << '"' << fragment.arguments;
+    };
+    if (fragments.size() == 1) {
+      out << "      $display(";
+      emitFormat(fragments.front(), true);
+      out << ");\n";
+    } else {
+      // Keep a literal format per fragment and build one string. One display
+      // preserves the JSON line even when another process reports this edge.
+      out << "      begin\n        string pyc_fault_record;\n";
+      for (auto [index, fragment] : llvm::enumerate(fragments)) {
+        out << "        pyc_fault_record = ";
+        if (index)
+          out << "{pyc_fault_record, ";
+        out << "$sformatf(";
+        emitFormat(fragment, index == 0);
+        out << (index ? ")};\n" : ");\n");
+      }
+      out << "        $display(\"%s\", pyc_fault_record);\n      end\n";
+    }
+    out << "      pyc_details = pyc_details + 1;\n";
   }
 };
 std::string sourceJson(MetadataPool &pool, Operation *op) {
@@ -232,6 +251,9 @@ LogicalResult descend(HardwareEmitContext &context, Address &address,
     }
     address.rtl += ".pyc_instances_" + *name + "[" + std::to_string(lane) + "]";
   }
+  address.rtl += ".pyc_instance_" + *name;
+  if (ac::isQueueInstance(dyn_cast<ac::InstanceOp>(allocation)))
+    return success();
   auto child = isa<ac::InstanceOp>(allocation)
                    ? context.analysis.bindInstance(
                          cast<ac::InstanceOp>(allocation), address.bindings)
@@ -240,7 +262,6 @@ LogicalResult descend(HardwareEmitContext &context, Address &address,
   if (failed(child))
     return failure();
   address.bindings = std::move(*child);
-  address.rtl += ".pyc_instance_" + *name;
   return success();
 }
 using OwnerCache = SmallVector<std::optional<Address>>;
@@ -547,7 +568,7 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
   uint64_t remaining = ac::HardwareSourceCheckLimits{}.maxWorkUnits;
   for (const auto &endpoint : plan.commits) {
     auto kind = endpoint.primitiveKind.getValue();
-    if (kind != "dff" && kind != "dffe")
+    if (kind != "dff" && kind != "dffe" && kind != "fifo")
       continue;
     auto owner = ownerAddress(context, endpoint.ownerOccurrence, owners);
     if (failed(owner))
@@ -560,14 +581,15 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
                                endpoint.allocation);
     if (failed(occurrence))
       return failure();
-    for (unsigned role = 0; role < (kind == "dffe" ? 2u : 1u); ++role) {
+    for (unsigned role = 0; role < (kind == "dff" ? 1u : 2u); ++role) {
+      StringRef control =
+          !role ? "reset" : kind == "fifo" ? "transfer" : "enable";
       // Bit selection of a function call is not portable across simulators.
       out << "        if ((" << leaf.rtl
           << ".pyc_physical_control_errors() & 2'd" << (1u << role)
           << ") != 0) begin\n";
       Record record(pool);
-      common(record, "primitive_control",
-             role ? "enable_unknown" : "reset_unknown", leaf,
+      common(record, "primitive_control", (control + "_unknown").str(), leaf,
              sourceJson(pool, endpoint.allocation));
       record.text("primitive", kind);
       std::string coordinates = "[";
@@ -581,7 +603,7 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
       record.literal("{\"allocation\":");
       record.json(*occurrence);
       record.literal(",\"coordinates\":" + coordinates + ",\"role\":" +
-                     jsonString(role ? "enable" : "reset") + "}");
+                     jsonString(control) + "}");
       record.raw("rule", "null");
       record.key("values");
       record.literal("{\"reset\":{\"width\":1,\"bits\":\"");
@@ -589,10 +611,15 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
       record.literal("\"}");
       if (kind == "dffe")
         record.bits("enable", leaf.rtl + ".en");
+      if (kind == "fifo") {
+        record.bits("effective_push", leaf.rtl + ".do_push");
+        record.bits("effective_pop", leaf.rtl + ".do_pop");
+      }
       record.literal("}");
-      if (role && failed(relatedControls(context, *owner,
-                                         endpoint.allocation->getOperand(2),
-                                         remaining, record, traces)))
+      if (role && kind == "dffe" &&
+          failed(relatedControls(context, *owner,
+                                 endpoint.allocation->getOperand(2), remaining,
+                                 record, traces)))
         return failure();
       record.emit(out);
       out << "        end\n";

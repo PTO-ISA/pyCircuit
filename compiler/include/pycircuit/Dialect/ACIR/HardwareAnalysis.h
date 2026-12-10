@@ -181,6 +181,7 @@ struct HardwareCheckCommitEndpoint {
   mlir::StringAttr primitiveKind;
   HardwareCheckCommitEndpointForm form = HardwareCheckCommitEndpointForm::Physical;
 };
+enum class HardwareOccurrenceInventory { Required, AllReachable };
 struct HardwareSourceCheckPlan {
   HardwareResetSemantics resetSemantics = HardwareResetSemantics::Strict;
   llvm::SmallVector<HardwareCheckBinding> bindings;
@@ -372,14 +373,19 @@ public:
   mlir::FailureOr<llvm::SmallVector<mlir::Operation *>>
   getIndependentWorkSubtrees(ModuleOp definition) const;
   mlir::FailureOr<HardwareSourceCheckPlan>
-  getSourceCheckPlan(HardwareSourceCheckLimits limits = {}) const;
+  getSourceCheckPlan(
+      HardwareSourceCheckLimits limits = {},
+      HardwareOccurrenceInventory inventory =
+          HardwareOccurrenceInventory::Required) const;
 
   /// Free-function entrypoints kept at the analysis layer for callers that
   /// construct their own analysis (transitions to member form happen when
   /// the validation component takes ownership).
   mlir::LogicalResult
-  verifySourceCheckPlan(const HardwareSourceCheckPlan &plan,
-                        HardwareSourceCheckLimits limits = {}) const;
+  verifySourceCheckPlan(
+      const HardwareSourceCheckPlan &plan, HardwareSourceCheckLimits limits = {},
+      HardwareOccurrenceInventory inventory =
+          HardwareOccurrenceInventory::Required) const;
   mlir::FailureOr<HardwarePhysicalProjection>
   getPhysicalProjection(const HardwareSourceCheckPlan &plan,
                         HardwareSourceCheckLimits limits = {}) const;
