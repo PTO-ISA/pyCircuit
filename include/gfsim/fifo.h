@@ -39,6 +39,9 @@ struct fifo_kernel {
   static constexpr unsigned TimestampWidth =
       std::bit_width(AvailabilityLatency - 1);
 
+  static constexpr bool EmptyHoldEnabled =
+      singleEdgeSamples && AvailabilityLatency > 1;
+
   struct Current {
     std::array<wire<T>, Depth> storage;
     std::size_t rd = 0, wr = 0, count = 0;
@@ -49,7 +52,7 @@ struct fifo_kernel {
     wire<T> token;
     bool valid = false, clock = false, reset = false;
     bool push = false, pop = false;
-    bool advance_time = false, mature = false;
+    bool advance_time = false, mature = false, empty_hold = false;
   };
   struct Inputs {
     const wire<Bits<1>> &clk, &rst, &in_valid;
@@ -203,11 +206,31 @@ struct fifo_kernel {
     pending.pop = false;
     pending.advance_time = false;
     pending.mature = false;
+    if constexpr (EmptyHoldEnabled)
+      pending.empty_hold = false;
     pending.clock = current.clock;
   }
 
+#if defined(PYC_GFSIM_TWO_STATE) && __has_cpp_attribute(gnu::always_inline)
+  [[gnu::always_inline]]
+#endif
   static void work(const Current &current, Inputs inputs, Pending &pending,
                    Outputs) {
+    if constexpr (EmptyHoldEnabled) {
+      // An empty queue has no deadlines to age. The next push establishes a
+      // deadline relative to the queue's tick. Keep a pending sample so it
+      // still participates in the transaction and closes the window API.
+      if (!pending.valid && current.initialized && current.clock &&
+          current.count == 0 && inputs.clk.isFullyKnown() &&
+          inputs.clk.value().toBool() && inputs.rst.isFullyKnown() &&
+          !inputs.rst.value().toBool() && inputs.in_valid.isFullyKnown() &&
+          !inputs.in_valid.value().toBool()) {
+        pending.clock = true;
+        pending.empty_hold = true;
+        pending.valid = true;
+        return;
+      }
+    }
     discard(current, pending);
     try {
       if (!inputs.clk.isFullyKnown())
@@ -253,9 +276,19 @@ struct fifo_kernel {
     }
   }
 
+#if defined(PYC_GFSIM_TWO_STATE) && __has_cpp_attribute(gnu::always_inline)
+  [[gnu::always_inline]]
+#endif
   static void xfer(Current &current, Pending &pending, Outputs) noexcept {
     if (!pending.valid)
       return;
+    if constexpr (EmptyHoldEnabled) {
+      if (pending.empty_hold) {
+        pending.empty_hold = false;
+        pending.valid = false;
+        return;
+      }
+    }
     current.clock = pending.clock;
     if (pending.reset) {
       current.initialized = true;

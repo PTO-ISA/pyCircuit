@@ -169,6 +169,14 @@ does not clear the slot array; invalidated tokens cannot become visible again.
 Normal lifecycle operations allocate no storage and never copy or scan the
 whole queue. Token copying scales with payload size, not queue depth.
 
+The two-state profile inlines FIFO Work and Xfer on compilers that support the
+inlining attribute. With single-edge sampling, an initialized delayed queue can
+stage a no-op on a known high sample when its committed clock is already high,
+reset is deasserted, no token is held, and the producer request is known zero.
+The sample still participates in the commit barrier. No token deadline needs to
+advance while the queue is empty, and the next push sets its deadline relative
+to the queue's tick.
+
 L1 uses an empty timing substate. At L>1, per-slot modulo deadlines and a
 maturation cursor/eligible-prefix count advance at most one token per committed
 rising edge. Eligibility persists through any number of timestamp wraps under
