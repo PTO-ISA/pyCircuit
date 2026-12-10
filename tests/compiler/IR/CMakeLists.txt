@@ -193,6 +193,10 @@ add_gfsim_test(ACIRRegRuntimeTests "${_runtime_tests}/RegRuntimeTest.cpp"
   "${_runtime_tests}/TypedMemoryTest.cpp")
 add_gfsim_test(ACIRCollectionRuntimeTests "${_runtime_tests}/CollectionRuntimeTest.cpp")
 add_gfsim_test(ACIRFifoRuntimeTests "${_runtime_tests}/FifoRuntimeTest.cpp")
+add_gfsim_test(ACIRFifoSingleEdgeRuntimeTests
+  "${_runtime_tests}/FifoSingleEdgeRuntimeTest.cpp")
+target_compile_definitions(ACIRFifoSingleEdgeRuntimeTests PRIVATE
+  PYC_GFSIM_TWO_STATE=1 PYC_GFSIM_SINGLE_EDGE=1)
 add_gfsim_test(ACIRSystemLifecycleTests "${_runtime_tests}/SystemLifecycleTest.cpp")
 add_gfsim_test(ACIRWorkExecutorTests "${_runtime_tests}/WorkExecutorTest.cpp")
 
@@ -256,7 +260,8 @@ add_custom_target(check-pycircuit
     ACIRHardwareSourceChecksTests ACIRCDCComponentProof ACIRQueueContractProof
     ACIREnumHardwareAnalysisTests
     ACIRFinalSourceUnitsTests
-    ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
+    ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests
+    ACIRFifoSingleEdgeRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
     ACIRWorkExecutorTests
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
