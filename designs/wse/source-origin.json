@@ -322,6 +322,10 @@
       "verification/fixtures/memory/memory_probe.py": "b0a4127790d48c1c70824f68de4abf34f1690c41d5c64f60f4f2a0ba9034223e",
       "verification/fixtures/memory/memory_probe_driver.cpp": "ab11e80a5b14015fcbd07fa901633178a56110dec688f42a3187fc8e28a8ad38"
     },
-    "note": "Per-node shard instantiation: 40 NodeBank + 40 NodeStaging modules, 85 delegatable tasks."
+    "note": "Per-node shard instantiation: 40 NodeBank + 40 NodeStaging modules, 85 delegatable tasks.",
+    "format_adjusted": [
+      "docs/parallel/wse-node-parallel.md"
+    ],
+    "format_note": "该文件按仓库 markdownlint 规则修正格式，正文内容未改；其余文件与源目录逐字节一致。"
   }
 }

@@ -37,6 +37,12 @@ python3 tools/run_timed_wse_machine.py --simulator <build>/wse_runner --output <
 同一批用例的 `output.bin` 与 `events.jsonl` 与既有基线快照逐一比对，**8/8 一致**。
 这说明并行相关改动没有改变模型语义。
 
+## 与源目录的差异
+
+本目录除本文件与 [REPRODUCE.md](REPRODUCE.md) 之外与 `designs/wse_model` 逐字节一致。唯一例外是
+`docs/parallel/wse-node-parallel.md`：该文件按仓库 markdownlint 规则修正了 5 处格式
+（两处代码块补语言标记、标题前补空行、裸 URL 加尖括号），正文内容未改。
+
 ## 未运行
 
 - `--suite allgather`。

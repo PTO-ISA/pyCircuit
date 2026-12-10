@@ -16,7 +16,7 @@
 
 ## 二、结构
 
-```
+```text
 NodeWseMachine（父：program byte_mem、EventQueue、model_time、链路仲裁…）
 ├─ bank_0..bank_39      = NodeBank(读地址)      每节点 64 KiB，rule 返回值
 ├─ staged_0..staged_39  = NodeStaging(读地址)   每节点 64 KiB staging
@@ -82,7 +82,7 @@ PYTHONPATH=$PWD/src:$PWD/tools python3 tools/run_timed_wse_machine.py \
 
 结果：link 阶段被拒。逐 pass 追踪（`PYC_LINK_TRACE`）定位：
 
-```
+```text
 [link-stage] normalize-cf          ✔
 [link-stage] compact-literals      ✔
 [link-stage] discard-templates     ✔
@@ -99,6 +99,7 @@ error: route: verifyTransactionMaterialization failed
 1. **修编译器**：让 route 支持「一个事务写多个独立存储」（每个存储各自有 port 校验），此处改动最大但收益最通用；
 2. **换负载形态**：保持每 shard 单存储，改为「每周期对 beat 做 K 级折叠计算 + 父模块异或后一次 expect 防 DCE」，把负载做成可调 K；
 3. **换测量口径**：以「并行上限达成率」而非绝对倍速报告（当前 1.03× 对 80 个 ~µs 级任务已是通道上限附近）。
+
 ## 八、节点负载旋钮：折叠数据路（node-heavy）
 
 由于 2 银行方案被编译器 route 阶段拒绝（见第六节），改用**独立折叠模块**做负载旋钮：每 shard 多挂一个 `NodeFold`，每周期做 N 轮 32 位混合（shift/xor），**不碰存储**，结果异或成 `fold_total` 并用一次 `expect` 防 DCE。
@@ -236,6 +237,6 @@ profile（node O1，单 case）：work_part 44.8%、select 14.4%、validate_chec
 
 ## 十三、PR
 
-- PR: https://github.com/DGGua/PTO-pyCircuit/pull/2 （base `main`，head `feat/parallel-subtrees`）
+- PR: <https://github.com/DGGua/PTO-pyCircuit/pull/2> （base `main`，head `feat/parallel-subtrees`）
 - 评审提交：`f0578a3b`（17 文件 / +6264 行）
 - 验证：ruff/black 通过；smoke 8/8 与参考一致
