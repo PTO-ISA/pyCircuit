@@ -74,6 +74,10 @@ int compareSite(DictionaryAttr left, DictionaryAttr right) {
 
   DictionaryAttr leftLocation = left.getAs<DictionaryAttr>("location");
   DictionaryAttr rightLocation = right.getAs<DictionaryAttr>("location");
+  if (bool(leftLocation) != bool(rightLocation))
+    return leftLocation ? 1 : -1;
+  if (!leftLocation)
+    return 0;
   int path = compareBytes(leftLocation.getAs<StringAttr>("path").getValue(),
                           rightLocation.getAs<StringAttr>("path").getValue());
   if (path)
@@ -109,14 +113,21 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
   if (!declaration || !target)
     return emitError() << "namespace target has no declaration: " << target;
   if (isa<ac::TypeAliasOp, ac::ConstantOp, ac::StructOp, ac::EnumOp,
-          ac::ModuleOp, ac::ModuleImportOp>(declaration))
+          ac::ModuleOp, ac::ModuleImportOp>(declaration) ||
+      // A Source ACIR interface publishes its module as `ac.source.module.import`. It is
+      // classified by registered name: this layer carries no Source ACIR operation
+      // classes.
+      declaration->getName().getStringRef() == "ac.source.module.import")
     return success();
   if (auto helper = dyn_cast<func::FuncOp>(declaration)) {
     auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");
     if (kind && kind.getValue() == "value") {
       auto visibility = helper->getAttrOfType<StringAttr>("sym_visibility");
+      auto role = helper->getAttrOfType<StringAttr>("ac.declaration_role");
+      bool importDeclaration = helper.isExternal() && role &&
+                               role.getValue() == "import_snapshot";
       if (helper->hasAttr("ac.lexical_owner") ||
-          (visibility && visibility.getValue() == "private"))
+          (visibility && visibility.getValue() == "private" && !importDeclaration))
         return emitError() << "private lexical helpers cannot be namespace exports";
       return success();
     }
@@ -130,18 +141,15 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
 }
 
 LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
+                                          ArrayAttr interfaces,
+                                          ArrayAttr exports,
+                                          ArrayAttr importBindings,
                                           ac::detail::EmitError emitError) {
   auto owner = header ? header->getAttrOfType<DictionaryAttr>("ac.source_owner")
                       : DictionaryAttr();
-  auto interfaces =
-      header ? header->getAttrOfType<ArrayAttr>("ac.interfaces") : ArrayAttr();
-  auto exports =
-      header ? header->getAttrOfType<ArrayAttr>("ac.exports") : ArrayAttr();
-  auto importBindings =
-      header ? header->getAttrOfType<ArrayAttr>("ac.import_bindings")
-             : ArrayAttr();
   if (!owner || !interfaces || !exports || !importBindings)
     return emitError() << "interface namespace metadata is incomplete";
+  bool compact = hasCompactStructuredSource(header);
 
   StringAttr previousExport;
   for (auto [index, raw] : llvm::enumerate(exports)) {
@@ -151,6 +159,7 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
         entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
     auto site = entry ? entry.getAs<DictionaryAttr>("site") : DictionaryAttr();
     if (!entry || entry.size() != 3 || !name || !target || !site ||
+        (!compact && !site.get("location")) ||
         failed(verifyPythonAstIdentifier(name.getValue(), true, emitError)) ||
         failed(verifyNamespaceSite(site, emitError, owner)))
       return emitError() << "ac.exports[" << index
@@ -174,6 +183,7 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
         entry ? entry.getAs<FlatSymbolRefAttr>("target") : FlatSymbolRefAttr();
     auto site = entry ? entry.getAs<DictionaryAttr>("site") : DictionaryAttr();
     if (!entry || entry.size() != 4 || !source || !name || !target || !site ||
+        (!compact && !site.get("location")) ||
         failed(ac::detail::verifySourceOwner(source, emitError)) ||
         !llvm::is_contained(interfaces, source) ||
         failed(verifyPythonAstIdentifier(name.getValue(), false, emitError)) ||
@@ -200,16 +210,10 @@ LogicalResult verifyNamespaceRecordShapes(mlir::ModuleOp header,
 }
 
 LogicalResult
-verifyRetainedNamespaceTargets(mlir::ModuleOp header,
+verifyRetainedNamespaceTargets(DictionaryAttr owner, ArrayAttr exports,
+                               ArrayAttr importBindings,
                                const llvm::StringMap<Operation *> &declarations,
                                ac::detail::EmitError emitError) {
-  auto owner = header ? header->getAttrOfType<DictionaryAttr>("ac.source_owner")
-                      : DictionaryAttr();
-  auto exports =
-      header ? header->getAttrOfType<ArrayAttr>("ac.exports") : ArrayAttr();
-  auto importBindings =
-      header ? header->getAttrOfType<ArrayAttr>("ac.import_bindings")
-             : ArrayAttr();
   if (!owner || !exports || !importBindings)
     return emitError() << "interface retained namespace targets are incomplete";
 

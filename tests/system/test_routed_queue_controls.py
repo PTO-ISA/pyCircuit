@@ -1,16 +1,69 @@
-"""Saved routed Queue controls retain atomic admission and execution."""
+"""Exercise atomic Queue admission and portable GFIR."""
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
+import sys
 
 import pytest
 from test_source_rule_queues import _execute
-from test_source_system_execution import FIXTURE, _cli, _compile, _ok
+from test_source_system_execution import FIXTURE, _cli, _install, _ok, _run
 
 pytestmark = pytest.mark.system
+SOURCE = "routed_queue_add.py"
+TOP = "checks.routed_queue_add.QueueAdd"
+
+
+def _compile_queue_add(source, unit):
+    _ok(
+        _cli(
+            "compile",
+            "-c",
+            str(source / SOURCE),
+            "--source-root",
+            str(source),
+            "--package-prefix",
+            "checks",
+            "-o",
+            str(unit),
+        )
+    )
+
+
+def test_structured_queue_add_waits_for_both_operands(tmp_path):
+    unit = tmp_path / "unit"
+    _compile_queue_add(FIXTURE, unit)
+    linked = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            TOP,
+            "--target",
+            "gfir",
+            "-o",
+            str(linked),
+        )
+    )
+    final = tmp_path / "final.ac"
+    suffix = ".exe" if sys.platform == "win32" else ""
+    _ok(
+        _run(
+            [
+                str(_install() / "bin" / f"pycircuit-opt{suffix}"),
+                str(linked / "design.gfir.mlir"),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
+        )
+    )
+    # The left operand waits through cycles 1 and 2. The result is available
+    # at cycle 4, held until cycle 5, and then consumed exactly once.
+    _execute(final, tmp_path, 8, {"queue result": [(5, 42)]})
 
 
 def _assert_unconditional_pop_controls(bodies):
@@ -51,55 +104,66 @@ def _assert_unconditional_pop_controls(bodies):
 def test_saved_queue_add_controls_refine_without_source(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    filename = "routed_queue_add.py"
-    shutil.copy2(FIXTURE / filename, source)
+    shutil.copy2(FIXTURE / SOURCE, source)
     unit = tmp_path / "unit"
-    _ok(_compile(source, filename, unit))
-    direct = tmp_path / "direct.ac"
-    anchor = tmp_path / "anchor"
-    for target, output in (("final", direct), ("anchor", anchor)):
-        _ok(
-            _cli(
-                "link",
-                str(unit),
-                "--top",
-                "checks.routed_queue_add.QueueAdd",
-                "--target",
-                target,
-                "-o",
-                str(output),
-            )
+    _compile_queue_add(source, unit)
+    linked = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            TOP,
+            "--target",
+            "gfir",
+            "-o",
+            str(linked),
         )
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    bodies = "\n".join(
-        (anchor / row["body"]).read_text() for row in manifest["definitions"]
     )
-    _assert_unconditional_pop_controls(bodies)
-
-    def anchor_bytes():
-        return {path: path.read_bytes() for path in anchor.rglob("*") if path.is_file()}
-
-    original = anchor_bytes()
+    portable = tmp_path / "relocated" / "gfir"
+    shutil.copytree(linked, portable)
+    original = {path.name: path.read_bytes() for path in portable.iterdir()}
+    assert set(original) == {"design.gfir.mlir", "gfir.json"}
+    direct = tmp_path / "direct.ac"
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            TOP,
+            "--target",
+            "final",
+            "-o",
+            str(direct),
+        )
+    )
     shutil.rmtree(source)
     shutil.rmtree(unit)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    shutil.rmtree(linked)
+    _ok(_cli("link", "--from-gfir", str(portable), "--verify-only"))
     refined = tmp_path / "refined.ac"
     _ok(
         _cli(
             "link",
-            "--from-anchor",
-            str(anchor),
+            "--from-gfir",
+            str(portable),
             "--target",
             "final",
             "-o",
             str(refined),
         )
     )
-    # The left operand waits through cycles 1 and 2. The result is available
-    # at cycle 4, held until cycle 5, and then consumed exactly once.
-    expected = {"queue result": [(5, 42)]}
-    for name, final in (("direct", direct), ("refined", refined)):
-        root = tmp_path / name
-        root.mkdir()
-        _execute(final, root, 8, expected)
-    assert anchor_bytes() == original
+    assert refined.read_bytes() == direct.read_bytes()
+    suffix = ".exe" if sys.platform == "win32" else ""
+    generic = _ok(
+        _run(
+            [
+                str(_install() / "bin" / f"pycircuit-opt{suffix}"),
+                str(refined),
+                "--mlir-print-op-generic",
+            ]
+        )
+    )
+    _assert_unconditional_pop_controls(generic)
+    _execute(refined, tmp_path, 8, {"queue result": [(5, 42)]})
+    assert {path.name: path.read_bytes() for path in portable.iterdir()} == original

@@ -1,0 +1,2 @@
+# Memory depth must be a positive closed Integer fitting u64.
+# RUN: %python %S/Inputs/importer-memory-depth-u64.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --optimizer %pycircuit_opt --scratch %t.dir

@@ -23,9 +23,14 @@ def ACIR_BitsType : ACIR_Type<"Bits", "bits"> {
     those parameters without changing the module definition. Each bit retains
     its value and X/Z state across connections and storage.
   }];
-  let parameters = (ins "::acir::ac::StaticExprAttr":$width);
-  let assemblyFormat = "`<` $width `>`";
+  let parameters = (ins "::mlir::Attribute":$widthSpec);
+  let hasCustomAssemblyFormat = 1;
   let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    MathIntAttr getLiteralWidth() const;
+    // Return an expression for consumers that embed widths in static syntax.
+    StaticExprAttr getWidth() const;
+  }];
 }
 
 def ACIR_StructType : ACIR_Type<"Struct", "struct"> {

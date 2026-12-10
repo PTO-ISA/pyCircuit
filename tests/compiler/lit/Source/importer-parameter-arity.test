@@ -1,0 +1,2 @@
+# Integer instance parameter arity is checked at structured link.
+# RUN: %python %S/Inputs/importer-parameter-arity.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

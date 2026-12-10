@@ -314,15 +314,6 @@ def rejected_source(name, text, diagnostic):
             "fresh_and_replacement_publications_preserved": True}
 
 
-def rejected_link(name, text):
-    case, units = publish_case(name, [("design.py", text)])
-    before = [tree(unit) for unit in units]
-    output = case / "rejected.ac"
-    cli("link", *units, "--top", "static_routes.design.Top", "-o", output, expected=1)
-    assert not output.exists() and [tree(unit) for unit in units] == before
-    return {"source": "PASS", "link_rejected": True, "publications_preserved": True}
-
-
 def rejected_indexed_requirement_path():
     name = "indexed-demand-path-mutation"
     source = (fixture_dir / "indexed_demand.py").read_text()
@@ -393,20 +384,12 @@ def execute(case, final, name):
 
 for name, sources, top in cases.source_cases():
     check(name, lambda name=name, sources=sources, top=top: positive(name, sources, top))
-for name, source, diagnostic in cases.rejection_cases():
+for name, source, diagnostic in (
+    cases.rejection_cases() + cases.receiver_rejection_cases()
+):
     check(name, lambda name=name, source=source, diagnostic=diagnostic:
           rejected_source(name, source, diagnostic))
 if args.phase != "source":
-    for name, source in cases.link_rejection_cases():
-        # Retired relative receivers reject during capture, even in unused
-        # definitions. Preserve publication protection at the current stage.
-        if name in {"ancestor-escape", "unused-contextual-definition",
-                    "unused-parent-instantiation", "unused-zero-depth-transitive-context"}:
-            check(name, lambda name=name, source=source: rejected_source(
-                name, source,
-                "Rule receiver must be a direct child or declared Module-reference interface"))
-        else:
-            check(name, lambda name=name, source=source: rejected_link(name, source))
     check("indexed-demand-path-mutation", rejected_indexed_requirement_path)
 failed = [row["case"] for row in outcomes if row["status"] != "PASS"]
 assert outcomes, "case selection ran no checks"

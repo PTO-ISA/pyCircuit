@@ -44,6 +44,8 @@ def test_overwritten_unavailable_formal_rhs_retains_only_owner_demand(tmp_path):
             str(consumer),
             "--top",
             "checks.formal_demand_bench.ExerciseFormalDemands",
+            "--target",
+            "final",
             "-o",
             str(final),
         )

@@ -214,9 +214,10 @@ class AvailabilityProof {
       return key;
     }
     if (auto bits = dyn_cast<BitsType>(type)) {
-      auto logical = attributeKey(bits.getWidth());
+      auto logical = attributeKey(bits.getWidthSpec());
       if (invalid) return "invalid";
-      if (!analysis.isStaticEvaluable(bits.getWidth(), {})) return "bits-template:" + logical;
+      if (!analysis.isStaticEvaluable(bits.getWidthSpec(), {}))
+        return "bits-template:" + logical;
       auto width = analysis.getPackedWidth(type, {}, site);
       if (failed(width)) { invalid = true; return "invalid"; }
       return "bits:" + std::to_string(*width);
@@ -375,7 +376,10 @@ class AvailabilityProof {
         // Prepay the complete expression before asking the existing static
         // evaluator. An unbound expression proves nothing; evaluation errors
         // must remain proof failures rather than an unknown Boolean.
-        (void)attributeKey(bits.getValue().getTree());
+        if (auto expression = dyn_cast<StaticExprAttr>(bits.getValue()))
+          (void)attributeKey(expression.getTree());
+        else
+          (void)attributeKey(bits.getValue());
         if (invalid) return failure();
         if (analysis.isStaticEvaluable(bits.getValue(), {})) {
           auto evaluated = analysis.evaluateStatic(bits.getValue(), {}, bits);
@@ -771,10 +775,7 @@ class AvailabilityProof {
     auto op = wire(value).getDefiningOp<BitsConstantOp>();
     if (!op)
       return std::nullopt;
-    auto tree = op.getValue().getTree();
-    auto literal = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        literal ? literal.getAs<MathIntAttr>("value") : MathIntAttr();
+    auto integer = directBitsConstantInteger(op.getValue());
     if (!integer)
       return std::nullopt;
     return integer.getCanonicalValue().str();
@@ -790,6 +791,94 @@ class AvailabilityProof {
     if (left > right)
       std::swap(left, right);
     return node("eq", {left, right});
+  }
+  // Summarize the actual yielded expression in terms of this definition's
+  // known-one inputs. Value keys retain lexical definition identity.
+  DenseMap<Value, SmallVector<unsigned>> companionInputs;
+  DenseSet<Value> companionActive;
+  bool collectOneInputs(Value value, ModuleOp owner,
+                        SmallVectorImpl<unsigned> &inputs, unsigned depth = 0) {
+    if (!charge(1, owner) || depth >= 128)
+      return false;
+    auto cached = companionInputs.find(value);
+    if (cached != companionInputs.end()) {
+      if (!charge(cached->second.size(), owner)) return false;
+      llvm::append_range(inputs, cached->second);
+      return true;
+    }
+    if (!companionActive.insert(value).second) return false;
+    llvm::scope_exit cleanup([&] { companionActive.erase(value); });
+    SmallVector<unsigned> required;
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+      if (argument.getOwner() != &owner.getBody().front()) return false;
+      required.push_back(argument.getArgNumber());
+    } else if (auto instance = value.getDefiningOp<InstanceOp>()) {
+      auto target = dyn_cast_or_null<ModuleOp>(
+          analysis.lookupDefinition(instance.getCallee()));
+      if (!target || !target.getBody().hasOneBlock() ||
+          target.getBody().front().empty()) return false;
+      auto yield = dyn_cast<YieldOp>(target.getBody().front().back());
+      unsigned ordinal = cast<OpResult>(value).getResultNumber();
+      if (!yield || ordinal >= yield.getValues().size()) return false;
+      SmallVector<unsigned> nested;
+      if (!collectOneInputs(yield.getValues()[ordinal], target, nested, depth + 1))
+        return false;
+      for (unsigned input : nested) {
+        if (input >= instance.getInputs().size() ||
+            !collectOneInputs(instance.getInputs()[input], owner, required, depth + 1))
+          return false;
+      }
+    } else if (auto binary = value.getDefiningOp<BitsBinaryOp>();
+               binary && binary.getOpcode() == "and") {
+      for (Value operand : binary->getOperands())
+        if (!collectOneInputs(operand, owner, required, depth + 1)) return false;
+    } else if (auto select = value.getDefiningOp<BitsSelectOp>()) {
+      if (!collectOneInputs(select.getTrueValue(), owner, required, depth + 1) ||
+          !collectOneInputs(select.getFalseValue(), owner, required, depth + 1))
+        return false;
+    } else {
+      auto known = knownGuard(value);
+      if (failed(known) || !known->value_or(false)) return false;
+    }
+    llvm::sort(required);
+    required.erase(std::unique(required.begin(), required.end()), required.end());
+    if (!charge(1 + required.size(), owner)) return false;
+    companionInputs.try_emplace(value, required);
+    llvm::append_range(inputs, required);
+    return true;
+  }
+  bool isConstantOneCompanion(Value value) {
+    auto instance = value.getDefiningOp<InstanceOp>();
+    if (!instance)
+      return false;
+    auto target = dyn_cast_or_null<ModuleOp>(analysis.lookupDefinition(instance.getCallee()));
+    auto companions = target ? target->getAttrOfType<ArrayAttr>("ac.output_validity")
+                             : ArrayAttr();
+    if (!companions || !charge(companions.size(), instance))
+      return false;
+    unsigned ordinal = cast<OpResult>(value).getResultNumber();
+    if (llvm::none_of(companions, [&](Attribute raw) {
+          auto slot = dyn_cast<IntegerAttr>(raw);
+          return slot && slot.getInt() >= 0 && uint64_t(slot.getInt()) == ordinal;
+        }))
+      return false;
+
+    // Follow the actual yielded companion. A known-one input stays total
+    // across forwarding, conjunctions and selections with two total arms.
+    if (target.getBody().empty() || target.getBody().front().empty())
+      return false;
+    auto &body = target.getBody().front();
+    auto yield = dyn_cast<YieldOp>(body.back());
+    if (!yield || ordinal >= yield.getValues().size())
+      return false;
+    SmallVector<unsigned> required;
+    if (!collectOneInputs(yield.getValues()[ordinal], target, required))
+      return false;
+    for (unsigned input : required)
+      if (input >= instance.getInputs().size() ||
+          formula(instance.getInputs()[input]) != 1)
+        return false;
+    return true;
   }
   Expr formula(Value value) {
     if (!charge(1, value.getParentBlock()->getParentOp())) return 0;
@@ -816,6 +905,8 @@ class AvailabilityProof {
     else if (auto number = constant(value);
              number && (*number == "0" || *number == "1"))
       result = *number == "1" ? 1 : 0;
+    else if (isConstantOneCompanion(value))
+      result = 1;
     else if (auto get = value.getDefiningOp<TableGetOp>();
              get && value == get->getResult(0) && constant(get.getIndex())) {
       uint64_t ordinal;
@@ -1223,6 +1314,46 @@ class AvailabilityProof {
     return success();
   }
 
+  LogicalResult verifyFifoPinAvailability(InstanceOp fifo) {
+    auto inputs = fifo.getInputs();
+    if (inputs.size() != 5)
+      return fifo.emitOpError("FIFO availability requires its five native pins");
+    auto verifyControl = [&](Value control, Value data) -> LogicalResult {
+      SmallVector<Value, 2> witnessed;
+      while (auto gate = control.getDefiningOp<BitsSelectOp>()) {
+        auto require = rawFifoAvailabilityGate(gate);
+        if (!require)
+          break;
+        if (!charge(1, fifo))
+          return failure();
+        auto path = knownGuard(require.getPath());
+        auto idle = knownGuard(gate.getFalseValue());
+        if (failed(path) || failed(idle))
+          return failure();
+        if (*path != std::optional<bool>(true) || *idle != std::optional<bool>(false))
+          break;
+        witnessed.push_back(require.getPayload());
+        control = gate.getTrueValue();
+      }
+      StringRef pin = data ? "push" : "pop";
+      if (llvm::any_of(witnessed, [&](Value value) {
+            return value != control && value != data;
+          }))
+        return fifo.emitOpError() << "FIFO " << pin
+                                  << " gate must protect its actual control or payload";
+      if (availability(control) != 1 && !llvm::is_contained(witnessed, control))
+        return fifo.emitOpError() << "FIFO " << pin
+                                  << " control is missing its availability gate";
+      if (data && availability(data) != 1 && !llvm::is_contained(witnessed, data))
+        return fifo.emitOpError("FIFO payload is missing its push availability gate");
+      return success();
+    };
+    if (failed(verifyControl(inputs[2], inputs[3])) ||
+        failed(verifyControl(inputs[4], {})))
+      return failure();
+    return success();
+  }
+
 public:
   explicit AvailabilityProof(
       const HardwareAnalysis &analysis,
@@ -1319,8 +1450,13 @@ public:
         auto *target = analysis.lookupDefinition(instance.getCallee());
         if (!target)
           return WalkResult::interrupt();
-        if (!analysis.getPrimitiveKind(target).empty())
+        if (!analysis.getPrimitiveKind(target).empty()) {
+          if (isQueueInstance(instance) &&
+              !analysis.getPackage()->hasAttr("ac.routed_contract") &&
+              failed(verifyFifoPinAvailability(instance)))
+            return WalkResult::interrupt();
           return WalkResult::advance();
+        }
         if (isa<ModuleImportOp>(target) && target->hasAttr("ac.external_contract")) {
           // An extern accepts partial inputs. Its outputs derive their own
           // all-input availability, including dead outputs and cycles.
@@ -1380,11 +1516,10 @@ class AvailabilityUses {
     auto index = get.getIndex().getDefiningOp<BitsConstantOp>();
     auto indexType = dyn_cast<BitsType>(get.getIndex().getType());
     if (!bit || !index || !indexType ||
-        !analysis.isStaticEvaluable(bit.getWidth(), {}) ||
-        !analysis.isStaticEvaluable(indexType.getWidth(), {}) ||
+        !analysis.isStaticEvaluable(bit.getWidthSpec(), {}) ||
+        !analysis.isStaticEvaluable(indexType.getWidthSpec(), {}) ||
         !analysis.isStaticEvaluable(table.getShape(), {})) return false;
-    auto literal = index.getValue().getTree().getAs<DictionaryAttr>("value");
-    auto integer = literal ? literal.getAs<MathIntAttr>("value") : MathIntAttr();
+    auto integer = directBitsConstantInteger(index.getValue());
     uint64_t ordinal;
     if (!integer || integer.getCanonicalValue().getAsInteger(10, ordinal))
       return false;

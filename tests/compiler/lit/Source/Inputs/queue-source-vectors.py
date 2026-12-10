@@ -110,7 +110,7 @@ def materialize(name, destination):
         execution["expected_z"] = row.get(
             "execution_expected_z", row.get("expected_z", 0)
         )
-        sv.append("`ifdef Q4_CHECKS")
+        sv.append("`ifdef Q4_MANAGED")
         sv.append(
             f"checked_row({index},1'b{row['clk']},1'b{row['rst']},1'b{row['valid']},1'b{row['take']},"
             f"{four_state_literal(row, 'data', input_bits)},{four_state_literal(execution, 'expected', output_bits)},"

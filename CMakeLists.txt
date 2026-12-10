@@ -30,7 +30,7 @@ if(PYC_BUILD_COMPILER_DEV)
   find_package(MLIR 22.1.8 EXACT CONFIG REQUIRED)
   set(PYCIRCUIT_BUILD_TESTING "${PYC_BUILD_TESTING}" CACHE BOOL "Build native tests" FORCE)
   add_subdirectory(compiler)
-  install(TARGETS ACIRDialect GFIRDialect ACIRCore ACIRAnalysis GFIRValidation HWIRValidation ACIRConversionCommon ACIRToGFIR GFIRToHWIR PycircuitStateInterfaces ACIRSourceCompiler ACIRCodegen ACIRTransforms pycircuit_project_options
+  install(TARGETS ACIRDialect GFIRDialect GFIRStructured ACIRCore ACIRAnalysis HWIRValidation GFIRToHWIR PycircuitStateInterfaces ACIRSourceCompiler ACIRCodegen pycircuit_project_options
     EXPORT pycircuitCompilerTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
@@ -61,8 +61,6 @@ if(PYC_BUILD_COMPILER_DEV)
     SourceDeclarationContext.h
     SourceMemoryBindings.h
     SourceIdentifierUnicodeData.h
-    SourceLink.h
-    AnchorArtifact.h
     SourceNamespace.h
     SourceRuleWrites.h
     SourceUnit.h
@@ -129,6 +127,8 @@ if(PYC_BUILD_COMPILER_DEV)
 endif()
 
 if(PYC_PACKAGE_BUNDLE_RUNTIME_DEPS AND PYC_BUILD_COMPILER_DEV)
+  set(PYC_PACKAGE_RUNTIME_DEPENDENCY_DIRS "" CACHE STRING
+    "Additional native library directories for SDK bundling")
   configure_file(cmake/install_runtime_deps.cmake.in install_runtime_deps.cmake @ONLY)
   install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install_runtime_deps.cmake")
 endif()

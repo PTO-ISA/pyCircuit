@@ -610,7 +610,11 @@ def artifact_structure(design_ac, rtl_dir, cpp_dir):
         r"ac\.instance\([^\n]*callee = @pycircuit\.__builtins__\.fifo_local",
         text,
     )
-    counts = {op: text.count(f'"{op}"') for op in ("ac.rule", "ac.reorder")}
+    # Source-site tables also name operations; count actual operations only.
+    counts = {
+        op: len(re.findall(r'"' + re.escape(op) + r'"\(', text))
+        for op in ("ac.rule", "ac.reorder")
+    }
     assert len(fifo_instances) == 2, len(fifo_instances)
     assert '"ac.queue"' not in text
     assert counts["ac.rule"] == 1, counts
@@ -779,8 +783,78 @@ def split_concat(expression):
     return operands
 
 
+def observation_modules(blob):
+    """Compose module-local nets through actual instance ports for cone checks.
+
+    Each child local gets its instance path, and connected ports refer to the
+    parent's actual net.
+    """
+    modules = {
+        name: (ports, body)
+        for name, ports, body in re.findall(
+            r"^module\s+(\w+)\s*\((.*?)\);(.*?)^endmodule", blob, re.M | re.S
+        )
+    }
+    roots = [
+        name
+        for name, (ports, _) in modules.items()
+        if name != "pyc_root" and re.search(r"ReorderResult_t\s+result\b", ports)
+    ]
+    assert len(roots) == 1, roots
+
+    def compose(name, prefix, bindings, ancestors=()):
+        assert name not in ancestors, (name, ancestors)
+        ports, body = modules[name]
+        declarations = re.findall(
+            r"^\s*(?:input|output)\s+wire\s+([^\n]+)", ports, re.M
+        )
+        port_names = [re.search(r"(\w+)\s*,?\s*$", row)[1] for row in declarations]
+        if bindings:
+            assert set(port_names) == set(bindings), (name, port_names, bindings)
+        locals_ = set(
+            re.findall(
+                r"^\s*(?:wire|logic|reg)\s+[^;\n]*?\b(\w+)\s*(?:=[^;]*)?;", body, re.M
+            )
+        )
+        names = {net: prefix + net for net in locals_ | set(port_names)}
+        names.update(bindings)
+
+        def renamed(text):
+            return re.sub(r"(?<![\w.:])\b\w+\b", lambda m: names.get(m[0], m[0]), text)
+
+        children = []
+
+        def child(match):
+            callee, instance, connections = match.groups()
+            if callee not in modules:
+                return match[0]
+            actuals = dict(re.findall(r"\.(\w+)\(([^()]*)\)", connections))
+            assert actuals and all(
+                re.fullmatch(r"\w+", value) for value in actuals.values()
+            ), actuals
+            children.append(
+                compose(
+                    callee,
+                    prefix + instance + "__",
+                    {port: renamed(value) for port, value in actuals.items()},
+                    ancestors + (name,),
+                )
+            )
+            return ""
+
+        body = re.sub(
+            r"^\s*(\w+)\s+(\w+)\s*\((.*?)^\s*\);", child, body, flags=re.M | re.S
+        )
+        # Preserve struct types on connected ports for field-precise aliases.
+        wires = "\n".join("wire " + row.rstrip(", ") + ";" for row in declarations)
+        return renamed(wires + "\n" + body) + "\n" + "\n".join(children)
+
+    return compose(roots[0], "", {})
+
+
 def observation_cone(blob, structs):
     """Field-precise transitive fan-out from the two observation fields."""
+    blob = observation_modules(blob)
     graph = assign_graph(blob)
     net_types = {}
     for match in re.finditer(r"wire\s+pycircuit_types::(\w+)\s+(\w+)\s*;", blob):
@@ -794,6 +868,22 @@ def observation_cone(blob, structs):
         if operands and len(operands) == len(structs[kind]):
             for index, operand in enumerate(operands):
                 field_source[(net, index)] = operand.strip()
+    # Child result ports can introduce whole-Struct aliases before the parent
+    # projects a field. Carry each field's driver through those exact aliases.
+    changed = True
+    while changed:
+        changed = False
+        for net, expressions in graph.items():
+            if len(expressions) != 1:
+                continue
+            source = expressions[0].strip()
+            kind = net_types.get(net)
+            if kind not in structs or net_types.get(source) != kind:
+                continue
+            for index in range(len(structs[kind])):
+                if (net, index) not in field_source and (source, index) in field_source:
+                    field_source[(net, index)] = field_source[(source, index)]
+                    changed = True
 
     def reads(expression):
         out = []
@@ -851,6 +941,13 @@ def observation_cone(blob, structs):
                                     read_name
                                 ):
                                     queue.append((lhs, index))
+                        elif (
+                            field is not None
+                            and expression.strip() == name
+                            and net_types.get(lhs) == net_types.get(name)
+                            and net_types.get(lhs) in structs
+                        ):
+                            queue.append((lhs, field))
                         else:
                             queue.append((lhs, None))
         return reachable

@@ -404,8 +404,23 @@ LogicalResult verifyCheckID(DictionaryAttr value, EmitError emitError) {
              : failure();
 }
 
+LogicalResult verifyFlattenedObservationPath(ArrayAttr path,
+                                             EmitError emitError) {
+  if (!path || path.empty() || path.size() > 256)
+    return emitError() << "flattened observation owner requires a nonempty instance path";
+  for (Attribute component : path) {
+    auto name = dyn_cast<StringAttr>(component);
+    if (!name || name.getValue().empty() || name.getValue().contains('/') ||
+        name.getValue().contains('\0'))
+      return emitError() << "invalid flattened observation owner path component";
+  }
+  return success();
+}
+
 LogicalResult verifyObservationID(DictionaryAttr value, EmitError emitError) {
-  if (failed(requireExactFields(value, 5, "ObservationID", emitError)) ||
+  Attribute flattenedPath = value ? value.get("flattened_owner") : Attribute();
+  if (failed(requireExactFields(value, flattenedPath ? 6 : 5,
+                                "ObservationID", emitError)) ||
       failed(verifyDictionaryField(value, "registration", "ObservationID",
                                    verifyOccurrence, emitError)) ||
       failed(verifyDictionaryField(value, "site", "ObservationID",
@@ -435,6 +450,13 @@ LogicalResult verifyObservationID(DictionaryAttr value, EmitError emitError) {
       return failure();
   }
   auto owner = value.getAs<DictionaryAttr>("owner");
+  if (flattenedPath) {
+    if (!invocation.empty())
+      return emitError() << "flattened observation owner requires local physical routing";
+    if (failed(verifyFlattenedObservationPath(dyn_cast<ArrayAttr>(flattenedPath),
+                                              emitError)))
+      return failure();
+  }
   if (invocation.empty()) {
     if (!owner.getAs<ArrayAttr>("instance_path").empty())
       return emitError() << "empty observation invocation requires self owner";

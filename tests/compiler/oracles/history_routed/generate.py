@@ -405,8 +405,7 @@ def reference_cases():
 
 def data():
     baseline = (
-        Path(__file__).resolve().parents[2]
-        / "lit/Source/Inputs/history-routed/baseline"
+        Path(__file__).resolve().parents[3] / "system/fixtures/history_routed/baseline"
     )
     manifest = json.loads((baseline / "manifest.json").read_text())
     for asset in manifest["assets"]:

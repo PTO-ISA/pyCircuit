@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import runpy
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,11 +20,10 @@ from pycircuit._source_unit_files import _load_full_source_unit
 from test_generic_assignment_roundtrip import (
     BENCH,
     COPY_CHILD,
+    TOP,
     TYPES,
-    _cpp_trace,
-    _rtl_trace,
-    _run_cpp,
-    _run_verilog,
+    _check_managed_trace,
+    _link,
 )
 
 pytestmark = pytest.mark.system
@@ -45,38 +43,31 @@ def _native() -> str:
     return _tool("PYCIRCUIT_SOURCE_COMPILER", "pycircuit-source-unit")
 
 
-def _design_harness() -> str:
-    return _tool("PYCIRCUIT_LINKER", "pycircuit-link")
-
-
 DECLARATION = TYPES
 
 LEAF = """\
-from pycircuit import module, rule
-from .types import Word
+import pycircuit as ac
+from demo.types import INITIAL
 
-@module
-def Counter():
-    state: Word = 254
+@ac.module
+def Counter() -> ac.u8:
+    state: ac.u8 = INITIAL
 
-    @rule
-    def tick():
-        nonlocal state
+    @ac.rule
+    def tick() -> None:
         state = (state + 1) & 255
 
-    tick()
+    return state
 """
 
 BROKEN = """\
-from pycircuit import module, rule
+import pycircuit as ac
 
-@module
+@ac.module
 def Broken():
-    @rule
-    def tick():
+    @ac.rule
+    def tick() -> None:
         return 1
-
-    tick()
 """
 
 
@@ -113,17 +104,18 @@ def test_declaration_unit_closes_the_four_file_set(tmp_path: Path) -> None:
     result = _compile(root, units, "types.py")
 
     assert sorted(entry.name for entry in (units / "types").iterdir()) == [
-        "types.ac",
         "types.d",
-        "types.interface.ac",
+        "types.interface.acir",
+        "types.acir",
         "unit.json",
     ]
     loaded = _load_full_source_unit(units / "types", owner=result.owner)
-    # a declaration unit is a real declarations unit: no fabricated module or
-    # root wrapper is created for a type-only source
-    assert 'ac.unit_kind = "declarations"' in loaded.body
-    assert '"ac.system"' not in loaded.body
-    assert '"ac.module"' not in loaded.body
+    assert 'ac.source.unit_kind = "implementation"' in loaded.body
+    assert 'ac.source.unit_kind = "interface"' in loaded.interface
+    for artifact in (loaded.body, loaded.interface):
+        assert '"ac.constant"' in artifact
+        assert 'sym_name = "demo.types.INITIAL"' in artifact
+        assert "ac.source.module" not in artifact
 
 
 def test_parent_compiles_from_a_header_only_provider_with_hidden_child(
@@ -143,9 +135,9 @@ def test_parent_compiles_from_a_header_only_provider_with_hidden_child(
     dependent = _compile(root, units, "counter.py", interface_units=[units / "types"])
 
     assert sorted(entry.name for entry in (units / "counter").iterdir()) == [
-        "counter.ac",
         "counter.d",
-        "counter.interface.ac",
+        "counter.interface.acir",
+        "counter.acir",
         "unit.json",
     ]
     depfile = (units / "counter" / dependent.depfile).read_text(encoding="utf-8")
@@ -164,11 +156,17 @@ def test_depfile_targets_the_published_artifact_and_excludes_scratch(
     dependent = _compile(root, units, "counter.py", interface_units=[units / "types"])
 
     depfile = (units / "counter" / dependent.depfile).read_text(encoding="utf-8")
-    target = str(units / "counter" / "counter.ac")
+    target = str(units / "counter" / dependent.body)
     assert depfile.startswith(f"{target}: ")
     assert str(root / "counter.py") in depfile
     assert _native() in depfile
-    for scratch_marker in ("transport", "header_", "consumed.json", "tmp"):
+    for scratch_marker in (
+        "pycircuit-source-compile-",
+        ".transport.mlir",
+        "header_0.acir",
+        "consumed.json",
+        ".acir.tmp",
+    ):
         assert scratch_marker not in depfile, scratch_marker
 
 
@@ -178,14 +176,18 @@ def test_same_owner_replace_updates_all_four_files(tmp_path: Path) -> None:
     first = _compile(root, units, "types.py")
     before = {entry.name: entry.read_bytes() for entry in (units / "types").iterdir()}
 
-    _write(root, "types.py", DECLARATION + "\nAlias = Word\n")
+    _write(root, "types.py", DECLARATION + "\nPUBLIC_LIMIT = 9\n")
     second = _compile(root, units, "types.py", replace=True)
 
     assert second.owner == first.owner
     after = {entry.name: entry.read_bytes() for entry in (units / "types").iterdir()}
-    assert after["types.interface.ac"] != before["types.interface.ac"]
+    assert after.keys() == before.keys()
+    for name in (second.body, second.interface):
+        assert after[name] != before[name]
+    for name in (second.depfile, "unit.json"):
+        assert after[name] == before[name]
     loaded = _load_full_source_unit(units / "types", owner=second.owner)
-    assert "Alias" in loaded.interface
+    assert 'sym_name = "demo.types.PUBLIC_LIMIT"' in loaded.interface
 
 
 def test_missing_and_broken_inputs_fail_closed(tmp_path: Path) -> None:
@@ -198,7 +200,7 @@ def test_missing_and_broken_inputs_fail_closed(tmp_path: Path) -> None:
     assert not (units / "counter").exists()
 
     _write(root, "broken.py", BROKEN)
-    with pytest.raises(_PublicationError, match="rejected the source"):
+    with pytest.raises(_PublicationError, match="None Rule cannot return a value"):
         _compile(root, units, "broken.py")
     assert not (units / "broken").exists()
 
@@ -216,7 +218,7 @@ def test_published_units_drive_the_existing_link_and_both_backends(
         root,
         "test_holder.py",
         BENCH.format(
-            arguments="other, state",
+            arguments=", other",
             reset_value=expected[0],
             committed_value=expected[1],
         ),
@@ -231,63 +233,14 @@ def test_published_units_drive_the_existing_link_and_both_backends(
         interface_units=[units / "types", units / "holder"],
     )
 
-    design = tmp_path / "test_holder.ac"
-    command = [_design_harness()]
-    for stem in ("types", "holder", "test_holder"):
-        command.extend(
-            (
-                "--body",
-                str(units / stem / f"{stem}.ac"),
-                "--header",
-                str(units / stem / f"{stem}.interface.ac"),
-            )
-        )
-    command.extend(
-        (
-            "--top",
-            "demo.test_holder.TestHolder",
-            "--target",
-            "final",
-            "--role",
-            "testbench",
-            "--output",
-            str(design),
-        )
+    design = _link(
+        [units / stem for stem in ("types", "holder", "test_holder")],
+        tmp_path / "test_holder.ac",
+        TOP,
     )
-    linked = subprocess.run(command, text=True, capture_output=True, check=False)
-    assert linked.returncode == 0, linked.stderr
-
-    cpp = tmp_path / "design.cpp"
-    verilog = tmp_path / "design.sv"
-    for target, output in (("cpp", cpp), ("verilog", verilog)):
-        emitted = subprocess.run(
-            [
-                _design_harness(),
-                "--design",
-                str(design),
-                "--target",
-                target,
-                "--role",
-                "testbench",
-                "--output",
-                str(output),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert emitted.returncode == 0, emitted.stderr
-
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    cpp_out = _run_cpp(run_dir, cpp)
-    assert _cpp_trace(cpp_out, "A") == expected, cpp_out
-    assert _cpp_trace(cpp_out, "B") == expected, cpp_out
-
-    rtl_values = _rtl_trace(_run_verilog(run_dir, verilog))
-    per_run = expected + [1]
-    assert rtl_values[: len(per_run)] == per_run, rtl_values
-    assert rtl_values[len(per_run) : 2 * len(per_run)] == per_run, rtl_values
+    before = design.read_bytes()
+    _check_managed_trace(design, tmp_path / "run", expected)
+    assert design.read_bytes() == before
 
 
 _ORDERED_CASES = runpy.run_path(

@@ -30,6 +30,7 @@ def _prefix() -> Path:
     required = [
         prefix / "bin/pycircuit",
         *(prefix / "bin" / name for name in PRIVATE_HELPERS),
+        prefix / "bin/pycircuit-opt",
         prefix / "share/pycircuit/toolchain-metadata.json",
         prefix / "share/pycircuit/cmake/pycircuitConfig.cmake",
         prefix / "share/pycircuit/cmake/PycircuitExamples.cmake",
@@ -175,7 +176,7 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
     )
     for stem, unit in outputs.items():
         query = _run(
-            [ninja, "-C", str(build), "-t", "query", str(unit / f"{stem}.ac")],
+            [ninja, "-C", str(build), "-t", "query", str(unit / f"{stem}.acir")],
             cwd=tmp_path,
         )
         for required in (
@@ -201,14 +202,24 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
             str(build),
             "-t",
             "query",
-            str(outputs["module_loop"] / "module_loop.ac"),
+            str(outputs["module_loop"] / "module_loop.acir"),
         ],
         cwd=tmp_path,
     )
     for imported in ("child",):
-        assert f"units/{imported}/{imported}.interface.ac" in root_query
+        assert f"units/{imported}/{imported}.interface.acir" in root_query
         assert f"units/{imported}/unit.json" in root_query
-        assert f"units/{imported}/{imported}.ac" not in root_query
+        assert f"units/{imported}/{imported}.acir" not in root_query
+
+    final = build / "module_loop.ac"
+    gfir = build / "gfir"
+    final_query = _run(
+        [ninja, "-C", str(build), "-t", "query", str(final)],
+        cwd=tmp_path,
+    )
+    assert "gfir/gfir.json" in final_query
+    assert "gfir/design.gfir.mlir" in final_query
+    assert str(prefix / "bin/pycircuit-opt") in final_query
 
     for target in ("cpp", "verilog"):
         emit_query = _run(
@@ -232,19 +243,25 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
 
     first = _run([ninja, "-C", str(build), "-v", "all"], cwd=tmp_path)
     assert _unit_sources(first) == Counter({f"{stem}.py": 1 for stem in SOURCES})
-    assert _cli_actions(first) == {"compile": 2, "link": 1, "emit": 2}
+    assert _cli_actions(first) == {"compile": 2, "link": 2, "emit": 2}
     links = [arguments for arguments in _commands(first) if "link" in arguments]
-    assert len(links) == 1
+    (sources,) = [arguments for arguments in links if "--from-gfir" not in arguments]
+    (refine,) = [arguments for arguments in links if "--from-gfir" in arguments]
     for unit in outputs.values():
-        assert str(unit) in links[0], links[0]
-    assert "example_loop.module_loop.Top" in links[0]
+        assert str(unit) in sources, sources
+    assert "example_loop.module_loop.Top" in sources
+    assert refine[refine.index("--from-gfir") + 1] == str(gfir)
 
     for stem, unit in outputs.items():
-        assert (unit / f"{stem}.ac").is_file()
-        assert (unit / f"{stem}.interface.ac").is_file()
+        assert (unit / f"{stem}.acir").is_file()
+        assert (unit / f"{stem}.interface.acir").is_file()
         assert (unit / f"{stem}.d").is_file()
         assert (unit / "unit.json").is_file()
     assert (build / "module_loop.ac").is_file()
+    assert {entry.name for entry in gfir.iterdir()} == {
+        "design.gfir.mlir",
+        "gfir.json",
+    }
     assert (build / "cpp" / "generated.json").is_file()
     assert (build / "verilog" / "generated.json").is_file()
 
@@ -258,7 +275,7 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
             for path in unit.iterdir()
             if path.is_file()
         )
-        + (build / "module_loop.ac",)
+        + (final, gfir / "design.gfir.mlir", gfir / "gfir.json")
         + tuple(
             path for target_paths in generated_outputs.values() for path in target_paths
         )
@@ -266,6 +283,7 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
     before_clean = _owned_files(declared_artifacts)
     all_destinations = tuple(outputs.values()) + (
         build / "module_loop.ac",
+        gfir,
         build / "cpp",
         build / "verilog",
     )
@@ -282,7 +300,7 @@ def test_module_loop_clean_rebuild_tracks_all_public_inputs_and_outputs(
 
     rebuilt = _run([ninja, "-C", str(build), "-v", "all"], cwd=tmp_path)
     assert _unit_sources(rebuilt) == Counter({f"{stem}.py": 1 for stem in SOURCES})
-    assert _cli_actions(rebuilt) == {"compile": 2, "link": 1, "emit": 2}
+    assert _cli_actions(rebuilt) == {"compile": 2, "link": 2, "emit": 2}
     for stem, unit in outputs.items():
         assert (unit / f"{stem}.d").is_file()
         assert (unit / "unit.json").is_file()

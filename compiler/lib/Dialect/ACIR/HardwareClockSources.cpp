@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/ACIR/HardwareClockSources.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "ACIRSourceContracts.h"
 #include "EntryBoundary.h"
 #include "HardwareSourceChecks.h"
@@ -387,12 +388,11 @@ public:
   }
   FailureOr<HardwareClockSourcePlan> run() {
     auto package = analysis.getPackage();
-    auto profile = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
     auto stage = package->getAttrOfType<StringAttr>("ac.stage");
-    if (!profile || profile.getInt() != 7 || !stage ||
-        (stage.getValue() != "routed" && stage.getValue() != "final"))
+    if (!usesNamedHardwareDomains(package) || !stage ||
+        stage.getValue() != "final")
       return package.emitOpError()
-             << "clock source planning requires contract-7 routed/final IR";
+             << "clock source planning requires a named final clock graph";
     auto bindings = detail::resolveHardwareRootBindings(analysis);
     if (failed(bindings))
       return failure();
@@ -569,7 +569,7 @@ private:
           state && isa<TableType>(state.getStateQ().getType()))
         return reject(&op,
                       "registered-derived profile requires scalar storage");
-      if (isa<QueueOp, CDCRefinementOp>(op))
+      if (isa<CDCRefinementOp>(op))
         return reject(&op,
                       "registered-derived profile requires register storage");
       if (op.walk([](SourceObserveOp) { return WalkResult::interrupt(); })

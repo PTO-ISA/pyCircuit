@@ -38,17 +38,10 @@ FailureOr<APSInt> calculate(ValueOpcode opcode, const APSInt &lhs,
     return diagnostic(site)() << "integer operation did not produce an integer";
   return APSInt(integer.getCanonicalValue());
 }
-FailureOr<APSInt> knownInteger(ac::StaticExprAttr expression, Operation *site,
+FailureOr<APSInt> knownInteger(Attribute expression, Operation *site,
                                const NumericLoweringSite &where) {
-  auto tree = expression.getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  if (kind && kind.getValue() == "literal") {
-    auto value = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        value ? value.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
-    if (integer)
-      return APSInt(integer.getCanonicalValue());
-  }
+  if (auto integer = ac::directBitsConstantInteger(expression))
+    return APSInt(integer.getCanonicalValue());
   auto package =
       site ? site->getParentOfType<mlir::ModuleOp>() : mlir::ModuleOp();
   if (package) {
@@ -68,7 +61,7 @@ FailureOr<unsigned> widthOf(ac::BitsType type, Operation *operation,
                             const NumericLoweringSite &site) {
   if (!type)
     return diagnostic(site)() << "integer lowering requires a bits value";
-  auto width = knownInteger(type.getWidth(), operation, site);
+  auto width = knownInteger(type.getWidthSpec(), operation, site);
   if (failed(width))
     return failure();
   if (width->isNegative() || width->isZero() ||
@@ -489,8 +482,11 @@ lowerExactIntegerShiftRight(OpBuilder &builder, const NumericLoweringSite &site,
   if (overshift) {
     OperationState state(site.location, ac::BitsConstantOp::getOperationName());
     state.addTypes(bitsType(builder, resultWidth, site));
+    auto zero = APSInt::getUnsigned(0);
     state.addAttribute(
-        "value", integerExpression(builder, APSInt::getUnsigned(0), site));
+        "value", site.compactConstants
+                     ? Attribute(ac::MathIntAttr::get(builder.getContext(), zero))
+                     : integerExpression(builder, zero, site));
     result = builder.create(state)->getResult(0);
   } else {
     OperationState state(site.location, ac::BitsExtractOp::getOperationName());

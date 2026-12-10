@@ -18,7 +18,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def observed_rows(kind, expected, output):
+def logged_controls(output, epochs):
+    by_epoch = {}
+    count = 0
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        item = json.loads(line)
+        if item["kind"] != "log":
+            continue
+        epoch = int(item["evaluation_epoch"])
+        event = item["spec"]["event"]
+        values = item["values"]
+        assert len(values) == 1 and values[0]["kind"] in ("bool", "integer"), item
+        events = by_epoch.setdefault(epoch, {})
+        assert event not in events, (epoch, event)
+        events[event] = int(values[0]["value"])
+        count += 1
+    assert set(by_epoch) == set(range(epochs * 2)), by_epoch.keys()
+    return by_epoch, count
+
+
+def observed_rows(kind, expected, output, native):
+    public = logged_controls(output, len(expected["rows"]))[0] if native else None
     names = (
         ("left_input", "right_input", "left_output", "right_output")
         if kind == "mailbox"
@@ -32,9 +54,22 @@ def observed_rows(kind, expected, output):
     actual = []
     lines = [line.split() for line in output.splitlines() if line.startswith("ROW ")]
     assert len(lines) == len(expected["rows"]), "full history required"
-    for line, row in zip(lines, expected["rows"], strict=True):
-        assert len(line) == 6
-        controls = drivers.parse_controls(line[5], kind)
+    for cycle, (line, row) in enumerate(zip(lines, expected["rows"], strict=True)):
+        assert int(line[1]) == cycle
+        if public is not None:
+            assert len(line) == 5
+            low, high = public[2 * cycle], public[2 * cycle + 1]
+            assert low == high and low["epoch"] == cycle, (cycle, low, high)
+            # The compiled public System logs the exact control wires used by
+            # the root. Structured lowering can place these computations above
+            # the module that owns the sampled state.
+            serialized = "".join(
+                f"{name}={value};" for name, value in low.items() if name != "epoch"
+            )
+        else:
+            assert len(line) == 6
+            serialized = line[5]
+        controls = drivers.parse_controls(serialized, kind)
         before = copy.deepcopy(counters)
         actions = row["actions"]
         for name, values in actions.get("offer", {}).items():
@@ -98,10 +133,12 @@ def main():
     scratch.mkdir(parents=True, exist_ok=True)
     (scratch / "receipt.json").unlink(missing_ok=True)
     prefix = Path(args.source_compiler).resolve().parent.parent
+    optimizer = Path(args.linker).with_name("pycircuit-opt")
     runtime = next(
         p
         for p in (
             prefix / "lib/libpyc6_runtime.a",
+            prefix / "lib64/libpyc6_runtime.a",
             prefix / "runtime/libpyc6_runtime.a",
         )
         if p.is_file()
@@ -112,6 +149,7 @@ def main():
         PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
         PYCIRCUIT_LINKER=args.linker,
         PYCIRCUIT_EMITTER=args.emitter,
+        PYCIRCUIT_OPT=str(optimizer),
         MAKEFLAGS="CFG_CXXFLAGS_PCH_I=-include",
     )
     oracle = repo / "tests/compiler/oracles/history_slot_issue"
@@ -128,6 +166,7 @@ def main():
         Path(args.source_compiler),
         Path(args.linker),
         Path(args.emitter),
+        optimizer,
         runtime,
     ]
     before = {str(p): digest(p) for p in paths}
@@ -184,6 +223,14 @@ def main():
             unit,
             "--replace",
         )
+        receipt = json.loads((unit / "unit.json").read_text())
+        assert receipt["kind"] == "pycircuit-acir-unit", receipt
+        run(
+            f"verify-{module_name}-unit",
+            [args.linker, "--verify-only",
+             "--body", unit / receipt["files"]["body"],
+             "--header", unit / receipt["files"]["interface"]],
+        )
         common_units.append(unit)
     records = []
     for name, case in literal["executable"].items():
@@ -211,19 +258,35 @@ def main():
             unit,
             "--replace",
         )
+        gfir = directory / "structured-gfir"
         final = directory / "final.ac"
         symbol = "slot_rule_mailbox" if kind == "mailbox" else "resident_issue"
         cli(
-            name + "-link",
+            name + "-structured-link",
             "link",
             *common_units,
             unit,
             "--top",
             "history_slot_issue.systems." + symbol,
+            "--target",
+            "gfir",
+            "-o",
+            gfir,
+            "--replace",
+        )
+        gfir_hash = digest(gfir / "design.gfir.mlir")
+        cli(
+            name + "-final-link",
+            "link",
+            "--from-gfir",
+            gfir,
+            "--target",
+            "final",
             "-o",
             final,
             "--replace",
         )
+        assert digest(gfir / "design.gfir.mlir") == gfir_hash
         for backend in ("cpp", "verilog"):
             cli(
                 name + "-" + backend + "-emit",
@@ -330,7 +393,7 @@ def main():
             ("rtl", [rtl_executable]),
         ):
             output = run(name + "-" + label, command)
-            actual = observed_rows(kind, case, output)
+            actual = observed_rows(kind, case, output, native=label != "rtl")
             observed = directory / (label + "-observations.json")
             observed.write_text(json.dumps(actual, indent=2) + "\n")
             checker.check_case(expected_data["executable"][name], actual)
@@ -340,6 +403,7 @@ def main():
                     "backend": label,
                     "epochs": len(case["rows"]),
                     "full_snapshot_bits": case["snapshot_bits"],
+                    "structured_gfir_sha256": gfir_hash,
                     "final_sha256": digest(final),
                     "input_source_sha256": digest(source),
                     "observed_sha256": digest(observed),

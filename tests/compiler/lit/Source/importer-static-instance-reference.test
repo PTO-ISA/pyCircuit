@@ -1,0 +1,2 @@
+# Static instance references are declared fail-closed.
+# RUN: %python %S/Inputs/importer-static-instance-reference.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

@@ -1,16 +1,14 @@
 # ruff: noqa: N802,F841
-from pycircuit import module, report, rule
+from typing import Annotated
 
-from .types import Word
+from pycircuit import report, rule, system
 
 
-@module
+@system
 def ReportProbeTop():
-    value: Word = 7
+    value: Annotated[int, range(256)] = 7
 
     @rule
     def observe_reports():
         report("first", value)
         report("second", value)
-
-    observe_reports()

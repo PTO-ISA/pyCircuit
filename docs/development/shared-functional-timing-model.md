@@ -28,7 +28,7 @@ execute Python or define a second functional body:
 | `accepted` | The wrapper's finite Bits acceptance counter, incremented once in the enabled admission transaction. |
 | `interval`, `wait_state` | II 1 with an empty private-state name, or II 2 with the explicitly owned one-bit issue-gap state. |
 
-Queue depth and latency remain in ordinary `ac.queue` allocations. The compiler
+Queue depth and latency remain in ordinary `ac.source.queue` allocations. The compiler
 checks actual typed SSA, calls, guards, state ownership and effects against these
 roles; role strings are not proof of safe projection.
 
@@ -37,7 +37,7 @@ roles; role strings are not proof of safe projection.
 Capture records the literal declaration. Native source import publishes
 `ac.execution_model` in both interface and body metadata. Body/interface
 snapshot checks retain that authority. After ordinary source-unit authentication
-and helper linking, `ExecutionProjection.cpp` checks the closed component and
+and helper linking, `StructuredExecutionProjection.cpp` checks the closed component and
 creates a derived root. The original source definitions and System callers
 remain intact. Generated roots record their original owner and timing profile.
 The normal transaction analysis, hardware lowering, final verification and

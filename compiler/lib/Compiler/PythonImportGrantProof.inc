@@ -103,7 +103,7 @@ private:
     }
     return true;
   }
-  FailureOr<std::optional<llvm::APSInt>> integer(ac::StaticExprAttr expr,
+  FailureOr<std::optional<llvm::APSInt>> integer(Attribute expr,
                                                  Operation *site) {
     if (!scanConstantAttribute(expr))
       return failure();

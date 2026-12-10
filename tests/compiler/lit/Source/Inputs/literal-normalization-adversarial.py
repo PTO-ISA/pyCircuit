@@ -108,20 +108,20 @@ COMPUTED = "Annotated[int, range(1 << (4 + 4))]"
 DEPENDENT_INPUT = (
     ANN + HEADER + "from pycircuit import dff\n"
     "@ac.module\n"
-    "def Top(clk: bool, rst: bool, x: ac.u8,\n"
-    '        *, W: int = 12) -> {"y": ac.u8}:\n'
+    "def Top(clk: bool, rst: bool, x: Annotated[int, range(1 << 8)],\n"
+    '        *, W: int = 12) -> {"y": Annotated[int, range(1 << (W - 4))]}:\n'
     "    state = dff(T=Annotated[int, range(1 << (W - 4))])\n"
     "    state(clk=clk, rst=rst, d=x, init=0)\n"
     '    return {"y": state.q}\n'
 )
 
-# The same closed dependent declared width compared against a concrete equal
-# width on the *output* port.
+# The same open dependent width compared against the width of its default on
+# the output port.
 DEPENDENT_OUTPUT = (
     ANN + HEADER + "from pycircuit import dff\n"
     "@ac.module\n"
     "def Top(clk: bool, rst: bool, x: Annotated[int, range(1 << (W - 4))],\n"
-    '        *, W: int = 12) -> {"y": ac.u8}:\n'
+    '        *, W: int = 12) -> {"y": Annotated[int, range(1 << 8)]}:\n'
     "    state = dff(T=Annotated[int, range(1 << (W - 4))])\n"
     "    state(clk=clk, rst=rst, d=x, init=0)\n"
     '    return {"y": state.q}\n'
@@ -154,7 +154,8 @@ DEPENDENT_CHILD = (
     "    state(clk=clk, rst=rst, d=x, init=0)\n"
     '    return {"y": state.q}\n'
     "@ac.module\n"
-    'def Top(clk: bool, rst: bool, v: ac.u8) -> {"y": ac.u8}:\n'
+    "def Top(clk: bool, rst: bool, v: Annotated[int, range(1 << 8)]) "
+    '-> {"y": Annotated[int, range(1 << 8)]}:\n'
     "    child = Child(W=12)\n"
     "    child(clk=clk, rst=rst, x=v)\n"
     '    return {"y": child.y}\n'
@@ -388,24 +389,31 @@ PARAMETER_CONTROLS = {
     "forwarded-dependent-parameter": (FORWARDED, "Parent"),
     "child-explicit-parameter-output": (DEPENDENT_CHILD, "Top"),
     "child-explicit-parameter-nine-bit-output": (
-        DEPENDENT_CHILD.replace("Child(W=12)", "Child(W=13)").replace("ac.u8", "ac.u9"),
+        DEPENDENT_CHILD.replace("Child(W=12)", "Child(W=13)").replace(
+            "range(1 << 8)", "range(1 << 9)"
+        ),
         "Top",
     ),
 }
-# name -> (source, required acceptance, exact rejection diagnostic)
+# name -> (source, required acceptance, range rejection diagnostic pattern)
+OPEN_INTEGER_RANGE = r"proven static integer|known Integer kind and finite interval"
 PARAMETER_MISMATCHES = {
     "symbolic-parent-fixed-child": (
         FORWARDED.replace("WordLatch(W=W)", "WordLatch(W=8)"),
         False,
-        "mathematical arithmetic requires known Integer kind and finite interval",
+        OPEN_INTEGER_RANGE,
     ),
     "width-mismatch-dependent-output": (
         DEPENDENT_CHILD.replace("Child(W=12)", "Child(W=13)"),
         False,
-        BOUNDARY,
+        "integer interval is not proven within destination bounds",
     ),
-    "dependent-input-width-not-resolved": (DEPENDENT_INPUT, False, BOUNDARY),
-    "dependent-output-width-not-resolved": (DEPENDENT_OUTPUT, False, BOUNDARY),
+    "dependent-input-width-not-resolved": (DEPENDENT_INPUT, False, OPEN_INTEGER_RANGE),
+    "dependent-output-width-not-resolved": (
+        DEPENDENT_OUTPUT,
+        False,
+        OPEN_INTEGER_RANGE,
+    ),
 }
 
 if args.dump:
@@ -541,7 +549,12 @@ def verify_rule_suffix(text, rule_name, inputs, checks):
     # Conditions retain source provenance; all final check carriers are
     # physically one bit even when their source-location attributes differ.
     assert all(
-        re.findall(r"#ac.math_int<([0-9]+)>", kind) == ["1"] for kind in types
+        kind == "!ac.bits<1>"
+        or (
+            kind.startswith('!ac.bits<<{kind = "literal",')
+            and re.findall(r"#ac.math_int<([0-9]+)>", kind) == ["1"]
+        )
+        for kind in types
     ), types
     closing = next(line for line in lines[start:] if line.lstrip().startswith("})"))
     required = closing.split("ac.required_checks = [", 1)[1].split(
@@ -557,16 +570,29 @@ def verify_rule_suffix(text, rule_name, inputs, checks):
     sampled = closing.split("ac.sampled_admission = ", 1)[1].split(
         ", declaration = ", 1
     )[0]
-    assert "clock_capture = 0 : i64" in sampled
-    assert "reset_capture = 1 : i64" in sampled
     assert "fire_result = 0 : i64" in sampled
     assert sampled.count('kind = "callable_guard"') == 1, sampled
+    # User values may precede the physical domain pins in the Rule captures.
+    module_index = max(i for i in range(start) if '"ac.module"(' in lines[i])
+    pins = re.search(r"input_names = \[([^]]+)\]", lines[module_index])
+    assert pins, lines[module_index]
+    pin_names = re.findall(r'"([^"]+)"', pins[1])
+    block = next(line for line in lines[module_index + 1 : start] if "^bb0(" in line)
+    pin_values = re.findall(r"(%\w+):", block)
+    assert len(pin_names) == len(pin_values), block
+    captures = operands(rule_line)
+    domain = []
+    for field, pin in (("clock_capture", "pyc_clk"), ("reset_capture", "pyc_rst")):
+        position = re.search(rf"\b{field} = ([0-9]+) : i64", sampled)
+        assert position, sampled
+        actual = captures[int(position[1])]
+        assert actual == pin_values[pin_names.index(pin)], (field, pin, actual)
+        domain.append(actual)
     expectations = [line for line in lines[start:] if '"ac.expect"(' in line]
     assert len(expectations) == checks + 1, expectations
-    captures = operands(rule_line)
     for index, expectation in enumerate(expectations):
         pair = published[1 + 2 * index : 3 + 2 * index]
-        expected_operands = pair + (captures[:2] if index == 0 else [])
+        expected_operands = pair + (domain if index == 0 else [])
         assert operands(expectation) == expected_operands, (
             expectation,
             expected_operands,
@@ -695,20 +721,31 @@ for name, (text, top) in PARAMETER_CONTROLS.items():
             True,
         )
         entry = json.loads((emitted / "generated.json").read_text())["entry"]
+        module_prefix = "adversarial." + name.replace("-", "_")
+        assert entry == {
+            "definition": f'@"{module_prefix}.{top}"',
+            "arguments": [],
+        }, entry
         if width is not None:
-            assert len(entry["arguments"]) == 1, entry
-            assert entry["arguments"][0]["kind"] == "parameters", entry
-            assert re.findall(
-                r"#ac.math_int<([0-9]+)>", entry["arguments"][0]["value"]
-            ) == [str(width)], entry
+            # Both the entry and the child are specialized before emission.
+            lines = final.read_text().splitlines()
+            signature = (
+                "function_type = (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, "
+                f"!ac.bits<{width}>) -> !ac.bits<{width}>,"
+            )
+            for symbol in (f'{module_prefix}.{top}"', f"{module_prefix}.WordLatch"):
+                definition = next(
+                    line
+                    for line in lines
+                    if '"ac.module"()' in line and f'sym_name = "{symbol}' in line
+                )
+                assert signature in definition, definition
             owner = next(
                 node
                 for node in ast.parse(text).body
                 if isinstance(node, ast.FunctionDef) and node.name == top
             )
             assert [argument.arg for argument in owner.args.kwonlyargs] == ["W"]
-        else:
-            assert entry["arguments"] == [], entry
         controls.append({"width": width, "final": str(final), "entry": entry})
     log["parameter_controls"].append(
         {"name": name, "source": text, "controls": controls}
@@ -717,7 +754,7 @@ for name, (text, top) in PARAMETER_CONTROLS.items():
 for name, (text, _required, diagnostic) in PARAMETER_MISMATCHES.items():
     unit, result = compile_case(name, text, False, build)
     observed = result.returncode == 0
-    if observed or diagnostic not in result.stderr:
+    if observed or not re.search(diagnostic, result.stderr):
         mismatches.append((name, False, result.stderr))
     assert not unit.exists(), name + " published a rejected unit"
     replacement_protected = False
@@ -734,7 +771,9 @@ for name, (text, _required, diagnostic) in PARAMETER_MISMATCHES.items():
             output=replacement,
             replace=True,
         )
-        assert diagnostic in replacement_result.stderr
+        assert re.search(
+            diagnostic, replacement_result.stderr
+        ), replacement_result.stderr
         assert snapshot(replacement) == before
         replacement_protected = True
     sys.stdout.write(f"REJECT parameter-default-not-a-proof {name}\n")

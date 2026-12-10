@@ -4,6 +4,7 @@ module tb;
   logic pyc_root_commit_ok=0;
   wire pyc_check_complete,pyc_sampling_error,pyc_local_error;
   `include "bounded-for-vectors.svh"
+  wire pyc_5f5f7079635f76616c69645f6f75745f30;
   pyc_root dut(.*);
   initial begin
     for (integer row = 0; row < row_count; row = row + 1) begin

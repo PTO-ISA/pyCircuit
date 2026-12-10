@@ -5,6 +5,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,19 @@ def system_events(stdout, entry, values):
     assert terminal["kind"] == "result" and terminal["status"] == "TERMINATED"
     assert int(terminal["epoch_time"]) == 16
     return events
+
+
+def check_concrete_scalar_root(final, entry, width):
+    signature = next(
+        line
+        for line in final.read_text().splitlines()
+        if '"ac.module"()' in line and f'sym_name = "{entry}"' in line
+    )
+    bits = f"!ac.bits<{width}>"
+    assert f"function_type = ({bits}) -> {bits}," in signature, signature
+    assert " parameters = []," in signature, signature
+    assert 'input_names = ["value"]' in signature, signature
+    assert 'output_names = ["result"]' in signature, signature
 
 
 def main():
@@ -221,6 +235,15 @@ def main():
         output.mkdir()
         final = output / "system.ac"
         cli(name + "-link", "link", *units, "--top", entry, "-o", final)
+        if is_system:
+            checks = [
+                re.search(r'kind = "(\w+)"', line)[1]
+                for line in final.read_text().splitlines()
+                if '"ac.expect"(' in line
+            ]
+            assert checks == ["guard_known", "assert"], checks
+        else:
+            check_concrete_scalar_root(final, entry, width)
         observations = []
         root_entries = []
         for target in ("cpp", "verilog"):
@@ -235,7 +258,7 @@ def main():
                 generated,
             )
             manifest = json.loads((generated / "generated.json").read_text())
-            assert manifest["entry"]["definition"] == f'@"{entry}"'
+            assert manifest["entry"] == {"definition": f'@"{entry}"', "arguments": []}
             root_entries.append(manifest["entry"])
             if is_system:
                 assert json.loads(
@@ -243,17 +266,11 @@ def main():
                 ) == {
                     "entry": {"definition": f'@"{entry}"', "arguments": []},
                     "entry_source": {"package": PACKAGE, "path": source_name + ".py"},
-                    "source_checks": 3,
+                    "source_checks": len(checks),
                     "system_samples": [],
                     "needs_four_state": True,
                     "reset_semantics": "strict",
                 }
-            else:
-                assert len(manifest["entry"]["arguments"]) == 1
-                assert "#ac.math_int<17>" in manifest["entry"]["arguments"][0]["value"]
-                assert 'name = "width"' in final.read_text()
-                assert 'input_names = ["value"]' in final.read_text()
-                assert 'output_names = ["result"]' in final.read_text()
             binary = output / ("simulation-" + target)
             if target == "cpp":
                 sources = [
@@ -404,7 +421,7 @@ def main():
         (
             "wrong-input-width",
             original_bench.replace("incoming: bits[17]", "incoming: bits[18]"),
-            "unsigned boundary implicit narrowing is unsupported",
+            "expected '!ac.bits<17>', got '!ac.bits<18>'",
         ),
         (
             "missing-system-child-input",
@@ -544,9 +561,8 @@ def main():
     explicit_cpp = work / "explicit-parameters-cpp"
     cli("canonical-parameter-emit", "emit", explicit_final, "--target", "cpp", "-o", explicit_cpp)
     explicit_entry = json.loads((explicit_cpp / "generated.json").read_text())["entry"]
-    assert explicit_entry["definition"] == f'@"{MODULE}"'
-    assert len(explicit_entry["arguments"]) == 1
-    assert "#ac.math_int<17>" in explicit_entry["arguments"][0]["value"]
+    assert explicit_entry == {"definition": f'@"{MODULE}"', "arguments": []}
+    check_concrete_scalar_root(explicit_final, MODULE, 17)
     assert published == {path: digest(Path(path)) for path in published}
     assert input_hashes == {str(path): digest(path) for path in inputs}
     (work / "evidence.json").write_text(

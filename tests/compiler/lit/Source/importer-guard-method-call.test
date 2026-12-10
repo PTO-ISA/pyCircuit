@@ -1,0 +1,2 @@
+# A Rule guard cannot call a Method.
+# RUN: %python %S/Inputs/importer-guard-method-call.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

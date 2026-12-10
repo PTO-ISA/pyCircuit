@@ -72,6 +72,7 @@ def table_snapshots(boxes, value, enable, index):
     local = Box()
     saved = local
     local.flag = enable
+    local.items[0].value = value
     flagged = local
     local.items = [Word(value=value, mark=6), Word(value=9, mark=1),
                    Word(value=21, mark=3)]

@@ -309,7 +309,7 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
 
     # CMake's per-source rule declares the compiler implementation, native
     # helper, and explicit toolchain config as real Ninja inputs.
-    child_body = units["child"] / "child.ac"
+    child_body = units["child"] / "child.acir"
     query = _ninja_query(ninja, build, child_body, environment)
     assert str(sources["child"]) in query
     assert str(output_preparer) in query
@@ -324,7 +324,7 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
         source.resolve() for source in sources.values()
     )
     assert program.is_file()
-    assert all((units[name] / f"{name}.ac").is_file() for name in _SOURCE_NAMES)
+    assert all((units[name] / f"{name}.acir").is_file() for name in _SOURCE_NAMES)
 
     no_op = _cmake_build(cmake, build, "source-unit-all", environment)
     no_op_output = _ok(no_op)
@@ -345,19 +345,19 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
     # and receipt, not its implementation body.
     parent_depfile = units["parent"] / "parent.d"
     dependencies = _make_dependencies(parent_depfile.read_text(encoding="utf-8"))
-    assert str(units["child"] / "child.interface.ac") in dependencies
+    assert str(units["child"] / "child.interface.acir") in dependencies
     assert str(units["child"] / "unit.json") in dependencies
-    assert str(units["child"] / "child.ac") not in dependencies
+    assert str(units["child"] / "child.acir") not in dependencies
     assert str(units["types"] / "unit.json") in dependencies
-    assert str(units["types"] / "types.ac") not in dependencies
+    assert str(units["types"] / "types.acir") not in dependencies
 
     parent_outputs = (
-        units["parent"] / "parent.ac",
-        units["parent"] / "parent.interface.ac",
+        units["parent"] / "parent.acir",
+        units["parent"] / "parent.interface.acir",
         units["parent"] / "unit.json",
     )
     for provider_file in (
-        units["child"] / "child.interface.ac",
+        units["child"] / "child.interface.acir",
         units["child"] / "unit.json",
     ):
         _touch_after(provider_file, parent_outputs)
@@ -370,7 +370,7 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
     # producers through actual Ninja execution, including the separate parent.
     _touch_after(
         toolchain_config,
-        tuple(units[name] / f"{name}.ac" for name in _SOURCE_NAMES),
+        tuple(units[name] / f"{name}.acir" for name in _SOURCE_NAMES),
     )
     configured = _cmake_build(cmake, build, "source-unit-all", environment)
     configured_output = _ok(configured)
@@ -384,8 +384,8 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
     _ok(_cmake_build(cmake, build, "clean", environment))
     for name, unit in units.items():
         for filename in (
-            f"{name}.ac",
-            f"{name}.interface.ac",
+            f"{name}.acir",
+            f"{name}.interface.acir",
             f"{name}.d",
             "unit.json",
         ):
@@ -405,7 +405,7 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
     before = program.read_bytes()
     assert before
 
-    child_body = units["child"] / "child.ac"
+    child_body = units["child"] / "child.acir"
     saved_child_body = child_body.read_bytes()
     child_body.unlink()
     try:
@@ -427,7 +427,7 @@ def test_explicit_source_unit_dag_builds_and_tracks_real_dependencies(
             "--replace",
         )
         assert parent_compile.returncode == 0, parent_compile.stderr
-        assert (units["parent"] / "parent.ac").is_file()
+        assert (units["parent"] / "parent.acir").is_file()
 
         linked = _cli(
             environment,

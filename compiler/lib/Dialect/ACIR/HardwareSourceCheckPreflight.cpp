@@ -3,6 +3,7 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "pycircuit/Dialect/ACIR/HardwareCDC.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "pycircuit/Analysis/LogicalStateValidation.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseSet.h"
@@ -42,10 +43,11 @@ struct BoundDefinition {
 };
 class Builder {
 public:
-  Builder(const HardwareAnalysis &analysis, HardwareSourceCheckLimits limits,
+  Builder(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
           const PackageStagePolicy &policy)
-      : analysis(analysis), policy(policy), budget(limits), validation(analysis, budget) {}
-  FailureOr<HardwareSourceCheckPlan> build() {
+      : analysis(analysis), policy(policy), budget(budget), validation(analysis, budget) {}
+  FailureOr<HardwareSourceCheckPlan>
+  build(HardwareOccurrenceInventory inventory) {
     auto package = analysis.getPackage();
     budget.setPhase("raw preflight");
     if (!package)
@@ -55,7 +57,7 @@ public:
       if (failed(rawPreflight()))
         return failure();
     }
-    if (failed(verifyHardwarePackageStage(analysis, policy))) return failure();
+    if (failed(verifyHardwarePackageStage(analysis))) return failure();
     {
       NativeSourceCheckScope native(analysis, validation, budget, nativeChecks);
       // Establish the builtin package's own ODS/trait/custom shape before any
@@ -140,13 +142,15 @@ public:
     budget.setPhase("transaction wiring");
     if (failed(verifyTransactionWiring(analysis, scopes, validation, budget)))
       return failure();
-    // The contract-7 final plan also describes every storage endpoint for
-    // port metadata and physical event batches, independently of assertions.
-    auto contract = package->getAttrOfType<IntegerAttr>("ac.routed_contract");
-    bool finalEvents = policy.stageValue == "final" && contract &&
-                       contract.getInt() == 7;
+    // Executable sampling needs the complete commit tree even without assertions.
+    for (auto system : package.getOps<SystemOp>())
+      plan.managedSampling |= system->hasAttr("ac.managed_sampling");
+    // Named domains need storage endpoints even without source checks so
+    // physical event batches and public port metadata share one inventory.
+    bool finalEvents = usesNamedHardwareDomains(package);
     auto role = root->owner->getAttrOfType<StringAttr>("ac.root_kind");
-    if (!finalEvents && !nodes[*rootIndex]->hasChecks &&
+    if (inventory == HardwareOccurrenceInventory::Required &&
+        !plan.managedSampling && !finalEvents && !nodes[*rootIndex]->hasChecks &&
         (!role || role.getValue() != "system"))
       return std::move(plan);
     budget.setPhase("occurrence summary");
@@ -604,6 +608,7 @@ private:
                               : IntegerType();
       return row && row.size() == 5 && kind &&
              (kind.getValue() == "callable_guard" ||
+              kind.getValue() == "ordered_guard" ||
               kind.getValue() == "branch_select" ||
               kind.getValue() == "value_available" ||
               kind.getValue() == "resource_available") &&
@@ -692,8 +697,9 @@ private:
           failed(comparison(record.get("id"), id)) ||
           failed(pathCost(row, invocation, ordinal)))
         return failure();
-      if (kindOf(row).getValue() == "callable_guard" ||
-          kindOf(row).getValue() == "branch_select") {
+      StringRef kind = kindOf(row).getValue();
+      bool siteIdentity = kind == "branch_select" || kind == "ordered_guard";
+      if (kind == "callable_guard" || siteIdentity) {
         for (uint64_t j = 0; j < ordinal; ++j) {
           if (failed(budget.debit(1, site)))
             return failure();
@@ -709,7 +715,7 @@ private:
             return failure();
           // Census all eligible selection-site comparisons without retaining
           // structural identity verdicts or stopping at a successful owner.
-          if (kindOf(row).getValue() == "branch_select" &&
+          if (siteIdentity &&
               failed(comparison(prior.getAs<DictionaryAttr>("id").get("check"),
                                 id.get("check"))))
             return failure();
@@ -1195,8 +1201,8 @@ private:
           auto package = analysis.getPackage();
           auto stage = package->getAttrOfType<StringAttr>("ac.stage");
           if (op != definition || !stage ||
-              (stage.getValue() != "final" && stage.getValue() != "routed")) {
-            op->emitOpError() << "ac.queue_wiring requires its owning module in a routed or final package";
+              stage.getValue() != "final") {
+            op->emitOpError() << "ac.queue_wiring requires its owning module in a final HWIR package";
             return WalkResult::interrupt();
           }
           auto schema = queueWiringSchemaCost(attribute, op);
@@ -1447,14 +1453,6 @@ private:
         if (auto logical = dyn_cast<acir::LogicalStateOpInterface>(&op)) {
           if (failed(verifyLogicalStateDeclarationBinding(logical, &analysis,
                                                            &local, &budget)))
-            return failure();
-        } else if (auto source = dyn_cast<acir::ac::SourceStateOp>(&op)) {
-          // Source ac.state declarations do not implement the routed
-          // logical-state interface; their source binding (the identical
-          // declarationBoundChecks plus closed-initializer set the native
-          // verify ran) is this catalog's declaration row since the B2
-          // step-2 transaction family moved it off the native verifier.
-          if (failed(verifyLogicalStateSourceBinding(source)))
             return failure();
         }
       }
@@ -1873,7 +1871,7 @@ private:
   }
   const HardwareAnalysis &analysis;
   PackageStagePolicy policy;
-  SourceCheckBudget budget;
+  SourceCheckBudget &budget;
   SampledAdmissionValidation validation;
   HardwareSourceCheckPlan plan;
   llvm::DenseMap<Operation *, SmallVector<uint64_t>> localIndices;
@@ -1890,7 +1888,15 @@ private:
 FailureOr<HardwareSourceCheckPlan>
 buildSourceCheckPlan(const HardwareAnalysis &analysis,
                      HardwareSourceCheckLimits limits,
-                     const PackageStagePolicy &policy) {
-  return Builder(analysis, limits, policy).build();
+                     const PackageStagePolicy &policy,
+                     HardwareOccurrenceInventory inventory) {
+  SourceCheckBudget budget(limits);
+  return buildSourceCheckPlan(analysis, budget, policy, inventory);
+}
+FailureOr<HardwareSourceCheckPlan>
+buildSourceCheckPlan(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
+                     const PackageStagePolicy &policy,
+                     HardwareOccurrenceInventory inventory) {
+  return Builder(analysis, budget, policy).build(inventory);
 }
 } // namespace acir::ac::detail

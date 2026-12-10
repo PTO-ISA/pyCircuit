@@ -189,7 +189,10 @@
           bool contributes = false;
           if (kind == "write") {
             contributes = pin == layout.writeEnableOperand;
-            for (auto [ordinal, role] : llvm::enumerate(ArrayRef<unsigned>{layout.writeAddressOperand, layout.writeDataOperand, layout.writeMaskOperand}))
+            const unsigned writeOperands[] = {layout.writeAddressOperand,
+                                              layout.writeDataOperand,
+                                              layout.writeMaskOperand};
+            for (auto [ordinal, role] : llvm::enumerate(writeOperands))
               if (pin == role) { contributes = true; argument = ordinal; }
           } else {
             contributes = kind == "request" && pin == layout.readEnableOperands[entry.proposal->port];

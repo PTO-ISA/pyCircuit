@@ -267,7 +267,7 @@ rejected = {
     ),
     "boolean-width": (
         leaf("Annotated[int, range(1 << True)]", "ac.u1"),
-        r"mathematical integer",
+        r"bits width must be a static integer",
     ),
     "zero-width": (leaf("ac.bits[0]", "ac.u1"), r"must be positive"),
     "nominal-cross": (NOMINAL_CROSS, r"boundary|nominal|struct|kind"),

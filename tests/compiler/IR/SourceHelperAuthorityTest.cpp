@@ -288,6 +288,15 @@ TEST_F(SourceHelperAuthorityTest, ReturnsAndRegionsUseTheOrdinaryPhysicalABI) {
     }
     rejects(*file);
   }
+
+  auto file = parse();
+  ASSERT_TRUE(file);
+  auto snapshot = function(*file);
+  snapshot.getBody().getBlocks().clear();
+  snapshot.setPrivate();
+  snapshot->setAttr("ac.declaration_role",
+                    builder.getStringAttr("import_snapshot"));
+  EXPECT_TRUE(mlir::succeeded(verify(*file))) << diagnostics;
 }
 
 TEST_F(SourceHelperAuthorityTest, UnusedRecursiveCallsStillInvalidateClosure) {

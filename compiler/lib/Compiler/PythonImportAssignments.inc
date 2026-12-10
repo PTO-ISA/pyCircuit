@@ -1,3 +1,7 @@
+static constexpr StringRef sourceGrammarBindings[] = {
+    "pyc_clk", "pyc_rst", "module", "rule", "system", "log",
+    "report", "bool", "int", "range", "Annotated"};
+
 // Preparation owns the destination contract; evaluation still receives its
 // contextual type before any conversion. No environment entry changes until
 // every result has passed its boundary.
@@ -125,11 +129,7 @@ Importer::fixedResultTargets(const AstNode &assignment) {
     if (element.kind() != "Name")
       return diagnostic() << producer << " targets must be ordinary Names";
     StringRef name = element.string("id");
-    bool reserved = llvm::is_contained(
-        ArrayRef<StringRef>{"pyc_clk", "pyc_rst", "module", "rule", "system",
-                            "log", "report", "bool", "int", "range",
-                            "Annotated"},
-        name);
+    bool reserved = llvm::is_contained(sourceGrammarBindings, name);
     if (failed(requireNestedRuleDataTarget(name, assignment))) return failure();
     if (name.empty() || reserved || names.contains(name) ||
         structs.contains(name) ||
@@ -568,33 +568,11 @@ FailureOr<Value> Importer::replaceField(Value value, StringRef name,
                   TypeRange{type}, {})
       ->getResult(0);
 }
-FailureOr<std::optional<size_t>> Importer::addressDomainSlot(
-    StringRef formal, const AstNode &assignment, const AstNode &index) {
-  if (!activeRule)
-    return std::optional<size_t>();
-  std::optional<size_t> slot;
-  for (auto [i, witness] : llvm::enumerate(activeRule->domains)) {
-    if (!grantProof->charge(1 + assignment.path.size() + index.path.size()))
-      return error() << grantProof->failureReason();
-    if (witness.formal != formal ||
-        !sameSourceSite(witness.assignment, assignment) ||
-        !sameSourceSite(witness.occurrence, index))
-      continue;
-    if (slot)
-      return error() << "duplicate assignment-time address witness slot";
-    slot = i;
-  }
-  return slot;
-}
-
 LogicalResult Importer::validateAssignmentRoot(const AstNode &target,
                                                 const AstNode &node,
                                                 OpBuilder &at) {
   StringRef root = assignmentRoot(target);
   if (failed(requireNestedRuleDataTarget(root, node))) return failure();
-  if (isa<ac::ModuleOp>(at.getInsertionBlock()->getParentOp()) &&
-      (queueResultNames.contains(root) || memoryResultNames.contains(root)))
-    return error() << "queue result binding is immutable: '" << root << "'";
   if (root == "pyc_clk" || root == "pyc_rst")
     return error() << "reserved physical domain pin '" << root
                    << "' cannot be assigned in source";
@@ -611,97 +589,77 @@ LogicalResult Importer::validateAssignmentRoot(const AstNode &target,
 
 LogicalResult Importer::updateAssignment(
     TypedAccessPath &path, Value replacement, const AstNode &node, OpBuilder &at,
-    FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values,
-    SmallVectorImpl<Value> *boundIndices, bool preserveProjectionWitnesses) {
+    FlatSymbolRefAttr symbol, llvm::StringMap<Value> &values) {
   auto target = accessSite(path, 0);
   if (failed(target) || failed(validateAssignmentRoot(**target, node, at)))
     return failure();
   llvm::StringMap<Instance *> noInstances;
-  bool selectedField = path.steps.size() > 1 && !path.steps.front().field &&
-      llvm::all_of(ArrayRef<TypedAccessStep>(path.steps).drop_front(),
-                   [](const TypedAccessStep &step) { return bool(step.field); });
-  if (selectedField) {
-    // Preserve the existing masked Table field update. Reading and rebuilding a
-    // whole selected row would change unknown-index behavior and write proofs.
-    auto root = accessSite(path, path.steps.size());
-    if (failed(root)) return failure();
-    auto container = expression(**root, at, symbol, values, noInstances);
-    if (failed(container) || !isa<ac::TableType>(container->getType()))
-      return error() << "indexed assignment requires a Table payload";
-    auto &index = path.steps.front();
-    index.parent = *container;
-    target = accessSite(path, 0);
-    if (failed(target)) return failure();
-    auto converted = applyBindingBoundary(
-        replacement, BindingBoundary(structFieldPort(path.steps.back().field,
-                                                      **target), true),
-        node, at, symbol);
-    if (failed(converted) ||
-        failed(bindAccessIndex(path, index, at, symbol, values, noInstances)))
-      return failure();
-    SmallVector<Attribute, 2> fields;
-    for (const auto &step : ArrayRef<TypedAccessStep>(path.steps).drop_front())
-      fields.push_back(step.field.getAs<StringAttr>("name"));
-    auto site = accessSite(path, index.depth);
-    if (failed(site)) return failure();
-    auto slot = addressDomainSlot(path.name(), node, (*site)->child("slice"));
-    if (failed(slot)) return failure();
-    auto updated = tableUpdate(*container, index.index, *converted, fields,
-                               node, at, symbol, *slot);
-    if (failed(updated)) return failure();
-    replacement = *updated;
-  } else if (!path.steps.empty()) {
-    // The old recursive updater prepaid its ancestor projections separately
-    // from replaceField. The typed path emits each prefix Field only once;
-    // reserve those actual reads before materializing any parent snapshot.
-    uint64_t projections = llvm::count_if(
-        ArrayRef<TypedAccessStep>(path.steps).drop_back(),
-        [](const TypedAccessStep &step) { return bool(step.field); });
-    TableQueryCharge reads;
-    std::string reason;
-    bool fits = TableQueryBudget::addProduct(
-                    reads, TableQueryResource::Work, projections, 16) &&
-                TableQueryBudget::addProduct(
-                    reads, TableQueryResource::Slots, projections, 32) &&
-                TableQueryBudget::add(
-                    reads, TableQueryResource::Operations, projections);
-    if (!fits || !queryBudget.reserve(reads, reason))
-      return error() << "assignment parent projections: "
-                     << (fits ? reason : "projection counter exhausted");
+  if (!path.steps.empty()) {
+    // Keep the fields after the innermost index on the table update. Reading
+    // that row to form a whole-row replacement would lose untouched fields
+    // when the index is unknown.
+    size_t stepCount = path.steps.size();
+    SmallVector<Attribute, 2> rowFields;
+    for (size_t i = stepCount; i > 0; --i) {
+      if (path.steps[i - 1].field)
+        continue;
+      stepCount = i;
+      for (const auto &step : ArrayRef(path.steps).drop_front(stepCount))
+        rowFields.push_back(step.field.getAs<StringAttr>("name"));
+      break;
+    }
+    auto prefix = MutableArrayRef(path.steps).take_front(stepCount);
     auto container = readAccessPath(path, at, symbol, values, noInstances,
-                                    nullptr, path.steps.size() - 1);
-    if (failed(container)) return failure();
-    auto &last = path.steps.back();
-    last.parent = *container;
-    if (failed(bindAccessIndex(path, last, at, symbol, values, noInstances)))
+                                    nullptr, stepCount - 1);
+    if (failed(container))
       return failure();
-    for (auto &step : llvm::reverse(path.steps)) {
-      FailureOr<Value> updated = failure();
+    prefix.back().parent = *container;
+    if (failed(bindAccessIndex(path, prefix.back(), at, symbol, values,
+                               noInstances)))
+      return failure();
+    for (auto &step : llvm::reverse(prefix)) {
+      Location loc = node.location(b.getContext(), source.path);
+      Type destination = rowFields.empty() ? step.type : path.steps.back().type;
+      // ac.source.struct.set and ac.source.table.set are typed exactly. A Bits value whose
+      // spelling differs from the path endpoint only by provenance is retyped
+      // with an identity, the same way a structured branch join is.
+      if (replacement.getType() != destination) {
+        if (!isa<ac::BitsType>(replacement.getType()) ||
+            !isa<ac::BitsType>(destination) ||
+            !ac::areEquivalentHardwareTypes(replacement.getType(), destination))
+          return error() << "structured assignment changes the hardware type: "
+                            "expected "
+                         << destination << ", got "
+                         << replacement.getType();
+        replacement = boundaryBitsIdentity(replacement, destination, node, at,
+                                           symbol);
+      }
       if (step.field) {
-        updated = replaceField(step.parent,
-                                step.field.getAs<StringAttr>("name").getValue(),
-                                replacement, node, at, symbol,
-                                preserveProjectionWitnesses);
+        SmallVector<Attribute> fields{step.field.getAs<StringAttr>("name")};
+        replacement = createOp(at, loc, "ac.source.struct.set",
+                               {step.parent, replacement},
+                               {step.parent.getType()},
+                               {at.getNamedAttr("fields",
+                                                at.getArrayAttr(fields))})
+                          ->getResult(0);
       } else {
         if (!isa<ac::TableType>(step.parentType))
           return error() << "indexed assignment requires a Table payload";
-        auto site = accessSite(path, step.depth);
-        if (failed(site)) return failure();
-        auto slot = addressDomainSlot(path.name(), node, (*site)->child("slice"));
-        if (failed(slot)) return failure();
-        updated = tableUpdate(step.parent, step.index, replacement, {}, node,
-                               at, symbol, *slot);
+        SmallVector<NamedAttribute, 1> attrs;
+        if (!rowFields.empty()) {
+          attrs.emplace_back(at.getStringAttr("row_fields"), at.getArrayAttr(rowFields));
+          rowFields.clear();
+        }
+        replacement = createOp(at, loc, "ac.source.table.set",
+                               {step.parent, replacement, step.index},
+                               {step.parent.getType()}, attrs)
+                          ->getResult(0);
       }
-      if (failed(updated)) return failure();
-      replacement = *updated;
     }
   }
   auto root = accessSite(path, path.steps.size());
   if (failed(root) || failed(validateAssignmentRoot(**root, node, at)))
     return failure();
-  if (boundIndices)
-    for (const auto &step : path.steps)
-      if (!step.field) boundIndices->push_back(step.index);
   return bindLocalValues({{path.name(), std::nullopt}}, {replacement}, node,
                          at, symbol, values);
 }

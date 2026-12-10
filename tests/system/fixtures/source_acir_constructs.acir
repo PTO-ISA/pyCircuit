@@ -1,0 +1,79 @@
+#w0 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<0>}, origin = {site = {definition = @Probe, ast_path = []}, expansion = []}, location = {path = "probe.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+#w1 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<1>}, origin = {site = {definition = @Probe, ast_path = []}, expansion = []}, location = {path = "probe.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+#w2 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}, origin = {site = {definition = @Probe, ast_path = []}, expansion = []}, location = {path = "probe.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+#w4 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<4>}, origin = {site = {definition = @Probe, ast_path = []}, expansion = []}, location = {path = "probe.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+#w8 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = {site = {definition = @Probe, ast_path = []}, expansion = []}, location = {path = "probe.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
+!b1 = !ac.bits<#w1>
+!b2 = !ac.bits<#w2>
+!b8 = !ac.bits<#w8>
+!Rows = !ac.table<[#w4], !b8>
+!ProbeResult = !ac.struct<"ProbeResult">
+!QueueOfB8 = !ac.queue<!b8>
+!MemOfB8 = !ac.primitive<!b8>
+#run_registration = {site = {definition = @run, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
+#run_site = {definition = @run, ast_path = [{kind = "index", value = 2 : i64}]}
+#run_span = {path = "probe.py", line = 9 : i64, column = 5 : i64, end_line = 9 : i64, end_column = 26 : i64}
+#log_span = {path = "probe.py", line = 10 : i64, column = 5 : i64, end_line = 10 : i64, end_column = 30 : i64}
+#log_spec = {event = "probe", items = [{kind = "value", ordinal = 0 : i64}], level = "info"}
+module attributes {ac.source_owner = {package = "", path = "probe.py"},
+                   ac.source.unit_kind = "implementation", ac.source.stage = "source"} {
+  ac.struct "ProbeResult" fields [{name = "decoded", type = !b8}, {name = "sum", type = !b8}, {name = "natural", type = !b1}, {name = "head", type = !b8}, {name = "data", type = !b8}, {name = "local", type = !b8}, {name = "rows", type = !Rows}]
+  ac.source.module @Probe(%pick: !b2, %enable: !b1) -> (!ProbeResult)
+      attributes {input_names = ["pick", "enable"], output_names = ["result"], domains = ["default"]} {
+    %zero8 = "ac.bits.constant4"() {pattern = "00000000"} : () -> !b8
+    %cell0 = "ac.bits.constant4"() {pattern = "00001111"} : () -> !b8
+    %rows = "ac.table.splat"(%cell0) {shape = [#w4]} : (!b8) -> !Rows
+    %queue = ac.source.queue @queue element !b8 depth 2 latency 1 policy "local_occupancy"
+    %mem = ac.source.memory @mem element !b8 kind "sync_mem" depth 4
+    %table = ac.source.state @table init %rows {source_kind = "table"} : !Rows
+
+    ac.source.rule @run() [%pick = %pick : !b2, %en = %enable : !b1,
+                 %queue = %queue : !QueueOfB8, %mem = %mem : !MemOfB8,
+                 %rows = %rows : !Rows, %table = %table : !ac.state<!Rows>,
+                 %zero8 = %zero8 : !b8] -> (!ProbeResult) {
+      %one8 = "ac.bits.constant4"() {pattern = "00000001"} : () -> !b8
+      // 队列与存储器访问
+      ac.source.call %queue["push"](%one8) : (!QueueOfB8, !b8) -> ()
+      %head = ac.source.call %queue["pop"]() : (!QueueOfB8) -> (!b8)
+      %addr = "ac.bits.constant4"() {pattern = "10"} : () -> !b2
+      ac.source.call %mem["request"](%addr) : (!MemOfB8, !b2) -> ()
+      %data = ac.source.call %mem["result"]() : (!MemOfB8) -> (!b8)
+      // 多路分派
+      %decoded = ac.source.match %pick : !b2 -> (!b8)
+          case [0] {
+            %a = "ac.bits.constant4"() {pattern = "00010000"} : () -> !b8
+            ac.source.yield %a : !b8
+          }
+          case [1, 2] {
+            %b = "ac.bits.constant4"() {pattern = "00100000"} : () -> !b8
+            ac.source.yield %b : !b8
+          }
+          default {
+            ac.source.yield %zero8 : !b8
+          }
+      // 有界循环与提前跳出
+      %sum, %natural = ac.source.loop range 3 init(%zero8) : (!b8) -> (!b8, !b1) {
+      ^bb0(%ordinal: i64, %carry: !b8):
+        %i = ac.source.ordinal %ordinal : i64 -> !b8
+        %next = "ac.bits.binary"(%carry, %decoded) {opcode = "add"} : (!b8, !b8) -> !b8
+        %stop = "ac.bits.compare"(%i, %one8) {predicate = "ugt"} : (!b8, !b8) -> !b1
+        %stop_inv = "ac.bits.unary"(%stop) {opcode = "not"} : (!b1) -> !b1
+        ac.source.step (%next) : (!b8) break_if %stop_inv : !b1
+      }
+      // 局部结构体与表的函数式更新
+      %cell = "ac.bits.extract"(%head) {low = #w0} : (!b8) -> !b8
+      %t2 = ac.source.table.set %rows[%pick], %cell : (!Rows, !b2, !b8) -> !Rows
+      %s1 = ac.struct.create(%decoded, %sum, %natural, %head, %data, %cell, %t2) : (!b8, !b8, !b1, !b8, !b8, !b8, !Rows) -> !ProbeResult
+      %s2 = ac.source.struct.set %s1["decoded"], %one8 : (!ProbeResult, !b8) -> !ProbeResult
+      // 守卫与效果
+      ac.source.guard %en : !b1
+      ac.source.effect assert %en {site = #run_site, location = #run_span, message = "probe: enable"} : !b1
+      ac.source.effect log (%head) {location = #log_span, spec = #log_spec} : (!b8)
+      %old = ac.source.load %table : (!ac.state<!Rows>) -> !Rows
+      %result = ac.struct.create(%decoded, %sum, %natural, %head, %data, %cell, %old) : (!b8, !b8, !b1, !b8, !b8, !b8, !Rows) -> !ProbeResult
+      ac.source.yield %result : !ProbeResult
+    }
+    %out = ac.source.result @run[0] : !ProbeResult
+    ac.source.yield %out : !ProbeResult
+  }
+}

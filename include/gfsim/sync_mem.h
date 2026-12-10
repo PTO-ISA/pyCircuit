@@ -3,6 +3,7 @@
 
 #include "gfsim/SimModule.h"
 #include "gfsim/memory_detail.h"
+#include "gfsim/sampled_clock.h"
 #include <array>
 #include <cstddef>
 #include <string>
@@ -74,7 +75,7 @@ struct sync_mem_kernel {
         throw FourStateViolation("memory clock must be known");
       pending.clock = inputs.clk.value().toBool();
       pending.valid = true;
-      if (current.clock || !pending.clock)
+      if (!sampledRisingEdge(current.clock, pending.clock))
         return;
       if (!inputs.rst.isFullyKnown())
         throw FourStateViolation(

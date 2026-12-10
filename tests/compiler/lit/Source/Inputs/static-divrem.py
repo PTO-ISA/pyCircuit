@@ -742,7 +742,7 @@ for label, operator in (("quotient", "//"), ("remainder", "%")):
         )
         cases[label + ("-dead-cycle" if dead else "-observed-cycle")] = (
             text,
-            "'ac.module' op combinational cycle in hardware field dependencies",
+            "'gfir.module' op GFIR combinational cycle in field dependencies",
         )
     controls[label + "-local-declaration"] = local_divisor(operator, False)
     controls[label + "-formal-declaration"] = formal(operator, False)
@@ -768,10 +768,36 @@ for name, (text, diagnostic) in cases.items():
     source_path.write_text(text)
     (scratch / (name + ".py")).write_text(text)
     absent = scratch / ("invalid-" + name)
-    rejected = compile_source(absent, accepted=False)
+    if name.endswith("cycle"):
+        # Cycles are rejected when the compiled units become a linked graph.
+        cycle_unit = scratch / ("cycle-unit-" + name)
+        compile_source(cycle_unit)
+        rejected = cli(
+            "link",
+            cycle_unit,
+            "--top",
+            "static_divrem.design.Top",
+            "-o",
+            absent,
+            accepted=False,
+        )
+    else:
+        rejected = compile_source(absent, accepted=False)
     assert diagnostic in rejected.stderr, (name, rejected.stderr)
     assert not absent.exists()
-    rejected = compile_source(unit, accepted=False, replace=True)
+    if name.endswith("cycle"):
+        rejected = cli(
+            "link",
+            cycle_unit,
+            "--top",
+            "static_divrem.design.Top",
+            "-o",
+            final,
+            "--replace",
+            accepted=False,
+        )
+    else:
+        rejected = compile_source(unit, accepted=False, replace=True)
     assert diagnostic in rejected.stderr, (name, rejected.stderr)
     assert all(
         (snapshot(p) if p.is_dir() else p.read_bytes()) == original

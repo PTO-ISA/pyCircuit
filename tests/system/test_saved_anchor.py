@@ -1,4 +1,4 @@
-"""Public saved anchors survive source removal and retain independent execution."""
+"""Saved GFIR survives relocation and retains independent execution."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import sys
 
 import pytest
 from test_source_system_execution import (
@@ -31,24 +30,6 @@ def _tree(directory):
     }
 
 
-def _json(value):
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
-
-
-def _save_manifest(directory, manifest):
-    manifest["configuration_identity"] = hashlib.sha256(
-        _json(manifest["configuration"])
-    ).hexdigest()
-    manifest["content_identity"] = hashlib.sha256(
-        _json(
-            {key: value for key, value in manifest.items() if key != "content_identity"}
-        )
-    ).hexdigest()
-    (directory / "anchor.json").write_bytes(_json(manifest) + b"\n")
-
-
 def _publish(tmp_path, *, remove_sources=True):
     source = tmp_path / "source"
     source.mkdir()
@@ -60,16 +41,16 @@ def _publish(tmp_path, *, remove_sources=True):
     (source / "method_nominal_provider.py").unlink()
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "hidden-body.ac"
+    hidden = tmp_path / "hidden-body.acir"
     body.rename(hidden)
     try:
         _ok(_compile(source, "method_nominal_bench.py", consumer, [provider]))
     finally:
         hidden.rename(body)
     unit_bytes = (_tree(provider), _tree(consumer))
-    anchor, duplicate = tmp_path / "anchor", tmp_path / "duplicate"
+    package, duplicate = tmp_path / "gfir", tmp_path / "duplicate"
     for output, units in (
-        (anchor, (provider, consumer)),
+        (package, (provider, consumer)),
         (duplicate, (consumer, provider)),
     ):
         _ok(
@@ -79,38 +60,34 @@ def _publish(tmp_path, *, remove_sources=True):
                 "--top",
                 TOP,
                 "--target",
-                "anchor",
+                "gfir",
                 "-o",
                 str(output),
             )
         )
-    assert _tree(anchor) == _tree(
-        duplicate
-    ), "source argument order must not affect routed variants"
+    assert _tree(package) == _tree(duplicate)
     assert unit_bytes == (_tree(provider), _tree(consumer))
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert '"ac.module"' not in (anchor / "graph.ac").read_text()
-    assert 'ac.stage = "routed"' in (anchor / "graph.ac").read_text()
-    assert len({row["definition"] for row in manifest["definitions"]}) == len(
-        manifest["definitions"]
-    )
-    assert any(
-        '"gfir.state.update"' in (anchor / row["body"]).read_text()
-        for row in manifest["definitions"]
-    )
+    manifest = json.loads((package / "gfir.json").read_text())
+    assert {row["source"]["path"] for row in manifest["sources"]} == {
+        "method_nominal_provider.py",
+        "method_nominal_bench.py",
+    }
+    design = (package / manifest["design"]["path"]).read_text()
+    assert "gfir.method @advance" in design
+    assert 'gfir.call @owner["advance"]' in design
     if remove_sources:
         for directory in (source, provider, consumer):
             shutil.rmtree(directory)
-    return anchor
+    return package
 
 
 @pytest.fixture
-def saved_anchor(tmp_path):
+def saved_gfir(tmp_path):
     return _publish(tmp_path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason='Windows filenames cannot contain "')
-def test_saved_anchor_roundtrip_with_escaped_source_owner_paths(tmp_path):
+def test_saved_gfir_roundtrip_with_escaped_source_owner_paths(tmp_path):
     _publish(tmp_path, remove_sources=False)
     source = tmp_path / "source"
     units = [tmp_path / "provider", tmp_path / "consumer"]
@@ -121,7 +98,7 @@ def test_saved_anchor_roundtrip_with_escaped_source_owner_paths(tmp_path):
         unit = tmp_path / f"empty-{index}"
         _ok(_compile(source, filename, unit))
         units.append(unit)
-    directory = tmp_path / "escaped-anchor"
+    directory = tmp_path / "escaped-gfir"
     _ok(
         _cli(
             "link",
@@ -129,12 +106,12 @@ def test_saved_anchor_roundtrip_with_escaped_source_owner_paths(tmp_path):
             "--top",
             TOP,
             "--target",
-            "anchor",
+            "gfir",
             "-o",
             str(directory),
         )
     )
-    manifest = json.loads((directory / "anchor.json").read_text())
+    manifest = json.loads((directory / "gfir.json").read_text())
     paths = [row["source"]["path"] for row in manifest["sources"]]
     assert paths == [
         "a-.py",
@@ -149,18 +126,18 @@ def test_saved_anchor_roundtrip_with_escaped_source_owner_paths(tmp_path):
         _run(
             [
                 os.environ["PYCIRCUIT_LINKER"],
-                "--from-anchor",
+                "--design",
                 str(directory),
                 "--verify-only",
             ]
         )
     )
-    _ok(_cli("link", "--from-anchor", str(directory), "--verify-only"))
+    _ok(_cli("link", "--from-gfir", str(directory), "--verify-only"))
     final = tmp_path / "escaped-final.ac"
     _ok(
         _cli(
             "link",
-            "--from-anchor",
+            "--from-gfir",
             str(directory),
             "--target",
             "final",
@@ -169,25 +146,25 @@ def test_saved_anchor_roundtrip_with_escaped_source_owner_paths(tmp_path):
         )
     )
     assert 'ac.stage = "final"' in final.read_text()
-    assert "ac.anchor_provenance" in final.read_text()
+    assert "ac.source_units" in final.read_text()
     assert _tree(directory) == before
 
 
-def test_portable_anchor_refines_and_executes_with_original_rollback_oracle(
-    tmp_path, saved_anchor
+def test_portable_gfir_refines_and_executes_with_original_rollback_oracle(
+    tmp_path, saved_gfir
 ):
     relocated = tmp_path / "relocated" / "portable"
-    shutil.copytree(saved_anchor, relocated)
-    shutil.rmtree(saved_anchor)
+    shutil.copytree(saved_gfir, relocated)
+    shutil.rmtree(saved_gfir)
     original = _tree(relocated)
     parent_before = sorted(relocated.parent.iterdir())
-    _ok(_cli("link", "--from-anchor", str(relocated), "--verify-only"))
+    _ok(_cli("link", "--from-gfir", str(relocated), "--verify-only"))
     assert sorted(relocated.parent.iterdir()) == parent_before
-    final = tmp_path / "from-anchor.ac"
+    final = tmp_path / "from-gfir.ac"
     _ok(
         _cli(
             "link",
-            "--from-anchor",
+            "--from-gfir",
             str(relocated),
             "--target",
             "final",
@@ -197,7 +174,7 @@ def test_portable_anchor_refines_and_executes_with_original_rollback_oracle(
     )
     assert _tree(relocated) == original
     assert 'ac.stage = "final"' in final.read_text()
-    assert "ac.anchor_provenance" in final.read_text()
+    assert "ac.source_units" in final.read_text()
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     transcripts = []
     expected = {
@@ -263,17 +240,24 @@ def test_portable_anchor_refines_and_executes_with_original_rollback_oracle(
 
 
 @pytest.mark.parametrize(
-    "mutation", ["domain", "reset", "root", "dependency", "missing-body", "extra-file"]
+    "mutation,diagnostic",
+    [
+        ("root", "structured design does not match"),
+        ("owner", "source owners do not match"),
+        ("design", "structured design does not match"),
+        ("missing-design", "GFIR program file set is not closed"),
+        ("extra-file", "GFIR program file set is not closed"),
+    ],
 )
-def test_mutated_anchor_rejects_in_public_and_native_loaders_without_replacement(
-    tmp_path, saved_anchor, mutation
+def test_mutated_gfir_rejects_in_public_and_native_loaders_without_replacement(
+    tmp_path, saved_gfir, mutation, diagnostic
 ):
     final = tmp_path / "final.ac"
     _ok(
         _cli(
             "link",
-            "--from-anchor",
-            str(saved_anchor),
+            "--from-gfir",
+            str(saved_gfir),
             "--target",
             "final",
             "-o",
@@ -282,27 +266,24 @@ def test_mutated_anchor_rejects_in_public_and_native_loaders_without_replacement
     )
     original = final.read_bytes()
     bad = tmp_path / "bad"
-    shutil.copytree(saved_anchor, bad)
-    manifest = json.loads((bad / "anchor.json").read_text())
-    if mutation == "domain":
-        manifest["configuration"]["domain"] = "substituted-domain"
-    elif mutation == "reset":
-        policy = manifest["configuration"]["reset_semantics"]
-        manifest["configuration"]["reset_semantics"] = (
-            "if_one" if policy == "strict" else "strict"
-        )
-    elif mutation == "root":
-        manifest["configuration"]["root"]["definition"] = '@"checks.Missing"'
-    elif mutation == "dependency":
-        manifest["definitions"][0]["dependencies"] = ['@"checks.Missing"']
-    elif mutation == "missing-body":
-        (bad / manifest["definitions"][0]["body"]).unlink()
+    shutil.copytree(saved_gfir, bad)
+    manifest_path = bad / "gfir.json"
+    manifest = json.loads(manifest_path.read_text())
+    design = bad / manifest["design"]["path"]
+    if mutation == "root":
+        manifest["root"] = "@checks.Missing"
+    elif mutation == "owner":
+        manifest["sources"].pop()
+    elif mutation == "design":
+        design.write_bytes(design.read_bytes() + b"\n")
+    elif mutation == "missing-design":
+        design.unlink()
     else:
         (bad / "unlisted.ac").write_text("unlisted")
-    _save_manifest(bad, manifest)
+    manifest_path.write_text(json.dumps(manifest))
     result = _cli(
         "link",
-        "--from-anchor",
+        "--from-gfir",
         str(bad),
         "--target",
         "final",
@@ -311,11 +292,13 @@ def test_mutated_anchor_rejects_in_public_and_native_loaders_without_replacement
         "--replace",
     )
     assert result.returncode != 0 and "Traceback" not in result.stderr
+    assert diagnostic in result.stderr
     assert final.read_bytes() == original
     result = _run(
-        [os.environ["PYCIRCUIT_LINKER"], "--from-anchor", str(bad), "--verify-only"]
+        [os.environ["PYCIRCUIT_LINKER"], "--design", str(bad), "--verify-only"]
     )
     assert result.returncode != 0
+    assert diagnostic in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -327,72 +310,8 @@ def test_mutated_anchor_rejects_in_public_and_native_loaders_without_replacement
         ("--parameters", "absent.json"),
     ],
 )
-def test_anchor_verification_rejects_rebinding_options(tmp_path, saved_anchor, extra):
-    before = _tree(saved_anchor)
-    result = _cli("link", "--from-anchor", str(saved_anchor), "--verify-only", *extra)
+def test_saved_gfir_verification_rejects_rebinding_options(tmp_path, saved_gfir, extra):
+    before = _tree(saved_gfir)
+    result = _cli("link", "--from-gfir", str(saved_gfir), "--verify-only", *extra)
     assert result.returncode != 0 and "Traceback" not in result.stderr
-    assert _tree(saved_anchor) == before
-
-
-@pytest.mark.skipif(
-    os.name == "nt", reason="Existing SIGKILL recovery harness is POSIX-only"
-)
-def test_anchor_publication_recovers_each_replacement_crash(tmp_path):
-    from test_publication_process_recovery import (
-        PUBLICATION_POINTS,
-        _assert_control_clean,
-        _assert_replacement_crash_shape,
-        _crash_at,
-        _lock_identity,
-    )
-
-    destination = _publish(tmp_path, remove_sources=False)
-    before = _tree(destination)
-    arguments = [
-        "link",
-        str(tmp_path / "provider"),
-        str(tmp_path / "consumer"),
-        "--top",
-        TOP,
-        "--target",
-        "anchor",
-        "--reset-semantics",
-    ]
-    expected = tmp_path / "new-policy"
-    _ok(_cli(*arguments, "if_one", "-o", str(expected)))
-    after = _tree(expected)
-    assert before != after
-    for point in PUBLICATION_POINTS:
-        _ok(_cli(*arguments, "strict", "-o", str(destination), "--replace"))
-        assert _tree(destination) == before
-        lock_identity = _lock_identity(destination)
-        command = [
-            sys.executable,
-            "-m",
-            "pycircuit.cli",
-            *arguments,
-            "if_one",
-            "-o",
-            str(destination),
-            "--replace",
-        ]
-        _crash_at(command, point, env=os.environ.copy(), cwd=tmp_path)
-        _assert_replacement_crash_shape(
-            destination,
-            artifact="anchor",
-            target=None,
-            point=point,
-            old_bytes=before,
-            new_bytes=after,
-            lock_identity=lock_identity,
-        )
-        _ok(_cli("link", "--from-anchor", str(destination), "--verify-only"))
-        assert _tree(destination) == (
-            after if point == "after_journal_committed" else before
-        )
-        if point == "after_journal_committed":
-            # Existing shared reads accept committed bytes without taking an
-            # exclusive cleanup lock. The next writer finishes that cleanup.
-            _ok(_cli(*arguments, "if_one", "-o", str(destination), "--replace"))
-            assert _tree(destination) == after
-        _assert_control_clean(destination, lock_identity)
+    assert _tree(saved_gfir) == before

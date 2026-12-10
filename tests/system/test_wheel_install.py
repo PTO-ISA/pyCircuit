@@ -24,6 +24,7 @@ BUILD_HELPERS = {
 }
 ACTIVE_EXPORTS = {
     "module",
+    "instance_ref",
     "rule",
     "method",
     "system",
@@ -248,10 +249,19 @@ def test_wheel_compiler_prefix_runs_outside_venv_and_builds_module_loop(
     for source in SOURCES:
         stem = Path(source).stem
         unit = build / "units" / stem
-        assert (unit / f"{stem}.ac").is_file()
-        assert (unit / f"{stem}.interface.ac").is_file()
+        assert (unit / f"{stem}.acir").is_file()
+        assert (unit / f"{stem}.interface.acir").is_file()
         assert (unit / "unit.json").is_file()
-    assert (build / "module_loop.ac").is_file()
+    saved_gfir = build / "gfir"
+    assert (saved_gfir / "gfir.json").is_file()
+    assert (saved_gfir / "design.gfir.mlir").is_file()
+    _checked(
+        [str(driver), "link", "--from-gfir", str(saved_gfir), "--verify-only"],
+        cwd=tmp_path,
+        env=host_environment,
+    )
+    final = build / "module_loop.ac"
+    assert final.is_file() and 'ac.stage = "final"' in final.read_text(encoding="utf-8")
     _checked(
         [ctest, "--test-dir", str(build), "--output-on-failure", "--no-tests=error"],
         cwd=tmp_path,

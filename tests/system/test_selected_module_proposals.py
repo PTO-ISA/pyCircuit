@@ -12,7 +12,7 @@ pytestmark = pytest.mark.system
 
 
 @pytest.mark.parametrize("target", ["cpp", "verilog"])
-def test_selected_typed_state_owner_keeps_unreachable_checked_callers(tmp_path, target):
+def test_selected_typed_state_owner_defaults_unreached_proposals(tmp_path, target):
     source = tmp_path / "selected sources"
     source.mkdir()
     for name in ("finite_state_provider.py", "finite_state_bench.py"):
@@ -20,26 +20,67 @@ def test_selected_typed_state_owner_keeps_unreachable_checked_callers(tmp_path, 
     provider, caller = tmp_path / "provider", tmp_path / "caller"
     _ok(_compile(source, "finite_state_provider.py", provider))
     _ok(_compile(source, "finite_state_bench.py", caller, [provider]))
-    final = tmp_path / "selected-owner.ac"
+    owner = "checks.finite_state_provider.FiniteStateOwner"
+    system = "checks.finite_state_bench.ExerciseFiniteState"
+
+    saved = tmp_path / "selected GFIR"
     _ok(
         _cli(
             "link",
             str(provider),
             str(caller),
             "--top",
-            "checks.finite_state_provider.FiniteStateOwner",
+            owner,
+            "--target",
+            "gfir",
             "-o",
-            str(final),
+            str(saved),
         )
     )
-    # The explicit link closure retains the caller and its checks. Selecting
-    # the child must not require deleting unrelated final IR to emit it.
+    assembly = (saved / "design.gfir.mlir").read_text()
+    assert f'gfir.root @{owner} kind "module"' in assembly
+    assert f"gfir.module @{system}" not in assembly
+    assert "gfir.method @advance(" in assembly
+    assert assembly.count("gfir.effect assert ") == 2
+    assert "gfir.var @packet " in assembly
+    assert "gfir.var @rows " in assembly and "!ac.table" in assembly
+
+    # The same admitted caller can be selected separately. Its Method calls
+    # activate the checks that are dormant when the storage owner is the root.
+    called = tmp_path / "called GFIR"
+    _ok(
+        _cli(
+            "link",
+            str(provider),
+            str(caller),
+            "--top",
+            system,
+            "--target",
+            "gfir",
+            "-o",
+            str(called),
+        )
+    )
+    called_assembly = (called / "design.gfir.mlir").read_text()
+    assert f'gfir.root @{system} kind "system"' in called_assembly
+    assert 'gfir.call @owner["advance"]' in called_assembly
+    assert called_assembly.count("gfir.effect assert ") == 2
+
+    final = tmp_path / "selected-owner.ac"
+    _ok(_cli("link", "--from-gfir", str(saved), "--target", "final", "-o", str(final)))
     text = final.read_text()
-    assert '"ac.expect"' in text
-    assert "ac.internal_ports" in text
+    assert f"entry = {{callee = @{owner}," in text
+    assert '"ac.expect"(' not in text
     assert "!ac.table" in text
+
     generated, build = tmp_path / target, tmp_path / "build"
     _ok(_cli("emit", str(final), "--target", target, "-o", str(generated)))
+    ports = json.loads((generated / "ports.json").read_text())
+    assert [(row["name"], row["width"]) for row in ports["inputs"]] == [
+        ("pyc_clk", 1),
+        ("pyc_rst", 1),
+    ]
+    assert ports["outputs"] == []
     manifest = json.loads((generated / "generated.json").read_text())
     assert not any(row["path"].startswith("simulation_") for row in manifest["files"])
     _ok(

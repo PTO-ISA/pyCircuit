@@ -177,6 +177,51 @@ struct QueueFixture {
   }
 };
 
+TEST(FifoRuntimeTest, ConsumerWindowBorrowsTokensAcrossMaturityAndPop) {
+  using Payload = gfsim::Bits<13>;
+  using Fixture = QueueFixture<Payload, 4, Policy::LocalOccupancy, 3>;
+  using Kernel = Fixture::Kernel;
+  Fixture queue;
+  EXPECT_EQ(Kernel::windowLimit(queue.current, queue.pending, 8), 0u);
+  queue.hostReset();
+  EXPECT_EQ(Kernel::windowLimit(queue.current, queue.pending, 8), 3u);
+
+  const auto first = token<Payload>(1, 1);
+  const auto second = token<Payload>(2, 1);
+  queue.valid = control(1);
+  for (const auto &entry : {first, second}) {
+    queue.data = entry;
+    queue.sample(0);
+    queue.sample(1);
+  }
+  queue.valid = control(0);
+  queue.take = control(1);
+  EXPECT_EQ(Kernel::windowLimit(queue.current, queue.pending, 8), 2u);
+  EXPECT_FALSE(Kernel::consumerWindow(queue.current, queue.pending, 3));
+  auto cursor = Kernel::consumerWindow(queue.current, queue.pending, 2);
+  ASSERT_TRUE(cursor);
+
+  const auto before = queue.current;
+  expectPlanes(cursor->valid(), control(0));
+  expectPlanes(cursor->data(), zeroToken<Payload>());
+  cursor->advance(control(1));
+  expectPlanes(cursor->valid(), control(1));
+  expectPlanes(cursor->data(), first);
+  cursor->advance(control(1));
+  EXPECT_THROW(cursor->advance(control(1)), std::out_of_range);
+  expectCurrent<Kernel>(queue.current, before);
+  EXPECT_FALSE(queue.pending.valid);
+
+  for (unsigned i = 0; i < 2; ++i) {
+    queue.sample(0);
+    queue.sample(1);
+  }
+  expectPlanes(Kernel::readData(queue.current), second);
+  queue.clk = control(0);
+  Kernel::work(queue.current, queue.inputs(), queue.pending, queue.outputs());
+  EXPECT_EQ(Kernel::windowLimit(queue.current, queue.pending, 8), 0u);
+}
+
 // Golden state is token order plus edge history, with no rd/wr/count mirror.
 template <class T, std::size_t Depth, Policy ReadyPolicy> void exerciseDeque() {
   QueueFixture<T, Depth, ReadyPolicy> queue;

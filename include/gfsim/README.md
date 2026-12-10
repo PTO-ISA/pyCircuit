@@ -169,6 +169,14 @@ does not clear the slot array; invalidated tokens cannot become visible again.
 Normal lifecycle operations allocate no storage and never copy or scan the
 whole queue. Token copying scales with payload size, not queue depth.
 
+The two-state profile inlines FIFO Work and Xfer on compilers that support the
+inlining attribute. With single-edge sampling, an initialized delayed queue can
+stage a no-op on a known high sample when its committed clock is already high,
+reset is deasserted, no token is held, and the producer request is known zero.
+The sample still participates in the commit barrier. No token deadline needs to
+advance while the queue is empty, and the next push sets its deadline relative
+to the queue's tick.
+
 L1 uses an empty timing substate. At L>1, per-slot modulo deadlines and a
 maturation cursor/eligible-prefix count advance at most one token per committed
 rising edge. Eligibility persists through any number of timestamp wraps under
@@ -229,3 +237,31 @@ Runtime-only package discovery does not require LLVM or MLIR. The target owns
 the compiled model-input, execution and runner support; the remaining gfsim
 components are header-defined hardware/runtime interfaces. Candidate-specific
 coverage and acceptance evidence remains outside the installed include tree.
+
+## Experimental binary and rising-edge profiles
+
+Configure a separate Runtime SDK with either or both CMake options enabled.
+The exported Runtime target propagates the matching compile definitions to the
+generated model and its driver. Each process must use a consistent profile
+across translation units and shared libraries. Use the same SDK to rebuild
+previously compiled model libraries. The binary profile changes the C++
+layout of `wire<T>`.
+
+- `PYC_GFSIM_TWO_STATE` stores one value plane. X/Z bits and undefined values
+  resolve to zero, including hidden bits. Use this profile for binary
+  verification with its own known-input oracle. Generated `@system`
+  verification requires four-state GFSIM.
+- `PYC_GFSIM_SINGLE_EDGE` treats each successful high driven sample as a
+  positive edge. The generated GFIR Module must have one generated
+  positive-edge domain. Each cycle entry drives stable inputs and an asserted
+  clock, and obtains the precommit output from `sample()`. A low driven
+  sample remains a hold and can be used for a terminal snapshot. Generated
+  final C++ requires the ordinary clock profile.
+
+The single-edge `runClockWindow` records one sample per input row. Its
+`completedSamples` and the system cycle counter count actual sampling epochs.
+The single-edge window requires the generated root to be the only root in its
+`SimSystem`. The default profile records two samples per row. Both use the existing
+whole-system checks, transfer and failure handling. Use the default profile
+when half-phase observations or X/Z semantics are part of the verification
+contract.

@@ -44,13 +44,8 @@ LogicalResult verifyTargetCategory(FlatSymbolRefAttr target,
 } // namespace
 
 FailureOr<SmallVector<NamespaceExportBinding>>
-readNamespaceExports(ModuleOp header, const SourceHeaderRegistry &registry,
+readNamespaceExports(ArrayAttr entries, const SourceHeaderRegistry &registry,
                      ac::detail::EmitError emitError) {
-  auto entries = header->getAttrOfType<ArrayAttr>("ac.exports");
-  if (!entries)
-    return emitError() << "interface requires ArrayAttr ac.exports";
-  if (failed(ac::detail::verifyNamespaceRecordShapes(header, emitError)))
-    return failure();
   SmallVector<NamespaceExportBinding> result;
   for (Attribute raw : entries) {
     auto entry = dyn_cast<DictionaryAttr>(raw);
@@ -64,15 +59,9 @@ readNamespaceExports(ModuleOp header, const SourceHeaderRegistry &registry,
   return result;
 }
 
-LogicalResult verifyNamespaceImports(ModuleOp header,
+LogicalResult verifyNamespaceImports(DictionaryAttr owner, ArrayAttr entries,
                                      const SourceHeaderRegistry &registry,
                                      ac::detail::EmitError emitError) {
-  auto entries = header->getAttrOfType<ArrayAttr>("ac.import_bindings");
-  auto owner = header->getAttrOfType<DictionaryAttr>("ac.source_owner");
-  if (!entries)
-    return emitError() << "interface requires ArrayAttr ac.import_bindings";
-  if (failed(ac::detail::verifyNamespaceRecordShapes(header, emitError)))
-    return failure();
   auto localInterfaces = registry.interfacesForModule(moduleName(owner));
   for (Attribute raw : entries) {
     auto entry = dyn_cast<DictionaryAttr>(raw);
@@ -91,22 +80,27 @@ LogicalResult verifyNamespaceImports(ModuleOp header,
     FlatSymbolRefAttr published =
         registry.lookupExport(providerModule, name.getValue());
     auto location = site.getAs<DictionaryAttr>("location");
+    auto bindingError = [&](StringRef message) {
+      auto diagnostic = emitError();
+      diagnostic << message;
+      if (location)
+        diagnostic << " at "
+                   << location.getAs<StringAttr>("path").getValue() << ':'
+                   << integerValue(location, "line") << ':'
+                   << integerValue(location, "column");
+      return diagnostic;
+    };
     if (!published) {
-      emitError() << "import at "
-                  << location.getAs<StringAttr>("path").getValue() << ':'
-                  << integerValue(location, "line") << ':'
-                  << integerValue(location, "column")
-                  << " requests unpublished name '" << name.getValue()
-                  << "' from provider '" << providerModule << "'";
+      bindingError("import") << " requests unpublished name '"
+                             << name.getValue() << "' from provider '"
+                             << providerModule << "'";
       return failure();
     }
     if (published != target) {
-      emitError() << "stale import binding at "
-                  << location.getAs<StringAttr>("path").getValue() << ':'
-                  << integerValue(location, "line") << ':'
-                  << integerValue(location, "column") << " for provider '"
-                  << providerModule << "', name '" << name.getValue()
-                  << "': expected " << target << ", published " << published;
+      bindingError("stale import binding")
+          << " for provider '" << providerModule << "', name '"
+          << name.getValue() << "': expected " << target << ", published "
+          << published;
       return failure();
     }
   }

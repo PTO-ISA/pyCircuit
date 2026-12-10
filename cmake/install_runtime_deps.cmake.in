@@ -3,7 +3,10 @@ foreach(helper pycircuit-source-unit pycircuit-link pycircuit-emit pycircuit-opt
   list(APPEND _pyc_execs "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@/${helper}@CMAKE_EXECUTABLE_SUFFIX@")
 endforeach()
 
+set(_pyc_dependency_search_dirs "@LLVM_LIBRARY_DIRS@;@PYC_PACKAGE_RUNTIME_DEPENDENCY_DIRS@")
+list(FILTER _pyc_dependency_search_dirs EXCLUDE REGEX "^$")
 file(GET_RUNTIME_DEPENDENCIES
+  DIRECTORIES ${_pyc_dependency_search_dirs}
   EXECUTABLES ${_pyc_execs}
   RESOLVED_DEPENDENCIES_VAR _pyc_runtime_deps
   UNRESOLVED_DEPENDENCIES_VAR _pyc_unresolved_deps
@@ -44,7 +47,7 @@ else()
 endif()
 execute_process(COMMAND "@Python3_EXECUTABLE@"
   "@CMAKE_CURRENT_SOURCE_DIR@/packaging/sdk/relocate_install.py"
-  "${CMAKE_INSTALL_PREFIX}" "${_pyc_platform}"
+  "${CMAKE_INSTALL_PREFIX}" "${_pyc_platform}" "${_pyc_dependency_dir}"
   RESULT_VARIABLE _pyc_relocation_result)
 if(NOT _pyc_relocation_result EQUAL 0)
   message(FATAL_ERROR "pyCircuit native dependency relocation failed")

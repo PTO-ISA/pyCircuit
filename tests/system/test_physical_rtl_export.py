@@ -92,6 +92,38 @@ def WideInitial(incoming: ac.u8) -> tuple[ac.bits[65], ac.bits[130], ac.bits[65]
         second = second
         low_word = low_word
     return first, second, low_word
+@ac.module
+def DelayedFifo(offer: ac.u1, incoming: ac.u8, take: ac.u1) -> tuple[ac.u1, ac.u8]:
+    buffer = ac.queue[ac.u8](
+        depth=2, latency=2, ready_policy="downstream_pop",
+        in_valid=offer, in_data=incoming, out_ready=take,
+    )
+    return buffer.valid, buffer.data
+@ac.module
+def QueueAndCell(offer: ac.u1, incoming: ac.u8, take: ac.u1) -> tuple[ac.u1, ac.u8, ac.u8]:
+    available, head = DelayedFifo(offer, incoming, take)
+    return available, head, Cell(incoming, 1)
+@ac.module
+def Transfer(offer: ac.u1, data: ac.u8, move: ac.u1,
+             drain: ac.u1) -> tuple[ac.u1, ac.u1, ac.u8, ac.u8, ac.u8]:
+    ingress = ac.queue[ac.u8](
+        depth=1, latency=1, ready_policy="local_occupancy",
+        in_valid=offer, in_data=data,
+    )
+    egress = ac.queue[ac.u8](
+        depth=1, latency=1, ready_policy="local_occupancy", out_ready=drain,
+    )
+    moves: ac.u8 = 0
+
+    @ac.rule
+    def transfer() -> None:
+        if move:
+            token = ingress.pop()
+            egress.push(token)
+            moves = moves + 1
+
+    saved = Cell(data, 1)
+    return ingress.valid, egress.valid, egress.data, moves, saved
 """
 
 # Frozen issue #376 source, including blank lines for its original provenance.
@@ -152,7 +184,7 @@ def fault_details(transcript):
             assert row["rule"]["name"]
         elif row["kind"] == "primitive_control":
             assert isinstance(row["endpoint"]["allocation"], dict)
-            assert row["endpoint"]["role"] in ("reset", "enable")
+            assert row["endpoint"]["role"] in ("reset", "enable", "transfer")
             assert row["primitive"]
         else:
             pytest.fail(f"Unexpected diagnostic kind: {row}")
@@ -184,8 +216,21 @@ def timer_design(tmp_path_factory):
             str(unit),
         )
     )
+    graph = root / "timer-gfir"
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            str(unit),
+            "--top",
+            "timer.design.Design",
+            "-o",
+            str(graph),
+        )
+    )
     final = root / "timer.ac"
-    _ok(_cli("link", str(unit), "--top", "timer.design.Design", "-o", str(final)))
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     output = root / "rtl"
     _ok(
         _cli(
@@ -231,6 +276,8 @@ def physical_designs(tmp_path_factory):
         "TableList",
         "WideInitial",
         "RecordInitial",
+        "QueueAndCell",
+        "Transfer",
     ):
         final = root / (name + ".ac")
         _ok(
@@ -317,6 +364,9 @@ def simulate(
         for item in manifest["files"]
         if item["path"].endswith((".v", ".sv"))
     ]
+    primitives = [
+        str(ROOT / "include/verilog" / name) for name in ("dff.v", "dffe.v", "fifo.v")
+    ]
     binary = tmp_path / "test.vvp"
     _ok(
         _run(
@@ -328,8 +378,7 @@ def simulate(
                 "-o",
                 str(binary),
                 *rtl,
-                str(ROOT / "include/verilog/dff.v"),
-                str(ROOT / "include/verilog/dffe.v"),
+                *primitives,
                 str(tb),
             ]
         )
@@ -352,8 +401,7 @@ def simulate(
                     "--Mdir",
                     str(build),
                     *rtl,
-                    str(ROOT / "include/verilog/dff.v"),
-                    str(ROOT / "include/verilog/dffe.v"),
+                    *primitives,
                     str(tb),
                 ],
                 timeout=180,
@@ -388,7 +436,9 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     details = fault_details(transcript)
     assert len(details) == 1
     row = details[0]
-    assert row["instance"].startswith('tb.dut%"scope.')
+    # Icarus can retain a backslash before a quote in its %m spelling.
+    assert row["instance"].replace(r"\"", '"').startswith('tb.dut%"scope.')
+    assert row["logical_instance"] == "root/count"
     assert row["time_s"] == pytest.approx(5e-12, rel=1e-12, abs=1e-24)
     assert (row["kind"], row["reason"]) == ("primitive_control", "enable_unknown")
     assert row["endpoint"]["role"] == "enable"
@@ -397,6 +447,7 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     assert row["source"]["line"] == source_line(
         TIMER_SOURCE, '    count: ac.u10 = ac.four_state("xxxxxxxxxx")'
     )
+    assert row["source"]["column"] == 5
     controls = row["related_controls"]
     assert row["related_controls_truncated"] is False
     comparison = [
@@ -409,7 +460,12 @@ if(result_0!==1'bx)$fatal(1,"reset recovered fault");
     assert comparison, controls
     assert any(control["value"] == {"width": 1, "bits": "x"} for control in comparison)
     assert all(control["source"]["path"] == "design.py" for control in comparison)
+    assert all(control["source"]["column"] == 14 for control in comparison)
     assert all(control["rule"]["name"].endswith("update") for control in comparison)
+    assert all(
+        control["rule"]["occurrence"]["site"]["definition"] == "timer.design.Design"
+        for control in comparison
+    )
     assert all(isinstance(control["operation"], str) for control in controls)
 
 
@@ -514,6 +570,98 @@ if(result_0!==8'h12 || result_1!==8'h34)$fatal(1,"physical reset recovered failu
         assert row["source"]["line"] == source_line(
             SOURCE, "    @ac.rule(guard=lambda: enabled)"
         )
+
+
+def test_physical_fifo_fault_freezes_sibling_state(physical_designs, tmp_path):
+    transcript = simulate(
+        physical_designs["QueueAndCell"][1],
+        tmp_path,
+        """
+if(result_0!==0 || result_2!==0)$fatal(1,"reset state");
+offer=1;incoming=8'h92;take=0;edge_up();edge_down();
+if(result_0!==0 || result_2!==8'h92)$fatal(1,"delayed token visible early");
+offer=0;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h92)$fatal(1,"token did not mature");
+take=1'bx;incoming=8'h55;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h92 || result_2!==8'h92)
+  $fatal(1,"FIFO failure allowed a partial commit");
+take=1;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h92 || result_2!==8'h92)
+  $fatal(1,"FIFO failure did not freeze the root");
+""",
+        initial="offer=1'bx;incoming=8'h00;take=1'bx;",
+    )
+    (row,) = fault_details(transcript)
+    assert row["primitive"] == "fifo"
+    assert row["reason"] == "transfer_unknown"
+    assert row["endpoint"]["role"] == "transfer"
+    assert row["values"]["effective_push"]["bits"] == "0"
+    assert row["values"]["effective_pop"]["bits"] == "x"
+
+
+def test_physical_fifo_downstream_pop_replaces_full_head(physical_designs, tmp_path):
+    transcript = simulate(
+        physical_designs["QueueAndCell"][1],
+        tmp_path,
+        """
+offer=1;incoming=8'h11;edge_up();edge_down();
+incoming=8'h22;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h11)$fatal(1,"full queue head");
+take=1;incoming=8'h33;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h22)$fatal(1,"pop lost second token");
+offer=0;edge_up();edge_down();
+if(result_0!==1 || result_1!==8'h33)$fatal(1,"replacement did not mature");
+edge_up();edge_down();
+if(result_0!==0)$fatal(1,"queue did not drain");
+""",
+        initial="offer=0;incoming=0;take=0;",
+    )
+    assert_no_fault(transcript)
+
+
+def test_physical_unknown_queue_availability_freezes_sibling(
+    physical_designs, tmp_path
+):
+    transcript = simulate(
+        physical_designs["Transfer"][1],
+        tmp_path,
+        """
+if(result_4!==0)$fatal(1,"cell initializer");
+edge_up();edge_down();
+if(result_4!==0)$fatal(1,"unknown availability allowed sibling write");
+""",
+        initial="offer=0;data=8'h41;move=1;drain=0;",
+        reset=False,
+    )
+    assert any(row["kind"] == "source_check" for row in fault_details(transcript))
+
+
+def test_structured_queue_transfer_respects_committed_capacity(
+    physical_designs, tmp_path
+):
+    transcript = simulate(
+        physical_designs["Transfer"][1],
+        tmp_path,
+        """
+offer=1;data=8'h54;move=1;edge_up();edge_down();
+if({result_0,result_1,result_3}!=={1'b1,1'b0,8'd0})
+  $fatal(1,"empty ingress did not block the Rule");
+offer=0;edge_up();edge_down();
+if({result_0,result_1,result_2,result_3}!=={1'b0,1'b1,8'h54,8'd1})
+  $fatal(1,"first transfer");
+offer=1;data=8'h87;move=0;edge_up();edge_down();
+if({result_0,result_1,result_2,result_3}!=={1'b1,1'b1,8'h54,8'd1})
+  $fatal(1,"inactive branch transferred");
+offer=0;move=1;drain=1;edge_up();edge_down();
+if({result_0,result_1,result_3}!=={1'b1,1'b0,8'd1})
+  $fatal(1,"full egress granted same-edge credit or allowed partial commit");
+drain=0;edge_up();edge_down();
+if({result_0,result_1,result_2,result_3}!=={1'b0,1'b1,8'h87,8'd2})
+  $fatal(1,"transfer did not resume when capacity committed");
+""",
+        initial="offer=0;data=0;move=0;drain=0;",
+    )
+    assert_no_fault(transcript)
 
 
 @pytest.mark.parametrize("unknown", ["x", "z"])

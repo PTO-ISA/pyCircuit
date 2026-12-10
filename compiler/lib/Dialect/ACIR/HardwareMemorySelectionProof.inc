@@ -3,6 +3,24 @@
   };
   FailureOr<std::optional<MemorySelection>> memorySelection(
       const HardwareIdentityEndpoint &selected, bool locatorOnly = false) {
+    if (auto merge = selected.value.getDefiningOp<ValueMergeOp>()) {
+      if (failed(step(merge))) return failure();
+      auto paths = merge.getPaths();
+      auto path = paths && paths.size() == 1 ? dyn_cast<ArrayAttr>(paths[0]) : ArrayAttr();
+      if (!path || !path.empty() || selected.value != merge.getNext() ||
+          !isa<EnumType, StructType, TableType>(selected.resolvedType) ||
+          merge.getGuards().size() != 1 || merge.getValues().size() != 1 ||
+          !merge.getEn().use_empty())
+        return module->emitOpError() << "Memory pin requires one whole-value selection";
+      auto condition = normal(merge.getGuards().front(), selected.scope);
+      auto payload = normal(merge.getValues().front(), selected.scope);
+      auto fallback = normal(merge.getBase(), selected.scope);
+      if (failed(condition) || failed(payload) || failed(fallback)) return failure();
+      if (!areEquivalentHardwareTypes(selected.resolvedType, payload->resolvedType) ||
+          !areEquivalentHardwareTypes(selected.resolvedType, fallback->resolvedType))
+        return module->emitOpError() << "Memory selected payload types differ from the physical pin";
+      return std::optional<MemorySelection>(MemorySelection{*condition, *payload, *fallback});
+    }
     auto leaf = selected;
     SmallVector<Attribute, 0> path;
     for (unsigned depth = 0; depth <= 128; ++depth) {

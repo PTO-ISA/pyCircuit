@@ -68,6 +68,16 @@ sys.stderr.write("native compiler rejected the source\\n")
 sys.exit(1)
 """
 
+# A native tool killed by a signal (e.g. a segfault) leaves no diagnostic on
+# stderr or stdout; the driver must name the signal instead of reporting an
+# empty rejection.
+KILLS_SELF = """\
+import os
+import signal
+
+os.kill(os.getpid(), signal.SIGSEGV)
+"""
+
 WRITES_NOTHING = """\
 sys.exit(0)
 """
@@ -202,23 +212,23 @@ def test_declaration_unit_publishes_the_closed_four_file_set(tmp_path: Path) -> 
     root, units = _workspace(tmp_path)
     result = _publish_types(root, units, _fake_compiler(tmp_path, OK))
 
-    assert sorted(entry.name for entry in (units / "types").iterdir()) == [
-        "types.ac",
+    assert {entry.name for entry in (units / "types").iterdir()} == {
+        "types.acir",
         "types.d",
-        "types.interface.ac",
+        "types.interface.acir",
         "unit.json",
-    ]
+    }
     assert (result.body, result.interface, result.depfile) == (
-        "types.ac",
-        "types.interface.ac",
+        "types.acir",
+        "types.interface.acir",
         "types.d",
     )
     assert json.loads((units / "types" / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": "pycircuit-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": "types.ac",
-            "interface": "types.interface.ac",
+            "body": "types.acir",
+            "interface": "types.interface.acir",
             "depfile": "types.d",
         },
     }
@@ -250,9 +260,9 @@ def test_depfile_lists_only_consumed_interfaces(tmp_path: Path) -> None:
     )
 
     depfile = (units / "counter" / "counter.d").read_text(encoding="utf-8")
-    assert depfile.startswith(f"{(units / 'counter' / 'counter.ac')}: ")
+    assert depfile.startswith(f"{(units / 'counter' / 'counter.acir')}: ")
     assert str(root / "counter.py") in depfile
-    assert str(units / "types" / "types.interface.ac") in depfile
+    assert str(units / "types" / "types.interface.acir") in depfile
     assert str(units / "types" / "unit.json") in depfile
     # the supplied but unconsumed unit and every scratch input stay out
     assert "extra" not in depfile
@@ -299,6 +309,20 @@ def test_native_failure_publishes_nothing_and_preserves_existing_bytes(
     assert {
         entry.name: entry.read_bytes() for entry in (units / "types").iterdir()
     } == before
+
+
+def test_native_compiler_killed_by_a_signal_names_the_signal(tmp_path: Path) -> None:
+    root, units = _workspace(tmp_path)
+    with pytest.raises(
+        _PublicationError, match=r"rejected the source: killed by signal 11$"
+    ):
+        _compile_source_unit(
+            root / "types.py",
+            source_root=root,
+            package="demo",
+            native_compiler=_fake_compiler(tmp_path, KILLS_SELF, "segv"),
+            output=units / "types",
+        )
 
 
 def test_native_compiler_must_produce_both_artifacts(tmp_path: Path) -> None:
@@ -383,18 +407,18 @@ def test_unmanaged_interface_unit_is_rejected(tmp_path: Path) -> None:
     (unmanaged / "unit.json").write_text(
         json.dumps(
             {
-                "kind": "pycircuit-source-unit",
+                "kind": "pycircuit-acir-unit",
                 "source": {"package": "demo", "path": "types.py"},
                 "files": {
-                    "body": "types.ac",
-                    "interface": "types.interface.ac",
+                    "body": "types.acir",
+                    "interface": "types.interface.acir",
                     "depfile": "types.d",
                 },
             }
         ),
         encoding="utf-8",
     )
-    (unmanaged / "types.interface.ac").write_text("// loose\n", encoding="utf-8")
+    (unmanaged / "types.interface.acir").write_text("// loose\n", encoding="utf-8")
 
     with pytest.raises(_PublicationError, match="unmanaged publication input"):
         _compile_source_unit(

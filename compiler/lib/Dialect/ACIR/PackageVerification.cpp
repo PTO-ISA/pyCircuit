@@ -5,41 +5,24 @@
 #include "pycircuit/Dialect/ACIR/HardwareCDC.h"
 #include "HardwareSourceChecks.h"
 #include "HardwareValueAvailability.h"
+#include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Interfaces/LogicalStateInterfaces.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 namespace acir::ac {
-const detail::PackageStagePolicy &detail::PackageStagePolicy::routed() {
-  static const PackageStagePolicy policy = {
-      .stageRequired = true,
-      .stageValue = "routed",
-      .admitRoutedLogicalStateByName = true,
-      .rejectUnloweredInstanceBindings = true,
-      .requireExternalContract = true,
-      .requireImplementedImports = false,
-      .anchorProvenanceTopLevelOnly = false,
-      .rejectUnloweredTransactions = false,
-      .combinationalExternalAdmission = true,
-  };
-  return policy;
-}
 const detail::PackageStagePolicy &detail::PackageStagePolicy::hardware() {
   static const PackageStagePolicy policy = {
-      .stageRequired = false,
-      .stageValue = "final",
-      .admitRoutedLogicalStateByName = false,
-      .rejectUnloweredInstanceBindings = false,
       .requireExternalContract = false,
       .requireImplementedImports = true,
-      .anchorProvenanceTopLevelOnly = true,
       .rejectUnloweredTransactions = true,
       .combinationalExternalAdmission = false,
   };
   return policy;
 }
 LogicalResult detail::verifyHardwarePackageStage(
-    const HardwareAnalysis &analysis, const PackageStagePolicy &policy) {
+    const HardwareAnalysis &analysis) {
   auto package = analysis.getPackage();
   if (package->hasAttr("ac.transactional"))
     return package.emitOpError()
@@ -50,48 +33,63 @@ LogicalResult detail::verifyHardwarePackageStage(
   bool boundary = llvm::any_of(package.getOps<SystemOp>(), [](SystemOp system) {
     return system->hasAttr("ac.entry_boundary");
   });
-  if (package->hasAttr("ac.unit_kind") ||
-      (policy.stageRequired
-           ? !stage || stage.getValue() != policy.stageValue
-           : rawStage && (!stage || stage.getValue() != policy.stageValue))) {
-    if (policy.stageRequired)
-      return package.emitOpError()
-             << "routed verification requires ac.stage = routed";
+  if (package->hasAttr("ac.unit_kind") || package->hasAttr("ac.source.unit_kind") ||
+      package->hasAttr("ac.source.stage") ||
+      (rawStage && (!stage || stage.getValue() != "final"))) {
     return package.emitOpError()
-           << "executable hardware verification requires final hardware; routed packages require state refinement";
+           << "executable hardware verification requires final HWIR";
   }
-  // Shared unconditionally by both stages: a package under routed
-  // verification, an entry boundary or a retained routed contract must carry
-  // the regenerated marker (4, or 5 with an entry boundary); final packages
-  // re-validate it rather than trusting the routed pass.
-  if ((policy.stageRequired || boundary || package->hasAttr("ac.routed_contract")) &&
+  // Final packages with an entry boundary or a retained routed-contract
+  // marker must pass marker validation on load.
+  if ((boundary || package->hasAttr("ac.routed_contract")) &&
       (!marker || !marker.getType().isSignlessInteger(64) ||
        (marker.getInt() != 7 && marker.getValue() != (boundary ? 5 : 4))))
     return package.emitOpError()
            << "unsupported or missing ac.routed_contract; regenerate the routed artifact";
   bool domainProfile = marker && marker.getInt() == 7;
   auto closed = package.walk([&](Operation *operation) {
-    if (operation->hasAttr("ac.port_domains") &&
-        (!domainProfile || !isa<ModuleOp>(operation))) {
-      operation->emitOpError("ac.port_domains requires a contract-7 Module");
+    if (operation->hasTrait<SourceOnlyOpTrait>()) {
+      operation->emitOpError("ACIR source operation cannot appear in final HWIR");
       return WalkResult::interrupt();
     }
-    if (!domainProfile && isa<ModuleOp, ModuleImportOp>(operation)) {
+    StringRef name = operation->getName().getStringRef();
+    if (llvm::StringSwitch<bool>(name)
+            .Cases({"ac.transaction", "ac.method", "ac.method.call", "ac.branch",
+                    "ac.state", "ac.state.read", "ac.state.write",
+                    "ac.formal.write", "ac.queue", "ac.queue.pop", "ac.queue.peek",
+                    "ac.queue.push", "ac.source.index", "ac.source.predicate"},
+                   true)
+            .Default(false)) {
+      operation->emitOpError("retired Source ACIR operation cannot enter final hardware");
+      return WalkResult::interrupt();
+    }
+    auto module = dyn_cast<ModuleOp>(operation);
+    bool structuredDomains = module && !marker && stage &&
+                             stage.getValue() == "final" &&
+                             !module.getBody().empty() &&
+                             module->hasAttr("ac.domain_clock_inputs");
+    if (operation->hasAttr("ac.port_domains")) {
+      if (!module || (!domainProfile && !structuredDomains)) {
+        operation->emitOpError("ac.port_domains requires a contract-7 Module "
+                               "or a final Structured Module with named clocks");
+        return WalkResult::interrupt();
+      }
+    }
+    if (!domainProfile && !structuredDomains && isa<ModuleOp, ModuleImportOp>(operation)) {
       auto kind = operation->getAttrOfType<StringAttr>("ac.root_kind");
       auto samples =
           operation->getAttrOfType<DictionaryAttr>("ac.system_samples");
       if (kind && kind.getValue() == "system" &&
           (operation->hasAttr("ac.domain_clock_inputs") ||
            (samples && samples.get("inputs")))) {
-        operation->emitOpError("multi-control System requires routed contract 7");
+        operation->emitOpError("multi-control System requires a final Module with named clocks");
         return WalkResult::interrupt();
       }
     }
     // HWIR rejects every routed logical-state interface unconditionally,
     // including retained dead regions; source state forms stay rejected by
     // their own declaration contract.
-    if (!policy.admitRoutedLogicalStateByName &&
-        operation != package.getOperation() &&
+    if (operation != package.getOperation() &&
         isa<acir::LogicalStateOpInterface,
             acir::LogicalStateUpdateOpInterface>(operation)) {
       operation->emitOpError()
@@ -102,7 +100,7 @@ LogicalResult detail::verifyHardwarePackageStage(
     // declaration cannot leak into the executable primitive catalog.
     bool logicalCDC = isCDCPrimitive(operation) ||
                       isCDCInstance(dyn_cast<InstanceOp>(operation));
-    if (logicalCDC && (!policy.admitRoutedLogicalStateByName || !domainProfile)) {
+    if (logicalCDC) {
       operation->emitOpError()
           << "logical CDC requires the current routed resource profile";
       return WalkResult::interrupt();
@@ -121,8 +119,7 @@ LogicalResult detail::verifyHardwarePackageStage(
       }
     }
     if (operation->hasAttr("ac.anchor_provenance") &&
-        (!policy.anchorProvenanceTopLevelOnly ||
-         operation != package.getOperation())) {
+        operation != package.getOperation()) {
       operation->emitOpError()
           << "ac.anchor_provenance belongs only to the top-level final package";
       return WalkResult::interrupt();
@@ -131,34 +128,7 @@ LogicalResult detail::verifyHardwarePackageStage(
       operation->emitOpError() << "ac.routed_contract belongs only to the top-level package";
       return WalkResult::interrupt();
     }
-    if (policy.rejectUnloweredInstanceBindings && isa<InstanceOp>(operation) &&
-        (operation->hasAttr("ac.source_unbound_push") ||
-         operation->hasAttr("ac.source_unbound_pop") ||
-         operation->hasAttr("ac.source_memory") ||
-         operation->hasAttr("ac.payload_constraint"))) {
-      operation->emitOpError() << "unlowered source resource binding cannot cross the routed boundary";
-      return WalkResult::interrupt();
-    }
-    if (!policy.admitRoutedLogicalStateByName ||
-        operation == package.getOperation() ||
-        isa<ModuleOp, ModuleImportOp, StructOp, EnumOp, SystemOp, InstanceOp,
-            CollectionOp, RuleOp, YieldOp, SourceExpectOp, SourceObserveOp,
-            CDCRefinementOp, ClockSourceOp>(operation) ||
-        isCombinationalHardwareOperation(operation))
-      return WalkResult::advance();
-    // Closed routed admission: exactly the two concrete operations the GFIR
-    // dialect registers (see GFIROps.td). Generic construction can build
-    // unregistered raw IR with a forged gfir.* name, so the registered
-    // status and the full name are both required; no interface, callback,
-    // namespace or third-party dialect can extend this list, and no
-    // dialect pointer is dereferenced before native verification.
-    mlir::OperationName name = operation->getName();
-    if (name.isRegistered() &&
-        (name.getStringRef() == "gfir.state" ||
-         name.getStringRef() == "gfir.state.update"))
-      return WalkResult::advance();
-    operation->emitOpError() << "operation outside closed routed hardware package";
-    return WalkResult::interrupt();
+    return WalkResult::advance();
   });
   return failure(closed.wasInterrupted());
 }
@@ -168,7 +138,7 @@ LogicalResult detail::verifyHardwarePackageEnvelope(
   auto package = analysis.getPackage();
   if (!package)
     return failure();
-  if (failed(verifyEntryBoundary(analysis, false, debit)) ||
+  if (failed(verifyEntryBoundary(analysis, debit)) ||
       failed(verifyHardwareDomains(package)))
     return failure();
   auto registrations = package.walk([&](Operation *operation) {

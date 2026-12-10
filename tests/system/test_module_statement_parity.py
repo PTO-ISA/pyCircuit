@@ -176,9 +176,27 @@ def Exercise():
 def test_module_match_and_literal_for_match_helper_rule_both_backends(
     tmp_path: Path,
 ) -> None:
-    traces = _system_records(
-        _final(tmp_path, "loop_match_parity", LOOP_MATCH_PARITY), tmp_path
+    unit = _unit(tmp_path, "loop_match_parity", LOOP_MATCH_PARITY)
+    receipt = json.loads((unit / "unit.json").read_text())
+    source = (unit / receipt["files"]["body"]).read_text()
+    assert source.count("ac.source.loop") == 3
+    graph = tmp_path / "loop-match-gfir"
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            str(unit),
+            "--top",
+            "checks.loop_match_parity.Exercise",
+            "-o",
+            str(graph),
+        )
     )
+    assert (graph / "design.gfir.mlir").read_text().count("gfir.loop") == 3
+    final = tmp_path / "loop-match.ac"
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
+    traces = _system_records(final, tmp_path)
     logs = [[row for row in trace if row["kind"] == "log"] for trace in traces]
     assert logs[0] == logs[1] == logs[2]
     assert [value["value"] for value in logs[0][0]["values"]] == ["12", "12", "12"]

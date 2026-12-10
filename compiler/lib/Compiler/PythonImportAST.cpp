@@ -655,7 +655,8 @@ DictionaryAttr sourceSpan(OpBuilder &builder, StringRef sourcePath,
 }
 
 FailureOr<LiteralForSyntax>
-readLiteralForSyntax(const AstNode &node, ac::detail::EmitError emitError) {
+readLiteralForSyntax(const AstNode &node, ac::detail::EmitError emitError,
+                     bool allowElse) {
   auto target = node.child("target");
   auto iterable = node.child("iter");
   auto function = iterable.child("func");
@@ -664,9 +665,10 @@ readLiteralForSyntax(const AstNode &node, ac::detail::EmitError emitError) {
       function.kind() != "Name" || function.string("id") != "range" ||
       !iterable.array("args") || iterable.array("args").size() != 1 ||
       !iterable.array("keywords") || !iterable.array("keywords").empty() ||
-      !node.array("orelse") || !node.array("orelse").empty())
+      !node.array("orelse") || (!allowElse && !node.array("orelse").empty()))
     return emitError() << "bounded for requires a Name target and exact "
-                          "range(Integer literal), without loop else";
+                          "range(Integer literal)"
+                       << (allowElse ? "" : ", without loop else");
   auto bound = iterable.item("args", 0);
   auto encoded = bound.kind() == "Constant"
                      ? dyn_cast_or_null<DictionaryAttr>(bound.get("value"))

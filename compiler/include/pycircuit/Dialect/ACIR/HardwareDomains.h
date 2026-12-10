@@ -31,6 +31,9 @@ isKnownInRangeTableSelection(mlir::Value table, mlir::Value index,
                              const HardwareAnalysis &analysis,
                              const HardwareBindings &bindings,
                              mlir::Operation *site);
+/// Named domains apply to retained routed packages and final graphs with
+/// explicit clock inputs, CDC components, or registered clock sources.
+bool usesNamedHardwareDomains(mlir::ModuleOp package);
 mlir::FailureOr<HardwareDomainPlan>
 getHardwareDomainPlan(mlir::ModuleOp package,
                       HardwareSourceCheckLimits limits = {});

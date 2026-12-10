@@ -26,8 +26,8 @@ int main(int argc, char **argv) {
           current.q.packed().knownMask().value(), current.q.packed().zMask().value(),
           current.clock});
     };
-    add(root->@PEER@->@COUNT@_state);
-    add(root->@WORKER@->@PROGRESS@_state);
+    add(root->@COUNT@_state);
+    add(root->@PROGRESS@_state);
     add(root->@SIBLING@_state);
     return values;
   };

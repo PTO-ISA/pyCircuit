@@ -55,7 +55,8 @@ module tb;
       $fatal(1,"defaults oracle field %0d got %0d expected %0d",f,actual[f],expected[f]);
     // Word:u5/u3; three MSB-first elements; trailing Box.flag:u1.
     if(result[224:200] !== {24'h192a3c,1'b1}) $fatal(1,"saved Table snapshot");
-    if(result[199:175] !== {24'h192a3c,left}) $fatal(1,"flag update lost Table");
+    if(result[199:175] !== {5'(data),3'd1,16'h2a3c,left})
+      $fatal(1,"indexed local Table update lost a sibling field or row");
     if(result[174:150] !== {5'(data),3'd6,5'd9,3'd1,5'd21,3'd3,left})
       $fatal(1,"whole Table replacement");
     if(result[149:125] !== (left ? {5'(data),3'd6,5'd9,3'd1,5'd21,3'd3,1'b1} : {24'h192a3c,1'b1}))

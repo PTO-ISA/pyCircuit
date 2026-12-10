@@ -26,9 +26,13 @@ def main():
         help="Select existing latency/reset scenarios without changing them",
     )
     a = p.parse_args()
+    strategies = a.strategy or ["timing", "functional"]
+    build_dir = a.output / "build" / "gfir"
+    targets = a.target or ["cpp", "verilog"]
     a.prefix = a.prefix.resolve()
     a.programs = a.programs.resolve()
     a.output = a.output.resolve()
+    build_dir = build_dir.resolve()
     a.output.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parents[1]
     cli = a.prefix / "bin/pycircuit"
@@ -73,9 +77,9 @@ def main():
             )
             config = cfgdir / "simulation.json"
             config.write_text(json.dumps(cfg, indent=2) + "\n")
-            for strategy in a.strategy or ["timing", "functional"]:
-                for target in a.target or ["cpp", "verilog"]:
-                    build = a.output / "build" / f"{strategy}-{target}"
+            for strategy in strategies:
+                for target in targets:
+                    build = build_dir / f"{strategy}-{target}"
                     out = a.output / "runs" / name / schedule / f"{strategy}-{target}"
                     out.mkdir(parents=True, exist_ok=True)
                     command = [
@@ -104,6 +108,7 @@ def main():
                     report = {
                         "case": name,
                         "schedule": schedule,
+                        "ir": "gfir",
                         "strategy": strategy,
                         "target": target,
                         "returncode": run.returncode,
@@ -114,6 +119,8 @@ def main():
                     try:
                         if run.returncode:
                             raise AssertionError("public run failed; see command.log")
+                        if not (build / "gfir/design.gfir.mlir").is_file():
+                            raise AssertionError("GFIR was not published")
                         current = build / "clocked-run"
                         for file in current.iterdir():
                             if file.is_file():

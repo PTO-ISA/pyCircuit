@@ -21,7 +21,6 @@ def CheckRoute(available, head):  # noqa: N802
 def RouteMergePipeline(  # noqa: N802
     valid: ac.u1, data: ac.u64, take: ac.u1
 ) -> RouteMergeResult:
-    CheckRoute(available, head)
     ready, available, head = ac.queue[ac.u64](
         valid,
         data,
@@ -30,6 +29,7 @@ def RouteMergePipeline(  # noqa: N802
         latency=1,
         ready_policy="local_occupancy",
     )
+    CheckRoute(available, head)
     is_left = head == 0
     is_right = head == 1
     left_ready, left_valid, left_head = ac.queue[ac.u64](

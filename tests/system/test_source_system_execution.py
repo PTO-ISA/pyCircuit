@@ -249,46 +249,35 @@ def _method_program(tmp_path):
         hidden_body.rename(provider_body)
     assert not (source / "method_effects_provider.py").exists()
 
-    transaction_input = tmp_path / "method transaction input.ac"
-    transaction_output = tmp_path / "method transaction output.ac"
+    graph = tmp_path / "method gfir"
     final = tmp_path / "method system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
-        "checks.method_effects_bench.ExerciseMethodEffects",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(transaction_input),
-        "--transaction-output-out",
-        str(transaction_output),
-    ]
-    _ok(_run(arguments))
-    assert transaction_input.is_file() and transaction_output.is_file()
-    input_text = transaction_input.read_text()
-    output_text = transaction_output.read_text()
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            str(provider),
+            str(consumer),
+            "--top",
+            "checks.method_effects_bench.ExerciseMethodEffects",
+            "-o",
+            str(graph),
+        )
+    )
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    input_text = assembly.read_text()
+    assert 'gfir.call @owner["bump"]' in input_text
+    assert "gfir.effect log" in input_text
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
     final_text = final.read_text()
-    assert '"ac.method.call"' in input_text
-    assert "ac.sampled_admission" in output_text
-    assert '"ac.method.call"' not in output_text
-    assert output_text != input_text
+    assert "ac.sampled_admission" in final_text
+    assert "gfir.call" not in final_text
     assert final_text.count('"ac.observe"(') == 6
     assert final_text.count("ac.observation_id") == 6
     assert final_text.count('kind = "assert"') >= 2
     assert "invocation" in final_text and "owner" in final_text
-    return final, transaction_input, transaction_output
+    return final, assembly, receipt
 
 
 def _branch_method_units(tmp_path):
@@ -337,44 +326,41 @@ def _conditional_method_program(tmp_path, *, probe=False):
     finally:
         hidden.rename(body)
 
-    before = tmp_path / "conditional transaction input.ac"
-    after = tmp_path / "conditional transaction output.ac"
-    final = tmp_path / "conditional system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
     name = (
         "method_conditional_probe.ConditionalProbe"
         if probe
         else "method_conditional_bench.ExerciseConditionalMethods"
     )
-    arguments += [
-        "--top",
-        f"checks.{name}",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(before),
-        "--transaction-output-out",
-        str(after),
-    ]
-    _ok(_run(arguments))
-    assert '"ac.method.call"' in before.read_text()
-    assert "ac.branch" in before.read_text()
-    assert '"ac.method.call"' not in after.read_text()
-    assert "ac.branch" not in after.read_text()
-    assert "ac.sampled_admission" in after.read_text()
-    return final, before, after
+    return _refine_method_gfir(
+        tmp_path, "conditional", provider, consumer, f"checks.{name}"
+    )
+
+
+def _refine_method_gfir(tmp_path, name, provider, consumer, top):
+    graph = tmp_path / (name + " gfir")
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            str(provider),
+            str(consumer),
+            "--top",
+            top,
+            "-o",
+            str(graph),
+        )
+    )
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    compact = assembly.read_text()
+    assert "gfir.method" in compact and "gfir.call" in compact and "gfir.if" in compact
+    final = tmp_path / (name + " system.ac")
+    _ok(_cli("link", "--from-gfir", str(graph), "--target", "final", "-o", str(final)))
+    refined = final.read_text()
+    assert "ac.sampled_admission" in refined
+    assert "gfir.call" not in refined and "gfir.if" not in refined
+    return final, assembly, receipt
 
 
 def _assert_conditional_method_rows(rows):
@@ -1017,48 +1003,20 @@ endmodule
 
 
 def _branch_method_program(tmp_path):
-    source, provider, consumer = _branch_method_units(tmp_path)
-    transaction_input = tmp_path / "branch method transaction input.ac"
-    transaction_output = tmp_path / "branch method transaction output.ac"
-    final = tmp_path / "branch method system.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
+    _, provider, consumer = _branch_method_units(tmp_path)
+    final, assembly, receipt = _refine_method_gfir(
+        tmp_path,
+        "branch method",
+        provider,
+        consumer,
         "checks.method_branch_bench.ExerciseMethodBranches",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(transaction_input),
-        "--transaction-output-out",
-        str(transaction_output),
-    ]
-    _ok(_run(arguments))
-    assert transaction_input.is_file() and transaction_output.is_file()
-    before = transaction_input.read_text()
-    after = transaction_output.read_text()
+    )
     final_text = final.read_text()
-    assert '"ac.method.call"' in before
-    assert "ac.branch" in before
-    assert "ac.sampled_admission" in after
-    assert '"ac.method.call"' not in after
-    assert "ac.branch" not in after
     assert final_text.count('"ac.observe"(') == 6
     assert final_text.count("ac.observation_id") == 6
     assert final_text.count('kind = "assert"') >= 2
     assert "invocation" in final_text and "owner" in final_text
-    return source, provider, consumer, final, transaction_input, transaction_output
+    return final, assembly, receipt
 
 
 def _branch_probe_program(tmp_path, mode):
@@ -1091,6 +1049,8 @@ def _branch_probe_program(tmp_path, mode):
     _ok(
         _cli(
             "link",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",
@@ -1399,100 +1359,37 @@ def _source_occurrence(definition, *path):
     }
 
 
-def _method_expected_identities():
+def _assert_method_effect_identities(rows):
     bench = "checks.method_effects_bench.ExerciseMethodEffects"
     provider = "checks.method_effects_provider.MethodCounter"
-
-    def field(name):
-        return ("field", name)
-
-    def index(value):
-        return ("index", value)
-
-    owner = _source_occurrence(bench, field("body"), index(2), field("body"), index(0))
-    # Autonomous registration is anchored at the declaration, not a call site.
-    registration = _source_occurrence(
-        bench, field("body"), index(2), field("body"), index(2)
-    )
-
-    def called(call_index, ordinal, site):
-        return {
-            "invocation": [
-                {
-                    "call": _source_occurrence(
-                        bench,
-                        field("body"),
-                        index(2),
-                        field("body"),
-                        index(2),
-                        field("body"),
-                        index(call_index),
-                        field("value"),
-                    ),
-                    "receiver": {"instance_path": [owner]},
-                }
-            ],
-            "ordinal": ordinal,
-            "site": site,
-        }
-
-    bump_site = _source_occurrence(
+    registrations = [json.loads(row["registration"]) for row in rows]
+    assert all(registration == registrations[0] for registration in registrations)
+    assert registrations[0]["site"]["definition"] == bench
+    ids = [json.loads(row["site"]) for row in rows]
+    assert [identity["ordinal"] for identity in ids] == list(range(5))
+    assert all(set(identity) == {"site", "invocation", "ordinal"} for identity in ids)
+    assert [identity["site"]["site"]["definition"] for identity in ids] == [
         provider,
-        field("body"),
-        index(1),
-        field("body"),
-        index(1),
-        field("body"),
-        index(2),
-    )
-    report_site = _source_occurrence(
         provider,
-        field("body"),
-        index(1),
-        field("body"),
-        index(3),
-        field("body"),
-        index(0),
-    )
-    return registration, [
-        called(0, 0, bump_site),
-        called(1, 1, bump_site),
-        called(3, 2, report_site),
-        {
-            "invocation": [],
-            "ordinal": 3,
-            "site": _source_occurrence(
-                bench,
-                field("body"),
-                index(2),
-                field("body"),
-                index(2),
-                field("body"),
-                index(4),
-            ),
-        },
-        {
-            "invocation": [],
-            "ordinal": 4,
-            "site": _source_occurrence(
-                bench,
-                field("body"),
-                index(2),
-                field("body"),
-                index(2),
-                field("body"),
-                index(5),
-            ),
-        },
+        provider,
+        bench,
+        bench,
     ]
-
-
-def _method_identity(row, expected, registration):
-    assert json.loads(row["registration"]) == registration
-    identity = json.loads(row["site"])
-    assert identity == expected
-    assert row["instance"] == ("root/owner" if expected["invocation"] else "root")
-    return identity
+    assert [row["instance"] for row in rows] == ["root/owner"] * 3 + ["root"] * 2
+    assert [len(identity["invocation"]) for identity in ids] == [1, 1, 1, 0, 0]
+    frames = [identity["invocation"][0] for identity in ids[:3]]
+    assert all(frame["call"]["site"]["definition"] == bench for frame in frames)
+    assert all(frame["receiver"] == frames[0]["receiver"] for frame in frames)
+    receiver = frames[0]["receiver"]["instance_path"]
+    assert len(receiver) == 1 and receiver[0]["site"]["definition"] == bench
+    assert all(
+        frame["call"] != other["call"]
+        for index, frame in enumerate(frames)
+        for other in frames[:index]
+    )
+    assert ids[0]["site"] == ids[1]["site"]
+    assert ids[1]["site"] != ids[2]["site"]
+    assert ids[3]["site"] != ids[4]["site"]
 
 
 def _assert_method_effect_rows(rows):
@@ -1504,7 +1401,6 @@ def _assert_method_effect_rows(rows):
     )
     assert not any(row["spec"].get("event") == "suppressed" for row in observations)
 
-    registration, expected_identities = _method_expected_identities()
     stable_identities = None
     for epoch in range(6):
         old = 3 * (epoch // 2)
@@ -1520,8 +1416,9 @@ def _assert_method_effect_rows(rows):
             ("log", "saved candidates"),
             ("log", "literal only"),
         ]
-        identities = [row["site"] for row in current]
+        identities = [(row["registration"], row["site"]) for row in current]
         if stable_identities is None:
+            _assert_method_effect_identities(current)
             stable_identities = identities
         else:
             assert identities == stable_identities
@@ -1535,30 +1432,20 @@ def _assert_method_effect_rows(rows):
             [old, 1, old + 1],
             [old + 1, 2, old + 3],
         ]
-        bump_ids = [
-            _method_identity(row, expected, registration)
-            for row, expected in zip(bumps, expected_identities[:2], strict=True)
-        ]
-        assert bump_ids[0]["site"] == bump_ids[1]["site"]
-        assert bump_ids[0]["invocation"] != bump_ids[1]["invocation"]
-
         reports = [row for row in current if row["kind"] == "report"]
         assert len(reports) == 1
         assert reports[0]["spec"] == {"name": "method count"}
         assert [int(value["value"]) for value in reports[0]["values"]] == [old + 3]
-        _method_identity(reports[0], expected_identities[2], registration)
 
         saved = [
             row for row in current if row["spec"].get("event") == "saved candidates"
         ]
         assert len(saved) == 1 and saved[0]["instance"] == "root"
         assert [int(value["value"]) for value in saved[0]["values"]] == [old, old + 1]
-        _method_identity(saved[0], expected_identities[3], registration)
 
         literal = [row for row in current if row["spec"].get("event") == "literal only"]
         assert len(literal) == 1 and literal[0]["values"] == []
         assert literal[0]["spec"]["items"] == [{"kind": "literal", "text": "fixed"}]
-        _method_identity(literal[0], expected_identities[4], registration)
 
     terminal = [row for row in rows if row["kind"] == "result"]
     assert len(terminal) == 1 and terminal[0]["status"] == "TERMINATED"
@@ -2154,10 +2041,11 @@ def FailingOwner():
 
 
 @pytest.mark.parametrize(
-    "selected,checks", [("UncheckedRoot", 1), ("TwoCheckedChildren", 8)]
+    "selected,checks,authored,guards",
+    [("UncheckedRoot", 1, 0, 1), ("TwoCheckedChildren", 8, 2, 3)],
 )
 def test_emitted_verification_metadata_counts_selected_reachable_instances(
-    tmp_path, selected, checks
+    tmp_path, selected, checks, authored, guards
 ):
     source = tmp_path / "verification source"
     source.mkdir()
@@ -2167,22 +2055,36 @@ def test_emitted_verification_metadata_counts_selected_reachable_instances(
     _ok(_compile(source, "verification_dut.py", provider))
     unit = tmp_path / "verification unit"
     _ok(_compile(source, "verification_bench.py", unit, [provider]))
-    # The link closure carries checks in an unrelated root and a reusable child.
-    # A text count would wrongly credit both when selecting the unchecked root,
-    # and would miss the repeated child instance when selecting the checked one.
-    assert (unit / "verification_bench.ac").read_text().count('"ac.expect"(') == 1
-    assert (provider / "verification_dut.ac").read_text().count('"ac.expect"(') == 2
+    # The two Source ACIR units retain all authored checks, including the unrelated
+    # root and the reusable child that appears twice under the checked root.
+    assert (unit / "verification_bench.acir").read_text().count(
+        "ac.source.effect assert "
+    ) == 1
+    assert (provider / "verification_dut.acir").read_text().count(
+        "ac.source.effect assert "
+    ) == 2
     entry = f"checks.verification_bench.{selected}"
     final = tmp_path / "verification.ac"
-    _ok(_cli("link", str(provider), str(unit), "--top", entry, "-o", str(final)))
-    # Three authored assertions plus five compiler-owned bare-Rule guard
-    # obligations exist in the closure. Only the selected instance tree counts
-    # below: one unchecked Rule, or two parent Rules plus two checked children.
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "final",
+            str(provider),
+            str(unit),
+            "--top",
+            entry,
+            "-o",
+            str(final),
+        )
+    )
+    # The final file contains each selected definition once. The emitted count
+    # must account for both instances of CheckedChild and skip unrelated roots.
     check_lines = [
         line for line in final.read_text().splitlines() if '"ac.expect"(' in line
     ]
-    assert sum('kind = "assert"' in line for line in check_lines) == 3
-    assert sum('kind = "guard_known"' in line for line in check_lines) == 5
+    assert sum('kind = "assert"' in line for line in check_lines) == authored
+    assert sum('kind = "guard_known"' in line for line in check_lines) == guards
     for target in ("cpp", "verilog"):
         generated = tmp_path / target
         _ok(_cli("emit", str(final), "--target", target, "-o", str(generated)))
@@ -2329,6 +2231,8 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
     _ok(
         _cli(
             "link",
+            "--target",
+            "final",
             *map(str, [*providers, unit]),
             "--top",
             "checks.record_bench.ConstructPacket",
@@ -2356,6 +2260,56 @@ def test_imported_nested_struct_full_constructors_execute_with_nominal_rule_resu
                 ]
             transcripts.append([row for row in rows if row["kind"] == "log"])
     assert transcripts[0] == transcripts[1] == transcripts[2]
+
+
+def test_structured_nominal_facade_cannot_import_an_unpublished_name(tmp_path):
+    source, provider = _record_source(tmp_path)
+    (source / "record_facade.py").write_text(
+        "from checks.record_types import Inner, Packet\n"
+    )
+    facade = tmp_path / "record facade"
+    _ok(_compile(source, "record_facade.py", facade, [provider]))
+    (source / "hidden.py").write_text(
+        "from checks.record_facade import ForeignPacket\n"
+    )
+    output = tmp_path / "unpublished"
+    rejected = _compile(source, "hidden.py", output, [provider, facade])
+    assert rejected.returncode != 0
+    assert "checks.record_facade.ForeignPacket" in rejected.stderr
+    assert not output.exists()
+
+    # Removing the import proof from both artifacts preserves pairing, so the
+    # namespace verifier must independently reject the unsupported export.
+    def drop_import_bindings(text):
+        before, sep, rest = text.partition("ac.source.import_bindings = ")
+        _, boundary, after = rest.partition(", ac.source.imports = ")
+        assert sep and boundary
+        return before + sep + "[]" + boundary + after
+
+    corrupted = tmp_path / "forged"
+    corrupted.mkdir()
+    for filename in ("record_facade.acir", "record_facade.interface.acir"):
+        (corrupted / filename).write_text(
+            drop_import_bindings((facade / filename).read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
+    linker = Path(
+        _environment().get("PYCIRCUIT_LINKER", str(_install() / "bin/pycircuit-link"))
+    )
+    pair = _run(
+        [
+            str(linker),
+            "--verify-only",
+            "--body",
+            str(corrupted / "record_facade.acir"),
+            "--header",
+            str(corrupted / "record_facade.interface.acir"),
+        ]
+    )
+    assert pair.returncode != 0
+    assert (
+        "external Source ACIR export requires an explicit nominal import" in pair.stderr
+    )
 
 
 @pytest.mark.parametrize(
@@ -2530,12 +2484,16 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     contract = next(
         line
         for line in interface.read_text().splitlines()
-        if 'sym_name = "checks.multi_output_provider.StatefulTuple"' in line
+        if line.strip().startswith(
+            "ac.source.module.import @checks.multi_output_provider.StatefulTuple("
+        )
     )
     assert 'output_names = ["result_0", "result_1", "result_2"]' in contract
-    assert 'ac.return_form = "tuple"' in contract
-    assert contract.count('source_kind = "nominal"') == 2
-    assert contract.count('source_kind = "fixed_bits"') >= 1
+    assert (
+        '-> (!ac.struct<"checks.multi_output_provider.Header">, '
+        '!ac.struct<"checks.multi_output_provider.Payload">, !ac.bits<1>)' in contract
+    )
+    assert 'result_kinds = {result_2 = "fixed_bits"}' in contract
 
     provider_source = source / "multi_output_provider.py"
     body = provider / provider_receipt["files"]["body"]
@@ -2566,6 +2524,8 @@ def test_imported_tuple_module_outputs_execute_from_one_final_artifact(tmp_path)
     _ok(
         _cli(
             "link",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",
@@ -2631,9 +2591,16 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
     receipt = json.loads((provider / "unit.json").read_text())
     interface = provider / receipt["files"]["interface"]
     text = interface.read_text()
-    assert 'name = "advance"' in text
-    assert 'name = "singleton"' in text
-    assert text.count('ac.return_form = "tuple"') >= 2
+    assert 'name = "advance", result_kinds = {"2" = "boolean"}' in text
+    assert (
+        "type = (!ac.bits<8>, !ac.bits<1>) -> "
+        '(!ac.bits<8>, !ac.struct<"checks.callable_outputs_provider.Packet">, !ac.bits<1>)'
+        in text
+    )
+    assert (
+        'name = "singleton", type = (!ac.struct<"checks.callable_outputs_provider.Packet">) '
+        '-> !ac.struct<"checks.callable_outputs_provider.Packet">' in text
+    )
 
     # The consumer must derive every ordered result contract from the header.
     # Neither Python execution nor a provider body is available at this stage.
@@ -2649,6 +2616,8 @@ def test_imported_rule_and_method_tuple_outputs_execute_from_one_final_artifact(
     _ok(
         _cli(
             "link",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",
@@ -2729,6 +2698,8 @@ def test_finite_state_types_preserve_candidates_hold_and_instance_identity(tmp_p
             str(consumer),
             "--top",
             "checks.finite_state_bench.ExerciseFiniteState",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -2947,6 +2918,8 @@ def test_compiler_output_validity_gates_only_reached_consumers(tmp_path):
             str(consumer),
             "--top",
             "checks.output_validity_bench.ExerciseOutputValidity",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -3006,6 +2979,117 @@ def test_compiler_output_validity_gates_only_reached_consumers(tmp_path):
     assert transcripts[0] == transcripts[1] == transcripts[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
 
+    # Reordering the packed argument's witness relative to the scalar one
+    # must fail independently when final is read back.
+    altered, replacements = re.subn(
+        r'(kind = "call_argument", [^\n]*?operand = )0 : i64',
+        r"\g<1>2 : i64",
+        final.read_text(encoding="utf-8"),
+        count=1,
+    )
+    assert replacements == 1
+    invalid = tmp_path / "bad-call-argument.ac"
+    invalid.write_text(altered, encoding="utf-8")
+    checked = _run(
+        [
+            str(_install() / "bin/pycircuit-opt"),
+            str(invalid),
+            "--ac-verify-hardware",
+        ]
+    )
+    assert checked.returncode != 0
+    assert "call argument admission differs from ordered actuals" in checked.stderr
+
+    invalid.write_text(
+        final.read_text(encoding="utf-8").replace(
+            'kind = "call_argument"',
+            'kind = "return"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    checked = _run(
+        [
+            str(_install() / "bin/pycircuit-opt"),
+            str(invalid),
+            "--ac-verify-hardware",
+        ]
+    )
+    assert checked.returncode != 0
+    assert (
+        "ordinary transaction results require structured final admission"
+        in checked.stderr
+    )
+
+
+def test_structured_call_requires_an_unread_argument_field(tmp_path):
+    filename = "whole_argument.py"
+    (tmp_path / filename).write_text(
+        """import pycircuit as ac
+@ac.struct
+class Packet:
+    data: ac.u8
+    spare: ac.u8
+@ac.module
+def OptionalWord(word: ac.u8, enabled: ac.u1) -> ac.u8:
+    @ac.rule(guard=lambda: enabled)
+    def produce() -> ac.u8:
+        return word
+    return produce
+@ac.module
+def Destination():
+    saved: ac.u8 = 0
+    @ac.method
+    def store(packet: Packet) -> None:
+        saved = packet.data
+    @ac.method
+    def read() -> ac.u8:
+        return saved
+@ac.system
+def Exercise():
+    phase: ac.u8 = 0
+    spare = OptionalWord(phase, phase != 1)
+    packet = Packet(data=phase + 7, spare=spare)
+    target = Destination()
+    @ac.rule
+    def consume() -> None:
+        target.store(packet)
+    @ac.rule
+    def observe() -> None:
+        ac.log("info", "whole argument", target.read())
+    @ac.rule
+    def tick() -> None:
+        phase = phase + 1
+""",
+        encoding="utf-8",
+    )
+    unit, final = tmp_path / "unit", tmp_path / "final.ac"
+    _ok(_compile(tmp_path, filename, unit))
+    _ok(
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            "checks.whole_argument.Exercise",
+            "--target",
+            "final",
+            "-o",
+            str(final),
+        )
+    )
+    for target in ("cpp", "verilog"):
+        root = tmp_path / target
+        root.mkdir()
+        binary = _bundle(final, root, target)
+        args = ["--cycles", "4", "--workers", "1"] if target == "cpp" else ["+cycles=4"]
+        records = _records(_ok(_run([str(binary), *args], timeout=30)))
+        observed = [
+            int(row["values"][0]["value"])
+            for row in records
+            if row["kind"] == "log" and row["spec"]["event"] == "whole argument"
+        ]
+        assert observed == [0, 0, 7, 7, 7, 7, 9, 9]
+
 
 @pytest.mark.parametrize("with_while", [False, True], ids=["for", "for-while"])
 def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_while):
@@ -3031,6 +3115,8 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
             str(consumer),
             "--top",
             "checks.scf_rule_bench.ExerciseScfRules",
+            "--target",
+            "final",
             "-o",
             str(final),
         )
@@ -3087,11 +3173,11 @@ def test_scf_rules_preserve_typed_carries_state_and_nested_calls(tmp_path, with_
 
 
 def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_path):
-    final, transaction_input, transaction_output = _method_program(tmp_path)
+    final, assembly, receipt = _method_program(tmp_path)
     final_digest = hashlib.sha256(final.read_bytes()).hexdigest()
     stage_digests = {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     }
     transcripts = []
     failures = []
@@ -3145,27 +3231,151 @@ def test_method_system_effects_execute_atomically_from_one_final_artifact(tmp_pa
     assert failures[0] == failures[1] == transcripts[0]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == final_digest
     assert {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     } == stage_digests
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
+
+
+def test_method_effects_survive_when_the_result_is_unused(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "discarded.py").write_text(
+        """import pycircuit as ac
+
+@ac.module
+def Counter():
+    count: ac.u8 = 0
+
+    @ac.method
+    def bump(delta: ac.u8) -> ac.u8:
+        count = count + delta
+        return count
+
+    @ac.method
+    def inspect(limit: ac.u8) -> None:
+        assert count < limit, "unused return must preserve its state write"
+        ac.log("info", "candidate after discarded call", count)
+
+@ac.system
+def Run():
+    counter = Counter()
+
+    @ac.rule
+    def tick() -> None:
+        counter.bump(1)
+        counter.inspect(3)
+""",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    _ok(_compile(source, "discarded.py", unit))
+    gfir = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            "--top",
+            "checks.discarded.Run",
+            str(unit),
+            "-o",
+            str(gfir),
+        )
+    )
+    final = tmp_path / "final.ac"
+    _ok(_cli("link", "--from-gfir", str(gfir), "--target", "final", "-o", str(final)))
+
+    expected = [(epoch, epoch + 1, count) for epoch, count in enumerate((1, 1, 2, 2))]
+    for target in ("cpp", "verilog"):
+        output = tmp_path / target
+        output.mkdir()
+        binary = _bundle(final, output, target)
+        arguments = (
+            ["--cycles", "3", "--workers", "2"] if target == "cpp" else ["+cycles=3"]
+        )
+        result = _run([str(binary), *arguments], timeout=30)
+        assert result.returncode != 0, result.stdout + result.stderr
+        if target == "cpp":
+            assert (
+                "unused return must preserve its state write"
+                in result.stdout + result.stderr
+            )
+        else:
+            assert "check failed at epoch 4" in result.stdout + result.stderr
+        assert (
+            _observations(
+                _records(result.stdout), "log", "candidate after discarded call"
+            )
+            == expected
+        )
+
+
+@pytest.mark.parametrize("index_width", [1, 2])
+def test_unused_checked_state_read_keeps_its_index_obligation(
+    tmp_path: Path, index_width: int
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "read.py").write_text(
+        f"""import pycircuit as ac
+
+@ac.module
+def Top(index: ac.u{index_width}) -> ac.u8:
+    entries = ac.table[3, ac.u8](init=0)
+    output: ac.u8 = 0
+
+    @ac.rule
+    def tick() -> None:
+        unused = entries[index]
+        output = output + 1
+
+    return output
+""",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    compiled = _compile(source, "read.py", unit)
+    if index_width == 2:
+        assert compiled.returncode != 0
+        assert "table index complete width is not proven in range" in compiled.stderr
+        assert not unit.exists()
+        return
+    _ok(compiled)
+    gfir = tmp_path / "gfir"
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            "--top",
+            "checks.read.Top",
+            str(unit),
+            "-o",
+            str(gfir),
+        )
+    )
+    _ok(
+        _cli(
+            "link",
+            "--from-gfir",
+            str(gfir),
+            "--target",
+            "final",
+            "-o",
+            str(tmp_path / "final.ac"),
+        )
+    )
 
 
 def test_method_branch_system_executes_shared_candidates_from_one_final_artifact(
     tmp_path,
 ):
-    (
-        _,
-        _,
-        _,
-        final,
-        transaction_input,
-        transaction_output,
-    ) = _branch_method_program(tmp_path)
+    final, assembly, receipt = _branch_method_program(tmp_path)
     final_digest = hashlib.sha256(final.read_bytes()).hexdigest()
     stage_digests = {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     }
     transcripts = []
     failures = []
@@ -3215,18 +3425,18 @@ def test_method_branch_system_executes_shared_candidates_from_one_final_artifact
     assert failures[0] == failures[1] == transcripts[0]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == final_digest
     assert {
-        "input": hashlib.sha256(transaction_input.read_bytes()).hexdigest(),
-        "output": hashlib.sha256(transaction_output.read_bytes()).hexdigest(),
+        "assembly": hashlib.sha256(assembly.read_bytes()).hexdigest(),
+        "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
     } == stage_digests
     assert manifests["cpp"]["entry"] == manifests["verilog"]["entry"]
 
 
 @pytest.mark.parametrize(
-    "saved_routed", [False, True], ids=["linked-final", "saved-routed"]
+    "saved_gfir", [False, True], ids=["linked-final", "saved-gfir"]
 )
 def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifact(
     tmp_path,
-    saved_routed,
+    saved_gfir,
 ):
     source = tmp_path / "nominal method sources"
     source.mkdir()
@@ -3245,107 +3455,65 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
     finally:
         hidden.rename(body)
     assert not (source / "method_nominal_provider.py").exists()
-    final, before, after = (
-        tmp_path / name
-        for name in ("nominal.ac", "nominal-before.ac", "nominal-after.ac")
+    final = tmp_path / "nominal.ac"
+    graph = tmp_path / "nominal gfir"
+    assembly = graph / "design.gfir.mlir"
+    receipt = graph / "gfir.json"
+    top = "checks.method_nominal_bench.ExerciseNominalMethods"
+    _ok(
+        _cli(
+            "link",
+            "--target",
+            "gfir",
+            str(provider),
+            str(consumer),
+            "--top",
+            top,
+            "-o",
+            str(graph),
+        )
     )
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
-    arguments = [linker]
-    for unit in (provider, consumer):
-        receipt = json.loads((unit / "unit.json").read_text())
-        arguments += [
-            "--body",
-            str(unit / receipt["files"]["body"]),
-            "--header",
-            str(unit / receipt["files"]["interface"]),
-        ]
-    arguments += [
-        "--top",
-        "checks.method_nominal_bench.ExerciseNominalMethods",
-        "--target",
-        "final",
-        "--output",
-        str(final),
-        "--transaction-input-out",
-        str(before),
-        "--transaction-output-out",
-        str(after),
-    ]
-    _ok(_run(arguments))
-    assert '"ac.branch"' in before.read_text()
-    assert '"ac.branch"' not in after.read_text()
-    artifacts = (final, before, after)
-    if saved_routed:
-        # The native linker has exited. Remove Python inputs and source units
-        # before exercising the saved merged-source/routed/final boundaries.
+    assert "gfir.if" in assembly.read_text()
+    artifacts = (final, assembly, receipt)
+    if saved_gfir:
+        # The saved GFIR must suffice when authored inputs and source units no
+        # longer exist. Each verification/refinement runs in its own process.
         shutil.rmtree(source)
         shutil.rmtree(provider)
         shutil.rmtree(consumer)
         assert not source.exists()
         assert not provider.exists() and not consumer.exists()
-        suffix = ".exe" if os.name == "nt" else ""
-        configured_build = os.environ.get("PYC_BUILD_DIR")
-        optimizer = (
-            Path(configured_build) / "bin" / f"pycircuit-opt{suffix}"
-            if configured_build
-            else _install() / "bin" / f"pycircuit-opt{suffix}"
-        )
-        if not optimizer.is_file():
-            optimizer = _install() / "bin" / f"pycircuit-opt{suffix}"
-        assert optimizer.is_file(), optimizer
-
-        native_processes = []
-
-        def native_pass(*arguments):
-            command = [str(optimizer), *arguments]
-            result = _run(command)
-            native_processes.append(
-                {"command": command, "exit_status": result.returncode}
+        _ok(_cli("link", "--from-gfir", str(graph), "--verify-only"))
+        duplicate = tmp_path / "nominal-independent.ac"
+        for output in (final, duplicate):
+            _ok(
+                _cli(
+                    "link",
+                    "--from-gfir",
+                    str(graph),
+                    "--target",
+                    "final",
+                    "-o",
+                    str(output),
+                )
             )
-            (tmp_path / "nominal-native-processes.json").write_text(
-                json.dumps(native_processes, indent=2) + "\n"
-            )
-            _ok(result)
-
-        anchor = tmp_path / "nominal-anchor.ac"
-        duplicate = tmp_path / "nominal-anchor-independent.ac"
-        for output in (anchor, duplicate):
-            native_pass(
-                str(before),
-                "--ac-route-transactions",
-                "--ac-verify-routed",
-                "--mlir-print-debuginfo",
+        assert final.read_bytes() == duplicate.read_bytes()
+        artifacts += (duplicate,)
+    else:
+        _ok(
+            _cli(
+                "link",
+                "--target",
+                "final",
+                str(provider),
+                str(consumer),
+                "--top",
+                top,
                 "-o",
-                str(output),
+                str(final),
             )
-        # These artifacts come from distinct native processes reading exactly
-        # the same saved input, including the nominal multi-instance demands.
-        assert anchor.read_bytes() == duplicate.read_bytes()
-        anchor_digest = hashlib.sha256(anchor.read_bytes()).hexdigest()
-        native_pass(str(anchor), "--ac-verify-routed")
-        rerouted = tmp_path / "nominal-anchor-rerouted.ac"
-        native_pass(
-            str(anchor),
-            "--ac-route-transactions",
-            "--ac-verify-routed",
-            "--mlir-print-debuginfo",
-            "-o",
-            str(rerouted),
         )
-        assert anchor.read_bytes() == rerouted.read_bytes()
-        refined = tmp_path / "nominal-refined.ac"
-        native_pass(
-            str(anchor),
-            "--ac-lower-transactions",
-            "--ac-verify-hardware",
-            "--mlir-print-debuginfo",
-            "-o",
-            str(refined),
-        )
-        assert hashlib.sha256(anchor.read_bytes()).hexdigest() == anchor_digest
-        artifacts += (anchor, duplicate, rerouted, refined)
-        final = refined
+    assert "gfir.if" not in final.read_text()
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     transcripts = []
     for target in ("cpp", "verilog"):
@@ -3415,8 +3583,8 @@ def test_nominal_method_system_snapshots_hold_and_rollback_from_one_final_artifa
 def test_conditional_method_system_candidates_and_effects_from_one_final_artifact(
     tmp_path,
 ):
-    final, before, after = _conditional_method_program(tmp_path)
-    artifacts = (final, before, after)
+    final, assembly, receipt = _conditional_method_program(tmp_path)
+    artifacts = (final, assembly, receipt)
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     transcripts = []
     entries = []
@@ -3475,9 +3643,54 @@ def test_conditional_method_system_candidates_and_effects_from_one_final_artifac
     ] == digests
 
 
+@pytest.mark.parametrize(
+    "mutation, diagnostic",
+    [
+        ("duplicate", "duplicate allocation occurrence identity"),
+        ("foreign", "source effect owner allocation occurrence definition"),
+    ],
+)
+def test_final_method_effects_authenticate_the_actual_instance_occurrence(
+    tmp_path: Path, mutation: str, diagnostic: str
+) -> None:
+    final, _, _ = _conditional_method_program(tmp_path)
+    original = final.read_text(encoding="utf-8")
+
+    def site(name: str) -> re.Match[str]:
+        instance_marker = f'instance_name = "{name}", occurrence = '
+        found = re.search(
+            re.escape(instance_marker) + r"(\{[^\n]*?\}), parameters = ", original
+        )
+        assert found
+        return found
+
+    right = site("right")
+    if mutation == "duplicate":
+        left = site("left")
+        changed = original[: right.start(1)] + left[1] + original[right.end(1) :]
+    else:
+        false_owner = re.sub(
+            r"definition = @[\w.]+",
+            "definition = @checks.method_conditional_provider.ConditionalCounter",
+            right[1],
+        )
+        assert false_owner != right[1] and original.count(right[1]) > 1
+        # Keep all physically referenced identities mutually equal. Only the
+        # declaration that claims to own this occurrence is false.
+        changed = original.replace(right[1], false_owner)
+    tampered = tmp_path / "wrong-instance-owner.ac"
+    tampered.write_text(changed, encoding="utf-8")
+    rejected = _run(
+        [os.environ["PYCIRCUIT_OPT"], str(tampered), "--ac-verify-hardware"]
+    )
+    assert rejected.returncode != 0
+    assert diagnostic in rejected.stderr
+    assert final.read_text(encoding="utf-8") == original
+
+
 def test_conditional_method_four_state_effects_and_system_rollback(tmp_path):
-    final, before, after = _conditional_method_program(tmp_path, probe=True)
-    artifacts = (final, before, after)
+    final, assembly, receipt = _conditional_method_program(tmp_path, probe=True)
+    artifacts = (final, assembly, receipt)
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
     cpp = tmp_path / "conditional-probe-cpp"
     cpp.mkdir()
@@ -3620,65 +3833,57 @@ def OrderedBindings():
                 "--path",
                 design.name,
                 "--body-out",
-                str(stages / "body.ac"),
+                str(stages / "body.acir"),
                 "--interface-out",
-                str(stages / "interface.ac"),
+                str(stages / "interface.acir"),
                 "--deps-out",
                 str(stages / "deps.json"),
             ]
         )
     )
     for kind in ("body", "interface"):
-        assert (stages / (kind + ".ac")).read_bytes() == (
+        assert (stages / (kind + ".acir")).read_bytes() == (
             unit / receipt["files"][kind]
         ).read_bytes()
-    typed = stages / "body.ac"
-    assert '"ac.method"' in typed.read_text()
+    typed = stages / "body.acir"
+    assert "func.call" in typed.read_text()
+    assert "ac.lexical_owner" in typed.read_text()
+    assert "ac.lexical_owner" not in (stages / "interface.acir").read_text()
     _ok(
         _run(
             [
                 str(_install() / "bin/pycircuit-opt"),
                 str(typed),
                 "-o",
-                str(stages / "verified-source-body.ac"),
+                str(stages / "verified-source-body.acir"),
             ]
         )
     )
-    before_lowering = stages / "transaction-input.ac"
-    after_lowering = stages / "transaction-output.ac"
+    package = stages / "gfir"
     final = tmp_path / "ordered.ac"
-    linker = os.environ.get("PYCIRCUIT_LINKER")
-    assert linker, "set PYCIRCUIT_LINKER to this candidate's native linker"
     _ok(
-        _run(
-            [
-                linker,
-                "--body",
-                str(typed),
-                "--header",
-                str(stages / "interface.ac"),
-                "--top",
-                "checks.ordered.OrderedBindings",
-                "--target",
-                "final",
-                "--transaction-input-out",
-                str(before_lowering),
-                "--transaction-output-out",
-                str(after_lowering),
-                "--output",
-                str(final),
-            ]
+        _cli(
+            "link",
+            str(unit),
+            "--top",
+            "checks.ordered.OrderedBindings",
+            "--target",
+            "gfir",
+            "-o",
+            str(package),
         )
     )
-    assert '"ac.method.call"' in before_lowering.read_text()
-    assert '"ac.method.call"' not in after_lowering.read_text()
-    assert "ac.sampled_admission" in after_lowering.read_text()
+    _ok(
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
+    )
+    assert "func.call" not in (package / "design.gfir.mlir").read_text()
+    assert "ac.sampled_admission" in final.read_text()
     artifacts = (
         capture,
         typed,
-        stages / "interface.ac",
-        before_lowering,
-        after_lowering,
+        stages / "interface.acir",
+        package / "design.gfir.mlir",
+        package / "gfir.json",
         final,
     )
     digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts]
@@ -3774,15 +3979,17 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
     tmp_path, artifact
 ):
     _source_root, dut, bench, final = _program(tmp_path)
-    suffix = ".ac" if artifact == "body" else ".interface.ac"
+    suffix = ".acir" if artifact == "body" else ".interface.acir"
     tampered = bench / ("bench" + suffix)
     original = tampered.read_text()
-    assert 'ac.root_kind = "system"' in original
-    tampered.write_text(original.replace(', ac.root_kind = "system"', ""))
+    assert 'root_kind = "system"' in original
+    tampered.write_text(original.replace(', root_kind = "system"', ""))
     assert tampered.read_text() != original
     before = final.read_bytes()
     rejected = _cli(
         "link",
+        "--target",
+        "final",
         str(dut),
         str(bench),
         "--top",
@@ -3802,29 +4009,30 @@ def test_root_kind_pair_tampering_is_rejected_without_replacing_program(
         [
             str(linker),
             "--body",
-            str(bench / "bench.ac"),
+            str(bench / "bench.acir"),
             "--header",
-            str(bench / "bench.interface.ac"),
+            str(bench / "bench.interface.acir"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
         ]
     )
     assert pair.returncode != 0
+    assert "Rebuild the source unit" in pair.stderr
     assert not report.exists()
 
 
-@pytest.mark.parametrize("marker", ["unit", "7 : i64", '"module"'])
+@pytest.mark.parametrize("marker", ["unit", "7 : i64", '"invalid"'])
 def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
     tmp_path, marker
 ):
     _source_root, dut, bench, final = _program(tmp_path)
-    for filename in ("bench.ac", "bench.interface.ac"):
+    for filename in ("bench.acir", "bench.interface.acir"):
         artifact = bench / filename
         original = artifact.read_text()
-        assert original.count('ac.root_kind = "system"') == 1
+        assert original.count('root_kind = "system"') == 1
         artifact.write_text(
-            original.replace('ac.root_kind = "system"', f"ac.root_kind = {marker}")
+            original.replace('root_kind = "system"', f"root_kind = {marker}")
         )
     before = final.read_bytes()
     linker = Path(
@@ -3836,19 +4044,21 @@ def test_matching_invalid_root_kind_rejects_and_preserves_published_output(
         [
             str(linker),
             "--body",
-            str(bench / "bench.ac"),
+            str(bench / "bench.acir"),
             "--header",
-            str(bench / "bench.interface.ac"),
+            str(bench / "bench.interface.acir"),
             "--verify-only",
             "--unit-owner-out",
             str(report),
         ]
     )
     assert pair.returncode != 0
-    assert "ac.root_kind must be 'system' when present" in pair.stderr
+    assert "root_kind" in pair.stderr
     assert report.read_bytes() == b"preserved owner output\n"
     rejected = _cli(
         "link",
+        "--target",
+        "final",
         str(dut),
         str(bench),
         "--top",

@@ -34,8 +34,8 @@ pytestmark = pytest.mark.unit
 OWNER = _publication_owner_source_unit(package="demo", path="leaf.py")
 SOURCE = {"package": "demo", "path": "leaf.py"}
 FILES = {
-    "body": "leaf.ac",
-    "interface": "leaf.interface.ac",
+    "body": "leaf.acir",
+    "interface": "leaf.interface.acir",
     "depfile": "leaf.d",
 }
 
@@ -58,7 +58,11 @@ class _Fault:
 def _receipt() -> str:
     return (
         json.dumps(
-            {"kind": "pycircuit-source-unit", "source": SOURCE, "files": FILES},
+            {
+                "kind": "pycircuit-acir-unit",
+                "source": SOURCE,
+                "files": FILES,
+            },
             indent=2,
         )
         + "\n"
@@ -67,17 +71,17 @@ def _receipt() -> str:
 
 def _builder(body: str):
     def build(stage: Path) -> None:
-        (stage / "leaf.ac").write_text(
+        (stage / "leaf.acir").write_text(
             f'module attributes {{ac.source_owner = {{package = "demo", '
             f'path = "leaf.py"}}}} {{\n// {body}\n}}\n',
             encoding="utf-8",
         )
-        (stage / "leaf.interface.ac").write_text(
+        (stage / "leaf.interface.acir").write_text(
             f'module attributes {{ac.source_owner = {{package = "demo", '
             f'path = "leaf.py"}}}} {{\n// {body}\n}}\n',
             encoding="utf-8",
         )
-        (stage / "leaf.d").write_text("leaf.ac: leaf.py\n", encoding="utf-8")
+        (stage / "leaf.d").write_text("leaf.acir: leaf.py\n", encoding="utf-8")
         (stage / "unit.json").write_text(_receipt(), encoding="utf-8")
 
     return build
@@ -85,14 +89,14 @@ def _builder(body: str):
 
 def _validate(path: Path, owner: Mapping[str, object]) -> None:
     assert {entry.name for entry in path.iterdir()} == {
-        "leaf.ac",
-        "leaf.interface.ac",
+        "leaf.acir",
+        "leaf.interface.acir",
         "leaf.d",
         "unit.json",
     }
     receipt = json.loads((path / "unit.json").read_text(encoding="utf-8"))
     assert receipt == {
-        "kind": "pycircuit-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": SOURCE,
         "files": FILES,
     }

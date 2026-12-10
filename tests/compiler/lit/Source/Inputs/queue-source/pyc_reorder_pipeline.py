@@ -85,38 +85,49 @@ def ReorderStep(  # noqa: N802
     )
 
 
+@ac.struct
+class QueueResult:
+    ready: ac.u1
+    available: ac.u1
+    head: Token
+
+
 @ac.module
-def ReorderPipeline(  # noqa: N802
-    valid: ac.u1, data: Token, take: ac.u1
-) -> ReorderResult:
-    # `capacity = 16` is the table extent; `start = 0` is `next_key`'s reset value.
+def InputQueue(valid: ac.u1, data: Token, take: ac.u1) -> QueueResult:
+    ready, available, head = ac.queue[Token](
+        valid, data, take, depth=8, latency=1, ready_policy="local_occupancy"
+    )
+    return QueueResult(ready=ready, available=available, head=head)
+
+
+@ac.module
+def OutputQueue(valid: ac.u1, data: Token, take: ac.u1) -> QueueResult:
+    ready, available, head = ac.queue[Token](
+        valid, data, take, depth=4, latency=1, ready_policy="local_occupancy"
+    )
+    return QueueResult(ready=ready, available=available, head=head)
+
+
+@ac.module
+def ReorderController(in_valid: ac.u1, in_token: Token, out_ready: ac.u1) -> Move:
+    # The controller owns exactly the original table and sequence state.
     entries = ac.table[16, Entry](init=0)
     next_key: ac.u64 = 0
-    # The rule is called FIRST: its arguments forward-reference the future queue
-    # results bound below (`language.md:442-443`).  The reverse order is rejected
-    # (probe s3: "unknown hardware value 'move'"), and a plain local may not be
-    # forward-referenced either ("unknown hardware value 'route_take'").
     move = ReorderStep(entries, next_key, in_valid, in_token, out_ready)
-    in_ready, in_valid, in_token = ac.queue[Token](
-        valid,
-        data,
-        move.take,
-        depth=8,
-        latency=1,
-        ready_policy="local_occupancy",
-    )
-    out_ready, out_valid, out_token = ac.queue[Token](
-        move.push,
-        move.token,
-        take,
-        depth=4,
-        latency=1,
-        ready_policy="local_occupancy",
-    )
+    return move
+
+
+@ac.module
+def ReorderPipeline(valid: ac.u1, data: Token, take: ac.u1) -> ReorderResult:
+    # Forward wiring belongs to direct Module connections. The Rule receives
+    # resolved controller inputs, without changing queue admission or latency.
+    incoming = InputQueue(valid, data, move.take)
+    outgoing = OutputQueue(move.push, move.token, take)
+    move = ReorderController(incoming.available, incoming.head, outgoing.ready)
     return ReorderResult(
-        ready=in_ready,
-        available=out_valid,
-        head=out_token,
+        ready=incoming.ready,
+        available=outgoing.available,
+        head=outgoing.head,
         next_key=move.next_key,
         fault=move.fault,
     )

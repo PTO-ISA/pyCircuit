@@ -1,23 +1,27 @@
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/DialectImplementation.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 using namespace mlir;
 namespace acir::ac {
 namespace {
-std::optional<llvm::APSInt> literalInteger(StaticExprAttr expression) {
+MathIntAttr literalInteger(StaticExprAttr expression) {
   if (!expression)
-    return std::nullopt;
+    return {};
   DictionaryAttr tree = expression.getTree();
   auto kind = tree ? tree.getAs<StringAttr>("kind") : StringAttr();
   auto value = tree ? tree.getAs<DictionaryAttr>("value") : DictionaryAttr();
   auto valueKind = value ? value.getAs<StringAttr>("kind") : StringAttr();
   auto integer = value ? value.getAs<MathIntAttr>("value") : MathIntAttr();
   if (!kind || kind.getValue() != "literal" || !valueKind ||
-      valueKind.getValue() != "integer" || !integer)
-    return std::nullopt;
-  return llvm::APSInt(integer.getCanonicalValue());
+      valueKind.getValue() != "integer")
+    return {};
+  return integer;
 }
-bool isPositive(const llvm::APSInt &value) {
-  return !value.isNegative() && !value.isZero();
+
+bool isPositive(MathIntAttr integer) {
+  StringRef value = integer.getCanonicalValue();
+  return value != "0" && !value.starts_with('-');
 }
 } // namespace
 } // namespace acir::ac
@@ -88,12 +92,95 @@ LogicalResult ModuleRefType::verify(llvm::function_ref<InFlightDiagnostic()> err
     return error() << "module reference requires a nonempty module symbol";
   return success();
 }
+
+Type BitsType::parse(AsmParser &parser) {
+  if (failed(parser.parseLess()))
+    return {};
+  auto position = parser.getCurrentLocation();
+  auto error = [&] { return parser.emitError(position); };
+  if (succeeded(parser.parseOptionalMinus())) {
+    error() << "bits width must be positive";
+    return {};
+  }
+
+  llvm::APInt magnitude;
+  Attribute spec;
+  if (auto parsed = parser.parseOptionalDecimalInteger(magnitude);
+      parsed.has_value()) {
+    if (failed(*parsed))
+      return {};
+    if (*position.getPointer() == '0' && position.getPointer()[1] >= '0' &&
+        position.getPointer()[1] <= '9') {
+      error() << "bits width must not have leading zeroes";
+      return {};
+    }
+    spec = MathIntAttr::get(
+        parser.getContext(),
+        llvm::APSInt(std::move(magnitude), /*isUnsigned=*/true));
+  } else {
+    StaticExprAttr expression;
+    if (succeeded(parser.parseOptionalLess())) {
+      DictionaryAttr tree;
+      if (failed(parser.parseAttribute(tree)) || failed(parser.parseGreater()))
+        return {};
+      expression = StaticExprAttr::getChecked(error, parser.getContext(), tree);
+      if (!expression)
+        return {};
+    } else if (failed(parser.parseAttribute(expression))) {
+      return {};
+    }
+    spec = expression;
+    if (expression.getTree().size() == 2)
+      if (auto integer = literalInteger(expression);
+          integer && isPositive(integer) &&
+          expression.getTree().getAs<DictionaryAttr>("value").size() == 2)
+        spec = integer;
+  }
+  if (failed(parser.parseGreater()))
+    return {};
+  return getChecked(error, parser.getContext(), spec);
+}
+
+void BitsType::print(AsmPrinter &printer) const {
+  printer << '<';
+  if (auto integer = dyn_cast<MathIntAttr>(getWidthSpec()))
+    printer << integer.getCanonicalValue();
+  else
+    cast<StaticExprAttr>(getWidthSpec()).print(printer);
+  printer << '>';
+}
+
+MathIntAttr BitsType::getLiteralWidth() const {
+  if (auto integer = dyn_cast_or_null<MathIntAttr>(getWidthSpec()))
+    return integer;
+  return literalInteger(dyn_cast_or_null<StaticExprAttr>(getWidthSpec()));
+}
+
+StaticExprAttr BitsType::getWidth() const {
+  if (auto expression = dyn_cast<StaticExprAttr>(getWidthSpec()))
+    return expression;
+  Builder builder(getContext());
+  auto value = builder.getDictionaryAttr(
+      {builder.getNamedAttr("kind", builder.getStringAttr("integer")),
+       builder.getNamedAttr("value", getWidthSpec())});
+  auto tree = builder.getDictionaryAttr(
+      {builder.getNamedAttr("kind", builder.getStringAttr("literal")),
+       builder.getNamedAttr("value", value)});
+  return StaticExprAttr::get(getContext(), tree);
+}
+
 LogicalResult
 BitsType::verify(llvm::function_ref<InFlightDiagnostic()> emitError,
-                 StaticExprAttr width) {
-  if (!width || failed(StaticExprAttr::verify(emitError, width.getTree())))
-    return emitError() << "bits width requires one valid StaticExpr";
-  if (auto value = literalInteger(width); value && !isPositive(*value))
+                 Attribute spec) {
+  auto integer = dyn_cast_or_null<MathIntAttr>(spec);
+  if (!integer) {
+    auto expression = dyn_cast_or_null<StaticExprAttr>(spec);
+    if (!expression ||
+        failed(StaticExprAttr::verify(emitError, expression.getTree())))
+      return emitError() << "bits width requires an integer or valid StaticExpr";
+    integer = literalInteger(expression);
+  }
+  if (integer && !isPositive(integer))
     return emitError() << "bits width must be positive";
   return success();
 }

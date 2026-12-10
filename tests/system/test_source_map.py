@@ -1,4 +1,4 @@
-"""Final-only provenance on the current source route; no historical design claim."""
+"""Final-only provenance and source ownership on the public IR routes."""
 
 from __future__ import annotations
 
@@ -83,19 +83,16 @@ def _expected_origins(filename):
     return sorted(expected)
 
 
-def _compile_current_closure(tmp_path, extended=False):
+def _compile_saved_final(tmp_path, sources, imports, *, readback=False):
     source = tmp_path / "source"
     source.mkdir()
-    names = ["types.py", "child.py", "design_top.py"]
-    if extended:
-        names += ["empty.py", "子.py", "facade/__init__.py"]
     units = tmp_path / "published" / "units"
     units.mkdir(parents=True)
     directories = {}
-    for name in names:
+    for name, contents in sources.items():
         file = source / name
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(SOURCES[name], encoding="utf-8")
+        file.write_text(contents, encoding="utf-8")
         directory = units / (
             "facade" if name.startswith("facade/") else Path(name).stem
         )
@@ -110,24 +107,68 @@ def _compile_current_closure(tmp_path, extended=False):
             "-o",
             str(directory),
         ]
-        if name == "design_top.py":
-            command += ["-I", str(directories["child.py"])]
-        if name.startswith("facade/"):
-            command += ["-I", str(directories["types.py"])]
+        for provider in imports.get(name, ()):
+            command += ["-I", str(directories[provider])]
         public._cli(*command)
         directories[name] = directory
     final = tmp_path / "published" / "final.ac"
+    output = final.parent / "gfir" if readback else final
     public._cli(
         "link",
-        *(str(directories[name]) for name in names),
+        "--target",
+        "gfir" if readback else "final",
+        *(str(directory) for directory in directories.values()),
         "--top",
         "source_public.design_top.DesignTop",
         "-o",
-        str(final),
+        str(output),
     )
     shutil.rmtree(source)
     shutil.rmtree(units)
+    if readback:
+        public._cli(
+            "link", "--from-gfir", str(output), "--target", "final", "-o", str(final)
+        )
     return final
+
+
+def _compile_ast_fixture(tmp_path, *, extended=False, readback=False):
+    names = SOURCES if extended else ("types.py", "child.py", "design_top.py")
+    return _compile_saved_final(
+        tmp_path,
+        {name: SOURCES[name] for name in names},
+        {"design_top.py": ("child.py",), "facade/__init__.py": ("types.py",)},
+        readback=readback,
+    )
+
+
+def _compile_structured_closure(tmp_path, child="child.py", *, extended=False):
+    sources = {
+        "types.py": SOURCES["types.py"],
+        child: "from source_public.types import Word\n"
+        + SOURCES["child.py"].replace("bool", "Word"),
+        "design_top.py": f"""from source_public.{Path(child).stem} import Child
+from source_public.types import Word
+from pycircuit import module
+@module
+def DesignTop(value: Word) -> {{"left": Word, "right": Word}}:
+    left = Child(value)
+    right = Child(value)
+    return {{"left": left, "right": right}}
+""",
+    }
+    if extended:
+        for name in ("empty.py", "子.py", "facade/__init__.py"):
+            sources.setdefault(name, SOURCES[name])
+    return _compile_saved_final(
+        tmp_path,
+        sources,
+        {
+            child: ("types.py",),
+            "design_top.py": ("types.py", child),
+            "facade/__init__.py": ("types.py",),
+        },
+    )
 
 
 def _collect(final: Path, target: str) -> dict[str, Any]:
@@ -170,10 +211,11 @@ def _map_rows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
 def test_native_maps_inventory_exact_final_origins_for_both_targets(
-    tmp_path: Path,
+    tmp_path: Path, readback: bool
 ) -> None:
-    final = _compile_current_closure(tmp_path)
+    final = _compile_ast_fixture(tmp_path, readback=readback)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -210,10 +252,11 @@ def test_native_maps_inventory_exact_final_origins_for_both_targets(
     ]
 
 
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
 def test_final_maps_cover_empty_facade_unicode_and_private_unused_units(
-    tmp_path: Path,
+    tmp_path: Path, readback: bool
 ) -> None:
-    final = _compile_current_closure(tmp_path, extended=True)
+    final = _compile_ast_fixture(tmp_path, extended=True, readback=readback)
     cpp_maps, rtl_maps = (
         _map_rows(_collect(final, "cpp")),
         _map_rows(_collect(final, "verilog")),
@@ -246,26 +289,132 @@ def test_final_maps_cover_empty_facade_unicode_and_private_unused_units(
     assert cpp_maps["types.py"]["origins"] == rtl_maps["types.py"]["origins"]
 
 
-def test_removed_unreferenced_facade_inventory_is_not_historical_authentication(
-    tmp_path: Path,
+def test_structured_saved_maps_inventory_state_and_rule_effect_sites(tmp_path: Path):
+    source = """import pycircuit as ac
+
+@ac.system
+def DesignTop():
+    count: ac.u4 = 0
+
+    @ac.rule
+    def tick() -> None:
+        if count != 0:
+            assert count < 10, "branch check"
+            ac.log("info", "branch value", count)
+        assert count < 10, "rule check"
+        ac.log("info", "rule value", count)
+        count = count + 1
+"""
+    final = _compile_saved_final(tmp_path, {"design_top.py": source}, {}, readback=True)
+    symbol = "source_public.design_top.DesignTop"
+    module = ast.parse(source).body[1]
+    state, rule = module.body
+    branch, check, observation, _ = rule.body
+    guarded_check, guarded_observation = branch.body
+    module_path = [("field", "body"), ("index", 1)]
+    rule_path = module_path + [("field", "body"), ("index", 1)]
+    branch_path = rule_path + [("field", "body"), ("index", 0)]
+    authored = [
+        ("ac.module", module, module_path),
+        ("ac.instance", state, module_path + [("field", "body"), ("index", 0)]),
+        ("ac.rule", rule, rule_path),
+        ("ac.expect", guarded_check, branch_path + [("field", "body"), ("index", 0)]),
+        (
+            "ac.observe",
+            guarded_observation,
+            branch_path + [("field", "body"), ("index", 1)],
+        ),
+        ("ac.expect", check, rule_path + [("field", "body"), ("index", 1)]),
+        ("ac.observe", observation, rule_path + [("field", "body"), ("index", 2)]),
+    ]
+
+    def location(operation: str, node: ast.stmt) -> str:
+        start = f"{node.lineno}:{node.col_offset + 1}"
+        if operation in {"ac.expect", "ac.observe"}:
+            assert node.end_lineno == node.lineno and node.end_col_offset is not None
+            return f'loc("design_top.py":{start} to :{node.end_col_offset + 1})'
+        return f'loc("design_top.py":{start})'
+
+    expected = sorted(
+        (operation, _origin(symbol, path), location(operation, node))
+        for operation, node, path in authored
+    )
+    for target in ("cpp", "verilog"):
+        origins = _map_rows(_collect(final, target))["design_top.py"]["origins"]
+        assert [
+            (row["operation"], row["origin"], row["location"]) for row in origins
+        ] == expected
+
+
+@pytest.mark.parametrize("child", ["child.py", "子.py"])
+def test_structured_final_maps_attribute_live_sources_and_placements(
+    tmp_path: Path, child: str
 ) -> None:
-    # Real source link retains every supplied facade. A subsequently changed
-    # native final carries only its retained provenance; it cannot authenticate
-    # a deleted otherwise unreferenced source envelope.
-    from test_enum_source_units import (
-        OWNERS,
-        PACKAGE,
-        _generic,
-        _prepare,
-        _replace_attribute,
-        _value_span,
+    final = _compile_structured_closure(tmp_path, child)
+    cpp_maps, rtl_maps = (
+        _map_rows(_collect(final, "cpp")),
+        _map_rows(_collect(final, "verilog")),
+    )
+    assert cpp_maps.keys() == rtl_maps.keys() == {child, "design_top.py", "types.py"}
+    for name in cpp_maps:
+        assert (
+            cpp_maps[name]["source"]
+            == rtl_maps[name]["source"]
+            == {
+                "package": "source_public",
+                "path": name,
+            }
+        )
+        assert cpp_maps[name]["origins"] == rtl_maps[name]["origins"]
+    for name in (child, "design_top.py"):
+        stem = f"sources/source_public/{Path(name).stem}"
+        assert cpp_maps[name]["generated_files"] == [stem + ".cpp", stem + ".hpp"]
+        assert rtl_maps[name]["generated_files"] == [stem + ".v"]
+    assert cpp_maps["types.py"]["generated_files"] == [
+        "sources/source_public/types.hpp"
+    ]
+    assert rtl_maps["types.py"]["generated_files"] == []
+    placements = [
+        row["origin"]
+        for row in cpp_maps["design_top.py"]["origins"]
+        if row["operation"] == "ac.instance"
+    ]
+    assert len(placements) == len(set(placements)) == 2
+    assert not any(
+        row["operation"] == "ac.instance" for row in cpp_maps[child]["origins"]
     )
 
-    _, _, final = _prepare(tmp_path)
+
+def test_structured_final_maps_cover_empty_facade_and_unicode_owners(
+    tmp_path: Path,
+) -> None:
+    final = _compile_structured_closure(tmp_path, extended=True)
+    cpp_maps, rtl_maps = (
+        _map_rows(_collect(final, "cpp")),
+        _map_rows(_collect(final, "verilog")),
+    )
+    assert cpp_maps.keys() == rtl_maps.keys() == SOURCES.keys()
+    for name in ("empty.py", "子.py", "facade/__init__.py"):
+        assert cpp_maps[name]["origins"] == rtl_maps[name]["origins"] == []
+        assert cpp_maps[name]["generated_files"] == [
+            f"sources/source_public/{Path(name).with_suffix('').as_posix()}.hpp"
+        ]
+        assert rtl_maps[name]["generated_files"] == []
+
+
+@pytest.mark.parametrize("readback", [False, True], ids=["direct", "saved-gfir"])
+def test_removed_facade_inventory_is_not_historical_authentication(
+    tmp_path: Path, readback: bool
+) -> None:
+    # A subsequently changed native final cannot authenticate a deleted
+    # otherwise unreferenced source envelope.
+    from test_enum_source_units import _generic, _replace_attribute, _value_span
+
+    final = _compile_ast_fixture(tmp_path, extended=True, readback=readback)
     text = _generic(final, tmp_path / "generic.mlir")
     start, end = _value_span(text, "ac.source_units")
     inventory = text[start:end]
-    row = '{package = "' + PACKAGE + '", path = "facade.py"}'
+    row = '{package = "source_public", path = "facade/__init__.py"}'
     assert inventory.count(row) == 1
     inventory = (
         inventory.replace(row + ", ", "", 1)
@@ -279,4 +428,4 @@ def test_removed_unreferenced_facade_inventory_is_not_historical_authentication(
     for target in ("cpp", "verilog"):
         payload = _collect(changed, target)
         observed = {item["source"]["path"] for item in payload["source_maps"]}
-        assert observed == OWNERS - {"facade.py"}
+        assert observed == set(SOURCES) - {"facade/__init__.py"}

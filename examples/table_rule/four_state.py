@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
-for name in ("source", "build", "include", "scratch"):
+for name in ("source", "build", "include", "runtime", "scratch"):
     parser.add_argument("--" + name, required=True)
 for name in ("iverilog", "vvp"):
     parser.add_argument("--" + name, default=shutil.which(name))
@@ -27,6 +27,18 @@ commands = []
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def bits_fields(declaration):
+    """Read closed Bits fields in compact or source-annotated HWIR."""
+    return [
+        (name, int(compact or annotated))
+        for name, compact, annotated in re.findall(
+            r'\{name = "([^"]+)", type = !ac\.bits<'
+            r"(?:([0-9]+)|<.*?value = #ac\.math_int<([0-9]+)>}}>)>}",
+            declaration,
+        )
+    ]
 
 
 def run(command, label, rejection=None):
@@ -86,19 +98,13 @@ entry_line = next(
     for line in final_text.splitlines()
     if line.lstrip().startswith('ac.struct "' + namespace + 'Entry" fields ')
 )
-assert re.findall(
-    r'\{name = "([^"]+)", type = !ac.bits<<.*?value = #ac.math_int<([0-9]+)>}}>>}',
-    entry_line,
-) == [("index", "1"), ("value", "7")]
+assert bits_fields(entry_line) == [("index", 1), ("value", 7)]
 result_line = next(
     line
     for line in final_text.splitlines()
     if line.lstrip().startswith('ac.struct "' + namespace + 'Result" fields ')
 )
-assert re.findall(
-    r'\{name = "([^"]+)", type = !ac.bits<<.*?value = #ac.math_int<([0-9]+)>}}>>}',
-    result_line,
-) == [("ready", "1"), ("valid", "1")]
+assert bits_fields(result_line) == [("ready", 1), ("valid", 1)]
 assert '{name = "data", type = !ac.struct<"' + namespace + 'Entry">}' in result_line
 assert len(queues) == 2 and all(
     line.count('!ac.struct<"' + namespace + 'Entry">') >= 2 for line in queues
@@ -128,7 +134,7 @@ rtl = [
 ]
 rtl.sort(key=lambda path: (path.name != "design_top.sv", str(path)))
 primitives = sorted((include / "verilog").glob("*.v"))
-runtime = include.parent / "lib/libpyc6_runtime.a"
+runtime = Path(args.runtime).resolve()
 assert runtime.is_file(), "accepted installed Runtime archive missing"
 inputs = {
     str(path): digest(path)

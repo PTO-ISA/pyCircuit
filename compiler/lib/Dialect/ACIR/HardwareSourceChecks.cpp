@@ -3,6 +3,8 @@
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
 #include "HardwareSourceCheckPreflight.h"
+#include "SourceProvenance.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/APSInt.h"
@@ -26,6 +28,8 @@ namespace {
 LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
                                  ModuleOp definition,
                                  const HardwareBindings &bindings,
+                                 const llvm::DenseMap<Operation *, detail::SampledAdmissionView>
+                                     &sampledRules,
                                  detail::SourceCheckBudget &budget) {
   using Budget = detail::SourceCheckBudget;
   llvm::DenseMap<Value, SmallVector<FieldPath, 0>> seen;
@@ -102,11 +106,9 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
         return WalkResult::advance();
       // SourceExpect's own verifier authenticates authored assertions and the
       // generated range/knownness obligations. They are all diagnostic sinks.
-      if (isa<SourceExpectOp, SourceObserveOp, YieldOp, SourcePredicateOp>(
-              operation) ||
+      if (isa<SourceExpectOp, SourceObserveOp, YieldOp>(operation) ||
           operation->getName().getStringRef() == "scf.yield" ||
           operation->getName().getStringRef() == "scf.if" ||
-          isa<SourceBranchOp>(operation) ||
           detail::isCombinationalHardwareOperation(operation))
         return WalkResult::advance();
       (void)reject(operation);
@@ -206,28 +208,17 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (isa<SourceObserveOp>(user))
         continue;
-      if (isa<SourceBranchOp>(user) ||
-          user->getName().getStringRef() == "scf.if") {
+      if (user->getName().getStringRef() == "scf.if") {
         if (failed(diagnosticBranch(user)))
           return failure();
         continue;
       }
-      if (isa<RuleOp, SourceTransactionOp, SourceMethodOp>(user)) {
-        unsigned argument = index;
-        if (isa<SourceTransactionOp>(user)) {
-          if (index < 2)
-            return reject(user);
-          argument -= 2;
-        } else if (auto method = dyn_cast<SourceMethodOp>(user)) {
-          // A Method declaration's operands bind lexical captures, not authored
-          // hardware call arguments. Its regions put those after formals.
-          argument += method.getFunctionType().getNumInputs();
-        }
+      if (isa<RuleOp>(user)) {
         for (Region &region : user->getRegions()) {
           if (!region.hasOneBlock() ||
-              argument >= region.front().getNumArguments())
+              index >= region.front().getNumArguments())
             return reject(user);
-          if (failed(push(region.front().getArgument(argument), endpoint.path,
+          if (failed(push(region.front().getArgument(index), endpoint.path,
                           user)))
             return failure();
         }
@@ -235,23 +226,26 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (isa<YieldOp>(user) || user->getName().getStringRef() == "scf.yield") {
         Operation *owner = user->getParentOp();
-        if (isa<ModuleOp, SourceMethodOp>(owner))
-          return reject(user);
-        if (auto transaction = dyn_cast<SourceTransactionOp>(owner))
-          if (user->getParentRegion() == &transaction.getGuard())
-            return reject(user);
-        if (!isa<RuleOp, SourceTransactionOp, SourceBranchOp, TableMapOp,
-                 TableMatchOp>(owner) &&
+        if (auto sampled = sampledRules.find(owner); sampled != sampledRules.end()) {
+          const auto &view = sampled->second;
+          // A guard owns the raw half of its verified check pair. A selected
+          // diagnostic branch can use an observer without admitting a Rule.
+          if (index >= view.checkBase) {
+            uint64_t offset = index - view.checkBase;
+            if (offset % 2 == 0 && offset / 2 < view.controls.size()) {
+              auto kind = view.controls[offset / 2].kind;
+              if (kind == detail::SampledControlKind::CallableGuard ||
+                  kind == detail::SampledControlKind::OrderedGuard)
+                return reject(user);
+            }
+          }
+        }
+        if (!isa<RuleOp, TableMapOp, TableMatchOp>(owner) &&
             owner->getName().getStringRef() != "scf.if")
           return reject(user);
         if (index >= owner->getNumResults())
           return reject(user);
         if (failed(push(owner->getResult(index), endpoint.path, user)))
-          return failure();
-        continue;
-      }
-      if (isa<SourcePredicateOp>(user)) {
-        if (failed(push(user->getResult(0), {}, user)))
           return failure();
         continue;
       }
@@ -387,9 +381,6 @@ LogicalResult payEffectMetadata(
   }
   return success();
 }
-// Only statement arms extend a callable body; the shared placement walk is
-// detail::sourceEffectCallable, defined with the observation grammar in the
-// operations layer.
 int compareCheckWithinRegistration(DictionaryAttr lhs, DictionaryAttr rhs) {
   for (StringRef key : {"check", "obligation"})
     if (int order =
@@ -398,19 +389,6 @@ int compareCheckWithinRegistration(DictionaryAttr lhs, DictionaryAttr rhs) {
   return 0;
 }
 } // namespace
-// The observation grammar (structure, spec and module identity duplicates)
-// lives in the operations layer (ACIRModuleOps.cpp) so the native verifiers
-// keep it; this tier keeps the source-placement path-width predicate the
-// native verifier used to run with empty bindings, now under the caller's
-// actual bindings (B2 step-2 design r7 diagnostic-site move).
-LogicalResult detail::verifySourceObservationWidths(
-    const HardwareAnalysis &analysis, SourceObserveOp observe,
-    const HardwareBindings &bindings) {
-  if (!detail::sourceEffectCallable(observe))
-    return success();
-  return predicate(analysis, observe->getOperand(0), bindings, observe);
-}
-
 #include "HardwareTransactionReturns.inc"
 
 LogicalResult detail::verifyRoutedRegistration(
@@ -545,6 +523,44 @@ LogicalResult detail::verifyRoutedRegistration(
   return success();
 }
 
+LogicalResult detail::verifySourceEffectSpan(
+    const HardwareAnalysis &analysis, DictionaryAttr sourceOwner,
+    ArrayAttr invocation, DictionaryAttr location, Operation *site,
+    const std::function<LogicalResult(uint64_t, Operation *)> &debit) {
+  auto error = [&] { return site->emitOpError(); };
+  auto reference = site->getAttr("ac.source_site");
+  if (!reference) {
+    if (location.getAs<StringAttr>("path") != sourceOwner.getAs<StringAttr>("path"))
+      return error() << "source effect span must match logical owner SourceOwner";
+    return success();
+  }
+  StringRef kind;
+  if (auto observation = dyn_cast<SourceObserveOp>(site)) {
+    auto id = observation->getAttrOfType<DictionaryAttr>("ac.observation_id");
+    if (id && id.get("flattened_owner"))
+      kind = "ac.observe";
+  } else if (auto assertion = dyn_cast<SourceExpectOp>(site);
+             assertion && assertion.getKind() == "assert") {
+    kind = "ac.expect";
+  }
+  auto index = dyn_cast<DenseI32ArrayAttr>(reference);
+  if (kind.empty() || !invocation.empty() || !index ||
+      failed(payEffectMetadata(reference, site, debit)))
+    return error() << "authored source reference requires a flattened effect";
+  auto package = analysis.getPackage();
+  auto records = package->getAttrOfType<ArrayAttr>(sourceSitesAttr);
+  auto authored = lookupAuthoredSiteLocation(records, index, kind);
+  if (!authored || authoredSiteSpan(authored) != location)
+    return error() << "flattened effect span must equal its authored source reference";
+  auto lexicalOwner = cast<DictionaryAttr>(cast<ArrayAttr>(records[index[0]])[0]);
+  auto owners = package->getAttrOfType<ArrayAttr>("ac.source_units");
+  if (!owners || (debit && failed(debit(owners.size(), site))) ||
+      !llvm::is_contained(owners, lexicalOwner) ||
+      failed(verifySourceOwner(lexicalOwner, error)))
+    return error() << "flattened effect requires an admitted lexical SourceOwner";
+  return success();
+}
+
 FailureOr<detail::ResolvedSourceEffectOwner> detail::resolveSourceEffectOwner(
     const HardwareAnalysis &analysis, ModuleOp physical,
     const HardwareBindings &physicalBindings, DictionaryAttr registration,
@@ -665,10 +681,9 @@ FailureOr<detail::ResolvedSourceEffectOwner> detail::resolveSourceEffectOwner(
       failed(verifySourceOwner(sourceOwner,
                                [&] { return diagnosticSite->emitOpError(); })))
     return failure();
-  if (location.getAs<StringAttr>("path") !=
-      sourceOwner.getAs<StringAttr>("path"))
-    return diagnosticSite->emitOpError()
-           << "source effect span must match logical owner SourceOwner";
+  if (failed(verifySourceEffectSpan(analysis, sourceOwner, invocation, location,
+                                    diagnosticSite, debit)))
+    return failure();
   return std::move(result);
 }
 
@@ -712,8 +727,6 @@ detail::definitionSourceChecks(const HardwareAnalysis &analysis,
   if (definition->getNumRegions() != 1 || !definition.getBody().hasOneBlock())
     return definition.emitOpError()
            << "source checks require one definition graph block";
-  if (failed(verifyObserverUses(analysis, definition, bindings, budget)))
-    return failure();
   SmallVector<HardwareCheckBinding> result;
   // Keep registration ordering once per registration. IDs within a group
   // have already proved that registration and compare only the remaining
@@ -876,6 +889,8 @@ detail::definitionSourceChecks(const HardwareAnalysis &analysis,
                         pathResult});
     }
   }
+  if (failed(verifyObserverUses(analysis, definition, bindings, sampledRules, budget)))
+    return failure();
   for (auto expect : definition.getBody().front().getOps<SourceExpectOp>()) {
     if (failed(detail::verifySourceExpectOperation(analysis, expect, bindings)))
       return failure();
@@ -1035,39 +1050,23 @@ LogicalResult verifySourceExpectOperation(const HardwareAnalysis &analysis,
                                           SourceExpectOp expect,
                                           const HardwareBindings &bindings) {
   auto error = [&] { return expect.emitOpError(); };
-  auto *parent = detail::sourceEffectCallable(expect);
-  bool source = parent != nullptr;
-  if (!source)
-    parent = expect->getParentOp();
-  if (source) {
-    if (expect.getKind() != "assert" || expect->hasAttr("ac.check_id") ||
-        expect->hasAttr("ac.observation_id") || !expect.getSampling().empty())
-      return error()
-             << "source assertion requires statement Method/transaction "
-                "body placement, assert kind, no sampling and no final "
-                "identity";
-    if (failed(verifySourceEffectMetadata(
-            expect->getAttrOfType<DictionaryAttr>("occurrence"),
-            expect.getLocationAttr(), parent->getParentOp(), error)))
-      return failure();
-  } else {
-    if (!isa<ModuleOp>(parent) ||
-        !llvm::is_contained(
-            ArrayRef<StringRef>{"assert", "range", "guard_known"},
-            expect.getKind()))
-      return error() << "check requires module placement and known kind";
-    if (failed(verifyCheckID(
-            expect->getAttrOfType<DictionaryAttr>("ac.check_id"), error)) ||
-        failed(verifySourceSpan(expect.getLocationAttr(), error)))
-      return failure();
-  }
+  if (!isa_and_nonnull<ModuleOp>(expect->getParentOp()) ||
+      !llvm::is_contained(
+          ArrayRef<StringRef>{"assert", "range", "guard_known"}, expect.getKind()))
+    return error() << "check requires module placement and known kind";
+  if (failed(verifyCheckID(
+          expect->getAttrOfType<DictionaryAttr>("ac.check_id"), error)) ||
+      failed(verifySourceSpan(expect.getLocationAttr(), error)))
+    return failure();
   if (expect->hasAttr("ac.message") &&
       !expect->getAttrOfType<StringAttr>("ac.message"))
     return error() << "source check message must be a static string";
-  auto contract = analysis.getPackage()->getAttrOfType<IntegerAttr>("ac.routed_contract");
-  bool events = contract && contract.getInt() == 7;
-  if (events ? (expect.getKind() == "guard_known" ? expect.getSampling().empty() : !expect.getSampling().empty()) :
-      expect.getSampling().size() != (expect.getKind() == "guard_known" ? 2u : 0u))
+  auto sampling = expect.getSampling();
+  bool validSampling = expect.getKind() == "guard_known"
+      ? sampling.size() == 2 ||
+            (!sampling.empty() && usesNamedHardwareDomains(analysis.getPackage()))
+      : sampling.empty();
+  if (!validSampling)
     return error() << "guard_known requires clock/reset sampling operands; "
                       "assert/range require no sampling operands";
   for (Value pin : expect.getSampling())
@@ -1209,19 +1208,22 @@ HardwareAnalysis::verifyDefinitionSourceChecks(ModuleOp definition) const {
 }
 
 FailureOr<HardwareSourceCheckPlan>
-HardwareAnalysis::getSourceCheckPlan(HardwareSourceCheckLimits limits) const {
-  return detail::buildSourceCheckPlan(*this, limits);
+HardwareAnalysis::getSourceCheckPlan(
+    HardwareSourceCheckLimits limits,
+    HardwareOccurrenceInventory inventory) const {
+  return detail::buildSourceCheckPlan(
+      *this, limits, detail::PackageStagePolicy::hardware(), inventory);
 }
 
 LogicalResult HardwareAnalysis::verifySourceCheckPlan(
-    const HardwareSourceCheckPlan &plan,
-    HardwareSourceCheckLimits limits) const {
+    const HardwareSourceCheckPlan &plan, HardwareSourceCheckLimits limits,
+    HardwareOccurrenceInventory inventory) const {
   if (!package)
     return failure();
   // Recompute from current SSA, attributes and bindings; no saved plan grants
   // authority to an edited package or a removed check/commit endpoint.
   HardwareAnalysis current(package);
-  auto fresh = current.getSourceCheckPlan(limits);
+  auto fresh = current.getSourceCheckPlan(limits, inventory);
   if (failed(fresh))
     return failure();
   auto mismatch = [&] {
@@ -1229,6 +1231,7 @@ LogicalResult HardwareAnalysis::verifySourceCheckPlan(
            << "source check plan differs from current hardware package";
   };
   if (plan.resetSemantics != fresh->resetSemantics ||
+      plan.managedSampling != fresh->managedSampling ||
       plan.bindings.size() != fresh->bindings.size() ||
       plan.owners.size() != fresh->owners.size() ||
       plan.checks.size() != fresh->checks.size() ||

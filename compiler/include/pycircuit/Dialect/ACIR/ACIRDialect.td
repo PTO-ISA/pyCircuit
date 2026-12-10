@@ -3,8 +3,13 @@ include "mlir/IR/DialectBase.td"
 def ACIR_Dialect : Dialect {
   let name = "ac";
   let cppNamespace = "::acir::ac";
-  let summary = "pycircuit common hardware architecture dialect";
+  let summary = "pyCircuit source and common hardware architecture dialect";
   let description = [{
+    The ac.source.* operations describe one Python source unit, preserving
+    module declarations, resource identities, and ordered rules and methods.
+    Linking translates this vocabulary into GFIR. Source units use the common
+    ACIR value operations and types.
+
     Hardware modules form a hierarchy of reusable definitions and fixed
     instances. Typed SSA values are wires: module inputs, instance results,
     internal connections and module outputs carry the same hardware types.
