@@ -833,8 +833,13 @@ LogicalResult BehavioralEmitter::emitWires(
                                                          : &definition.wires[lookup->second]);
     if (failed(value))
       return failure();
+    // A direct Table read refers to committed storage for this evaluation.
+    // Prepared results and public ports still take their own snapshots.
+    const bool committedTable =
+        wire.state && isa<ac::TableType>(wire.type) &&
+        isa<ac::TableType>(wire.endpoint.value.getType());
     const bool borrow =
-        recordField(definition, wire, instancePrefix).has_value() ||
+        committedTable || recordField(definition, wire, instancePrefix).has_value() ||
         (groupSelects && forwardedBits(definition, index).has_value()) ||
         (isa<ac::TableType>(wire.type) &&
          isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
