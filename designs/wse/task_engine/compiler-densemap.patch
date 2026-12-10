@@ -1,0 +1,18 @@
+diff --git a/compiler/lib/Compiler/StructuredTransactionClosure.cpp b/compiler/lib/Compiler/StructuredTransactionClosure.cpp
+index a84caf3a..d46cb25a 100644
+--- a/compiler/lib/Compiler/StructuredTransactionClosure.cpp
++++ b/compiler/lib/Compiler/StructuredTransactionClosure.cpp
+@@ -28,10 +28,10 @@ struct Occurrence {
+   Occurrence *parent = nullptr;
+   StringAttr instanceName;
+   ArrayAttr observationOwner;
+-  DenseMap<Value, Occurrence *> receivers;
+-  DenseMap<Value, ScopedValue> aliases;
++  DenseMap<Value, Occurrence *> receivers{};
++  DenseMap<Value, ScopedValue> aliases{};
+   IRMapping graph;
+-  DenseMap<StringAttr, StringAttr> names;
++  DenseMap<StringAttr, StringAttr> names{};
+ };
+
+ // Localize storage and graph values in one domain before expanding ordered

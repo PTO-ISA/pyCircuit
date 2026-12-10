@@ -1,0 +1,45 @@
+flowchart TB
+    HOST["仿真驱动 / 任务提交者<br/>提交任务和初始数据，检查结果"]
+
+    subgraph MESH["Mesh：连接整个 3×3 NoC"]
+        ALIGN["AlignDomain ×1 · align.py<br/>记录成员报到；全组到齐后发出 release<br/>建立共同时间原点；管理准备窗口和轮次退出"]
+        NODE["Node ×9<br/>保存任务、报到并等待开始<br/>登记接收、准备发送、写入接收缓冲区<br/>计量有效字节，报告本节点完成"]
+        EXPECT["ExpectedBytes ×9<br/>由发送数量和落点计算预期远端字节数<br/>用于核对任务的接收目标"]
+        CAL["CalReg ×9<br/>根据共同时间、已安装时隙和发送数量<br/>决定本节点本拍允许处理哪个输入"]
+        ROUTER["Router ×9<br/>选择输入；检查预约和下游空间<br/>按路由位图转发、复制及产生本地落地请求"]
+        QUEUE["链路 Queue ×24<br/>缓存完整数据包，模拟链路延迟<br/>每条有向链路独立排队"]
+        RESOLVE["ResolveReservations ×1<br/>汇总预约失败和接收校验错误<br/>无错时允许收发；出错时全网停止传输"]
+        OCC["NetworkOccupancy ×1<br/>累计实际入队数减实际出队数<br/>判断网络是否排空，包含尚在延迟中的包"]
+
+        NODE -->|"报到 report；本节点完成 done"| ALIGN
+        ALIGN -->|"release 开始通知；retire 轮次退出"| NODE
+        ALIGN -->|"域状态、共同 tick"| CAL
+        NODE -->|"保留的发送数量"| CAL
+        NODE -->|"发送数量、路由落点"| EXPECT
+        EXPECT -->|"预期远端字节数"| NODE
+        NODE ==>|"待发送数据包"| ROUTER
+        CAL -->|"本拍输入许可 slot"| ROUTER
+        ROUTER ==>|"待入队数据包"| QUEUE
+        QUEUE ==>|"到达邻居 Router 的数据包"| ROUTER
+        ROUTER ==>|"候选本地落地数据"| NODE
+        ROUTER -->|"候选收发动作、预约错误"| RESOLVE
+        NODE -->|"任务或接收校验错误"| RESOLVE
+        ALIGN -->|"已锁存故障"| RESOLVE
+        RESOLVE -->|"实际发送、接收写入许可；故障"| NODE
+        RESOLVE -->|"实际入队、出队许可"| QUEUE
+        RESOLVE -->|"实际入队、出队事件"| OCC
+        RESOLVE -->|"故障锁存"| ALIGN
+        OCC -->|"network_empty"| ALIGN
+    end
+
+    HOST -->|"TaskRequest"| NODE
+    NODE -->|"任务状态、完成、接收数据"| HOST
+
+    classDef control fill:#e8f5e9,stroke:#388e3c,color:#111;
+    classDef data fill:#e3f2fd,stroke:#1976d2,color:#111;
+    classDef check fill:#fff3e0,stroke:#f57c00,color:#111;
+    classDef host fill:#f5f5f5,stroke:#616161,color:#111;
+    class ALIGN,CAL control;
+    class NODE,ROUTER,QUEUE data;
+    class EXPECT,RESOLVE,OCC check;
+    class HOST host;

@@ -1,0 +1,165 @@
+diff --git a/compiler/lib/Compiler/BehavioralEmitCpp.cpp b/compiler/lib/Compiler/BehavioralEmitCpp.cpp
+index a188de2d..d5ef026f 100644
+--- a/compiler/lib/Compiler/BehavioralEmitCpp.cpp
++++ b/compiler/lib/Compiler/BehavioralEmitCpp.cpp
+@@ -1611,8 +1611,14 @@ BehavioralEmitter::graphWire(Value value,
+     return failure();
+   if (isa<ac::TableType>(value.getType())) {
+     unsigned index = values->second.front();
+-    if (!available || llvm::is_contained(*available, index))
++    if (!available)
+       return wireName(index);
++    // A Table of records has one dependency wire per logical row field,
++    // each carrying the same packed Table representation. A projected lookup
++    // may depend on a later field rather than the first wire.
++    for (unsigned candidate : values->second)
++      if (llvm::is_contained(*available, candidate))
++        return wireName(candidate);
+     return graphType(definition.wires[index], tableWireTypes) + "::unknown()";
+   }
+   auto type = typedWire(value.getType(), site);
+diff --git a/tests/compiler/lit/CodeGen/behavioral_table_record_projection.mlir b/tests/compiler/lit/CodeGen/behavioral_table_record_projection.mlir
+new file mode 100644
+index 00000000..3c071f55
+--- /dev/null
++++ b/tests/compiler/lit/CodeGen/behavioral_table_record_projection.mlir
+@@ -0,0 +1,39 @@
++// A dynamic read of Table<Record> must retain every committed record field.
++// RUN: %pycircuit_opt %s --gfir-verify -o %t.gfir
++// RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
++// RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
++// RUN: %pycircuit_emit %t.hwir --target cpp > %t.final.json
++// RUN: for kind in behavior final; do %python %inputs/unpack_bundle.py %t.$kind.json %t.$kind || exit; done
++// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; for kind in behavior final; do %cxx -std=c++20 -pthread -I%include -I%t.$kind %inputs/behavioral_table_record_projection.cpp @%t.$kind/sources.rsp "$RTLIB" -o %t.$kind.exe || exit; %t.$kind.exe || exit; done
++// RUN: %pycircuit_emit %t.hwir --target verilog --format source --rtl-mode physical > %t.sv
++// RUN: %iverilog -g2012 -s tb -o %t.vvp %t.sv %include/verilog/dff.v %include/verilog/dffe.v %inputs/behavioral_table_record_projection.sv
++// RUN: %vvp %t.vvp
++// REQUIRES: rtl-four-state-parameter-types
++
++#four = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<4>}}>
++!Packet = !ac.struct<"behavioral_table_record_projection.Packet">
++!Rows = !ac.table<[#four], !Packet>
++module attributes {gfir.contract = 1 : i64} {
++  ac.struct "behavioral_table_record_projection.Packet" fields [{name = "tag", type = !ac.bits<8>}, {name = "data", type = !ac.bits<32>}]
++  gfir.module @behavioral_table_record_projection.Buffer(%write: !ac.bits<1>, %index: !ac.bits<2>, %data: !Packet) -> (!Packet)
++      attributes {domains = ["default"], input_names = ["write", "index", "value"], output_names = ["result"], source_owner = {package = "", path = "behavioral_table_record_projection.py"}} {
++    %zero_tag = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !ac.bits<8>
++    %zero_data = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !ac.bits<32>
++    %zero = ac.struct.create(%zero_tag, %zero_data) : (!ac.bits<8>, !ac.bits<32>) -> !Packet
++    %initial = "ac.table.splat"(%zero) {shape = [#four]} : (!Packet) -> !Rows
++    gfir.var @entries init %initial : !Rows
++    gfir.rule @update(%enabled = %write : !ac.bits<1>, %address = %index : !ac.bits<2>, %packet = %data : !Packet) -> () {
++      gfir.if %enabled : !ac.bits<1> -> () {
++        gfir.write @entries[%address : !ac.bits<2>], %packet : !Packet
++        gfir.yield
++      } else {
++        gfir.yield
++      }
++      gfir.yield
++    }
++    %rows = gfir.read @entries : !Rows
++    %selected, %in_range = "ac.table.get"(%rows, %index) : (!Rows, !ac.bits<2>) -> (!Packet, !ac.bits<1>)
++    gfir.yield %selected : !Packet
++  }
++  gfir.root @behavioral_table_record_projection.Buffer kind "module" {domains = [{clock = {generated = "pyc_clk"}, edge = "rising", name = "default", reset = {generated = "pyc_rst"}}]}
++}
+diff --git a/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.cpp b/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.cpp
+new file mode 100644
+index 00000000..8022c8b6
+--- /dev/null
++++ b/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.cpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#include "pycircuit_system.hpp"
++
++#include <array>
++#include <stdexcept>
++
++using Packet = behavioral_table_record_projection::Packet;
++
++template <unsigned Width> auto known(unsigned value) {
++  return gfsim::wire<gfsim::Bits<Width>>::known(gfsim::Bits<Width>{value});
++}
++
++int main() {
++  pyc_dut dut;
++  dut.system().Build();
++  dut.system().Reset();
++  pyc_dut::Inputs pins{};
++  pins.write = known<1>(0);
++  pins.index = known<2>(0);
++  pins.value = decltype(pins.value)::known(Packet{});
++  auto sample = [&](bool high) {
++    pins.pyc_7079635f636c6b = known<1>(high);
++    dut.drive(pins);
++    if (dut.system().Step() != gfsim::SimStepResult::Running)
++      throw std::runtime_error("record table sampling failed");
++    return dut.sample().result;
++  };
++  pins.pyc_7079635f727374 = known<1>(1);
++  sample(false);
++  sample(true);
++  pins.pyc_7079635f727374 = known<1>(0);
++
++  std::array<Packet, 4> expected{};
++  auto check = [&](const auto &actual, const Packet &wanted) {
++    if (!actual.isFullyKnown() || actual.value().tag != wanted.tag ||
++        actual.value().data != wanted.data)
++      throw std::runtime_error("indexed read lost a committed record field");
++  };
++  for (unsigned step = 0; step < 12; ++step) {
++    const unsigned index = (step * 3) % 4;
++    Packet next{};
++    next.tag = gfsim::Bits<8>{0x11 + step};
++    next.data = gfsim::Bits<32>{0x12340000 + step * 0x1011};
++    pins.index = known<2>(index);
++    pins.value = decltype(pins.value)::known(next);
++    pins.write = known<1>(1);
++    check(sample(false), expected[index]);
++    check(sample(true), expected[index]);
++    expected[index] = next;
++    pins.write = known<1>(0);
++    check(sample(false), expected[index]);
++  }
++  // Read every retained row without another write or rising edge.
++  for (unsigned index = 0; index < 4; ++index) {
++    pins.index = known<2>(index);
++    check(sample(false), expected[index]);
++  }
++}
+diff --git a/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.sv b/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.sv
+new file mode 100644
+index 00000000..d32a5d2e
+--- /dev/null
++++ b/tests/compiler/lit/CodeGen/Inputs/behavioral_table_record_projection.sv
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-3-Clause
++module tb;
++  logic clk = 0, reset = 1, write = 0;
++  logic [1:0] index = 0;
++  logic [39:0] value = 0;
++  wire [39:0] result;
++  logic [39:0] expected[4];
++  pyc_root dut(.pyc_7079635f636c6b(clk), .pyc_7079635f727374(reset),
++               .write, .index, .value, .result);
++  initial begin
++    for (int row = 0; row < 4; ++row) expected[row] = 0;
++    #1; clk = 1; #1; clk = 0; reset = 0;
++    for (int step = 0; step < 12; ++step) begin
++      index = 2'((step * 3) % 4);
++      value = {8'(8'h11 + step), 32'(32'h12340000 + step * 32'h1011)};
++      write = 1;
++      #1;
++      if (result !== expected[index]) $fatal(1, "pre-edge record differs");
++      clk = 1;
++      expected[index] = value;
++      #1; clk = 0; write = 0; #1;
++      if (result !== expected[index]) $fatal(1, "record field update lost");
++    end
++    for (int row = 0; row < 4; ++row) begin
++      index = 2'(row); #1;
++      if (result !== expected[row]) $fatal(1, "retained row differs");
++    end
++    $finish;
++  end
++endmodule

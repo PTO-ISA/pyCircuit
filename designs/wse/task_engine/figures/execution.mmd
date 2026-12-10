@@ -1,0 +1,25 @@
+---
+config:
+  layout: dagre
+---
+flowchart TD
+    A["Node：等待并接收本轮任务"] --> B["Node：保存任务，向 AlignDomain 报到"]
+    B --> C{"AlignDomain：九个成员是否全部到齐？"}
+    C -->|"未到齐"| W["已报到的 Node 等待"]
+    W --> C
+    C -->|"到齐"| D["AlignDomain：发出 release，建立共同 tick=0"]
+    D --> E["Node：递增本地 epoch，登记接收范围和预期字节数"]
+    E --> F["Node：在准备窗口内完成发送描述符入队"]
+    F --> G["CalReg：到达对应时隙，给出本拍输入许可"]
+    G --> H["Router：选择数据包，计算转发与落地动作"]
+    H --> I{"ResolveReservations：预约及接收校验是否通过？"}
+    I -->|"失败"| X["全网停止传输；锁存故障；Node 进入失败状态"]
+    I -->|"通过"| J["Queue：包进入链路并经过规定延迟<br/>目的 Node：实际写入接收缓冲区并计量"]
+    J --> K{"Node：本节点发送排空且预期接收完成？"}
+    K -->|"尚未完成"| G
+    K -->|"完成"| L["Node：报告 done，保留接收上下文"]
+    L --> P{"AlignDomain：全部 Node 完成<br/>且 NetworkOccupancy 确认网络排空？"}
+    P -->|"尚未满足"| Q["完成的 Node 等待；其余在途传输继续"]
+    Q --> P
+    P -->|"满足"| R["AlignDomain：发出 retire，随后清空报到记录"]
+    R --> S["Node：返回接收任务状态，等待下一轮"]

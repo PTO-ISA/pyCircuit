@@ -1,0 +1,5 @@
+# Max four-word source0 descriptor; source7 sends zero words.
+# Source0 lands at self0, intermediate1, and leaves2/4; final offset is31.
+# round node route tx_count dst_base word0 word1 word2 word3
+1 0 0x33f 4 28 0xdeadbeef 0x80000001 0x12345678 0xffffffff
+1 7 0x2a880 0 0 0 0 0 0

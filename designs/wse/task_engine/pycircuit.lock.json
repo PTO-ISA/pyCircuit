@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/PTO-ISA/pyCircuit",
+  "revision": "8aa4166f094c7cb3b0f3963637d6d035a9a09168",
+  "pull_request": 443,
+  "patches": [
+    "compiler-densemap.patch",
+    "compiler-table-projection.patch"
+  ],
+  "note": "Historical tested compiler dependency. Patches are reproduction inputs, not applied to the wse-model branch compiler."
+}
