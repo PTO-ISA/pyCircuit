@@ -1609,12 +1609,82 @@ BehavioralEmitter::graphWire(Value value,
   auto values = definition.valueWires.find(value);
   if (values == definition.valueWires.end())
     return failure();
-  if (isa<ac::TableType>(value.getType())) {
-    unsigned index = values->second.front();
-    if (!available || llvm::is_contained(*available, index))
-      return wireName(index);
-    return graphType(definition.wires[index], tableWireTypes) + "::unknown()";
-  }
+  auto canRead = [&](unsigned index) {
+    return !available || llvm::is_contained(*available, index);
+  };
+  auto assembleTable = [&](ac::TableType table, ArrayRef<unsigned> aliases,
+                           unsigned prefixLength) -> FailureOr<std::string> {
+    SmallVector<unsigned> fields;
+    for (unsigned candidate : aliases)
+      if (canRead(candidate))
+        fields.push_back(candidate);
+    auto type = graphType(definition.wires[aliases.front()], tableWireTypes);
+    if (fields.empty())
+      return type + "::unknown()";
+    const auto &first = definition.wires[fields.front()];
+    if (fields.size() == 1 || isa<BlockArgument>(value) || first.state ||
+        first.fifoQuery || first.ruleResult || first.memory)
+      return wireName(fields.front());
+
+    // Each computed carrier can contain just its demanded row field. Copy
+    // that field from its own carrier, respecting the packed row order at
+    // every nested Table in the field path.
+    auto size = analysis.getTableSize(table, {}, site);
+    if (failed(size))
+      return failure();
+    std::string expression;
+    llvm::raw_string_ostream out(expression);
+    out << "[&]() { auto pyc_table = " << type << "::unknown(); "
+        << "for (std::size_t pyc_row = 0; pyc_row < " << *size
+        << "; ++pyc_row) { ";
+    for (unsigned field : fields) {
+      auto copyField = [&](auto &&copy, Type row, ArrayRef<StringAttr> path,
+                           const std::string &base, unsigned depth) -> LogicalResult {
+        auto leaves = analysis.getLeaves(row, {}, site);
+        if (failed(leaves))
+          return failure();
+        auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
+          return path.size() >= item.path.size() &&
+                 path.take_front(item.path.size()) == ArrayRef(item.path);
+        });
+        if (leaf == leaves->end())
+          return site->emitOpError("unresolved behavioral Table row field");
+        const auto low = base.empty() ? std::to_string(leaf->low)
+                                      : base + " + " + std::to_string(leaf->low);
+        if (path.size() == leaf->path.size()) {
+          out << "pyc_table.element(pyc_row).assignSlice(" << low
+              << ", pyc_behavior::slice<" << leaf->width << ">("
+              << pack(wireName(field) + ".element(pyc_row)") << ", " << low << ")); ";
+          return success();
+        }
+        auto nested = dyn_cast<ac::TableType>(leaf->type);
+        if (!nested)
+          return site->emitOpError("unresolved nested behavioral Table row field");
+        auto count = analysis.getTableSize(nested, {}, site);
+        auto width = analysis.getPackedWidth(nested.getElementType(), {}, site);
+        if (failed(count) || failed(width))
+          return failure();
+        const auto lane = "pyc_lane_" + std::to_string(depth);
+        out << "for (std::size_t " << lane << " = 0; " << lane << " < "
+            << *count << "; ++" << lane << ") { ";
+        if (failed(copy(copy, nested.getElementType(), path.drop_front(leaf->path.size()),
+                        low + " + (" + std::to_string(*count - 1) + " - " + lane +
+                            ") * " + std::to_string(*width),
+                        depth + 1)))
+          return failure();
+        out << "} ";
+        return success();
+      };
+      if (failed(copyField(copyField, table.getElementType(),
+                           ArrayRef(definition.wires[field].endpoint.path).drop_front(prefixLength),
+                           "", 0)))
+        return failure();
+    }
+    out << "} return pyc_table; }()";
+    return expression;
+  };
+  if (auto table = dyn_cast<ac::TableType>(value.getType()))
+    return assembleTable(table, values->second, 0);
   auto type = typedWire(value.getType(), site);
   if (failed(type))
     return failure();
@@ -1623,12 +1693,37 @@ BehavioralEmitter::graphWire(Value value,
     return definition.wires[a].low > definition.wires[b].low;
   });
   SmallVector<std::string> fields;
-  for (unsigned at : ordered) {
-    const auto &field = definition.wires[at];
-    if (available && !llvm::is_contained(*available, at))
+  for (size_t first = 0; first < ordered.size();) {
+    unsigned index = ordered[first];
+    const auto &field = definition.wires[index];
+    size_t end = first + 1;
+    if (auto table = dyn_cast<ac::TableType>(field.type)) {
+      // Row aliases of a Table field occupy one packed slice of the Struct.
+      while (end < ordered.size() && definition.wires[ordered[end]].low == field.low)
+        ++end;
+      if (end != first + 1) {
+        auto leaves = analysis.getLeaves(value.getType(), {}, site);
+        if (failed(leaves))
+          return failure();
+        auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
+          return item.low == field.low;
+        });
+        if (leaf == leaves->end())
+          return site->emitOpError("unresolved behavioral Struct Table field");
+        auto packedTable = assembleTable(table, ArrayRef(ordered).slice(first, end - first),
+                                         leaf->path.size());
+        if (failed(packedTable))
+          return failure();
+        fields.push_back(pack(*packedTable));
+        first = end;
+        continue;
+      }
+    }
+    if (!canRead(index))
       fields.push_back(carrier(field.width) + "::unknown()");
     else
-      fields.push_back(isa<ac::TableType>(field.type) ? pack(wireName(at)) : wireName(at));
+      fields.push_back(isa<ac::TableType>(field.type) ? pack(wireName(index)) : wireName(index));
+    first = end;
   }
   return unpack(*type, concatenate(fields));
 }
