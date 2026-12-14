@@ -1,0 +1,301 @@
+#include "statistics.hpp"
+#include "swimlanes.hpp"
+#include <array>
+#include <bit>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <source_location>
+
+namespace {
+using namespace fixture;
+using gfsim::Bits;
+using Command = align::CalendarCommand;
+template <unsigned W> auto known(unsigned value) {
+  return gfsim::wire<Bits<W>>::known(Bits<W>{value});
+}
+template <class Wire>
+auto value(const Wire &w,
+           std::source_location where = std::source_location::current()) {
+  check(w.isFullyKnown(),
+        "unknown output at driver line " + std::to_string(where.line()));
+  return w.value();
+}
+struct Simulation {
+  pyc_dut dut;
+  Inputs pins{};
+  Mask cycles = 0;
+  std::array<unsigned, 8> epochs{};
+  Simulation() {
+    dut.system().Build();
+    dut.system().Reset();
+    for (auto port : requests)
+      pins.*port = decltype(pins.task0)::known({});
+  }
+  void reset() {
+    epochs.fill(0);
+    pins.pyc_7079635f727374 = known<1>(1);
+    pins.command = decltype(pins.command)::known({});
+    sample();
+    commit();
+    pins.pyc_7079635f727374 = known<1>(0);
+  }
+  void edge(bool high) {
+    pins.pyc_7079635f636c6b = known<1>(high);
+    dut.drive(pins);
+    check(dut.system().Step() == gfsim::SimStepResult::Running,
+          "simulation step failed");
+  }
+  Outputs sample() {
+    edge(false);
+    return dut.sample();
+  }
+  void commit() {
+    edge(true);
+    ++cycles;
+  }
+  void issue(Command cmd) {
+    pins.command = decltype(pins.command)::known(cmd);
+    check(!value(sample().result_1).faults.value(), "command rejected");
+    commit();
+    pins.command = decltype(pins.command)::known({});
+  }
+  void install(unsigned opcode, const Image &image) {
+    Command cmd{};
+    cmd.opcode = Bits<3>{opcode};
+    cmd.kind = Bits<2>{1};
+    for (unsigned n = 0; n < nodes; ++n) {
+      unsigned index = 0;
+      for (auto [start, window] : image.windows[n]) {
+        cmd.node = Bits<6>{n};
+        cmd.index = Bits<6>{index++};
+        cmd.window = {Bits<32>{start}, Bits<32>{window.duration},
+                      Bits<6>{window.source}, Bits<5>{window.ports}};
+        issue(cmd);
+      }
+    }
+    cmd.kind = Bits<2>{2};
+    cmd.schedule = {Bits<nodes>{image.members}, Bits<32>{image.arm},
+                    Bits<32>{image.deadline}};
+    issue(cmd);
+  }
+};
+
+types::TaskRequest request(const Round &r, unsigned n) {
+  auto &t = r.tasks[n];
+  return {Bits<1>{1},
+          Bits<3>{r.opcode},
+          Bits<3>{r.operation},
+          Bits<3>{r.dtype},
+          Bits<2 * nodes>{static_cast<Mask>(t.route),
+                          static_cast<Mask>(t.route >> 64)},
+          Bits<32>{t.src},
+          Bits<32>{t.dst},
+          Bits<32>{t.rows},
+          Bits<32>{t.bytes},
+          Bits<32>{t.src_stride},
+          Bits<32>{t.dst_stride},
+          Bits<32>{t.base},
+          Bits<32>{t.capacity},
+          Bits<32>{r.expected[n]}};
+}
+
+void run_round(Simulation &sim, const Round &r, const Image &image,
+               Swimlanes *lanes, bool fail = false) {
+  Trace trace(r, image);
+  std::array<Monitor, nodes> monitors{};
+  Statistics stats;
+  auto &epoch = sim.epochs[r.opcode];
+  Command launch{};
+  launch.kind = Bits<2>{3};
+  launch.opcode = Bits<3>{r.opcode};
+  unsigned next_epoch = epoch == 255 ? 1 : epoch + 1;
+  if (lanes)
+    lanes->begin(sim.cycles, r.opcode, next_epoch);
+  sim.issue(launch);
+  Mask accepted = 0, done = 0;
+  unsigned tick = 0;
+  Bits<links> previous{};
+  for (Mask cycle = 0; cycle < Mask{image.deadline} + 3 * nodes + 16; ++cycle) {
+    for (unsigned n = 0; n < nodes; ++n) {
+      bool offer =
+          (r.members & bit(n)) && !(accepted & bit(n)) && cycle >= 3 * n;
+      sim.pins.*requests[n] = decltype(sim.pins.task0)::known(
+          offer ? request(r, n) : types::TaskRequest{});
+    }
+    auto out = sim.sample();
+    auto domain = value(out.result_0);
+    auto net = value(out.result_1);
+    if (net.faults.value()) {
+      unsigned first = std::countr_zero(net.faults.value());
+      auto code = value(out.*statuses[first]).problem.value();
+      const char *reasons[] = {"reservation conflict",
+                               "invalid descriptor",
+                               "stream",
+                               "wrong epoch",
+                               "range",
+                               "segment gap",
+                               "excess bytes",
+                               "overflow"};
+      check(fail && net.faults.value() == bit(1) && code == 4,
+            std::string(domain.tick.value() >= image.deadline ? "timeout"
+                                                              : reasons[code]) +
+                " node=" + std::to_string(first) +
+                " tick=" + std::to_string(domain.tick.value()));
+      for (unsigned hold = 0; hold < 6; ++hold) {
+        check(net.sent == Bits<links>{} && !net.injected.value() &&
+                  !net.delivered.value(),
+              "traffic after fault");
+        sim.commit();
+        auto frozen = sim.sample();
+        net = value(frozen.result_1);
+        auto receiver = value(frozen.*statuses[1]);
+        check(receiver.fault.value() && !receiver.done.value() &&
+                  !receiver.rx_bytes.value() && net.faults.value() == bit(1),
+              "fault not retained");
+      }
+      std::cout << "PASS receive range fault and freeze\n";
+      return;
+    }
+    auto active = domain.pyc_72656c65617365.value();
+    if (active)
+      check(accepted == r.members && domain.seen.value() == r.members &&
+                domain.tick.value() == tick,
+            "misaligned launch or tick");
+    auto event = active ? trace.at(r, tick++) : Event{};
+    check(net.injected.value() == event.injected && net.sent == event.sent &&
+              net.readable == previous &&
+              net.delivered.value() == event.delivered,
+          "traffic mismatch tick=" + std::to_string(domain.tick.value()) +
+              " injected=" + std::to_string(net.injected.value()) +
+              " expected=" + std::to_string(event.injected));
+    previous = net.sent;
+    stats.network(domain, net, image);
+    if (lanes)
+      lanes->network(sim.cycles, domain, net);
+    for (unsigned n = 0; n < nodes; ++n) {
+      auto s = value(out.*statuses[n]);
+      bool accept =
+          s.ready.value() && value(sim.pins.*requests[n]).valid.value();
+      if (accept)
+        accepted |= bit(n);
+      if (!tick && (r.members & bit(n)))
+        check(s.epoch.value() == epoch && !s.rx_posted.value(),
+              "premature epoch or RX");
+      bool inject = net.injected.value() & bit(n);
+      if (lanes)
+        lanes->node(sim.cycles, n, s, accept, inject,
+                    net.delivered.value() & bit(n));
+      stats.node(s, monitors[n], r.tasks[n], inject);
+      monitors[n].observe(s, r.tasks[n], inject, event.landing[n]);
+      if (s.done.value()) {
+        check(s.rx_posted.value() && s.epoch.value() == next_epoch &&
+                  s.rx_bytes.value() == r.expected[n],
+              "premature completion");
+        done |= bit(n);
+      }
+    }
+    if (domain.retire.value()) {
+      check(!fail && tick && done == r.members && net.empty.value(),
+            "premature retirement");
+      if (lanes)
+        lanes->retire(sim.cycles, image);
+      epoch = next_epoch;
+      sim.commit();
+      stats.report(r.opcode, epoch, cycle + 1);
+      return;
+    }
+    sim.commit();
+  }
+  throw std::runtime_error("round timeout");
+}
+
+void check_failure() {
+  Round bad{1, 0, 0, 3};
+  bad.tasks[0] = {0xe, 0, 0, 1, 4, 4, 4};
+  Image image{3, arm, arm + 16};
+  image.windows[0][arm + 1] = {0, 1, 1};
+  image.windows[1][arm + 2] = {0, 16, 1};
+  bad.tasks[1].base = 1;
+  bad.tasks[1].capacity = 4;
+  bad.expected[1] = 4;
+  Simulation sim;
+  sim.reset();
+  sim.install(1, image);
+  run_round(sim, bad, image, nullptr, true);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    if (argc == 2 && std::string(argv[1]) == "--check-fault") {
+      check_failure();
+      return 0;
+    }
+    std::filesystem::path tasks, calendar;
+    const char *output = nullptr;
+    for (int i = 1; i < argc; i += 2) {
+      std::string_view option = argv[i];
+      if (i + 1 < argc && option == "--case" && tasks.empty())
+        tasks = std::filesystem::path(argv[i + 1]) / "workload.tsv";
+      else if (i + 1 < argc && option == "--tasks" && tasks.empty())
+        tasks = argv[i + 1];
+      else if (i + 1 < argc && option == "--calreg" && calendar.empty())
+        calendar = argv[i + 1];
+      else if (i + 1 < argc && option == "--trace" && !output)
+        output = argv[i + 1];
+      else
+        throw std::runtime_error(
+            "usage: wse-task [--case dir | --tasks file] [--calreg file] "
+            "[--trace file.json] | --check-fault");
+    }
+    if (tasks.empty())
+      tasks = "workloads/ffn_allgather/workload.tsv";
+    if (calendar.empty())
+      calendar = tasks.parent_path() / "calreg.tsv";
+    auto rounds = read_tasks(tasks.c_str());
+    auto loads = read_calreg(calendar.c_str());
+    validate_inputs(rounds, loads);
+    std::optional<Swimlanes> lanes;
+    if (output) {
+      check(!std::filesystem::exists(output) ||
+                (!std::filesystem::equivalent(tasks, output) &&
+                 !std::filesystem::equivalent(calendar, output)),
+            "trace would overwrite input");
+      lanes.emplace(output);
+    }
+    auto start = std::chrono::steady_clock::now();
+    Simulation sim;
+    Mask setup_cycles = 0;
+    unsigned load = 0;
+    for (unsigned i = 0; i < rounds.size(); ++i) {
+      if (load < loads.size() && i + 1 == loads[load].first_round) {
+        // The domain locks CalReg until reset. Reload only after retirement.
+        auto before = sim.cycles;
+        sim.reset();
+        for (const auto &[opcode, image] : loads[load].images)
+          sim.install(opcode, image);
+        setup_cycles += sim.cycles - before;
+        ++load;
+      }
+      auto &round = rounds[i];
+      run_round(sim, round, loads[load - 1].images.at(round.opcode),
+                lanes ? &*lanes : nullptr);
+    }
+    if (lanes)
+      lanes->finish();
+    double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    std::cout << "benchmark,wall_seconds," << seconds << ",cycles,"
+              << sim.cycles << ",setup_cycles," << setup_cycles
+              << ",cycles_per_second," << sim.cycles / seconds << '\n';
+    std::cout << "PASS " << rows << "x" << cols << " Calendar, "
+              << rounds.size() << " rounds, CalReg loads=" << loads.size()
+              << '\n';
+  } catch (const std::exception &e) {
+    std::cerr << "FAIL " << e.what() << '\n';
+    return 1;
+  }
+}
