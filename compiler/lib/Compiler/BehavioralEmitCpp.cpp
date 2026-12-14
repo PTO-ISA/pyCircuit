@@ -836,6 +836,8 @@ private:
   bool planFifoWindow(const gfir::StructuredDefinition &definition,
                       SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
+  void planPureWires();
+  void planStablePreparations();
   // These extra root leaves use the ordinary sample graph. They do not add
   // a preparation dependency to the GFIR interface of any module.
   void planRootSampleOutputs(ArrayRef<unsigned> preparation);
@@ -952,6 +954,8 @@ private:
   unsigned nextLoop = 0;
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
+  SmallVector<llvm::BitVector> pureWires;
+  llvm::DenseMap<Operation *, llvm::BitVector> stablePreparations;
   llvm::BitVector rootSampleOutputs;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
@@ -1357,6 +1361,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
   }
   if (isClocked(definition)) {
     out << "private:\n";
+    if (stablePreparations.contains(definition.module))
+      out << "  bool pyc_reuse_prepared = false, pyc_pending_low = false;\n";
     if (memoizedRules.test(index)) {
       const auto &rule = definition.clocked->rules.front();
       if (const auto *whole = wholeInput(definition)) {
@@ -1996,6 +2002,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   groupWorkRemaining.resize(program.definitions.size());
   planNativeTables();
   planPrivatePreparation();
+  planPureWires();
+  planStablePreparations();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
       uint64_t work = wireClosure(definition, {output.wire}).count();
