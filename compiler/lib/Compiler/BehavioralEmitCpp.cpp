@@ -10,10 +10,12 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -837,6 +839,7 @@ private:
                       SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
   void planPureWires();
+  void planHeldLowReuse();
   void planStablePreparations();
   // These extra root leaves use the ordinary sample graph. They do not add
   // a preparation dependency to the GFIR interface of any module.
@@ -957,6 +960,11 @@ private:
   SmallVector<llvm::BitVector> pureWires;
   llvm::DenseMap<Operation *, llvm::BitVector> stablePreparations;
   llvm::BitVector rootSampleOutputs;
+  struct HeldLowPlan {
+    SmallVector<unsigned> stablePorts;
+    llvm::BitVector outputLeaves;
+  };
+  std::optional<HeldLowPlan> heldLow;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
@@ -1925,6 +1933,7 @@ FailureOr<MemoryPortCalls> memoryPortCalls(const gfir::StructuredClocked &plan,
 
 #include "BehavioralPreparation.inc"
 
+#include "BehavioralHeldLow.inc"
 #include "BehavioralRoot.inc"
 
 FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
@@ -2064,6 +2073,10 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     if (failed(emitModule(source, index, inlineWork ? &header : nullptr)))
       return failure();
   }
+  // emitModule has now fixed the sample outputs shared with preparation.
+  planHeldLowReuse();
+  if (heldLow)
+    support << heldLowSupport;
   auto rootGroup = getGroup(program.definitions[program.rootIndex].module);
   if (failed(rootGroup) || failed(emitRoot(**rootGroup, inlineWork)))
     return failure();

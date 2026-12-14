@@ -376,7 +376,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
                         ArrayRef<std::string> inputs,
                         ArrayRef<std::string> outputs,
                         StringRef configure, bool hasChecks, bool observes,
-                        StringRef windowClock, StringRef windowReset) {
+                        StringRef windowClock, StringRef windowReset,
+                        bool enableHeldLowReuse) {
   llvm::raw_string_ostream out(parts.systemHeader);
   out << "#include <gfsim/SimSystem.h>\n#include <stdexcept>\n";
   const bool clockWindow = !windowClock.empty() && !windowReset.empty();
@@ -399,7 +400,7 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
            "&observation_sink_, 0))";
   else
     out << "root_(std::make_shared<pyc_root>(\"root\", &executor_))";
-  if (hasChecks)
+  if (hasChecks || enableHeldLowReuse)
     out << ", system_(*root_)";
   out << " {\n";
   if (observes)
@@ -414,6 +415,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
          "  pyc_dut &operator=(const pyc_dut &) = delete;\n"
          "  // Control-thread access only, between sampling epochs.\n"
          "  void drive(const Inputs &inputs) {\n";
+  if (enableHeldLowReuse)
+    out << "    root_->pyc_before_drive(inputs);\n";
   for (auto &name : inputs)
     out << "    root_->" << name << " = inputs." << name << ";\n";
   out << "  }\n  Outputs sample() const {\n"
@@ -427,6 +430,10 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
   out << "};\n  }\n  gfsim::SimSystem &system() { return system_; }\n"
          "  gfsim::ObservationSlots &observations() { return observations_; "
          "}\n";
+  if (enableHeldLowReuse)
+    out << "#ifdef PYC_GFSIM_HELD_LOW_STATS\n"
+           "  auto heldLowStats() const noexcept { return root_->pyc_low.stats; }\n"
+           "#endif\n";
   if (clockWindow)
     emitClockWindow(out, inputs, windowClock, windowReset);
   out << parts.dutDeclarations;
@@ -446,8 +453,15 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
            "      return gfsim::SimSystem::DescribeFailure(phase);\n    }\n"
            "    pyc_root &root_;\n    gfsim::SimFailureInfo "
            "source_failure_{};\n";
-  else
+  else {
+    if (enableHeldLowReuse)
+      out << "  public:\n    explicit System(pyc_root &root) noexcept : root_(root) {}\n"
+             "  private:\n    bool FinalizeBuild() noexcept override {\n"
+             "      if (OwnsOnly(root_)) root_.pyc_low.phase = pyc_behavior::HeldLow::Phase::Idle;\n"
+             "      return true;\n    }\n"
+             "    pyc_root &root_;\n";
     out << "    bool Precheck() noexcept override { return true; }\n";
+  }
   out << "  };\n"
          "  gfsim::WorkExecutor executor_;\n";
   if (observes)
