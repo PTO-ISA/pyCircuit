@@ -4,10 +4,9 @@ import json
 import sys
 from pathlib import Path
 
-behavior, final = [json.loads(Path(p).read_text()) for p in sys.argv[1:3]]
-assert behavior["source_check_count"] == final["source_check_count"] > 0
-metadata = behavior["port_availability"]
-assert metadata == final["port_availability"], "behavior/final port metadata differs"
+final = json.loads(Path(sys.argv[1]).read_text())
+assert final["source_check_count"] > 0
+metadata = final["port_availability"]
 outputs = metadata["outputs"]
 assert [o["name"] for o in outputs] == [
     "packet",
@@ -22,7 +21,7 @@ controls = [c for c in metadata["controls"] if c.get("role") == "availability"]
 assert len(controls) == 2, controls
 assert {c["wire"] for c in controls} == set(wires[:2]), controls
 assert all(c["direction"] == "output" and c["width"] == 1 for c in controls)
-destination = Path(sys.argv[3])
+destination = Path(sys.argv[2])
 destination.mkdir(parents=True, exist_ok=True)
 macros = list(zip(["PYC_PACKET_VALID", "PYC_PROJECTED_VALID"], wires[:2], strict=True))
 (destination / "availability_ports.hpp").write_text(

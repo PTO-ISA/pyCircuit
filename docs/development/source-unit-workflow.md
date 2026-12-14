@@ -91,50 +91,13 @@ The [compiler pipeline](../architecture/compiler-pipeline.md#ir-stages-and-libra
 maps ACIR, GFIR and final HWIR to their libraries.
 Public `gfir` and `final` targets select GFIR and HWIR respectively.
 
-## Emit behavioral C++ from GFIR
+## Emit C++ and Verilog from verified HWIR
 
-Use the verified `design.gfir.mlir` from a closed `pycircuit link --target gfir`
-package with the native emitter:
-
-```sh
-pycircuit-emit GFIR_DIR/design.gfir.mlir --input-stage gfir --target cpp > behavioral.json
-```
-
-The bundle uses the installed GFSIM Runtime and exposes the generated DUT or
-System interface. The behavioral profile supports FIFO and transactional
-Memory ports with one Rule per direction or port, and state with one writing
-Rule. It diagnoses explicit storage and clock primitives, functional-step
-execution, and indexed writes to nested row fields at this boundary.
-
-Set the generated DUT worker count with `pyc_dut(workers)` or the generated
-System's `--workers`. The emitter batches independent sibling preparations
-with frozen inputs and disjoint instance storage. Workers join before checks
-and commit. Faults retain the serial preparation order. With one worker or
-insufficient independent work, preparation runs on the calling thread.
-
-Pure outputs of the same clocked call can share computations over committed
-state when their input bindings match. A FIFO can consume a prepared Struct
-directly when all fields come from one owned snapshot. Each accepting FIFO
-still takes its own copy before commit.
-
-For eligible combinational roots, `--cpp-entry known-pure` emits a native
-scalar evaluation entry. The ordinary interface can also use native scalar
-and Table evaluation when its inputs are known, with four-state evaluation
-for other inputs. The emitter can reuse the verified indexed-row recovery
-and committed-field projection passes on its working package.
-
-Behavioral replay supports two optional interfaces. For eligible FIFO graphs,
-the generated DUT exposes `runClockWindow` for a sequence of drive rows.
-It previews a validated window of work and still steps each sample through
-System checks and commit. `--cpp-entry observed-replay` exposes
-`pyc_dut::ObservedReplay` for a closed four-state Module without source
-observations. The driver selects output projections and sample indices, and
-failed samples leave their record slots untouched.
-
-The behavioral emitter can invoke the existing GFIR history
-compaction on its working package and uses the native history layout where
-applicable. The explicit `gfir-compact-history-state` and
-`gfir-project-fields` passes provide inspectable GFIR for independent use.
+For a saved GFIR package, use `pycircuit link --from-gfir` as shown above to
+produce the final HWIR file. Pass that file to `pycircuit emit` for either
+target. The native emitter accepts final HWIR only. The independent
+`gfir-compact-history-state` and `gfir-project-fields` passes remain available
+for inspecting GFIR transformations.
 
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For

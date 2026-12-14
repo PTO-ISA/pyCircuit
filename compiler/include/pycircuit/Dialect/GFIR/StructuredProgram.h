@@ -358,10 +358,9 @@ bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &
 bool compactStructuredHistoryState(mlir::ModuleOp package,
                                   const StructuredProgram &program);
 
-/// Export demanded committed fields through private structured calls.
+/// Export demanded fields through private structured calls.
 bool projectStructuredFields(mlir::ModuleOp package,
-                             const StructuredProgram &program,
-                             bool committedStateOnly = false);
+                             const StructuredProgram &program);
 void registerStructuredGFIRPasses();
 
 } // namespace acir::gfir

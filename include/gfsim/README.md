@@ -252,16 +252,6 @@ layout of `wire<T>`.
   verification with its own known-input oracle. Generated `@system`
   verification requires four-state GFSIM.
 - `PYC_GFSIM_SINGLE_EDGE` treats each successful high driven sample as a
-  positive edge. The generated GFIR Module must have one generated
-  positive-edge domain. Each cycle entry drives stable inputs and an asserted
-  clock, and obtains the precommit output from `sample()`. A low driven
-  sample remains a hold and can be used for a terminal snapshot. Generated
-  final C++ requires the ordinary clock profile.
-
-The single-edge `runClockWindow` records one sample per input row. Its
-`completedSamples` and the system cycle counter count actual sampling epochs.
-The single-edge window requires the generated root to be the only root in its
-`SimSystem`. The default profile records two samples per row. Both use the existing
-whole-system checks, transfer and failure handling. Use the default profile
-when half-phase observations or X/Z semantics are part of the verification
-contract.
+  positive edge. A low driven sample remains a hold. This profile is
+  available for standalone Runtime consumers. Generated HWIR C++ requires
+  the ordinary clock profile.

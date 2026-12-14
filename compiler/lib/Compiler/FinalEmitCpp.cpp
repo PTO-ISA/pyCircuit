@@ -262,71 +262,6 @@ std::string systemSimulationMain(const SystemControls &controls,
   return text;
 }
 
-void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
-                     StringRef clock, StringRef reset) {
-  out << R"cpp(  // Input rows stay immutable during replay. Output storage receives the
-  // successful samples in order.
-  gfsim::SimWindowResult runClockWindow(std::span<const Inputs> cycles,
-                                        std::span<Outputs> samples = {},
-                                        std::uint64_t maxWindow = 8) {
-    if (!maxWindow)
-      throw std::invalid_argument("clock window must be positive");
-    constexpr std::size_t samplesPerCycle = gfsim::singleEdgeSamples ? 1 : 2;
-    if (cycles.size() > std::numeric_limits<std::size_t>::max() / samplesPerCycle)
-      throw std::length_error("clock schedule has too many samples");
-    const std::size_t count = samplesPerCycle * cycles.size();
-    if (!samples.empty() && samples.size() < count)
-      throw std::invalid_argument("clock schedule needs space for output samples");
-    const bool canPlan = system_.OwnsOnly(*root_);
-    if (gfsim::singleEdgeSamples && !canPlan)
-      throw std::invalid_argument("single-edge replay requires a single root");
-    const auto load = [](pyc_root::pyc_window_inputs_type &target, const void *data, std::size_t index) {
-      const auto &row = static_cast<const Inputs *>(data)[index];
-)cpp";
-  for (const auto &name : inputs)
-    out << "      target." << name << " = row." << name << ";\n";
-  out << R"cpp(    };
-    struct ClearWindow {
-      pyc_root &root;
-      ~ClearWindow() { root.pyc_clear_window(); }
-    } cleanup{*root_};
-    std::size_t start = 0, end = 0, previewed = 0;
-    auto result = system_.Replay(count, [&](std::size_t index) {
-      const std::size_t cycle = index / samplesPerCycle;
-      const std::size_t phase = index % samplesPerCycle;
-      const bool high = phase + 1 == samplesPerCycle;
-      if (phase == 0 && canPlan && cycle >= end) {
-        root_->pyc_clear_window();
-        start = end = cycle;
-        const auto limit = root_->pyc_preview_window_limit(
-            std::min<std::uint64_t>(maxWindow, cycles.size() - cycle));
-        std::size_t length = 0;
-        while (length < limit) {
-          const auto &reset = cycles[cycle + length].)cpp" << reset << R"cpp(;
-          if (!reset.isFullyKnown() || reset.value().toBool())
-            break;
-          ++length;
-        }
-        if (length)
-          end += root_->pyc_plan_window(length, cycles.data() + cycle, load, executor_);
-      }
-      drive(cycles[cycle]);
-      root_->)cpp" << clock << R"cpp( = gfsim::wire<gfsim::Bits<1>>::known(gfsim::Bits<1>{high});
-      if (cycle < end)
-        root_->pyc_use_window(cycle - start, phase != 0);
-    }, [&](std::size_t index) {
-      if (index % samplesPerCycle + 1 == samplesPerCycle &&
-          index / samplesPerCycle < end)
-        ++previewed;
-      if (!samples.empty())
-        samples[index] = sample();
-    });
-    result.previewedCycles = previewed;
-    return result;
-  }
-)cpp";
-}
-
 LogicalResult emitDefinitionOnce(HardwareEmitContext &context,
                                  ac::ModuleOp module, raw_ostream &out,
                                  llvm::DenseSet<Operation *> &done) {
@@ -346,7 +281,6 @@ LogicalResult emitDefinitionOnce(HardwareEmitContext &context,
   done.insert(module);
   return emitHardwareCppDefinition(context, module, out);
 }
-} // namespace
 
 void addCppSystemDriver(FinalCppSourceParts &parts, StringRef clock,
                         StringRef reset, ArrayAttr samples, bool resetIfOne,
@@ -375,15 +309,9 @@ LogicalResult emitCppRecords(HardwareEmitContext &context, raw_ostream &out) {
 void appendCppDutHeader(FinalCppSourceParts &parts,
                         ArrayRef<std::string> inputs,
                         ArrayRef<std::string> outputs,
-                        StringRef configure, bool hasChecks, bool observes,
-                        StringRef windowClock, StringRef windowReset,
-                        bool enableHeldLowReuse) {
+                        StringRef configure, bool hasChecks, bool observes) {
   llvm::raw_string_ostream out(parts.systemHeader);
   out << "#include <gfsim/SimSystem.h>\n#include <stdexcept>\n";
-  const bool clockWindow = !windowClock.empty() && !windowReset.empty();
-  if (clockWindow)
-    out << "#include <gfsim/sampled_clock.h>\n"
-           "#include <algorithm>\n#include <limits>\n#include <span>\n";
   out << "class pyc_dut final {\npublic:\n";
   auto ports = [&](StringRef typeName, ArrayRef<std::string> names) {
     out << "  struct " << typeName << " {\n";
@@ -400,7 +328,7 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
            "&observation_sink_, 0))";
   else
     out << "root_(std::make_shared<pyc_root>(\"root\", &executor_))";
-  if (hasChecks || enableHeldLowReuse)
+  if (hasChecks)
     out << ", system_(*root_)";
   out << " {\n";
   if (observes)
@@ -415,8 +343,6 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
          "  pyc_dut &operator=(const pyc_dut &) = delete;\n"
          "  // Control-thread access only, between sampling epochs.\n"
          "  void drive(const Inputs &inputs) {\n";
-  if (enableHeldLowReuse)
-    out << "    root_->pyc_before_drive(inputs);\n";
   for (auto &name : inputs)
     out << "    root_->" << name << " = inputs." << name << ";\n";
   out << "  }\n  Outputs sample() const {\n"
@@ -430,13 +356,6 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
   out << "};\n  }\n  gfsim::SimSystem &system() { return system_; }\n"
          "  gfsim::ObservationSlots &observations() { return observations_; "
          "}\n";
-  if (enableHeldLowReuse)
-    out << "#ifdef PYC_GFSIM_HELD_LOW_STATS\n"
-           "  auto heldLowStats() const noexcept { return root_->pyc_low.stats; }\n"
-           "#endif\n";
-  if (clockWindow)
-    emitClockWindow(out, inputs, windowClock, windowReset);
-  out << parts.dutDeclarations;
   out << "private:\n  class System final : public gfsim::SimSystem {\n";
   if (hasChecks)
     out << "  public:\n    explicit System(pyc_root &root) noexcept : "
@@ -453,15 +372,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
            "      return gfsim::SimSystem::DescribeFailure(phase);\n    }\n"
            "    pyc_root &root_;\n    gfsim::SimFailureInfo "
            "source_failure_{};\n";
-  else {
-    if (enableHeldLowReuse)
-      out << "  public:\n    explicit System(pyc_root &root) noexcept : root_(root) {}\n"
-             "  private:\n    bool FinalizeBuild() noexcept override {\n"
-             "      if (OwnsOnly(root_)) root_.pyc_low.phase = pyc_behavior::HeldLow::Phase::Idle;\n"
-             "      return true;\n    }\n"
-             "    pyc_root &root_;\n";
+  else
     out << "    bool Precheck() noexcept override { return true; }\n";
-  }
   out << "  };\n"
          "  gfsim::WorkExecutor executor_;\n";
   if (observes)
@@ -469,6 +381,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
   out << "  std::shared_ptr<pyc_root> root_;\n"
          "  gfsim::ObservationSlots observations_;\n  System system_;\n};\n";
 }
+
+} // namespace
 
 FailureOr<FinalCppSourceParts>
 emitCppSourceParts(ModuleOp package, ac::HardwareAnalysis &analysis) {
@@ -529,7 +443,7 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
   parts.supportHeader =
       "#pragma once\n"
       "#ifdef PYC_GFSIM_SINGLE_EDGE\n"
-      "#error Single-edge replay is only supported by generated GFIR C++\n"
+      "#error Generated HWIR C++ requires the ordinary clock profile\n"
       "#endif\n"
       "#include <gfsim/wire.h>\n#include <gfsim/dff.h>\n"
       "#include <gfsim/known_work.h>\n"
@@ -546,7 +460,7 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
       "#include <cstddef>\n#include <cstdint>\n";
   parts.supportHeader += cppWorkRuntimeSupport().str();
   if (context.parallelDepth() != 0)
-  parts.supportHeader += cppWorkModulePoolSupport().str();
+    parts.supportHeader += cppWorkModulePoolSupport().str();
   if (isSystemRoot(*root)) {
     parts.supportHeader +=
         "#ifdef PYC_GFSIM_TWO_STATE\n"

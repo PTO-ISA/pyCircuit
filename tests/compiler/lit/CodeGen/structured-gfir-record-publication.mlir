@@ -3,7 +3,7 @@
 // RUN: %pycircuit_opt %s --gfir-verify -o %t.whole.gfir
 // RUN: sed -e 's/!Record, !Pair/!Rows, !Pair/g' -e 's/"old", "preview"/"rows", "preview"/' -e 's/%%old, %%preview/%%committed_rows, %%preview/' %s > %t.field-input.mlir
 // RUN: %pycircuit_opt %t.field-input.mlir --gfir-verify -o %t.fields.gfir
-// RUN: for mode in whole fields; do %pycircuit_emit %t.$mode.gfir --input-stage gfir --target cpp > %t.$mode.json || exit; %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode.cpp || exit; done
+// RUN: for mode in whole fields; do %pycircuit_opt %t.$mode.gfir --gfir-to-hwir --ac-verify-hardware -o %t.$mode.hwir || exit; %pycircuit_emit %t.$mode.hwir --target cpp > %t.$mode.json || exit; %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode.cpp || exit; done
 // RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; for mode in whole fields; do %cxx -std=c++20 -pthread -I%include -I%t.$mode.cpp %inputs/structured-gfir-record-publication.cpp @%t.$mode.cpp/sources.rsp "$RTLIB" -o %t.$mode.exe || exit; %t.$mode.exe || exit; done
 
 #w1 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<1>}, origin = {site = {definition = @Top, ast_path = []}, expansion = []}, location = {path = "record.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>

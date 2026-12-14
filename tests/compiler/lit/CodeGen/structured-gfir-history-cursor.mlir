@@ -1,9 +1,10 @@
 // The root also publishes the input transform used in its whole-state proposal.
 // RUN: %pycircuit_opt %s --gfir-verify -o %t.gfir
-// RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
 // RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
 // RUN: %pycircuit_emit %t.hwir --target cpp > %t.final.json
-// RUN: for mode in behavior final; do %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode && %cxx -std=c++20 -pthread -I%include -I%t.$mode %inputs/structured-gfir-history-cursor.cpp @%t.$mode/sources.rsp -o %t.$mode.exe && %t.$mode.exe || exit; done
+// RUN: %python %inputs/unpack_bundle.py %t.final.json %t.final
+// RUN: %cxx -std=c++20 -pthread -I%include -I%t.final %inputs/structured-gfir-history-cursor.cpp @%t.final/sources.rsp -o %t.final.exe
+// RUN: %t.final.exe
 
 #loc = {path = "history.gfir", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
 #origin = {site = {definition = @History, ast_path = []}, expansion = []}

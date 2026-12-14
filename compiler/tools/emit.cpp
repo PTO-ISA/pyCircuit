@@ -1,25 +1,20 @@
-#include "Dialect/ACIR/HardwareSourceChecks.h"
-// Emit source-owned modules from verified final ACIR. Publication is
+// Emit source-owned modules from verified final HWIR. Publication is
 // transactional in the Python driver; this transport writes nothing before
 // complete success.
-#include "Compiler/BehavioralEmitCpp.h"
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
+#include "Dialect/ACIR/HardwareSourceChecks.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
-#include "pycircuit/Dialect/GFIR/GFIRDialect.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
-#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -54,8 +49,7 @@ bool knownNonzeroLiteral(Value value) {
   return false;
 }
 
-bool operationNeedsFourState(
-    Operation *operation, const acir::ac::HardwareAnalysis *analysis = nullptr) {
+bool operationNeedsFourState(Operation *operation) {
   if (operation->hasAttr("ac.verification_observer"))
     return true;
   if (auto constant = dyn_cast<acir::ac::BitsConstant4Op>(operation))
@@ -66,182 +60,13 @@ bool operationNeedsFourState(
   if (auto binary = dyn_cast<acir::ac::BitsBinaryOp>(operation))
     return (binary.getOpcode() == "udiv" || binary.getOpcode() == "urem") &&
            !knownNonzeroLiteral(binary.getRhs());
-  auto lookup = dyn_cast<acir::ac::TableGetOp>(operation);
-  if (!lookup)
-    return false;
-  if (!analysis)
-    return true;
-  auto inRange = acir::ac::isKnownInRangeTableSelection(
-      lookup.getInput(), lookup.getIndex(), *analysis, {}, lookup);
-  return failed(inRange) || !*inRange;
-}
-
-bool structuredNeedsFourState(ModuleOp package,
-                              const acir::gfir::StructuredProgram &program) {
-  acir::ac::HardwareAnalysis analysis(package);
-  llvm::StringMap<const acir::gfir::StructuredDefinition *> definitions;
-  for (const auto &definition : program.definitions) {
-    auto module = definition.module;
-    definitions.try_emplace(module.getSymName(), &definition);
-  }
-  llvm::DenseSet<Operation *> reached;
-  SmallVector<const acir::gfir::StructuredDefinition *> pending{
-      &program.definitions[program.rootIndex]};
-  while (!pending.empty()) {
-    const auto &definition = *pending.pop_back_val();
-    auto module = definition.module;
-    if (!reached.insert(module).second)
-      continue;
-    if (definition.hasChecks() ||
-        (definition.clocked && (!definition.clocked->fifos.empty() ||
-                                !definition.clocked->memories.empty())))
-      return true;
-    auto result = module.walk([&](Operation *operation) {
-      if (operationNeedsFourState(operation, &analysis))
-        return WalkResult::interrupt();
-      if (auto instance = dyn_cast<acir::gfir::InstanceOp>(operation))
-        if (auto child = definitions.lookup(instance.getCalleeAttr().getValue()))
-          pending.push_back(child);
-      return WalkResult::advance();
-    });
-    if (result.wasInterrupted())
-      return true;
-  }
-  return false;
-}
-
-LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cppEntry) {
-  auto program = acir::gfir::analyzeStructured(package);
-  if (failed(program))
-    return failure();
-  if (acir::gfir::recoverStructuredRowWrite(package, *program)) {
-    if (failed(mlir::verify(package)))
-      return failure();
-    program = acir::gfir::analyzeStructured(package);
-    if (failed(program))
-      return failure();
-  }
-  OwningOpRef<ModuleOp> uncompacted;
-  if (program->root.getKind() == "module" &&
-      llvm::any_of(program->definitions, [](const auto &definition) {
-        return definition.clocked && definition.clocked->rules.size() == 1 &&
-               definition.clocked->variables.size() >= 2;
-      })) {
-    uncompacted = package.clone();
-    if (acir::gfir::compactStructuredHistoryState(package, *program)) {
-      if (failed(mlir::verify(package)))
-        return failure();
-      auto compacted = [&] {
-        ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
-          return success();
-        });
-        return acir::gfir::analyzeStructured(package);
-      }();
-      if (succeeded(compacted)) {
-        program = std::move(compacted);
-      } else {
-        // The optional rewrite may exceed the structured analysis budget.
-        package = *uncompacted;
-        program = acir::gfir::analyzeStructured(package);
-        if (failed(program))
-          return failure();
-      }
-    }
-  }
-  OwningOpRef<ModuleOp> unprojected;
-  if (llvm::any_of(program->definitions, [](const auto &definition) {
-        return !definition.clockedCalls.empty();
-      })) {
-    unprojected = package.clone();
-    // Keep memoized Rule snapshots on the established emission path. The
-    // explicit GFIR pass can also forward projections of those Rule results.
-    if (acir::gfir::projectStructuredFields(package, *program,
-                                            /*committedStateOnly=*/true)) {
-      if (failed(mlir::verify(package)))
-        return failure();
-      auto projected = [&] {
-        ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
-          return success();
-        });
-        return acir::gfir::analyzeStructured(package);
-      }();
-      if (succeeded(projected)) {
-        program = std::move(projected);
-      } else {
-        // The optional expansion may exceed the structured analysis budget.
-        package = *unprojected;
-        program = acir::gfir::analyzeStructured(package);
-        if (failed(program))
-          return failure();
-      }
-    }
-  }
-  auto parts = acir::compiler::emitBehavioralCpp(
-      package, *program, cppEntry == "known-pure",
-      cppEntry == "observed-replay");
-  if (failed(parts))
-    return failure();
-  if (format == "source") {
-    // This native view puts the headers before their source bodies. Quoted
-    // generated includes are unnecessary in this concatenated form.
-    auto append = [](StringRef source) {
-      SmallVector<StringRef> lines;
-      source.split(lines, '\n', -1, false);
-      for (StringRef line : lines)
-        if (!line.starts_with("#include \"") && line != "#pragma once")
-          llvm::outs() << line << '\n';
-    };
-    append(parts->supportHeader);
-    for (const auto &group : parts->sourceGroups)
-      append(group.header);
-    append(parts->systemHeader);
-    for (const auto &group : parts->sourceGroups)
-      append(group.source);
-    return success();
-  }
-  auto ports = llvm::json::parse(parts->portMap);
-  if (!ports) {
-    llvm::consumeError(ports.takeError());
-    return package.emitOpError("invalid behavioral C++ port map");
-  }
-  llvm::json::Array groups;
-  for (const auto &group : parts->sourceGroups)
-    groups.emplace_back(llvm::json::Object{
-        {"source", sourceOwner(group.sourceOwner)},
-        {"header_path", group.headerPath}, {"source_path", group.sourcePath},
-        {"header", group.header}, {"implementation", group.source}});
-  bool needsFourState = structuredNeedsFourState(package, *program);
-  llvm::json::Array sampleRows;
-  for (Attribute raw : program->samples) {
-    StringRef row = cast<StringAttr>(raw).getValue();
-    sampleRows.emplace_back(row);
-    needsFourState |= row.contains('x') || row.contains('z');
-  }
-  auto resetPolicy = program->root.getExecutionPolicyAttr();
-  auto root = program->definitions[program->rootIndex].module;
-  llvm::json::Object bundle{
-      {"entry", llvm::json::Object{{"definition", "@\"" + program->root.getCalleeAttr().getValue().str() + "\""},
-                                    {"arguments", llvm::json::Array{}}}},
-      {"entry_source", sourceOwner(root.getSourceOwner())},
-      {"reset_semantics", resetPolicy ? resetPolicy.getAs<StringAttr>("reset").getValue()
-                                      : StringRef("strict")},
-      {"needs_four_state", needsFourState},
-      {"system_samples", std::move(sampleRows)},
-      {"support_header", parts->supportHeader}, {"system_header", parts->systemHeader},
-      {"source_groups", std::move(groups)}, {"root_cpp_name", parts->rootCppName},
-      {"source_check_count", parts->sourceCheckCount}, {"simulation_main", parts->simulationMain},
-      {"simulation_config", parts->simulationConfig},
-      {"port_availability", std::move(*ports)}, {"source_maps", llvm::json::Array{}}};
-  if (!cppEntry.empty())
-    bundle["cpp_entry"] = cppEntry;
-  llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(bundle)));
-  return success();
+  return isa<acir::ac::TableGetOp>(operation);
 }
 } // namespace
 
 int main(int argc, char **argv) {
   DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect>();
+  dialects.insert<acir::ac::ACIRDialect>();
   MLIRContext context(dialects);
   context.loadAllAvailableDialects();
   auto emitError = [&] { return mlir::emitError(UnknownLoc::get(&context)); };
@@ -259,7 +84,7 @@ int main(int argc, char **argv) {
         "{0}\n", llvm::json::Value(llvm::json::Object{{"path", path}}));
     return 0;
   }
-  StringRef target, format = "json", rtlMode = "managed", inputStage, cppEntry;
+  StringRef target, format = "json", rtlMode = "managed";
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
@@ -273,35 +98,20 @@ int main(int argc, char **argv) {
       format = argv[i + 1];
     else if (option == "--rtl-mode")
       rtlMode = argv[i + 1];
-    else if (option == "--cpp-entry" && cppEntry.empty())
-      cppEntry = argv[i + 1];
-    else if (option == "--input-stage" && inputStage.empty())
-      inputStage = argv[i + 1];
     else
       optionsValid = false;
   }
   if (!optionsValid || (target != "cpp" && target != "verilog") ||
       (format != "json" && format != "source") ||
       (rtlMode != "managed" && rtlMode != "physical") ||
-      (target != "verilog" && rtlMode != "managed") ||
-      (!inputStage.empty() && inputStage != "gfir") ||
-      (!cppEntry.empty() && (inputStage != "gfir" ||
-                             (cppEntry != "known-pure" &&
-                              cppEntry != "observed-replay"))) ||
-      (inputStage == "gfir" && target != "cpp")) {
+      (target != "verilog" && rtlMode != "managed")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
-                    "[--format json|source] [--rtl-mode managed|physical]\n"
-                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp "
-                    "[--cpp-entry known-pure|observed-replay]\n";
+                    "[--format json|source] [--rtl-mode managed|physical]\n";
     return 2;
   }
   bool physical = rtlMode == "physical";
   auto package = parseSourceFile<ModuleOp>(argv[1], &context);
-  if (!package)
-    return 1;
-  if (inputStage == "gfir")
-    return failed(emitStructuredCpp(*package, format, cppEntry)) ? 1 : 0;
-  if (failed(mlir::verify(*package)))
+  if (!package || failed(mlir::verify(*package)))
     return 1;
   acir::ac::HardwareAnalysis analysis(*package);
   if (failed(analysis.verify()))
