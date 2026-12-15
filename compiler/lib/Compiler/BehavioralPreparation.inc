@@ -224,6 +224,7 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   const auto &definition = program.definitions[module];
   const auto &wide = wholeOutputs[module];
   SmallVector<unsigned> needed;
+  SmallVector<std::string> fifoPayloads;
   if (definition.hasChecks())
     out << "    pyc_checks_valid = false;\n"
         << "    pyc_failed_rule = " << noCheck << ";\n"
@@ -253,9 +254,37 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
         for (Value input : call.getInputs())
           needed.append(definition.valueWires.find(input)->second);
     };
-    for (const auto &fifo : plan.fifos)
-      for (auto call : {fifo.rawInput, fifo.rawOutput})
-        needInputs(call);
+    auto unconditional = [&](gfir::CallOp call) {
+      if (!call || definition.wireAvailability.empty())
+        return true;
+      for (Value input : call.getInputs())
+        for (unsigned leaf : definition.valueWires.find(input)->second)
+          if (!definition.wireAvailability[leaf].empty())
+            return false;
+      return true;
+    };
+    // Remove only this payload use from the roots of the wire closure.
+    // Other field uses, control pins and the actual preparation stay live.
+    fifoPayloads.resize(plan.fifos.size());
+    for (auto [index, fifo] : llvm::enumerate(plan.fifos)) {
+      needInputs(fifo.rawOutput);
+      auto raw = fifo.rawInput;
+      if (!raw)
+        continue;
+      Value payload = raw.getInputs()[1];
+      if (!observedReplay && !hasFifoReplay(definition) &&
+          payload.getType() == fifo.element && payload.getDefiningOp<gfir::CallOp>() &&
+          unconditional(raw) && unconditional(fifo.rawOutput)) {
+        auto source = preparedStructSource(definition, payload, /*requireSnapshot=*/true);
+        if (failed(source))
+          return failure();
+        fifoPayloads[index] = std::move(*source);
+      }
+      if (fifoPayloads[index].empty())
+        needInputs(raw);
+      else
+        needed.append(definition.valueWires.find(raw.getInputs()[0])->second);
+    }
     for (const auto &memory : plan.memories)
       needInputs(memory.raw);
   }
@@ -297,7 +326,7 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
                      : emitWires(out, definition, needed, {}, false, nullptr, true, module);
   if (failed(emitted))
     return failure();
-  if (definition.clocked && failed(emitPreparation(out, definition, "pyc_clock")))
+  if (definition.clocked && failed(emitPreparation(out, definition, "pyc_clock", fifoPayloads)))
     return failure();
   for (auto [index, output] : llvm::enumerate(definition.outputs))
     if (preparesOutput(module, index) && !wide.contains(output.port.port) &&
@@ -334,9 +363,9 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
   return success();
 }
 
-LogicalResult BehavioralEmitter::emitPreparation(raw_ostream &out,
-                                                  const gfir::StructuredDefinition &definition,
-                                                  StringRef clock) {
+LogicalResult BehavioralEmitter::emitPreparation(
+    raw_ostream &out, const gfir::StructuredDefinition &definition,
+    StringRef clock, ArrayRef<std::string> fifoPayloads) {
   const auto &plan = *definition.clocked;
   const bool hasState = !plan.variables.empty();
   // All Rules have finished issuing requests. Only prepare borrowed inputs
@@ -351,11 +380,16 @@ LogicalResult BehavioralEmitter::emitPreparation(raw_ostream &out,
     std::string data = *type + "{}";
     if (auto raw = fifo.rawInput) {
       auto valid = graphWire(raw.getInputs()[0], definition, raw);
-      auto payload = graphWire(raw.getInputs()[1], definition, raw);
-      if (failed(valid) || failed(payload))
+      if (failed(valid))
         return failure();
       enabled = *valid;
-      data = *payload;
+      data = fifoPayloads[index];
+      if (data.empty()) {
+        auto payload = graphWire(raw.getInputs()[1], definition, raw);
+        if (failed(payload))
+          return failure();
+        data = std::move(*payload);
+      }
     } else if (!fifo.producers.empty()) {
       enabled = wireName(definition.wires.size() + fifo.producers.front());
       data = frameName(fifo.producers.front()) + "." + payloadName(index);

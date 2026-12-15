@@ -807,6 +807,8 @@ private:
   LogicalResult planNativeOutputInlining();
   LogicalResult emitOutputGroupBody(unsigned index, unsigned ordinal);
   LogicalResult emitOutputCallables();
+  FailureOr<std::string> preparedStructSource(const gfir::StructuredDefinition &definition,
+                                              Value value, bool requireSnapshot) const;
   LogicalResult planWholeOutputs();
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
@@ -939,7 +941,7 @@ private:
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
-                                StringRef clock);
+                                StringRef clock, ArrayRef<std::string> fifoPayloads);
   LogicalResult prepareMemory(raw_ostream &out, const gfir::StructuredDefinition &definition,
                               const gfir::StructuredMemory &memory, StringRef clock);
   LogicalResult emitLifecycle(raw_ostream &out, const gfir::StructuredDefinition &definition,
@@ -991,6 +993,43 @@ private:
 #include "BehavioralBatches.inc"
 #include "BehavioralGraph.inc"
 
+// A whole value can only be borrowed from a single preparation of one
+// receiver. Its field availability is a separate obligation of the user.
+FailureOr<std::string> BehavioralEmitter::preparedStructSource(
+    const gfir::StructuredDefinition &definition, Value value, bool requireSnapshot) const {
+  if (!isa<ac::StructType>(value.getType()))
+    return std::string{};
+  const auto &leaves = definition.valueWires.find(value)->second;
+  const auto &first = definition.wires[leaves.front()].call;
+  if (!first)
+    return std::string{};
+  const auto &child = program.definitions[first->definition];
+  unsigned port = child.outputs[first->output].port.port;
+  const auto &outputs = wholeOutputs[first->definition];
+  auto whole = outputs.find(port);
+  auto callee = child.module;
+  if (whole == outputs.end() || (requireSnapshot && !whole->second.snapshot) ||
+      callee.getFunctionType().getResult(port) != value.getType() ||
+      llvm::count_if(definition.clockedCalls, [&](const auto &prepare) {
+        return prepare.receiver == first->receiver;
+      }) != 1)
+    return std::string{};
+  for (unsigned leaf : leaves) {
+    const auto &wire = definition.wires[leaf];
+    if (!wire.call || wire.call->receiver != first->receiver ||
+        wire.call->definition != first->definition)
+      return std::string{};
+    const auto &field = child.outputs[wire.call->output];
+    if (!field.requiresPreparation || field.port.port != port ||
+        field.port.path != wire.endpoint.path)
+      return std::string{};
+  }
+  auto member = instanceName(first->receiver);
+  if (failed(member))
+    return failure();
+  return *member + "." + wholeOutputName(port) + "()";
+}
+
 LogicalResult BehavioralEmitter::planWholeOutputs() {
   wholeOutputs.resize(program.definitions.size());
   snapshotFields.resize(program.definitions.size());
@@ -1016,33 +1055,12 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
         source = frameName(rule) + "." + resultName(result);
         snapshot = true;
       } else if (first.call) {
-        const auto &call = *first.call;
-        const auto &child = program.definitions[call.definition];
-        const auto &output = child.outputs[call.output];
-        const unsigned childPort = output.port.port;
-        auto callee = child.module;
-        // A prepared child value may only be forwarded through a single
-        // preparation of this receiver. Field availability is still separate.
-        if (!output.requiresPreparation ||
-            !wholeOutputs[call.definition].contains(childPort) ||
-            callee.getFunctionType().getResult(childPort) != resultType ||
-            llvm::count_if(definition.clockedCalls, [&](const auto &prepare) {
-              return prepare.receiver == call.receiver;
-            }) != 1 ||
-            !llvm::all_of(leaves, [&](unsigned leaf) {
-              const auto &wire = definition.wires[leaf];
-              if (!wire.call || wire.call->receiver != call.receiver ||
-                  wire.call->definition != call.definition)
-                return false;
-              const auto &field = child.outputs[wire.call->output];
-              return field.requiresPreparation && field.port.port == childPort &&
-                     field.port.path == wire.endpoint.path;
-            }))
-          continue;
-        auto member = instanceName(call.receiver);
-        if (failed(member))
+        auto forwarded = preparedStructSource(definition, value, /*requireSnapshot=*/false);
+        if (failed(forwarded))
           return failure();
-        source = *member + "." + wholeOutputName(childPort) + "()";
+        if (forwarded->empty())
+          continue;
+        source = std::move(*forwarded);
       } else {
         continue;
       }
