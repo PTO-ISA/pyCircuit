@@ -843,8 +843,10 @@ LogicalResult BehavioralEmitter::emitWires(
           continue;
         }
       }
-      auto candidates = wire.call ? ArrayRef<unsigned>(callMembers[wire.call->receiver])
-                                  : ArrayRef<unsigned>{};
+      ArrayRef<unsigned> candidates;
+      if (wire.call &&
+          (!windowReads || !isClocked(program.definitions[wire.call->definition])))
+        candidates = callMembers[wire.call->receiver];
       auto grouped = emitOutputGroup(out, definition, index, candidates, emitted,
                                      instancePrefix,
                                      callMembers.size() > 1 || windowReads ? &knownness : nullptr,
@@ -983,8 +985,35 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     return false;
   const auto &call = *initial.call;
   const auto &child = program.definitions[call.definition];
-  if (isClocked(child) || child.hasChecks() || !child.inputAvailability.empty())
+  const bool clocked = isClocked(child);
+  if (child.hasChecks() || !child.inputAvailability.empty())
     return false;
+  const auto &initialOutput = child.outputs[call.output];
+  llvm::BitVector sharedWork;
+  if (clocked) {
+    // Keep alternate evaluation schedules and routed state on their existing
+    // getters. The pure-wire proof reads only committed storage, total
+    // computations and the recursively approved child/FIFO views.
+    auto routedState = [](const gfir::StructuredDefinition &module) {
+      return !module.childStates.empty() || !module.incomingStates.empty() ||
+             (module.clocked && !module.clocked->childMethodCalls.empty());
+    };
+    if (observedReplay || useWindow || routedState(definition) || routedState(child) ||
+        !pureWires[call.definition].test(initialOutput.wire))
+      return false;
+    sharedWork = wireClosure(child, {initialOutput.wire});
+    for (unsigned index : sharedWork.set_bits()) {
+      const auto &wire = child.wires[index];
+      auto *op = wire.endpoint.value.getDefiningOp();
+      // Sharing a leaf or a projection alone does not save a computation.
+      if (isa<BlockArgument>(wire.endpoint.value) || wire.state ||
+          isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op,
+                          ac::StructCreateOp, ac::StructGetOp, ac::BitsExtractOp>(op))
+        sharedWork.reset(index);
+    }
+    if (sharedWork.none())
+      return false;
+  }
   SmallVector<unsigned> members;
   SmallVector<unsigned> outputs;
   std::map<unsigned, unsigned> frontier;
@@ -998,6 +1027,23 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     if (output.requiresPreparation || output.inputs.size() != wire.dependencies.size() ||
         !llvm::all_of(wire.dependencies, [&](unsigned input) { return emitted.test(input); }))
       continue;
+    if (clocked) {
+      // Preserve this invocation's original ordered signature and actual SSA
+      // leaves, including any producer value already prepared at this point.
+      // Availability companions and snapshot aliases keep ordinary emission.
+      if (wire.endpoint.value.getDefiningOp() != initial.endpoint.value.getDefiningOp() ||
+          !llvm::equal(output.inputs, initialOutput.inputs) ||
+          !llvm::equal(wire.dependencies, initial.dependencies) ||
+          snapshotFields[call.definition].contains(wire.call->output) ||
+          !pureWires[call.definition].test(output.wire) ||
+          (!definition.wireAvailability.empty() &&
+           !definition.wireAvailability[index].empty()))
+        continue;
+      auto closure = wireClosure(child, {output.wire});
+      closure &= sharedWork;
+      if (closure.none())
+        continue;
+    }
     // Actual SSA bindings, rather than port names or declaration order, own
     // the union frontier. Different invocation bindings must remain separate.
     for (auto [input, actual] : llvm::zip(output.inputs, wire.dependencies)) {
@@ -1012,7 +1058,7 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
   outputs.erase(std::unique(outputs.begin(), outputs.end()), outputs.end());
   if (outputs.size() < 2 || !llvm::is_contained(members, first))
     return false;
-  auto ordinal = internOutputGroup(call.definition, outputs, knownness != nullptr);
+  auto ordinal = internOutputGroup(call.definition, outputs, !clocked && knownness != nullptr);
   if (failed(ordinal))
     return failure();
   if (!*ordinal)
