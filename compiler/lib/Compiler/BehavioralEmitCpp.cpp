@@ -10,10 +10,12 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -805,6 +807,8 @@ private:
   LogicalResult planNativeOutputInlining();
   LogicalResult emitOutputGroupBody(unsigned index, unsigned ordinal);
   LogicalResult emitOutputCallables();
+  FailureOr<std::string> preparedStructSource(const gfir::StructuredDefinition &definition,
+                                              Value value, bool requireSnapshot) const;
   LogicalResult planWholeOutputs();
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
@@ -836,6 +840,9 @@ private:
   bool planFifoWindow(const gfir::StructuredDefinition &definition,
                       SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
+  void planPureWires();
+  void planHeldLowReuse();
+  void planStablePreparations();
   // These extra root leaves use the ordinary sample graph. They do not add
   // a preparation dependency to the GFIR interface of any module.
   void planRootSampleOutputs(ArrayRef<unsigned> preparation);
@@ -934,7 +941,7 @@ private:
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
-                                StringRef clock);
+                                StringRef clock, ArrayRef<std::string> fifoPayloads);
   LogicalResult prepareMemory(raw_ostream &out, const gfir::StructuredDefinition &definition,
                               const gfir::StructuredMemory &memory, StringRef clock);
   LogicalResult emitLifecycle(raw_ostream &out, const gfir::StructuredDefinition &definition,
@@ -952,7 +959,14 @@ private:
   unsigned nextLoop = 0;
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
+  SmallVector<llvm::BitVector> pureWires;
+  llvm::DenseMap<Operation *, llvm::BitVector> stablePreparations;
   llvm::BitVector rootSampleOutputs;
+  struct HeldLowPlan {
+    SmallVector<unsigned> stablePorts;
+    llvm::BitVector outputLeaves;
+  };
+  std::optional<HeldLowPlan> heldLow;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
@@ -979,6 +993,43 @@ private:
 #include "BehavioralBatches.inc"
 #include "BehavioralGraph.inc"
 
+// A whole value can only be borrowed from a single preparation of one
+// receiver. Its field availability is a separate obligation of the user.
+FailureOr<std::string> BehavioralEmitter::preparedStructSource(
+    const gfir::StructuredDefinition &definition, Value value, bool requireSnapshot) const {
+  if (!isa<ac::StructType>(value.getType()))
+    return std::string{};
+  const auto &leaves = definition.valueWires.find(value)->second;
+  const auto &first = definition.wires[leaves.front()].call;
+  if (!first)
+    return std::string{};
+  const auto &child = program.definitions[first->definition];
+  unsigned port = child.outputs[first->output].port.port;
+  const auto &outputs = wholeOutputs[first->definition];
+  auto whole = outputs.find(port);
+  auto callee = child.module;
+  if (whole == outputs.end() || (requireSnapshot && !whole->second.snapshot) ||
+      callee.getFunctionType().getResult(port) != value.getType() ||
+      llvm::count_if(definition.clockedCalls, [&](const auto &prepare) {
+        return prepare.receiver == first->receiver;
+      }) != 1)
+    return std::string{};
+  for (unsigned leaf : leaves) {
+    const auto &wire = definition.wires[leaf];
+    if (!wire.call || wire.call->receiver != first->receiver ||
+        wire.call->definition != first->definition)
+      return std::string{};
+    const auto &field = child.outputs[wire.call->output];
+    if (!field.requiresPreparation || field.port.port != port ||
+        field.port.path != wire.endpoint.path)
+      return std::string{};
+  }
+  auto member = instanceName(first->receiver);
+  if (failed(member))
+    return failure();
+  return *member + "." + wholeOutputName(port) + "()";
+}
+
 LogicalResult BehavioralEmitter::planWholeOutputs() {
   wholeOutputs.resize(program.definitions.size());
   snapshotFields.resize(program.definitions.size());
@@ -1004,33 +1055,12 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
         source = frameName(rule) + "." + resultName(result);
         snapshot = true;
       } else if (first.call) {
-        const auto &call = *first.call;
-        const auto &child = program.definitions[call.definition];
-        const auto &output = child.outputs[call.output];
-        const unsigned childPort = output.port.port;
-        auto callee = child.module;
-        // A prepared child value may only be forwarded through a single
-        // preparation of this receiver. Field availability is still separate.
-        if (!output.requiresPreparation ||
-            !wholeOutputs[call.definition].contains(childPort) ||
-            callee.getFunctionType().getResult(childPort) != resultType ||
-            llvm::count_if(definition.clockedCalls, [&](const auto &prepare) {
-              return prepare.receiver == call.receiver;
-            }) != 1 ||
-            !llvm::all_of(leaves, [&](unsigned leaf) {
-              const auto &wire = definition.wires[leaf];
-              if (!wire.call || wire.call->receiver != call.receiver ||
-                  wire.call->definition != call.definition)
-                return false;
-              const auto &field = child.outputs[wire.call->output];
-              return field.requiresPreparation && field.port.port == childPort &&
-                     field.port.path == wire.endpoint.path;
-            }))
-          continue;
-        auto member = instanceName(call.receiver);
-        if (failed(member))
+        auto forwarded = preparedStructSource(definition, value, /*requireSnapshot=*/false);
+        if (failed(forwarded))
           return failure();
-        source = *member + "." + wholeOutputName(childPort) + "()";
+        if (forwarded->empty())
+          continue;
+        source = std::move(*forwarded);
       } else {
         continue;
       }
@@ -1357,6 +1387,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
   }
   if (isClocked(definition)) {
     out << "private:\n";
+    if (stablePreparations.contains(definition.module))
+      out << "  bool pyc_reuse_prepared = false, pyc_pending_low = false;\n";
     if (memoizedRules.test(index)) {
       const auto &rule = definition.clocked->rules.front();
       if (const auto *whole = wholeInput(definition)) {
@@ -1609,12 +1641,82 @@ BehavioralEmitter::graphWire(Value value,
   auto values = definition.valueWires.find(value);
   if (values == definition.valueWires.end())
     return failure();
-  if (isa<ac::TableType>(value.getType())) {
-    unsigned index = values->second.front();
-    if (!available || llvm::is_contained(*available, index))
-      return wireName(index);
-    return graphType(definition.wires[index], tableWireTypes) + "::unknown()";
-  }
+  auto canRead = [&](unsigned index) {
+    return !available || llvm::is_contained(*available, index);
+  };
+  auto assembleTable = [&](ac::TableType table, ArrayRef<unsigned> aliases,
+                           unsigned prefixLength) -> FailureOr<std::string> {
+    SmallVector<unsigned> fields;
+    for (unsigned candidate : aliases)
+      if (canRead(candidate))
+        fields.push_back(candidate);
+    auto type = graphType(definition.wires[aliases.front()], tableWireTypes);
+    if (fields.empty())
+      return type + "::unknown()";
+    const auto &first = definition.wires[fields.front()];
+    if (fields.size() == 1 || isa<BlockArgument>(value) || first.state ||
+        first.fifoQuery || first.ruleResult || first.memory)
+      return wireName(fields.front());
+
+    // Each computed carrier can contain just its demanded row field. Copy
+    // that field from its own carrier, respecting the packed row order at
+    // every nested Table in the field path.
+    auto size = analysis.getTableSize(table, {}, site);
+    if (failed(size))
+      return failure();
+    std::string expression;
+    llvm::raw_string_ostream out(expression);
+    out << "[&]() { auto pyc_table = " << type << "::unknown(); "
+        << "for (std::size_t pyc_row = 0; pyc_row < " << *size
+        << "; ++pyc_row) { ";
+    for (unsigned field : fields) {
+      auto copyField = [&](auto &&copy, Type row, ArrayRef<StringAttr> path,
+                           const std::string &base, unsigned depth) -> LogicalResult {
+        auto leaves = analysis.getLeaves(row, {}, site);
+        if (failed(leaves))
+          return failure();
+        auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
+          return path.size() >= item.path.size() &&
+                 path.take_front(item.path.size()) == ArrayRef(item.path);
+        });
+        if (leaf == leaves->end())
+          return site->emitOpError("unresolved behavioral Table row field");
+        const auto low = base.empty() ? std::to_string(leaf->low)
+                                      : base + " + " + std::to_string(leaf->low);
+        if (path.size() == leaf->path.size()) {
+          out << "pyc_table.element(pyc_row).assignSlice(" << low
+              << ", pyc_behavior::slice<" << leaf->width << ">("
+              << pack(wireName(field) + ".element(pyc_row)") << ", " << low << ")); ";
+          return success();
+        }
+        auto nested = dyn_cast<ac::TableType>(leaf->type);
+        if (!nested)
+          return site->emitOpError("unresolved nested behavioral Table row field");
+        auto count = analysis.getTableSize(nested, {}, site);
+        auto width = analysis.getPackedWidth(nested.getElementType(), {}, site);
+        if (failed(count) || failed(width))
+          return failure();
+        const auto lane = "pyc_lane_" + std::to_string(depth);
+        out << "for (std::size_t " << lane << " = 0; " << lane << " < "
+            << *count << "; ++" << lane << ") { ";
+        if (failed(copy(copy, nested.getElementType(), path.drop_front(leaf->path.size()),
+                        low + " + (" + std::to_string(*count - 1) + " - " + lane +
+                            ") * " + std::to_string(*width),
+                        depth + 1)))
+          return failure();
+        out << "} ";
+        return success();
+      };
+      if (failed(copyField(copyField, table.getElementType(),
+                           ArrayRef(definition.wires[field].endpoint.path).drop_front(prefixLength),
+                           "", 0)))
+        return failure();
+    }
+    out << "} return pyc_table; }()";
+    return expression;
+  };
+  if (auto table = dyn_cast<ac::TableType>(value.getType()))
+    return assembleTable(table, values->second, 0);
   auto type = typedWire(value.getType(), site);
   if (failed(type))
     return failure();
@@ -1623,12 +1725,37 @@ BehavioralEmitter::graphWire(Value value,
     return definition.wires[a].low > definition.wires[b].low;
   });
   SmallVector<std::string> fields;
-  for (unsigned at : ordered) {
-    const auto &field = definition.wires[at];
-    if (available && !llvm::is_contained(*available, at))
+  for (size_t first = 0; first < ordered.size();) {
+    unsigned index = ordered[first];
+    const auto &field = definition.wires[index];
+    size_t end = first + 1;
+    if (auto table = dyn_cast<ac::TableType>(field.type)) {
+      // Row aliases of a Table field occupy one packed slice of the Struct.
+      while (end < ordered.size() && definition.wires[ordered[end]].low == field.low)
+        ++end;
+      if (end != first + 1) {
+        auto leaves = analysis.getLeaves(value.getType(), {}, site);
+        if (failed(leaves))
+          return failure();
+        auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
+          return item.low == field.low;
+        });
+        if (leaf == leaves->end())
+          return site->emitOpError("unresolved behavioral Struct Table field");
+        auto packedTable = assembleTable(table, ArrayRef(ordered).slice(first, end - first),
+                                         leaf->path.size());
+        if (failed(packedTable))
+          return failure();
+        fields.push_back(pack(*packedTable));
+        first = end;
+        continue;
+      }
+    }
+    if (!canRead(index))
       fields.push_back(carrier(field.width) + "::unknown()");
     else
-      fields.push_back(isa<ac::TableType>(field.type) ? pack(wireName(at)) : wireName(at));
+      fields.push_back(isa<ac::TableType>(field.type) ? pack(wireName(index)) : wireName(index));
+    first = end;
   }
   return unpack(*type, concatenate(fields));
 }
@@ -1824,6 +1951,7 @@ FailureOr<MemoryPortCalls> memoryPortCalls(const gfir::StructuredClocked &plan,
 
 #include "BehavioralPreparation.inc"
 
+#include "BehavioralHeldLow.inc"
 #include "BehavioralRoot.inc"
 
 FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
@@ -1901,6 +2029,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   groupWorkRemaining.resize(program.definitions.size());
   planNativeTables();
   planPrivatePreparation();
+  planPureWires();
+  planStablePreparations();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
       uint64_t work = wireClosure(definition, {output.wire}).count();
@@ -1961,6 +2091,10 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     if (failed(emitModule(source, index, inlineWork ? &header : nullptr)))
       return failure();
   }
+  // emitModule has now fixed the sample outputs shared with preparation.
+  planHeldLowReuse();
+  if (heldLow)
+    support << heldLowSupport;
   auto rootGroup = getGroup(program.definitions[program.rootIndex].module);
   if (failed(rootGroup) || failed(emitRoot(**rootGroup, inlineWork)))
     return failure();

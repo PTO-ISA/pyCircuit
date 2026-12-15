@@ -1,6 +1,6 @@
-# A pure child consumes the committed FIFO head. The chosen value is both a
-# producer payload and a public result. Check old-state publication, four-state
-# masks, local occupancy, and same-edge retry against independent expectations.
+# Two instances of a pure Rule read the committed FIFO head and a changing
+# external input. Check their outputs together with a clocked child's state,
+# including replacement of an uncommitted high sample and same-edge retry.
 # RUN: %pycircuit_opt %inputs/structured-gfir-sample-reuse.mlir --gfir-verify -o %t.gfir
 # RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
 # RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir

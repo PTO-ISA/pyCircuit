@@ -112,6 +112,11 @@ with frozen inputs and disjoint instance storage. Workers join before checks
 and commit. Faults retain the serial preparation order. With one worker or
 insufficient independent work, preparation runs on the calling thread.
 
+Pure outputs of the same clocked call can share computations over committed
+state when their input bindings match. A FIFO can consume a prepared Struct
+directly when all fields come from one owned snapshot. Each accepting FIFO
+still takes its own copy before commit.
+
 For eligible combinational roots, `--cpp-entry known-pure` emits a native
 scalar evaluation entry. The ordinary interface can also use native scalar
 and Table evaluation when its inputs are known, with four-state evaluation

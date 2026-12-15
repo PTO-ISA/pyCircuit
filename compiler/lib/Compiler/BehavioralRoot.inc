@@ -687,6 +687,23 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     return failure();
 
   header << "private:\n  " << moduleName(program.rootIndex) << " pyc_body;\n";
+  if (heldLow) {
+    header << "  friend class ::pyc_dut;\n"
+              "  pyc_behavior::HeldLow pyc_low;\n"
+              "  template <class Inputs> void pyc_before_drive(const Inputs &next) noexcept {\n"
+              "    if (pyc_low.phase != pyc_behavior::HeldLow::Phase::Armed) return;\n"
+              "    if (!pyc_low.eligible(next." << clock << ", next." << reset << "))\n"
+              "      return pyc_low.clear();\n";
+    if (!heldLow->stablePorts.empty()) {
+      header << "    if (!(";
+      llvm::interleave(heldLow->stablePorts, header, [&](unsigned port) {
+        header << "pyc_behavior::sameHeldLowWire(this->" << inputs[port]
+               << ", next." << inputs[port] << ")";
+      }, " &&\n          ");
+      header << ")) pyc_low.mismatch();\n";
+    }
+    header << "  }\n";
+  }
   if (observes)
     header << "  pyc_observation_sink *pyc_sink_;\n"
            << "  std::size_t pyc_observation_base_;\n";
@@ -696,6 +713,51 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   for (size_t i = 1; i < components.size(); ++i)
     header << "}\n";
 
+  auto emitLeaf = [&](raw_ostream &target, StringRef indent, unsigned index) -> LogicalResult {
+    const auto &output = definition.outputs[index];
+    // The source leaf may be a scalar projected from a wider result port.
+    // Use the layout of that port, not the layout of the producing value.
+    auto portType = type.getResult(output.port.port);
+    auto leaves = analysis.getLeaves(portType, {}, root);
+    if (failed(leaves))
+      return failure();
+    auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
+      return item.path == output.port.path;
+    });
+    if (leaf == leaves->end())
+      return root.emitOpError("unresolved behavioral output layout");
+    SmallVector<std::string> actuals;
+    if (!preparesOutput(program.rootIndex, index))
+      for (unsigned input : output.inputs)
+        actuals.push_back(wireName(input));
+    const bool shared = rootSampleOutputs.test(index);
+    auto accessor = shared ? sampleOutputName(index) : functionName(index);
+    auto value = "pyc_body." + accessor + '(' + join(actuals, ", ") + ')';
+    if (!shared)
+      usedOutputs[program.rootIndex].set(index);
+    const auto &port = outputs[output.port.port];
+    if (isa<ac::TableType>(portType)) {
+      target << indent << port << " = " << value << ";\n";
+    } else {
+      if (isa<ac::TableType>(leaf->type))
+        value = pack(value);
+      // A single leaf at zero covers the complete packed port.
+      if (leaves->size() == 1 && leaf->low == 0)
+        target << indent << port << " = decltype(" << port << ")::fromPacked("
+               << value << ");\n";
+      else
+        target << indent << port << ".assignSlice(" << leaf->low << ", " << value << ");\n";
+    }
+    return success();
+  };
+  auto emitInput = [&](raw_ostream &target, StringRef indent, unsigned index) {
+    const auto &wire = definition.wires[index];
+    auto arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
+    const bool directTable = isa<ac::TableType>(wire.endpoint.value.getType());
+    target << indent << "const auto " << (directTable ? "&" : "") << wireName(index)
+           << " = " << graphLeaf(wire, inputs[arg]) << ";\n";
+  };
+
   llvm::raw_string_ostream source(group.source);
   StringRef scopedName = StringRef(*name).drop_front(2);
   auto &work = inlineWork ? header : source;
@@ -704,6 +766,19 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   work << "void " << scopedName << "::Work() {\n" << knownWork;
   if (isClocked(definition)) {
     work << "  try {\n";
+    if (heldLow) {
+      work << "    if (pyc_low.begin(" << clock << ", " << reset << ")) {\n";
+      llvm::BitVector readbackInputs(definition.wires.size());
+      for (unsigned index : heldLow->outputLeaves.set_bits())
+        for (unsigned input : definition.outputs[index].inputs)
+          readbackInputs.set(input);
+      for (unsigned input : readbackInputs.set_bits())
+        emitInput(work, "      ", input);
+      for (unsigned index : heldLow->outputLeaves.set_bits())
+        if (failed(emitLeaf(work, "      ", index)))
+          return failure();
+      work << "      return;\n    }\n";
+    }
     if (!definition.explicitDomains)
       work << "    const auto pyc_reset = gfsim::interpretReset(" << reset
            << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict") << ");\n";
@@ -722,10 +797,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     if (!isa<BlockArgument>(wire.endpoint.value) ||
         !declaredInputs.contains(index))
       continue;
-    auto arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
-    const bool directTable = isa<ac::TableType>(wire.endpoint.value.getType());
-    work << "    const auto " << (directTable ? "&" : "") << wireName(index)
-           << " = " << graphLeaf(wire, inputs[arg]) << ";\n";
+    emitInput(work, "    ", index);
   }
   if (isClocked(definition)) {
     work << "    pyc_body.prepare(";
@@ -773,41 +845,10 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       }
       continue;
     }
-    // The source leaf may be a scalar projected from a wider result port.
-    // Use the layout of that port, not the layout of the producing value.
-    auto portType = type.getResult(output.port.port);
-    auto leaves = analysis.getLeaves(portType, {}, root);
-    if (failed(leaves))
-      return failure();
-    auto leaf = llvm::find_if(*leaves, [&](const ac::PackedLeaf &item) {
-      return item.path == output.port.path;
-    });
-    if (leaf == leaves->end())
-      return root.emitOpError("unresolved behavioral output layout");
-    SmallVector<std::string> actuals;
-    if (!preparesOutput(program.rootIndex, index))
-      for (unsigned input : output.inputs)
-        actuals.push_back(wireName(input));
-    const bool shared = rootSampleOutputs.test(index);
-    auto accessor = shared ? sampleOutputName(index) : functionName(index);
-    auto value = "pyc_body." + accessor + '(' + join(actuals, ", ") + ')';
-    if (!shared)
-      usedOutputs[program.rootIndex].set(index);
-    const auto &port = outputs[output.port.port];
     if (!reuseAll && pairedOutputs.test(index))
       work << "    if (!pyc_reuse_low_outputs)\n  ";
-    if (isa<ac::TableType>(portType)) {
-      work << "    " << port << " = " << value << ";\n";
-    } else {
-      if (isa<ac::TableType>(leaf->type))
-        value = pack(value);
-      // A single leaf at zero covers the complete packed port.
-      if (leaves->size() == 1 && leaf->low == 0)
-        work << "    " << port << " = decltype(" << port << ")::fromPacked("
-             << value << ");\n";
-      else
-        work << "    " << port << ".assignSlice(" << leaf->low << ", " << value << ");\n";
-    }
+    if (failed(emitLeaf(work, "    ", index)))
+      return failure();
   }
   for (const auto &[port, wire] : companions) {
     work << "    " << wire << " = ";
@@ -839,10 +880,19 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       auto &target = inlineXfer ? header : source;
       if (inlineXfer)
         target << "inline ";
-      target << "void " << scopedName << "::" << hook << "() noexcept {\n"
-             << (hasFifoReplay(definition) && StringRef(hook) != "Xfer"
-                     ? "  pyc_clear_window();\n" : "")
-             << "  pyc_body." << action << "();\n";
+      const bool xfer = StringRef(hook) == "Xfer";
+      target << "void " << scopedName << "::" << hook << "() noexcept {\n";
+      if (hasFifoReplay(definition) && !xfer)
+        target << "  pyc_clear_window();\n";
+      if (heldLow && xfer) {
+        target << "  if (pyc_low.phase != pyc_behavior::HeldLow::Phase::Reuse)\n"
+                  "    pyc_body.commit();\n"
+                  "  pyc_low.finish();\n";
+      } else {
+        if (heldLow)
+          target << "  pyc_low.clear();\n";
+        target << "  pyc_body." << action << "();\n";
+      }
       if (system)
         target << "  pyc_system_clock." << action << "();\n";
       target << "}\n";
@@ -875,7 +925,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   appendCppDutHeader(parts, inputs, outputs, configure,
                      /*hasChecks=*/definition.hasChecks(), observes,
                      hasFifoReplay(definition) ? StringRef(clock) : StringRef{},
-                     hasFifoReplay(definition) ? StringRef(reset) : StringRef{});
+                     hasFifoReplay(definition) ? StringRef(reset) : StringRef{},
+                     heldLow.has_value());
   if (observedReplay) {
     llvm::raw_string_ostream replay(parts.systemHeader);
     emitObservedReplay(replay, outputs, outputWidths, companions);

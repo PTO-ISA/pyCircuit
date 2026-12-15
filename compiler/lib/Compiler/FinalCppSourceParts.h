@@ -25,7 +25,8 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
                         llvm::ArrayRef<std::string> outputs,
                         llvm::StringRef configure, bool hasChecks, bool observes,
                         llvm::StringRef windowClock = {},
-                        llvm::StringRef windowReset = {});
+                        llvm::StringRef windowReset = {},
+                        bool enableHeldLowReuse = false);
 void addCppSystemDriver(FinalCppSourceParts &parts, llvm::StringRef clock,
                         llvm::StringRef reset, mlir::ArrayAttr samples,
                         bool resetIfOne,

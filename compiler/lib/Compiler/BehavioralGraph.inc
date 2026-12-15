@@ -614,13 +614,14 @@ struct RuleCaptureSchedule {
 
 RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &definition,
                                          ArrayRef<unsigned> outputs,
-                                         const llvm::BitVector &needed) {
+                                         const llvm::BitVector &needed,
+                                         ArrayRef<unsigned> callOwners) {
   if (!definition.clocked || !definition.availabilitySelects.empty())
     return {};
   const auto &clocked = *definition.clocked;
   llvm::BitVector eligible(clocked.rules.size());
   RuleCaptureSchedule plan;
-  plan.guards.resize(clocked.rules.size());
+  plan.guards.resize(clocked.rules.size() + callOwners.size());
   for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
     if (!hasInactiveRuleGate(clocked, rule) || !rule.requirements.empty() ||
         !rule.guardCaptures.empty())
@@ -641,7 +642,7 @@ RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &defin
     if (found != definition.valueWires.end() && found->second.size() == 1)
       plan.guards[index] = found->second.front();
   }
-  if (eligible.none())
+  if (eligible.none() && callOwners.empty())
     return {};
 
   const unsigned wireCount = definition.wires.size();
@@ -652,7 +653,14 @@ RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &defin
     if (!needed.test(index))
       continue;
     unsigned owner = plan.owners[index];
-    if (index < wireCount) {
+    if (index >= definition.firstClockedCallNode() && !callOwners.empty()) {
+      unsigned leader = callOwners[index - definition.firstClockedCallNode()];
+      if (leader != sharedCapture)
+        owner = leader - wireCount;
+    }
+    // The entire input cone of a reusable child is already proven total.
+    // Only expressions exclusive to that call (or dispatch batch) can move.
+    if (index < wireCount && (owner < clocked.rules.size() || owner >= sharedCapture)) {
       const auto &wire = definition.wires[index];
       // Only sink total bit computations. Potential failures and resource,
       // call and availability reads retain their original schedule.
@@ -706,8 +714,34 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     return false;
   });
+  ArrayRef<unsigned> order = definition.order;
+  PreparationSchedule parallel;
+  if (preparingModule) {
+    preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
+    if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
+      parallel = planPreparationBatches(*preparingModule, needed);
+      if (!parallel.batches.empty())
+        order = parallel.order;
+    }
+  }
+  const auto stable = stablePreparations.find(definition.module);
+  auto reusable = [&](unsigned node) {
+    return preparingModule && stable != stablePreparations.end() && stable->second.test(node);
+  };
+  SmallVector<unsigned> callOwners;
+  if (preparingModule && stable != stablePreparations.end()) {
+    const unsigned first = definition.firstClockedCallNode();
+    callOwners.assign(definition.clockedCalls.size(), sharedCapture);
+    for (unsigned node : stable->second.set_bits())
+      callOwners[node - first] = node;
+    for (const auto &batch : parallel.batches) {
+      unsigned leader = llvm::all_of(batch.calls, reusable) ? batch.calls.front() : sharedCapture;
+      for (unsigned node : batch.calls)
+        callOwners[node - first] = leader;
+    }
+  }
   auto ruleCaptures = preparingModule && !groupSelects
-                          ? scheduleRuleCaptures(definition, outputs, needed)
+                          ? scheduleRuleCaptures(definition, outputs, needed, callOwners)
                           : RuleCaptureSchedule{};
   SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
   SelectSchedule selectSchedule;
@@ -720,13 +754,13 @@ LogicalResult BehavioralEmitter::emitWires(
   llvm::DenseMap<Operation *, SmallVector<unsigned>> callMembers;
   SmallVector<unsigned> actorInputs;
   for (unsigned index : definition.order)
-    if (index < definition.wires.size() && needed.test(index))
+    if (index < definition.wires.size() && needed.test(index) &&
+        (ruleCaptures.owners.empty() || ruleCaptures.owners[index] >= sharedCapture))
       if (const auto &call = definition.wires[index].call) {
         callMembers[call->receiver].push_back(index);
         if (windowReads)
           actorInputs.append(definition.wires[index].dependencies);
       }
-  ArrayRef<unsigned> order = definition.order;
   SmallVector<unsigned> previewOrder;
   if (windowReads) {
     // The partition proof excludes dependencies on another actor result.
@@ -739,15 +773,6 @@ LogicalResult BehavioralEmitter::emitWires(
       if (!inputs.test(index))
         previewOrder.push_back(index);
     order = previewOrder;
-  }
-  PreparationSchedule parallel;
-  if (preparingModule) {
-    preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
-    if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
-      parallel = planPreparationBatches(*preparingModule, needed);
-      if (!parallel.batches.empty())
-        order = parallel.order;
-    }
   }
   unsigned batchOrdinal = 0;
   GroupKnownness knownness;
@@ -765,6 +790,13 @@ LogicalResult BehavioralEmitter::emitWires(
       continue;
     }
     if (index >= definition.firstClockedCallNode()) {
+      const bool guarded = !callOwners.empty() &&
+                           callOwners[index - definition.firstClockedCallNode()] == index;
+      if (guarded) {
+        out << "    if (!pyc_reuse_prepared) {\n";
+        if (!deferredBodies.empty())
+          out << deferredBodies[index - definition.wires.size()];
+      }
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
@@ -773,14 +805,16 @@ LogicalResult BehavioralEmitter::emitWires(
         for (unsigned call : batch.calls)
           emitted.set(call);
         ++batchOrdinal;
-        continue;
+      } else {
+        if (schedule)
+          schedule->push_back({index, std::nullopt});
+        if (failed(emitClockedCall(out, definition,
+                                   index - definition.firstClockedCallNode(), instancePrefix)))
+          return failure();
+        emitted.set(index);
       }
-      if (schedule)
-        schedule->push_back({index, std::nullopt});
-      if (failed(emitClockedCall(out, definition,
-                                 index - definition.firstClockedCallNode(), instancePrefix)))
-        return failure();
-      emitted.set(index);
+      if (guarded)
+        out << "    }\n";
       continue;
     }
     if (index >= definition.wires.size()) {
@@ -797,36 +831,33 @@ LogicalResult BehavioralEmitter::emitWires(
     const auto &wire = definition.wires[index];
     if (isa<BlockArgument>(wire.endpoint.value))
       continue;
-    if (!ruleCaptures.owners.empty() && ruleCaptures.owners[index] < sharedCapture) {
-      auto value = expression(wire, definition, instancePrefix);
-      if (failed(value))
-        return failure();
-      llvm::raw_string_ostream body(deferredBodies[ruleCaptures.owners[index]]);
-      body << "      const auto " << wireName(index) << " = " << *value << ";\n";
-      emitted.set(index);
-      continue;
-    }
-    if (windowReads) {
-      auto read = windowReads->find(index);
-      if (read != windowReads->end()) {
-        out << "    const auto " << (isa<ac::TableType>(wire.type) ? "&" : "")
-            << wireName(index) << " = " << read->second << ";\n";
-        emitted.set(index);
-        continue;
+    const unsigned owner = ruleCaptures.owners.empty() ? sharedCapture
+                                                       : ruleCaptures.owners[index];
+    if (owner >= sharedCapture) {
+      if (windowReads) {
+        auto read = windowReads->find(index);
+        if (read != windowReads->end()) {
+          out << "    const auto " << (isa<ac::TableType>(wire.type) ? "&" : "")
+              << wireName(index) << " = " << read->second << ";\n";
+          emitted.set(index);
+          continue;
+        }
       }
+      ArrayRef<unsigned> candidates;
+      if (wire.call &&
+          (!windowReads || !isClocked(program.definitions[wire.call->definition])))
+        candidates = callMembers[wire.call->receiver];
+      auto grouped = emitOutputGroup(out, definition, index, candidates, emitted,
+                                     instancePrefix,
+                                     callMembers.size() > 1 || windowReads ? &knownness : nullptr,
+                                     schedule, useWindow);
+      if (failed(grouped))
+        return failure();
+      if (*grouped)
+        continue;
+      if (schedule)
+        schedule->push_back({index, std::nullopt});
     }
-    auto candidates = wire.call ? ArrayRef<unsigned>(callMembers[wire.call->receiver])
-                                : ArrayRef<unsigned>{};
-    auto grouped = emitOutputGroup(out, definition, index, candidates, emitted,
-                                   instancePrefix,
-                                   callMembers.size() > 1 || windowReads ? &knownness : nullptr,
-                                   schedule, useWindow);
-    if (failed(grouped))
-      return failure();
-    if (*grouped)
-      continue;
-    if (schedule)
-      schedule->push_back({index, std::nullopt});
     auto lookup = packedLookups.find(index);
     auto value = expression(wire, definition, instancePrefix,
                             lookup == packedLookups.end() ? nullptr
@@ -844,6 +875,13 @@ LogicalResult BehavioralEmitter::emitWires(
         (isa<ac::TableType>(wire.type) &&
          isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
              wire.endpoint.value.getDefiningOp()));
+    if (owner < sharedCapture) {
+      llvm::raw_string_ostream body(deferredBodies[owner]);
+      body << "      const auto " << (borrow ? "&" : "") << wireName(index)
+           << " = " << *value << ";\n";
+      emitted.set(index);
+      continue;
+    }
     out << "    const auto " << (borrow ? "&" : "") << wireName(index)
         << " = ";
     if (useWindow && wire.call)
@@ -947,8 +985,35 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     return false;
   const auto &call = *initial.call;
   const auto &child = program.definitions[call.definition];
-  if (isClocked(child) || child.hasChecks() || !child.inputAvailability.empty())
+  const bool clocked = isClocked(child);
+  if (child.hasChecks() || !child.inputAvailability.empty())
     return false;
+  const auto &initialOutput = child.outputs[call.output];
+  llvm::BitVector sharedWork;
+  if (clocked) {
+    // Keep alternate evaluation schedules and routed state on their existing
+    // getters. The pure-wire proof reads only committed storage, total
+    // computations and the recursively approved child/FIFO views.
+    auto routedState = [](const gfir::StructuredDefinition &module) {
+      return !module.childStates.empty() || !module.incomingStates.empty() ||
+             (module.clocked && !module.clocked->childMethodCalls.empty());
+    };
+    if (observedReplay || useWindow || routedState(definition) || routedState(child) ||
+        !pureWires[call.definition].test(initialOutput.wire))
+      return false;
+    sharedWork = wireClosure(child, {initialOutput.wire});
+    for (unsigned index : sharedWork.set_bits()) {
+      const auto &wire = child.wires[index];
+      auto *op = wire.endpoint.value.getDefiningOp();
+      // Sharing a leaf or a projection alone does not save a computation.
+      if (isa<BlockArgument>(wire.endpoint.value) || wire.state ||
+          isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op,
+                          ac::StructCreateOp, ac::StructGetOp, ac::BitsExtractOp>(op))
+        sharedWork.reset(index);
+    }
+    if (sharedWork.none())
+      return false;
+  }
   SmallVector<unsigned> members;
   SmallVector<unsigned> outputs;
   std::map<unsigned, unsigned> frontier;
@@ -962,6 +1027,23 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     if (output.requiresPreparation || output.inputs.size() != wire.dependencies.size() ||
         !llvm::all_of(wire.dependencies, [&](unsigned input) { return emitted.test(input); }))
       continue;
+    if (clocked) {
+      // Preserve this invocation's original ordered signature and actual SSA
+      // leaves, including any producer value already prepared at this point.
+      // Availability companions and snapshot aliases keep ordinary emission.
+      if (wire.endpoint.value.getDefiningOp() != initial.endpoint.value.getDefiningOp() ||
+          !llvm::equal(output.inputs, initialOutput.inputs) ||
+          !llvm::equal(wire.dependencies, initial.dependencies) ||
+          snapshotFields[call.definition].contains(wire.call->output) ||
+          !pureWires[call.definition].test(output.wire) ||
+          (!definition.wireAvailability.empty() &&
+           !definition.wireAvailability[index].empty()))
+        continue;
+      auto closure = wireClosure(child, {output.wire});
+      closure &= sharedWork;
+      if (closure.none())
+        continue;
+    }
     // Actual SSA bindings, rather than port names or declaration order, own
     // the union frontier. Different invocation bindings must remain separate.
     for (auto [input, actual] : llvm::zip(output.inputs, wire.dependencies)) {
@@ -976,7 +1058,7 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
   outputs.erase(std::unique(outputs.begin(), outputs.end()), outputs.end());
   if (outputs.size() < 2 || !llvm::is_contained(members, first))
     return false;
-  auto ordinal = internOutputGroup(call.definition, outputs, knownness != nullptr);
+  auto ordinal = internOutputGroup(call.definition, outputs, !clocked && knownness != nullptr);
   if (failed(ordinal))
     return failure();
   if (!*ordinal)
