@@ -1,0 +1,6 @@
+# round node opcode red_op dtype members routebits src_addr dst_addr row_count row_bytes src_stride dst_stride rx_base rx_capacity
+# Source 0 branches at 1. Source 17 sends a different tile.
+1 0 1 0 0 0xffffffffff 0xc003b 0 128 3 125 160 144 128 432
+1 17 1 0 0 0xffffffffff 0x3e00330000 0 1024 2 80 96 96 1024 192
+2 0 1 0 0 0xffffffffff 0xc002f 128 32 2 96 144 128 32 256
+2 17 1 0 0 0xffffffffff 0x2b00230000 1024 2048 4 156 160 192 2048 768

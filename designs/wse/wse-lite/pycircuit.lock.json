@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/PTO-ISA/pyCircuit",
+  "revision": "6a96db1ca155923e0d4c45cbd2509a63f0815570",
+  "patches": [
+    "pycircuit.patch"
+  ],
+  "note": "Tested with explicit DenseMap initialization and a behavioral C++ Table field projection fix. Apply the patch at the repository root before building the pinned compiler."
+}
