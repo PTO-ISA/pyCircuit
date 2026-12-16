@@ -2,13 +2,17 @@
 
 LogicalResult BehavioralEmitter::emitClockedCall(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    unsigned index, StringRef instancePrefix) {
+    unsigned index, StringRef instancePrefix, StringRef indent,
+    bool breakAfter) {
   auto member = instanceName(definition.clockedCalls[index].receiver);
   auto args = clockedArguments(definition, index, instancePrefix);
   if (failed(member) || failed(args))
     return failure();
-  out << "    " << instancePrefix << *member << ".prepare(" << join(*args, ", ")
-      << ");\n";
+  out << indent << instancePrefix << *member << ".prepare(" << join(*args, ", ")
+      << ");";
+  if (breakAfter)
+    out << " break;";
+  out << "\n";
   return success();
 }
 

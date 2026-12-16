@@ -545,6 +545,8 @@ emitPreparedCppSourceParts(HardwareEmitContext &context) {
       "#include <bit>\n#include <type_traits>\n#include <utility>\n"
       "#include <cstddef>\n#include <cstdint>\n";
   parts.supportHeader += cppWorkRuntimeSupport().str();
+  if (::getenv("PYC_PARALLEL_DEPTH"))
+    parts.supportHeader += cppWorkModulePoolSupport().str();
   if (isSystemRoot(*root)) {
     parts.supportHeader +=
         "#ifdef PYC_GFSIM_TWO_STATE\n"

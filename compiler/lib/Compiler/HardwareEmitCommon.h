@@ -112,6 +112,11 @@ public:
   mlir::FailureOr<std::string>
   cppWireExpression(mlir::Value value, const ac::HardwareBindings &bindings,
                     mlir::Operation *site) const;
+  /// Requested module split depth; 0 disables module-level splitting.
+  static unsigned parallelDepth();
+  /// Branching levels above a definition; single-child chains keep the level
+  /// so a pass-through module does not consume depth budget.
+  unsigned parallelLevel(mlir::Operation *definition) const;
   mlir::ModuleOp package;
   ac::HardwareAnalysis &analysis;
   PhysicalVerilogLayout physicalLayout;
@@ -125,6 +130,8 @@ private:
   std::optional<ac::HardwareSourceCheckPlan> sourceChecks_;
   std::optional<ac::HardwareClockSourcePlan> clockSources_;
   llvm::DenseMap<mlir::Operation *, EmitNames> names_;
+  mutable llvm::DenseMap<mlir::Operation *, unsigned> parallelLevels_;
+  mutable bool parallelLevelsReady_ = false;
 };
 mlir::LogicalResult emitHardwareCppDefinition(HardwareEmitContext &context,
                                               ac::ModuleOp definition,
