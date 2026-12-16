@@ -721,9 +721,7 @@ LogicalResult BehavioralEmitter::emitWires(
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
     const auto level = parallelLevels.find(*preparingModule);
     if (parallelDepth != 0 && level != parallelLevels.end() &&
-        level->second == 0) {
-      // Stage one overlaps only the top body. Nested batches need the
-      // reentrant runtime and are left to a later depth.
+        level->second < parallelDepth) {
       planAdaptiveBatches(*preparingModule, needed, order);
       if (!adaptiveBatches[*preparingModule].empty())
         adaptivePlan = &adaptiveBatches[*preparingModule];

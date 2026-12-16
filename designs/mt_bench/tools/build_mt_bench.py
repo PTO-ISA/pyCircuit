@@ -6,7 +6,7 @@
 Backends:
   final: link the final IR and emit it (the default).
   behavioral: link GFIR and emit the structured C++ backend, whose batches
-      are the child preparations of the top body.
+      are the independent child preparations of a body, down to --depth.
   --depth overrides the variant's PYC_PARALLEL_DEPTH; 0 disables delegation.
 
 Variants:

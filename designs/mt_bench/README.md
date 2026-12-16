@@ -77,8 +77,8 @@ pyCircuit 当前的 emit 只把**模块的直接子实例**当作可委派任务
         --output /tmp/mt_bench/hier-nested-behavioral
 
 `--backend final`（默认）链接 Final IR 并发射；`--backend behavioral` 链接 GFIR 并发射结构化 C++
-后端，它的并行批是顶层函数体里的子模块 prepare 调用，目前只有顶层成批（`PYC_PARALLEL_DEPTH`
-取 1 和 2 的生成代码相同）。`--depth N` 覆盖变体自带的深度，`--depth 0` 关闭委派。
+后端，它的并行批是函数体里相互独立的子模块 prepare 调用。`--depth N` 覆盖变体自带的深度：
+1 只批顶层，2 起还批下一层的函数体，`0` 关闭委派；运行时只有足够长的批才会真正并行。
 
 产物（全部在 /tmp，不污染仓库）：
 
