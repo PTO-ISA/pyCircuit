@@ -974,12 +974,12 @@ public:
         spinHint(spins);
     }
     // Every task reported done, so no thread can claim or run one again.
-    frame->job.store(nullptr, std::memory_order_release);
     std::exception_ptr error;
     if (frame->failed.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lock(errorMutex_);
       error = std::move(errors_[frame - frames_]);
     }
+    frame->job.store(nullptr, std::memory_order_release);
     if (error)
       std::rethrow_exception(error);
     return true;

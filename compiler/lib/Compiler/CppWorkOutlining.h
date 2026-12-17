@@ -160,6 +160,8 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <mutex>
 #include <span>
 #include <thread>
 #include <vector>
@@ -204,7 +206,10 @@ public:
       __builtin_ia32_pause();
     }
     // Every task reported done, so no thread can claim or run one again.
+    std::exception_ptr error = take_error(*frame);
     frame->items.store(nullptr, std::memory_order_release);
+    if (error)
+      std::rethrow_exception(error);
   }
 
 private:
@@ -220,10 +225,13 @@ private:
     std::atomic<std::uint64_t> head;
     std::atomic<std::uint64_t> next;
     std::atomic<std::size_t> done;
+    std::atomic<bool> failed;
   };
   static inline Frame frames_[kMaxFrames]{};
   static inline std::atomic<unsigned> frame_hi_{0};
   static inline std::atomic<std::uint64_t> frame_generation_{0};
+  static inline std::mutex errorMutex_;
+  static inline std::exception_ptr errors_[kMaxFrames]{};
 
   explicit pyc_module_pool(std::size_t workers)
       : workers_(std::clamp<std::size_t>(workers, 1, 64)) {
@@ -253,6 +261,7 @@ private:
           frame_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
       frame.head.store((generation << 32) | size, std::memory_order_relaxed);
       frame.done.store(0, std::memory_order_relaxed);
+      frame.failed.store(false, std::memory_order_relaxed);
       frame.next.store(generation << 32, std::memory_order_release);
       unsigned hi = frame_hi_.load(std::memory_order_relaxed);
       while (hi < f + 1 &&
@@ -282,9 +291,29 @@ private:
     return false;
   }
 
+  // Run one task. A throwing task still reports done; the caller rethrows the
+  // first exception once every task of the frame has finished.
   static void execute(Frame &frame, const gfsim::WorkItem &item) {
+    try {
     item.work(item.instance);
+    } catch (...) {
+      if (!frame.failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        errors_[&frame - frames_] = std::current_exception();
+      }
+    }
     frame.done.fetch_add(1, std::memory_order_release);
+  }
+
+  // Take the first exception of a frame. Only called after every task
+  // reported done and before the frame is released for reuse.
+  static std::exception_ptr take_error(Frame &frame) {
+    std::exception_ptr error;
+    if (frame.failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(errorMutex_);
+      error = std::move(errors_[&frame - frames_]);
+    }
+    return error;
   }
 
   // Run one task of the newest frame that still has one. Only called by
@@ -304,7 +333,7 @@ private:
     }
   }
 
-  void worker() {
+  void worker() noexcept {
     for (;;) {
       if (retire_.load(std::memory_order_relaxed))
         return;
