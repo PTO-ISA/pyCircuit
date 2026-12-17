@@ -23,7 +23,7 @@ struct Task {
   Route route = 0;
   unsigned src = 0, dst = 0, rows = 0, bytes = 0, src_stride = 0,
            dst_stride = 0;
-  unsigned base = 0, capacity = UINT32_MAX;
+  unsigned base = 0, capacity = UINT32_MAX, local = 0;
   bool passes(unsigned n) const { return (route >> (2 * n)) & 2; }
   bool lands(unsigned n) const { return (route >> (2 * n)) & 1; }
   unsigned flits_per_row() const {
@@ -88,7 +88,8 @@ inline std::vector<Round> read_tasks(const char *path) {
       tokens.push_back(token);
     if (tokens.empty())
       continue;
-    check(tokens.size() == 15, "expected 15 fields per descriptor");
+    check(tokens.size() == 15 || tokens.size() == 16,
+          "expected 15 fields and optional local_addr");
     auto field = [&](unsigned i, Mask max = UINT32_MAX) {
       return number(tokens[i], max);
     };
@@ -121,6 +122,9 @@ inline std::vector<Round> read_tasks(const char *path) {
     t.dst_stride = field(12);
     t.base = field(13);
     t.capacity = field(14);
+    // Existing descriptors default to in-place reduction, including implicit
+    // sinks whose base and local addresses both default to zero.
+    t.local = tokens.size() == 16 ? field(15) : t.base;
     check(!(t.route >> (2 * nodes)) && Mask{t.base} + t.capacity <= bit(32),
           "invalid route width or receive range");
     if (t.rows)
@@ -176,7 +180,7 @@ inline void validate_destinations(Round &r) {
   for (unsigned n = 0; n < nodes; ++n) {
     const auto &rx = r.tasks[n];
     Mask expected = 0;
-    std::vector<const Task *> copies;
+    std::vector<const Task *> writes;
     for (unsigned s = 0; s < nodes; ++s) {
       const auto &t = r.tasks[s];
       if (!t.rows || !t.lands(n))
@@ -184,13 +188,26 @@ inline void validate_destinations(Round &r) {
       check(t.dst >= rx.base &&
                 t.end(t.dst, t.dst_stride) <= Mask{rx.base} + rx.capacity,
             "write outside receiver range");
-      if (!r.operation) {
-        for (auto p : copies)
-          check(!overlap(*p, t), "overlapping copy destinations");
-        copies.push_back(&t);
-      }
+      // A reduction consumes one remote and one local operand per result.
+      // TX and reduction would otherwise compete for the one read port.
+      check(!r.operation || !rx.rows, "reduction sink cannot send in this round");
+      for (auto p : writes)
+        check(!overlap(*p, t), "overlapping destinations in one round");
+      writes.push_back(&t);
       if (s != n)
         expected += t.total();
+    }
+    if (r.operation && rx.local != rx.base) {
+      for (auto t : writes) {
+        // Map actual strided rows, not the receiver's entire address space.
+        check(Mask{rx.local} + t->end(t->dst, t->dst_stride) - rx.base <= bit(32),
+              "local reduction operand overflows");
+        Task operand = *t;
+        operand.dst = rx.local + (t->dst - rx.base);
+        for (auto output : writes)
+          check(!overlap(operand, *output),
+                "reduction result overlaps a different local input");
+      }
     }
     check(expected <= UINT32_MAX, "receive byte count overflows");
     r.expected[n] = expected;

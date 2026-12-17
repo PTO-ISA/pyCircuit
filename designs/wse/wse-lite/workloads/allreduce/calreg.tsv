@@ -1,0 +1,33 @@
+# load first_round
+# schedule opcode members arm deadline
+# window node start duration source ports
+load	1
+schedule	2	0xff	8	44
+window	0	10	5	1	4
+window	0	17	5	2	4
+window	0	26	5	4	4
+window	1	9	5	1	1
+window	1	16	5	2	4
+window	1	25	5	4	4
+window	2	10	5	3	4
+window	2	15	5	2	1
+window	2	24	5	4	4
+window	3	9	5	3	1
+window	3	23	5	4	4
+window	4	10	5	5	4
+window	4	17	5	6	4
+window	4	22	5	4	1
+window	5	9	5	5	1
+window	5	16	5	6	4
+window	6	10	5	7	4
+window	6	15	5	6	1
+window	7	9	5	7	1
+schedule	1	0xff	8	29
+window	0	9	5	0	1
+window	1	10	5	0	16
+window	2	11	5	0	16
+window	3	12	5	0	16
+window	4	13	5	0	16
+window	5	14	5	0	16
+window	6	15	5	0	16
+window	7	16	5	0	16

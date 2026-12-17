@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROWS, COLS = 5, 8
 PAYLOAD, ARM = 52, 8
+# Extra drain time before retirement: local operand read plus arithmetic.
+REDUCE_TAIL = 1 + 4
 
 
 def visits(source, route):
@@ -100,6 +102,8 @@ def compile_calreg(path, shared):
         yield f"load\t{first}"
         for opcode, (members, tasks) in images.items():
             tables, deadline = schedule(tasks)
+            if 2 <= opcode <= 4:
+                deadline += REDUCE_TAIL
             yield f"schedule\t{opcode}\t{members:#x}\t{ARM}\t{deadline}"
             for node, table in sorted(tables.items()):
                 for tick, duration, source, ports in table:

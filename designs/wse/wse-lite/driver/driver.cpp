@@ -98,6 +98,7 @@ types::TaskRequest request(const Round &r, unsigned n) {
           Bits<32>{t.dst_stride},
           Bits<32>{t.base},
           Bits<32>{t.capacity},
+          Bits<32>{t.local},
           Bits<32>{r.expected[n]}};
 }
 
@@ -184,11 +185,12 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
         check(s.epoch.value() == epoch && !s.rx_posted.value(),
               "premature epoch or RX");
       bool inject = net.injected.value() & bit(n);
+      bool sink = r.operation && !r.tasks[n].rows;
       if (lanes)
         lanes->node(sim.cycles, n, s, accept, inject,
-                    net.delivered.value() & bit(n));
-      stats.node(s, monitors[n], r.tasks[n], inject);
-      monitors[n].observe(s, r.tasks[n], inject, event.landing[n]);
+                    net.delivered.value() & bit(n), sink);
+      stats.node(s, monitors[n], r.tasks[n], inject, sink);
+      monitors[n].observe(s, r.tasks[n], inject, event.landing[n], sink);
       if (s.done.value()) {
         check(s.rx_posted.value() && s.epoch.value() == next_epoch &&
                   s.rx_bytes.value() == r.expected[n],

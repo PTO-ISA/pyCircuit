@@ -133,7 +133,7 @@ public:
   }
 
   void node(Mask cycle, unsigned n, const node::NodeStatus &s, bool accepted,
-            bool injected, bool delivered) {
+            bool injected, bool delivered, bool sink) {
     constexpr std::array names = {"Accept", "Report", "Wait", "Post RX",
                                   "Run",    "Drain",  "Done", "Fault"};
     if (accepted || s.phase.value())
@@ -144,7 +144,7 @@ public:
         record(lanes[i], cycle, name, access.addr.value(), access.size.value());
     };
     memory(Read, "Read request", s.read_req);
-    memory(ReadDone, "Read done", s.read_done);
+    memory(ReadDone, sink ? "Reduce input" : "Read done", s.read_done);
     memory(Write, "Write request", s.write_req);
     memory(WriteDone, "Write done", s.write_done);
     if (injected)

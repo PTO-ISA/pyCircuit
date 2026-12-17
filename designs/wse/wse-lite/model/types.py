@@ -20,6 +20,7 @@ class TaskRequest:
     dst_stride: ac.u32
     rx_base: ac.u32
     rx_capacity: ac.u32
+    local_addr: ac.u32
     expected_bytes: ac.u32
 
 
