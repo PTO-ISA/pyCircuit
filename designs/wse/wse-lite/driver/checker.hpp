@@ -84,13 +84,37 @@ struct Trace {
   }
 };
 
+// First reads follow release and descriptor initialization. Derive every
+// expected access from the launch tick, including the final partial vector.
+inline void check_compute(const node::NodeStatus &s, const Add &a,
+                          unsigned tick) {
+  auto access = [&](unsigned base, unsigned first) -> Transfer {
+    if (tick < first || Mask{tick - first} * payload >= a.bytes)
+      return {};
+    unsigned offset = (tick - first) * payload;
+    return {base + offset, std::min(payload, a.bytes - offset)};
+  };
+  const auto &c = s.compute;
+  access(a.lhs, 2).verify(c.lhs, "ADD left operand");
+  access(a.rhs, 2).verify(c.rhs, "ADD right operand");
+  access(a.dst, 3).verify(c.issue, "ADD input timing");
+  access(a.dst, 7).verify(c.write_req, "ADD result");
+  access(a.dst, 8).verify(c.write_done, "ADD completion");
+  if (tick && s.done.value() && a.bytes)
+    check(tick > 8 + (a.bytes - 1) / payload, "done before ADD drained");
+}
+
 struct Monitor {
   Transfer reading, queued, writing;
+  // Preserve the original destination for the read cycle and four compute
+  // cycles. Only the read request uses the translated local address.
+  std::array<Transfer, 1 + 4> pipeline{};
   unsigned reads = 0, injections = 0, committed = 0, tx_depth = 0;
   void observe(const node::NodeStatus &status, const Task &task, bool inject,
-               Transfer landing) {
+               Transfer landing, bool sink) {
     reading.verify(status.read_done, "read response timing or address");
-    queued.verify(status.write_req, "RX FIFO timing or destination");
+    const auto write = sink ? pipeline.front() : queued;
+    write.verify(status.write_req, "write request timing or destination");
     writing.verify(status.write_done, "write response timing or address");
     if (status.rx_posted.value())
       check(status.rx_bytes.value() == committed &&
@@ -98,21 +122,31 @@ struct Monitor {
             "incorrect commit or injection counter");
     if (writing.remote)
       committed += writing.size;
-    writing = queued;
-    queued = landing;
+    writing = write;
     if (inject) {
       check(tx_depth && injections < task.count(), "injection before read");
       ++injections;
       --tx_depth;
     }
-    tx_depth += reading.size != 0;
-    reading = status.read_req.valid.value() ? transfer(task, reads++, false)
-                                            : Transfer{};
-    reading.verify(status.read_req, "read address or tail");
-    check(tx_depth + (reading.size != 0) <= fifo_depth,
-          "unreserved read response");
+    if (sink) {
+      std::shift_left(pipeline.begin(), pipeline.end(), 1);
+      pipeline.back() = queued;
+      reading = queued;
+      if (reading.size)
+        reading.address = task.local + (queued.address - task.base);
+    } else {
+      tx_depth += reading.size != 0;
+      reading = status.read_req.valid.value() ? transfer(task, reads++, false)
+                                              : Transfer{};
+      check(tx_depth + (reading.size != 0) <= fifo_depth,
+            "unreserved read response");
+    }
+    reading.verify(status.read_req, "read timing, address or tail");
+    queued = landing;
     if (status.done.value())
       check(!reading.size && !queued.size && !writing.size && !tx_depth &&
+                std::none_of(pipeline.begin(), pipeline.end(),
+                             [](Transfer t) { return t.size != 0; }) &&
                 !status.write_done.valid.value() && reads == task.count() &&
                 injections == reads,
             "done with traffic outstanding");

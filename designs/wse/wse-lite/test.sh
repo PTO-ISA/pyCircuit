@@ -17,6 +17,10 @@ if [[ $# -eq 0 ]]; then
   fi
   stage collectives build/behavioral/wse-task --case "$collectives"
   stage multicast build/behavioral/wse-task --case workloads/multicast
+  stage broadcast build/behavioral/wse-task --case workloads/broadcast
+  stage allreduce build/behavioral/wse-task --case workloads/allreduce --trace build/test-allreduce.json
+  stage reduction "$PYC_LOCAL_PYTHON" tests/reduction.py
+  stage overlap "$PYC_LOCAL_PYTHON" tests/overlap.py
   stage ffn-allgather "$PYC_LOCAL_PYTHON" tests/ffn.py
   stage receive-fault build/behavioral/wse-task --check-fault
 else

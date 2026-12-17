@@ -87,7 +87,7 @@ inline std::vector<Load> read_calreg(const char *path) {
                                std::to_string(line_no) + ": " + e.what());
     }
   }
-  check(!loads.empty() && !loads.back().images.empty(), "empty CalReg load");
+  check(loads.empty() || !loads.back().images.empty(), "empty CalReg load");
   return loads;
 }
 
@@ -127,16 +127,23 @@ inline void validate_image(const Round &round, const Image &image) {
 
 inline void validate_inputs(std::vector<Round> &rounds,
                             const std::vector<Load> &loads) {
+  for (auto &round : rounds) {
+    validate_destinations(round);
+    check(!round.members || !loads.empty(), "missing network schedule");
+  }
+  if (loads.empty())
+    return;
   check(loads.back().first_round <= rounds.size(), "load past last round");
   for (unsigned i = 0; i < loads.size(); ++i) {
     auto end =
         i + 1 < loads.size() ? loads[i + 1].first_round - 1 : rounds.size();
     for (auto k = loads[i].first_round - 1; k < end; ++k) {
       auto &round = rounds[k];
+      if (!round.members)
+        continue;
       auto it = loads[i].images.find(round.opcode);
       check(it != loads[i].images.end(),
             "missing CalReg opcode in round " + std::to_string(k + 1));
-      validate_destinations(round);
       validate_image(round, it->second);
     }
   }

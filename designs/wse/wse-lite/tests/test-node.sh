@@ -15,4 +15,4 @@ test_component() {
   stage "$name-run" "build/$name-driver"
 }
 test_component memory memory.VirtualMemory "$PWD/build/units"/{config,types,memory}
-test_component node node.Node "$PWD/build/units"/{config,types,align,memory,tx,rx,node}
+test_component node node.Node "$PWD/build/units"/{config,types,align,memory,tx,rx,reduce,compute,node}
