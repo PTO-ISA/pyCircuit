@@ -3,9 +3,9 @@
 WSE-Lite 用 pyCircuit 逐拍模拟 Calendar Mesh 的通信时序。拓扑固定为 5×8，
 节点按行编号 0 至 39。134 条有向链路和节点内的 TX、RX FIFO 均为深度 4、延迟 1 拍。
 [workloads/](workloads/) 下每个 case 独占一个目录，行为级 C++ 在启动时读取其中两份输入。
-[workload.tsv](workloads/ffn_allgather/workload.tsv) 描述发送者、路由、字节数和地址，
+[workload.tsv](workloads/ffn_allgather/workload.tsv) 统一描述通信和本地 ADD 任务，
 [calreg.tsv](workloads/ffn_allgather/calreg.tsv) 指定各路由器的预约窗口和装载边界。
-两份输入可以独立替换。模型只执行复制和归约两种数据操作。
+两份输入可以独立替换。通信单元支持复制和接收端融合归约，本地计算核心独立执行向量加法。
 源节点、落地点、分组、归约树和轮次顺序由 Workload 描述，网络时隙由 CalReg 描述。
 切换集合通信算法时复用同一个仿真程序。
 
@@ -13,14 +13,15 @@ WSE-Lite 用 pyCircuit 逐拍模拟 Calendar Mesh 的通信时序。拓扑固定
 | --- | --- | --- |
 | [ffn_allgather](workloads/ffn_allgather/) | 32 节点先行后列 AllGather | 两次装表、跨轮复用、并行多播 |
 | [allreduce](workloads/allreduce/) | 8 节点三轮二叉树归约、一轮广播 | 三地址归约、4 拍计算流水线、一次装表 |
+| [allreduce_overlap](workloads/allreduce_overlap/) | 8 节点分块树归约和广播 | 同轮接收下一块并计算上一块，轮间同步 |
 | [broadcast](workloads/broadcast/) | 节点 0 先广播到首行，再沿八列并行广播 | 覆盖全部 40 个节点 |
 | [collectives](workloads/collectives/) | 全网行 AllGather、末行三轮 Reduce、全网列 AllGather | 多个 opcode 共用一次装表 |
 | [multicast](workloads/multicast/) | 两个源各发两轮 | 分叉路由、非连续地址和尾片 |
 
-Local Memory 只保存一拍的请求元信息。每节点每拍可同时读、写各一个 Flit，
+Local Memory 只保存一拍的请求元信息。通信独占 1 读 1 写，计算独占 2 读 1 写，每端口每拍最多 52 B，
 下一拍返回完成事件。模型不分配载荷数组，地址仍受 32 位字节地址和任务接收范围约束。
 可用它分析通信时间、链路占用、分片和同步。模型无法校验实际数值、数据是否初始化、
-跨轮覆盖或归约数值，未模拟 Bank 冲突、DDR 和计算核。
+跨轮覆盖或归约数值，未模拟 Bank 冲突、端口竞争、DDR 或真实浮点运算。
 
 ## 构建与运行
 
@@ -55,7 +56,7 @@ bash tests/test-node.sh
 python3 driver/benchmark.py
 ```
 
-- `bash test.sh` 会先构建，再运行五个 case 和接收越界冻结检查。
+- `bash test.sh` 会先构建，再运行六个 case、串行对照和接收越界冻结检查。
   默认回归直接读取各目录中的输入文件。显式设置 `WSE_ACTIVE_ROWS` 或 `WSE_COUNT` 时，
   脚本会在 `build/collectives/` 生成临时组合用例。单独运行一个 case 可用
   `bash test.sh --no-build --case workloads/multicast`。
@@ -91,7 +92,11 @@ python3 driver/benchmark.py
 
 ## 负载输入
 
-每行描述单个节点在一轮中的发送和接收。轮次从 1 开始连续排列，每轮每节点最多一条。
+每行描述一个节点的一项任务，按从 1 开始的连续轮次排列。每轮每节点最多一条通信任务和一条
+`ADD`。同轮按统一启动信号并行执行，文件行序不提供数据依赖。轮号变化表示隐式 Barrier。
+通信成员与 ADD 节点的并集共同报到。全员通信完成、计算写回且网络排空后才启动下一轮。
+
+下面是原有通信任务格式，一行可以同时描述发送和接收。
 按空白分隔，可用十进制或十六进制，超过 64 位的路由写成十六进制。以下示例中节点 0
 通过节点 1 多播给节点 1 和 2，目的地址为各自的 0x2000。每行 192 B，共八行。
 
@@ -119,7 +124,7 @@ Driver 检查地址溢出、同轮写区相交和路由合法性，
 归约接收端在本地描述符中配置 `local_addr`，发送端只指定源地址和结果地址。
 15 列任务默认执行原址归约。旧版同轮多源写同一地址的任务需要按归约层拆分。
 同一轮每个结果只能有一个远端贡献，多个源贡献到同一地址时需要拆成多轮。
-每节点只有一个读口，归约接收端在该轮必须是零发送节点，也不能自行落地。
+通信单元只有一个读口，融合归约接收端在该轮必须是零发送节点，也不能自行落地。
 普通复制仍允许全双工和自身落地。
 
 [负载生成器](tools/generate.py) 的 `--kind` 支持 `allgather`、`allreduce`、
@@ -132,6 +137,51 @@ python3 -m tools.generate --kind allreduce --active-rows 5 --count 128 > build/c
 python3 tools/schedule.py --shared build/custom/workload.tsv > build/custom/calreg.tsv
 ./build/behavioral/wse-task --case build/custom
 ```
+
+## 分块 AllReduce 与本地 ADD
+
+[示例](workloads/allreduce_overlap/workload.tsv)将每个节点的 16 KiB 输入切成四个 4 KiB Tile。
+每层用普通复制把远端 Tile 放入暂存区，再用独立的三地址加法合并。以下摘自前两轮。
+
+```text
+# round node opcode red_op dtype members routebits src_addr dst_addr row_count row_bytes src_stride dst_stride rx_base rx_capacity
+1 1 1 0 0 0xff 0xb 0x4000 0x18000 1 4096 4096 4096 0 0
+# round node ADD lhs rhs dst bytes
+2 0 ADD 0x8000 0x18000 0xc000 4096
+2 1 1 0 0 0xff 0xb 0x5000 0x19000 1 4096 4096 4096 0 0
+```
+
+第一轮节点 1 把 T0 送到节点 0 的 `0x18000`。第二轮节点 0 读取本地 T0 和刚接收的
+T0，结果写到 `0xc000`，同时接收 T1 到 `0x19000`。接收范围沿用未列出成员的默认值。
+ADD 的三个地址和正字节数按 4 B 对齐。允许完全原址更新。Driver 拒绝错位重叠、
+同轮读取或覆盖 RX 写区、覆盖 TX 读区或融合归约输入。检查只覆盖描述符可见的地址冲突，
+跨轮输入来源由负载安排。
+
+| 轮次 | 通信 | 本地 ADD |
+| --- | --- | --- |
+| 1 | 8 → 4，发送 T0 | 空闲 |
+| 2 至 4 | 依次发送 T1 至 T3 | 依次处理 T0 至 T2 |
+| 5 | 空闲 | 处理 T3 |
+| 6 至 10 | 4 → 2 | 重复同样的五轮编排 |
+| 11 至 15 | 2 → 1 | 重复同样的五轮编排 |
+| 16 | 节点 0 向全行广播完整结果 | 空闲 |
+
+[计算核心](model/compute.py)在第 t 拍同时读取两个操作数，t+1 拍进入四级流水线，
+t+5 拍请求写回，t+6 拍写完成。每拍最多发起 13 个 FP32 元素，尾片按实际长度计。
+泳道图可对照同一节点的 `Deliver` 和 `ADD issue` 查看重叠，`ADD done` 表示写完成。
+`Wait ADD` 表示通信已结束，节点还在等计算排空。
+
+```bash
+./build/behavioral/wse-task --case workloads/allreduce_overlap --trace build/overlap.json
+mkdir -p build/serial
+python3 -m tools.tiles --words 4096 --tiles 4 --serial > build/serial/workload.tsv
+python3 tools/schedule.py build/serial/workload.tsv > build/serial/calreg.tsv
+./build/behavioral/wse-task --case build/serial --trace build/serial.json
+```
+
+去掉 `--serial` 生成重叠版本。[对照测试](tests/overlap.py)按轮追踪每块的贡献节点，
+核对每层真实 RX 与 ADD 的重叠区间、写完成先于退役、两版读写字节相等及总周期变化。
+这两个版本都采用独立 ADD。原有 `allreduce` 使用接收端融合归约。
 
 ## CalReg 输入
 
@@ -163,7 +213,9 @@ window 2 11 32 0 16
 
 [离线排程工具](tools/schedule.py) 仅依赖 Python 标准库，可由手写排程或外部编译器替换。
 它在已有预约之间寻找可容纳整棵树的最早空档，允许无冲突的树同时发送。
-默认每轮独立装表，`--shared` 将所有轮次放入同一批，按 opcode 合并各轮预约。
+工具忽略 ADD 行，连续通信轮的预约输入相同时沿用上一张表。纯计算轮无需窗口，
+Driver 用内部启动码 7 同步 ADD 节点。整个负载只有计算时，CalReg 文件可仅含注释。
+网络 deadline 只约束通信完成和链路排空，计算可继续运行至写回。`--shared` 将所有轮次放入同一批，按 opcode 合并各轮预约。
 用同一份 FFN Workload 对照常驻表模式可执行以下命令。
 
 ```bash
@@ -280,7 +332,7 @@ WSE-Lite 通过源节点的 L 位写入自身副本。PR393 示例另做本地�
 5. [RX](model/rx.py) 按源维护下一个分片序号，丢弃重复分片，遇到序号跳跃、
    越界或错误 epoch 则报错。仅在[虚拟内存](model/memory.py)返回写完成后计入
    远端有效字节，本地副本只计入写流量。[Node](model/node.py) 等待发送结束、
-   远端计量达标和本地流水线排空。全员完成且网络排空才允许退役。
+   远端计量达标和本地流水线排空。独立 ADD 也必须完成写回。全员完成且网络排空才允许退役。
 
 [Driver](driver/driver.cpp) 每拍读取模型状态。[检查器](driver/checker.hpp) 独立按行号
 和分片位置推导地址，检查每次访问及完成时序、注入、链路和落地。
@@ -290,7 +342,8 @@ WSE-Lite 通过源节点的 L 位写入自身副本。PR393 示例另做本地�
   还包含复位、Calendar 装载和启动命令。`setup_cycles` 单列复位和装表开销。仿真墙钟时间与模型周期分开报告。
 - `tx_bytes`、`rx_bytes` 和对应 Flit 数统计源注入和远端接收。
   `reduce_bytes` 统计进入归约流水线的本地操作数字节。
-  `read_bytes` 包含 TX 读和归约读，`write_bytes` 统计完成写入，`delivery_ratio` 为总写入量除以源注入量。
+  `add_bytes` 统计独立 ADD 的结果字节。总 `read_bytes` 和 `write_bytes` 含 ADD 的两读一写，
+  `delivery_ratio` 只使用通信写入量除以源注入量。
 - `link_utilization` 为链路传输总拍数除以 134 条链路的可用总拍数。
   `fifo_avg`、`fifo_peak` 按链路和节点收发共 214 个 FIFO 的逐拍占用统计。
   `reserved_slots`、`used_slots`、`idle_slots` 只统计该轮实际运行期间的路由预约。

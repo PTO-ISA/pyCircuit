@@ -84,7 +84,7 @@ def compile_calreg(path, shared):
     batches = {}
     for line in path.read_text().splitlines():
         fields = line.partition("#")[0].split()
-        if not fields:
+        if not fields or fields[2] == "ADD":
             continue
         phase, source, opcode, _, _, members, route, _, _, rows, width, *_ = (
             int(x, 0) for x in fields
@@ -98,8 +98,13 @@ def compile_calreg(path, shared):
     yield "# load first_round"
     yield "# schedule opcode members arm deadline"
     yield "# window node start duration source ports"
+    previous = None
     for first, images in batches.items():
-        yield f"load\t{first}"
+        # Consecutive equal tiles can keep their windows across barriers.
+        if images == previous:
+            continue
+        yield f"load\t{first if previous is not None else 1}"
+        previous = images
         for opcode, (members, tasks) in images.items():
             tables, deadline = schedule(tasks)
             if 2 <= opcode <= 4:

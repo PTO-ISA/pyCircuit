@@ -48,6 +48,7 @@ def AlignDomain(
     command: CalendarCommand,
     reports: ac.bits[NODES],
     complete: ac.bits[NODES],
+    comm_done: ac.bits[NODES],
     network_empty: ac.u1,
     faults: ac.bits[NODES],
 ) -> tuple[DomainStatus, ac.bits[NODES], ac.u1, ac.u1]:
@@ -58,7 +59,10 @@ def AlignDomain(
     opcode: ac.u3 = 0
     locked: ac.u1 = 0
     schedules: ac.table[8, Schedule] = 0
+    # Launch supplies ADD participants independently of the resident network table.
+    compute_members: ac.bits[NODES] = 0
     active = schedules[opcode]
+    members = active.members | compute_members
     installed = schedules[command.opcode].members != 0
     image = command.schedule
     invalid = (
@@ -66,7 +70,7 @@ def AlignDomain(
         or opcode != 0
         or not network_empty
         or command.opcode == 0
-        or command.opcode == 7
+        or (command.opcode == 7 and (command.kind != 3 or image.members == 0))
         or (
             command.kind == 1
             and (
@@ -78,7 +82,7 @@ def AlignDomain(
             )
         )
         or (command.kind != 3 and (locked or installed))
-        or (command.kind == 3 and not installed)
+        or (command.kind == 3 and command.opcode != 7 and not installed)
         or (
             command.kind == 2
             and (
@@ -88,7 +92,13 @@ def AlignDomain(
     )
     bad_command = command.kind != 0 and invalid
     write = command.kind == 1 and not invalid
-    expired = phase == 2 and tick >= active.deadline
+    # Opcode 7 launches a local-only round with no installed windows.
+    expired = (
+        phase == 2
+        and opcode != 7
+        and tick >= active.deadline
+        and ((comm_done & active.members) != active.members or not network_empty)
+    )
     status = DomainStatus(
         phase=phase,
         seen=seen,
@@ -97,7 +107,7 @@ def AlignDomain(
         retire=1 if phase == 3 else 0,
         fault=1 if phase == 4 else 0,
         opcode=opcode,
-        members=active.members,
+        members=members,
     )
 
     @ac.rule
@@ -110,18 +120,19 @@ def AlignDomain(
                 schedules[command.opcode] = image
             elif command.kind == 3:
                 opcode = command.opcode
+                compute_members = command.schedule.members
                 locked = 1
             elif opcode != 0:
                 seen = seen | reports
-                if seen == active.members:
+                if seen == members:
                     phase = 1
                     tick = 0
         elif phase == 1:
             tick = tick + 1
-            if tick == active.arm:
+            if opcode == 7 or tick == active.arm:
                 phase = 2
         elif phase == 2:
-            if complete == active.members and network_empty:
+            if complete == members and network_empty:
                 phase = 3
             else:
                 tick = tick + 1
@@ -130,5 +141,6 @@ def AlignDomain(
             seen = 0
             tick = 0
             opcode = 0
+            compute_members = 0
 
     return status, failure, 1 if write else 0, 1 if bad_command or expired else 0

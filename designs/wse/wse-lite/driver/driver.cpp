@@ -84,22 +84,25 @@ struct Simulation {
 
 types::TaskRequest request(const Round &r, unsigned n) {
   auto &t = r.tasks[n];
-  return {Bits<1>{1},
-          Bits<3>{r.opcode},
-          Bits<3>{r.operation},
-          Bits<3>{r.dtype},
-          Bits<2 * nodes>{static_cast<Mask>(t.route),
-                          static_cast<Mask>(t.route >> 64)},
-          Bits<32>{t.src},
-          Bits<32>{t.dst},
-          Bits<32>{t.rows},
-          Bits<32>{t.bytes},
-          Bits<32>{t.src_stride},
-          Bits<32>{t.dst_stride},
-          Bits<32>{t.base},
-          Bits<32>{t.capacity},
-          Bits<32>{t.local},
-          Bits<32>{r.expected[n]}};
+  const auto &a = r.adds[n];
+  return {
+      Bits<1>{1},
+      Bits<3>{r.opcode},
+      Bits<3>{r.operation},
+      Bits<3>{r.dtype},
+      Bits<2 * nodes>{static_cast<Mask>(t.route),
+                      static_cast<Mask>(t.route >> 64)},
+      Bits<32>{t.src},
+      Bits<32>{t.dst},
+      Bits<32>{t.rows},
+      Bits<32>{t.bytes},
+      Bits<32>{t.src_stride},
+      Bits<32>{t.dst_stride},
+      Bits<32>{t.base},
+      Bits<32>{t.capacity},
+      Bits<32>{t.local},
+      Bits<32>{r.expected[n]},
+      {Bits<32>{a.lhs}, Bits<32>{a.rhs}, Bits<32>{a.dst}, Bits<32>{a.bytes}}};
 }
 
 void run_round(Simulation &sim, const Round &r, const Image &image,
@@ -110,6 +113,11 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
   auto &epoch = sim.epochs[r.opcode];
   Command launch{};
   launch.kind = Bits<2>{3};
+  launch.schedule.members = Bits<nodes>{r.compute_members};
+  auto members = r.participants();
+  Mask bound = image.deadline;
+  for (auto &a : r.adds)
+    bound = std::max(bound, (Mask{a.bytes} + payload - 1) / payload);
   launch.opcode = Bits<3>{r.opcode};
   unsigned next_epoch = epoch == 255 ? 1 : epoch + 1;
   if (lanes)
@@ -118,10 +126,9 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
   Mask accepted = 0, done = 0;
   unsigned tick = 0;
   Bits<links> previous{};
-  for (Mask cycle = 0; cycle < Mask{image.deadline} + 3 * nodes + 16; ++cycle) {
+  for (Mask cycle = 0; cycle < bound + 3 * nodes + 16; ++cycle) {
     for (unsigned n = 0; n < nodes; ++n) {
-      bool offer =
-          (r.members & bit(n)) && !(accepted & bit(n)) && cycle >= 3 * n;
+      bool offer = (members & bit(n)) && !(accepted & bit(n)) && cycle >= 3 * n;
       sim.pins.*requests[n] = decltype(sim.pins.task0)::known(
           offer ? request(r, n) : types::TaskRequest{});
     }
@@ -161,7 +168,7 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
     }
     auto active = domain.pyc_72656c65617365.value();
     if (active)
-      check(accepted == r.members && domain.seen.value() == r.members &&
+      check(accepted == members && domain.seen.value() == members &&
                 domain.tick.value() == tick,
             "misaligned launch or tick");
     auto event = active ? trace.at(r, tick++) : Event{};
@@ -181,7 +188,7 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
           s.ready.value() && value(sim.pins.*requests[n]).valid.value();
       if (accept)
         accepted |= bit(n);
-      if (!tick && (r.members & bit(n)))
+      if (!tick && (members & bit(n)))
         check(s.epoch.value() == epoch && !s.rx_posted.value(),
               "premature epoch or RX");
       bool inject = net.injected.value() & bit(n);
@@ -190,6 +197,7 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
         lanes->node(sim.cycles, n, s, accept, inject,
                     net.delivered.value() & bit(n), sink);
       stats.node(s, monitors[n], r.tasks[n], inject, sink);
+      check_compute(s, r.adds[n], active ? domain.tick.value() : 0);
       monitors[n].observe(s, r.tasks[n], inject, event.landing[n], sink);
       if (s.done.value()) {
         check(s.rx_posted.value() && s.epoch.value() == next_epoch &&
@@ -199,7 +207,7 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
       }
     }
     if (domain.retire.value()) {
-      check(!fail && tick && done == r.members && net.empty.value(),
+      check(!fail && tick && done == members && net.empty.value(),
             "premature retirement");
       if (lanes)
         lanes->retire(sim.cycles, image);
@@ -271,6 +279,11 @@ int main(int argc, char **argv) {
     Simulation sim;
     Mask setup_cycles = 0;
     unsigned load = 0;
+    const Image local{};
+    if (loads.empty()) {
+      sim.reset();
+      setup_cycles = sim.cycles;
+    }
     for (unsigned i = 0; i < rounds.size(); ++i) {
       if (load < loads.size() && i + 1 == loads[load].first_round) {
         // The domain locks CalReg until reset. Reload only after retirement.
@@ -282,8 +295,9 @@ int main(int argc, char **argv) {
         ++load;
       }
       auto &round = rounds[i];
-      run_round(sim, round, loads[load - 1].images.at(round.opcode),
-                lanes ? &*lanes : nullptr);
+      const Image &image =
+          round.members ? loads[load - 1].images.at(round.opcode) : local;
+      run_round(sim, round, image, lanes ? &*lanes : nullptr);
     }
     if (lanes)
       lanes->finish();

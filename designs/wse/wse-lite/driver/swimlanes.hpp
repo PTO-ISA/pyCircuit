@@ -15,7 +15,21 @@ class Swimlanes {
     std::string_view name;
     Mask start = 0, duration = 0, address = 0, bytes = 0;
   };
-  enum Detail { Read, ReadDone, TX, RX, Write, WriteDone, Calendar, Details };
+  enum Detail {
+    Read,
+    ReadDone,
+    TX,
+    RX,
+    Write,
+    WriteDone,
+    Calendar,
+    Left,
+    Right,
+    AddIssue,
+    AddWrite,
+    AddDone,
+    Details
+  };
   std::ofstream file;
   unsigned round = 0, opcode = 0, epoch = 0;
   Mask start = 0, tick_zero = 0, next_cycle = 0;
@@ -88,9 +102,18 @@ public:
     metadata(1, 0, "WSE-Lite overview");
     label(rounds, 1, 1, "Rounds");
     label(domain, 1, 2, "Domain");
-    constexpr const char *labels[] = {
-        "Read request", "Read done",         "TX", "RX", "Write request",
-        "Write done",   "Calendar (planned)"};
+    constexpr const char *labels[] = {"Read request",
+                                      "Read done",
+                                      "TX",
+                                      "RX",
+                                      "Write request",
+                                      "Write done",
+                                      "Calendar (planned)",
+                                      "ADD read A",
+                                      "ADD read B",
+                                      "ADD issue",
+                                      "ADD write",
+                                      "ADD done"};
     unsigned edge = 0;
     for (unsigned n = 0; n < nodes; ++n) {
       std::string name = "Node " + std::to_string(n);
@@ -137,7 +160,10 @@ public:
     constexpr std::array names = {"Accept", "Report", "Wait", "Post RX",
                                   "Run",    "Drain",  "Done", "Fault"};
     if (accepted || s.phase.value())
-      record(phases[n], cycle, names.at(s.phase.value()));
+      record(phases[n], cycle,
+             s.comm_done.value() && !s.done.value()
+                 ? "Wait ADD"
+                 : names.at(s.phase.value()));
     auto &lanes = detail[n];
     auto memory = [&](Detail i, const char *name, const types::Access &access) {
       if (access.valid.value())
@@ -147,6 +173,11 @@ public:
     memory(ReadDone, sink ? "Reduce input" : "Read done", s.read_done);
     memory(Write, "Write request", s.write_req);
     memory(WriteDone, "Write done", s.write_done);
+    memory(Left, "ADD read A", s.compute.lhs);
+    memory(Right, "ADD read B", s.compute.rhs);
+    memory(AddIssue, "ADD issue", s.compute.issue);
+    memory(AddWrite, "ADD write", s.compute.write_req);
+    memory(AddDone, "ADD done", s.compute.write_done);
     if (injected)
       record(lanes[TX], cycle, "Inject");
     if (delivered)

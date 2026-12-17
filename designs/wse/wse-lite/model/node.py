@@ -4,12 +4,13 @@
 import pycircuit as ac
 
 from align import DomainStatus
+from compute import ComputeCore, ComputeStatus
 from config import NODES, ROUTE_BITS
 from memory import VirtualMemory
 from reduce import ReduceUnit
 from rx import Receive
 from tx import Transmit
-from types import Access, Ingress, TaskRequest
+from types import Access, AddTask, Ingress, TaskRequest
 
 
 @ac.struct
@@ -20,6 +21,8 @@ class NodeStatus:
     tx_sent: ac.u32
     rx_bytes: ac.u32
     rx_posted: ac.u1
+    comm_done: ac.u1
+    compute: ComputeStatus
     done: ac.u1
     fault: ac.u1
     problem: ac.u3
@@ -57,6 +60,7 @@ def Node(
         rx_capacity=0,
         local_addr=0,
         expected_bytes=0,
+        add=AddTask(lhs=0, rhs=0, dst=0, length=0),
     )
     phase: ac.u4 = 0
     epochs: ac.table[8, ac.u8] = 0
@@ -126,6 +130,9 @@ def Node(
     read_done, write_done, read_ready, write_ready = VirtualMemory(
         read_req, write_req, 1 if faults == 0 else 0
     )
+    compute, computing = ComputeCore(
+        task.add, 1 if begin else 0, 1 if faults == 0 else 0
+    )
     problem = (
         1 if request.valid and ready and request_bad else (7 if overflow else rx_error)
     )
@@ -136,7 +143,9 @@ def Node(
         tx_sent=sent,
         rx_bytes=received,
         rx_posted=1 if posted else 0,
-        done=1 if phase == 6 else 0,
+        comm_done=1 if phase == 6 else 0,
+        compute=compute,
+        done=1 if phase == 6 and not computing else 0,
         fault=1 if phase == 7 else 0,
         problem=problem,
         read_req=read_req,
@@ -153,13 +162,13 @@ def Node(
             if request.valid and ready:
                 task = request
                 phase = 1
-        elif phase == 1:
-            if (domain.seen & own_bit) != 0:
-                phase = 2
-        elif phase == 2:
+        elif phase == 1 or phase == 2:
+            # The last reporter can see its acknowledgement and release together.
             if domain.release:
                 epochs[domain.opcode] = 1 if epoch == 255 else epoch + 1
                 phase = 3
+            elif (domain.seen & own_bit) != 0:
+                phase = 2
         elif phase == 3:
             phase = 4
         elif phase == 4:

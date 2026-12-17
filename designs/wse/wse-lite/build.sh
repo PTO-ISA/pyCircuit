@@ -10,7 +10,7 @@ out="$PWD/build"
 mkdir -p "$out/units"
 units=()
 imports=()
-for unit in config types align memory tx rx reduce node calendar router mesh; do
+for unit in config types align memory tx rx reduce compute node calendar router mesh; do
   target="$out/units/$unit"
   cli "compile-$unit" compile -c "$unit.py" --source-root "$PWD/model" "${imports[@]}" -o "$target" --replace
   units+=("$target")

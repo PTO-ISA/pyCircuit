@@ -84,6 +84,26 @@ struct Trace {
   }
 };
 
+// First reads follow release and descriptor initialization. Derive every
+// expected access from the launch tick, including the final partial vector.
+inline void check_compute(const node::NodeStatus &s, const Add &a,
+                          unsigned tick) {
+  auto access = [&](unsigned base, unsigned first) -> Transfer {
+    if (tick < first || Mask{tick - first} * payload >= a.bytes)
+      return {};
+    unsigned offset = (tick - first) * payload;
+    return {base + offset, std::min(payload, a.bytes - offset)};
+  };
+  const auto &c = s.compute;
+  access(a.lhs, 2).verify(c.lhs, "ADD left operand");
+  access(a.rhs, 2).verify(c.rhs, "ADD right operand");
+  access(a.dst, 3).verify(c.issue, "ADD input timing");
+  access(a.dst, 7).verify(c.write_req, "ADD result");
+  access(a.dst, 8).verify(c.write_done, "ADD completion");
+  if (tick && s.done.value() && a.bytes)
+    check(tick > 8 + (a.bytes - 1) / payload, "done before ADD drained");
+}
+
 struct Monitor {
   Transfer reading, queued, writing;
   // Preserve the original destination for the read cycle and four compute

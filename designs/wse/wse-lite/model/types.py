@@ -6,6 +6,14 @@ from config import ROUTE_BITS
 
 
 @ac.struct
+class AddTask:
+    lhs: ac.u32
+    rhs: ac.u32
+    dst: ac.u32
+    length: ac.u32
+
+
+@ac.struct
 class TaskRequest:
     valid: ac.u1
     opcode: ac.u3
@@ -22,6 +30,7 @@ class TaskRequest:
     rx_capacity: ac.u32
     local_addr: ac.u32
     expected_bytes: ac.u32
+    add: AddTask
 
 
 @ac.struct
