@@ -438,7 +438,7 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
 
 LogicalResult BehavioralEmitter::emitPreparationBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    const PreparationBatch &batch, unsigned ordinal) {
+    const PreparationBatch &batch, unsigned ordinal, StringRef captures, StringRef indexed) {
   const auto id = std::to_string(ordinal);
   SmallVector<std::string> flags{"pyc_dispatch_" + id};
   SmallVector<std::string> conditions{flags.front()};
@@ -472,7 +472,10 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     }
     conditions.push_back("(" + flags.back() + " && " + join(misses, " && ") + ")");
   }
-  out << "    if (";
+  if (indexed.empty())
+    out << captures << "    if (";
+  else
+    out << "    const bool pyc_run_batch_" << id << " = ";
   if (flags.size() == 1)
     out << flags.front();
   else
@@ -480,6 +483,12 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
   out << " && !pyc_executor->isWorkerThread()";
   if (flags.size() != 1)
     out << " && (" << join(conditions, " || ") << ')';
+  // Keep a single copy of the scalar input cone for both the worker path
+  // and the fallback profile. Evaluate the dispatch predicate only once.
+  if (!indexed.empty())
+    out << ";\n#if defined(PYC_GFSIM_TWO_STATE) && defined(PYC_GFSIM_SINGLE_EDGE)\n"
+        << "    if (!pyc_run_batch_" << id << ") {\n" << indexed << "    } else\n"
+        << "#endif\n    {\n" << captures << "    if (pyc_run_batch_" << id;
   out << ") {\n";
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
@@ -510,6 +519,8 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     if (failed(emitClockedCall(out, definition, node - definition.firstClockedCallNode(), {})))
       return failure();
   out << "    }\n";
+  if (!indexed.empty())
+    out << "    }\n";
   return success();
 }
 
