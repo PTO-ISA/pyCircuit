@@ -716,9 +716,16 @@ LogicalResult BehavioralEmitter::emitWires(
   });
   ArrayRef<unsigned> order = definition.order;
   PreparationSchedule parallel;
+  const SmallVector<AdaptiveBatch> *adaptivePlan = nullptr;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
-    if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
+    const auto level = parallelLevels.find(*preparingModule);
+    if (parallelDepth != 0 && level != parallelLevels.end() &&
+        level->second < parallelDepth) {
+      planAdaptiveBatches(*preparingModule, needed, order);
+      if (!adaptiveBatches[*preparingModule].empty())
+        adaptivePlan = &adaptiveBatches[*preparingModule];
+    } else if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
       parallel = planPreparationBatches(*preparingModule, needed);
       if (!parallel.batches.empty())
         order = parallel.order;
@@ -734,11 +741,17 @@ LogicalResult BehavioralEmitter::emitWires(
     callOwners.assign(definition.clockedCalls.size(), sharedCapture);
     for (unsigned node : stable->second.set_bits())
       callOwners[node - first] = node;
-    for (const auto &batch : parallel.batches) {
-      unsigned leader = llvm::all_of(batch.calls, reusable) ? batch.calls.front() : sharedCapture;
-      for (unsigned node : batch.calls)
+    auto own = [&](ArrayRef<unsigned> calls) {
+      unsigned leader =
+          llvm::all_of(calls, reusable) ? calls.front() : sharedCapture;
+      for (unsigned node : calls)
         callOwners[node - first] = leader;
-    }
+    };
+    for (const auto &batch : parallel.batches)
+      own(batch.calls);
+    if (adaptivePlan)
+      for (const auto &batch : *adaptivePlan)
+        own(batch.calls);
   }
   auto ruleCaptures = preparingModule && !groupSelects
                           ? scheduleRuleCaptures(definition, outputs, needed, callOwners)
@@ -775,6 +788,7 @@ LogicalResult BehavioralEmitter::emitWires(
     order = previewOrder;
   }
   unsigned batchOrdinal = 0;
+  unsigned adaptiveOrdinal = 0;
   GroupKnownness knownness;
   for (unsigned index : order) {
     if (!needed.test(index) || emitted.test(index))
@@ -796,6 +810,18 @@ LogicalResult BehavioralEmitter::emitWires(
         out << "    if (!pyc_reuse_prepared) {\n";
         if (!deferredBodies.empty())
           out << deferredBodies[index - definition.wires.size()];
+      }
+      if (adaptivePlan && adaptiveOrdinal < adaptivePlan->size() &&
+          index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
+        const auto &batch = (*adaptivePlan)[adaptiveOrdinal];
+        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix)))
+          return failure();
+        for (unsigned call : batch.calls)
+          emitted.set(call);
+        ++adaptiveOrdinal;
+        if (guarded)
+          out << "    }\n";
+        continue;
       }
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {

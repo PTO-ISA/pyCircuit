@@ -3,6 +3,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,9 +34,8 @@ public:
   // generated C++ syntax. Region-local temporaries remain in one group.
   void finishStatement() {
     stream.flush();
-    if (pending.empty())
-      return;
-    append(parts, pending);
+    if (!pending.empty())
+      append(parts, pending);
     pending.clear();
   }
   void initialize(llvm::StringRef statement) { append(initializers, statement); }
@@ -147,10 +147,210 @@ private:
       groups.emplace_back();
     groups.back().append(statement);
   }
+
   std::vector<std::string> parts, initializers;
   std::vector<Plane> planes;
   std::size_t maxStatementBytes = 0;
 };
+
+inline llvm::StringRef cppWorkModulePoolSupport() {
+  static const std::string pool = [] {
+    std::string text = R"cpp(
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+
+// Resident pool whose callers take part in the work: PYC_WORKERS counts the
+// executing threads including the calling one, so the pool starts one fewer.
+// Every batch is published as a frame and each thread claims tasks from the
+// frame's counter; a leader waiting for tasks claimed by others helps newer
+// frames. A frame stays published until its last task reports done.
+class pyc_module_pool {
+public:
+  static pyc_module_pool &instance() {
+    static pyc_module_pool pool(workers_from_env());
+    return pool;
+  }
+  static std::size_t workers_from_env() {
+    if (const char *v = std::getenv("PYC_WORKERS")) {
+      const long p = std::strtol(v, nullptr, 10);
+      if (p > 0) return static_cast<std::size_t>(p);
+    }
+    return 1;
+  }
+  std::size_t workers() const { return workers_; }
+
+  void run(std::span<const gfsim::WorkItem> items) {
+    if (items.empty())
+      return;
+    Frame *frame = workers_ > 1 && items.size() > 1
+                       ? acquire_frame(items.data(), items.size())
+                       : nullptr;
+    if (!frame) {
+      for (const gfsim::WorkItem &it : items)
+        it.work(it.instance);
+      return;
+    }
+    for (std::size_t i; claim(*frame, i);)
+      execute(*frame, items[i]);
+    // Tasks claimed by other threads may still be running; help other frames
+    // instead of idling until this one is complete.
+    while (frame->done.load(std::memory_order_acquire) < items.size()) {
+      help_frames();
+      __builtin_ia32_pause();
+    }
+    // Every task reported done, so no thread can claim or run one again.
+    std::exception_ptr error = take_error(*frame);
+    frame->items.store(nullptr, std::memory_order_release);
+    if (error)
+      std::rethrow_exception(error);
+  }
+
+private:
+  static constexpr std::size_t kMaxFrames = 128;
+  static constexpr std::uint64_t kIndexMask = 0xffffffffull;
+  // One published batch. head packs the batch's generation with its size and
+  // next packs the same generation with the number of claimed tasks, so a
+  // thread holding data of an older batch cannot claim a task of a newer one.
+  // The members have no default initializer: GCC rejects an in-class static
+  // definition of a member whose type still needs one.
+  struct alignas(64) Frame {
+    std::atomic<const gfsim::WorkItem *> items;
+    std::atomic<std::uint64_t> head;
+    std::atomic<std::uint64_t> next;
+    std::atomic<std::size_t> done;
+    std::atomic<bool> failed;
+  };
+  static inline Frame frames_[kMaxFrames]{};
+  static inline std::atomic<unsigned> frame_hi_{0};
+  static inline std::atomic<std::uint64_t> frame_generation_{0};
+  static inline std::mutex errorMutex_;
+  static inline std::exception_ptr errors_[kMaxFrames]{};
+
+  explicit pyc_module_pool(std::size_t workers)
+      : workers_(std::clamp<std::size_t>(workers, 1, 64)) {
+    for (std::size_t i = 1; i < workers_; ++i)
+      threads_.emplace_back([this] { worker(); });
+  }
+  ~pyc_module_pool() {
+    retire_.store(true, std::memory_order_release);
+    for (auto &t : threads_)
+      t.join();
+  }
+
+  // Claim a free frame and publish the batch as a new generation. items is
+  // written first and the generation last, so a thread that wins a claim of
+  // this generation already sees the item array.
+  Frame *acquire_frame(const gfsim::WorkItem *items, std::size_t size) {
+    if (size > kIndexMask)
+      return nullptr;
+    for (std::size_t f = 0; f < kMaxFrames; ++f) {
+      Frame &frame = frames_[f];
+      const gfsim::WorkItem *expected = nullptr;
+      if (!frame.items.compare_exchange_strong(expected, items,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed))
+        continue;
+      const std::uint64_t generation =
+          frame_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
+      frame.head.store((generation << 32) | size, std::memory_order_relaxed);
+      frame.done.store(0, std::memory_order_relaxed);
+      frame.failed.store(false, std::memory_order_relaxed);
+      frame.next.store(generation << 32, std::memory_order_release);
+      unsigned hi = frame_hi_.load(std::memory_order_relaxed);
+      while (hi < f + 1 &&
+             !frame_hi_.compare_exchange_weak(hi, static_cast<unsigned>(f + 1),
+                                              std::memory_order_release,
+                                              std::memory_order_relaxed)) {
+      }
+      return &frame;
+    }
+    return nullptr;
+  }
+
+  // Take the next unclaimed task of a frame. The claim carries the generation
+  // its thread observed, so it fails once the frame belongs to another batch.
+  static bool claim(Frame &frame, std::size_t &index) {
+    const std::uint64_t head = frame.head.load(std::memory_order_acquire);
+    std::uint64_t next = frame.next.load(std::memory_order_relaxed);
+    while ((next >> 32) == (head >> 32) &&
+           (next & kIndexMask) < (head & kIndexMask)) {
+      if (frame.next.compare_exchange_weak(next, next + 1,
+                                           std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+        index = static_cast<std::size_t>(next & kIndexMask);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Run one task. A throwing task still reports done; the caller rethrows the
+  // first exception once every task of the frame has finished.
+  static void execute(Frame &frame, const gfsim::WorkItem &item) {
+    try {
+    item.work(item.instance);
+    } catch (...) {
+      if (!frame.failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        errors_[&frame - frames_] = std::current_exception();
+      }
+    }
+    frame.done.fetch_add(1, std::memory_order_release);
+  }
+
+  // Take the first exception of a frame. Only called after every task
+  // reported done and before the frame is released for reuse.
+  static std::exception_ptr take_error(Frame &frame) {
+    std::exception_ptr error;
+    if (frame.failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(errorMutex_);
+      error = std::move(errors_[&frame - frames_]);
+    }
+    return error;
+  }
+
+  // Run one task of the newest frame that still has one. Only called by
+  // threads with no work of their own.
+  static void help_frames() {
+    const unsigned hi =
+        std::min<unsigned>(frame_hi_.load(std::memory_order_acquire),
+                           static_cast<unsigned>(kMaxFrames));
+    for (unsigned f = hi; f-- > 0;) {
+      Frame &frame = frames_[f];
+      std::size_t index;
+      // A successful claim proves the frame still holds that generation.
+      if (claim(frame, index)) {
+        execute(frame, frame.items.load(std::memory_order_acquire)[index]);
+        return;
+      }
+    }
+  }
+
+  void worker() noexcept {
+    for (;;) {
+      if (retire_.load(std::memory_order_relaxed))
+        return;
+      help_frames();
+      __builtin_ia32_pause();
+    }
+  }
+
+  std::size_t workers_ = 1;
+  std::vector<std::thread> threads_;
+  std::atomic<bool> retire_{false};
+};
+)cpp";
+    return text;
+  }();
+  return pool;
+}
 
 inline llvm::StringRef cppWorkRuntimeSupport() {
   return R"cpp(

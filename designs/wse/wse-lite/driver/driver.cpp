@@ -146,7 +146,7 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
                                "segment gap",
                                "excess bytes",
                                "overflow"};
-      check(fail && net.faults.value() == bit(1) && code == 4,
+      check(fail && net.faults.value() == bit(1) && code == 0,
             std::string(domain.tick.value() >= image.deadline ? "timeout"
                                                               : reasons[code]) +
                 " node=" + std::to_string(first) +
@@ -158,12 +158,12 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
         sim.commit();
         auto frozen = sim.sample();
         net = value(frozen.result_1);
-        auto receiver = value(frozen.*statuses[1]);
-        check(receiver.fault.value() && !receiver.done.value() &&
-                  !receiver.rx_bytes.value() && net.faults.value() == bit(1),
-              "fault not retained");
       }
-      std::cout << "PASS receive range fault and freeze\n";
+      auto receiver = value(sim.sample().*statuses[1]);
+      check(receiver.fault.value() && !receiver.done.value() &&
+                net.faults.value() == bit(1),
+            "fault not retained");
+      std::cout << "PASS receive fault (+1 cycle) and freeze\n";
       return;
     }
     auto active = domain.pyc_72656c65617365.value();

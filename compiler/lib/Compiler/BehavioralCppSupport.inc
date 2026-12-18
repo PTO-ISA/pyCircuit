@@ -835,3 +835,401 @@ void applyRecordRow(State &mirror, Table &current,
 
 } // namespace pyc_behavior
 )cpp";
+constexpr llvm::StringLiteral behavioralParallelSupport = R"cpp(#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace pyc_bpar {
+
+inline double nowMicros() noexcept {
+  return std::chrono::duration<double, std::micro>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+struct Options {
+  unsigned workers = 1;
+  unsigned spin = 64;
+  double thresholdUs = 30.0;
+  double minGainUs = 30.0;
+  bool log = false;
+};
+
+inline Options &options() {
+  static Options value = [] {
+    Options result;
+    if (const char *workers = std::getenv("PYC_WORKERS"))
+      if (const long parsed = std::strtol(workers, nullptr, 10); parsed > 0)
+        result.workers = static_cast<unsigned>(parsed);
+    if (result.workers > 64)
+      result.workers = 64;
+    if (const char *threshold = std::getenv("PYC_PAR_MIN_US"))
+      if (const double parsed = std::strtod(threshold, nullptr); parsed > 0.0)
+        result.thresholdUs = parsed;
+    if (const char *gain = std::getenv("PYC_PAR_MIN_GAIN_US"))
+      if (const double parsed = std::strtod(gain, nullptr); parsed >= 0.0)
+        result.minGainUs = parsed;
+    if (const char *spin = std::getenv("PYC_PAR_SPIN"))
+      if (const long parsed = std::strtol(spin, nullptr, 10); parsed >= 0)
+        result.spin = static_cast<unsigned>(parsed);
+    result.log = std::getenv("PYC_PAR_LOG") != nullptr;
+    return result;
+  }();
+  return value;
+}
+
+#if defined(PYC_BPAR_TEST_LOAD_US)
+inline void testLoadUs(double microseconds) {
+  static const double nanosecondsPerIteration = [] {
+    volatile unsigned long long accumulator = 1;
+    const long iterations = 200000;
+    const double start = nowMicros();
+    for (long index = 0; index < iterations; ++index)
+      accumulator = accumulator * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (nowMicros() - start) * 1000.0 / static_cast<double>(iterations);
+  }();
+  const long iterations =
+      static_cast<long>(microseconds * 1000.0 / nanosecondsPerIteration);
+  volatile unsigned long long accumulator = 7;
+  for (long index = 0; index < iterations; ++index)
+    accumulator = accumulator * 6364136223846793005ULL + 1442695040888963407ULL;
+}
+
+// Test-only path: compile with -DPYC_BPAR_TEST_LOAD_US=<us> and select a batch
+// with PYC_BPAR_TEST_LOAD_BATCH=<id> to model a heavier child.
+inline void testLoad(unsigned batch) {
+  static const long selected = [] {
+    const char *value = std::getenv("PYC_BPAR_TEST_LOAD_BATCH");
+    return value ? std::strtol(value, nullptr, 10) : -1;
+  }();
+  if (selected >= 0 && static_cast<long>(batch) == selected)
+    testLoadUs(static_cast<double>(PYC_BPAR_TEST_LOAD_US));
+}
+#else
+inline void testLoad(unsigned) noexcept {}
+#endif
+
+inline void spinHint(unsigned &spins) noexcept {
+  ++spins;
+  if (spins <= options().spin) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+    return;
+  }
+  std::this_thread::yield();
+}
+
+struct Job {
+  void (*invoke)(void *, unsigned) = nullptr;
+  void *context = nullptr;
+  unsigned count = 0;
+  unsigned batch = 0;
+};
+
+// Resident pool whose callers take part in the work: PYC_WORKERS counts the
+// executing threads including the calling one, so the pool starts one fewer.
+// Every batch is published as a frame and each thread claims tasks from the
+// frame's counter. A caller waiting for tasks claimed by others helps newer
+// frames, so a batch opened inside a task finishes before the enclosing one
+// moves on. A frame stays published until its last task reports done.
+class Pool {
+public:
+  Pool() {
+    workers_ = options().workers;
+    threads_.reserve(workers_);
+    for (unsigned index = 1; index < workers_; ++index)
+      threads_.emplace_back([this] { worker(); });
+  }
+
+  ~Pool() {
+    stop_.store(true, std::memory_order_release);
+    for (auto &thread : threads_)
+      thread.join();
+  }
+
+  unsigned workers() const noexcept { return workers_; }
+
+  // Returns false when every frame is in use; the caller then runs the batch
+  // inline.
+  bool dispatch(const Job &job) {
+    Frame *frame = acquire(job);
+    if (!frame)
+      return false;
+    assist(*frame);
+    unsigned spins = 0;
+    while (frame->done.load(std::memory_order_acquire) < job.count) {
+      if (help(static_cast<unsigned>(frame - frames_)))
+        spins = 0;
+      else
+        spinHint(spins);
+    }
+    // Every task reported done, so no thread can claim or run one again.
+    std::exception_ptr error;
+    if (frame->failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(errorMutex_);
+      error = std::move(errors_[frame - frames_]);
+    }
+    frame->job.store(nullptr, std::memory_order_release);
+    if (error)
+      std::rethrow_exception(error);
+    return true;
+  }
+
+private:
+  static constexpr unsigned kMaxFrames = 128;
+  static constexpr std::uint64_t kIndexMask = 0xffffffffull;
+  // One published batch. head packs the batch's generation with its size and
+  // next packs the same generation with the number of claimed tasks, so a
+  // thread holding data of an older batch cannot claim a task of a newer one.
+  // The members have no default initializer: GCC rejects an in-class static
+  // definition of a member whose type still needs one.
+  struct alignas(64) Frame {
+    std::atomic<const Job *> job;
+    std::atomic<std::uint64_t> head;
+    std::atomic<std::uint64_t> next;
+    std::atomic<unsigned> done;
+    std::atomic<bool> failed;
+  };
+  static inline Frame frames_[kMaxFrames]{};
+  static inline std::atomic<unsigned> frameHigh_{0};
+  static inline std::atomic<std::uint64_t> generation_{0};
+  static inline std::mutex errorMutex_;
+  static inline std::exception_ptr errors_[kMaxFrames]{};
+
+  // Claim a free frame and publish the batch as a new generation. The job is
+  // written first and the generation last, so a thread that wins a claim of
+  // this generation already sees the job.
+  Frame *acquire(const Job &job) {
+    if (job.count > kIndexMask)
+      return nullptr;
+    for (unsigned slot = 0; slot < kMaxFrames; ++slot) {
+      Frame &frame = frames_[slot];
+      const Job *expected = nullptr;
+      if (!frame.job.compare_exchange_strong(expected, &job,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed))
+        continue;
+      const std::uint64_t generation =
+          generation_.fetch_add(1, std::memory_order_relaxed) + 1;
+      frame.head.store((generation << 32) | job.count,
+                       std::memory_order_relaxed);
+      frame.done.store(0, std::memory_order_relaxed);
+      frame.failed.store(false, std::memory_order_relaxed);
+      frame.next.store(generation << 32, std::memory_order_release);
+      unsigned high = frameHigh_.load(std::memory_order_relaxed);
+      while (high < slot + 1 &&
+             !frameHigh_.compare_exchange_weak(high, slot + 1,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+      }
+      return &frame;
+    }
+    return nullptr;
+  }
+
+  // Take the next unclaimed task of a frame. The claim carries the generation
+  // its thread observed, so it fails once the frame belongs to another batch.
+  static bool claim(Frame &frame, unsigned &index) {
+    const std::uint64_t head = frame.head.load(std::memory_order_acquire);
+    std::uint64_t next = frame.next.load(std::memory_order_relaxed);
+    while ((next >> 32) == (head >> 32) &&
+           (next & kIndexMask) < (head & kIndexMask)) {
+      if (frame.next.compare_exchange_weak(next, next + 1,
+                                           std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+        index = static_cast<unsigned>(next & kIndexMask);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Run the remaining tasks of a frame. A successful claim proves the frame
+  // still holds that generation.
+  static bool assist(Frame &frame) {
+    bool worked = false;
+    for (unsigned index; claim(frame, index);) {
+      const Job job = *frame.job.load(std::memory_order_acquire);
+      try {
+        testLoad(job.batch);
+        job.invoke(job.context, index);
+      } catch (...) {
+        if (!frame.failed.exchange(true, std::memory_order_acq_rel)) {
+          std::lock_guard<std::mutex> lock(errorMutex_);
+          errors_[&frame - frames_] = std::current_exception();
+        }
+      }
+      frame.done.fetch_add(1, std::memory_order_release);
+      worked = true;
+    }
+    return worked;
+  }
+
+  // Run one task of the newest frame above the given slot that still has one.
+  // Only called by threads with no work of their own.
+  static bool help(unsigned above) {
+    const unsigned high = std::min(frameHigh_.load(std::memory_order_acquire),
+                                   kMaxFrames);
+    for (unsigned slot = high; slot-- > above;)
+      if (assist(frames_[slot]))
+        return true;
+    return false;
+  }
+
+  void worker() {
+    unsigned spins = 0;
+    double lastWork = nowMicros();
+    for (;;) {
+      if (stop_.load(std::memory_order_acquire))
+        return;
+      if (help(0)) {
+        lastWork = nowMicros();
+        spins = 0;
+      } else if (nowMicros() - lastWork > 200.0) {
+        // Stop burning a core when the model runs serially for a long stretch.
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+      } else {
+        spinHint(spins);
+      }
+    }
+  }
+
+  unsigned workers_ = 1;
+  std::vector<std::thread> threads_;
+  std::atomic<bool> stop_{false};
+};
+
+inline Pool &pool() {
+  static Pool instance;
+  return instance;
+}
+
+// The emitted serial arm stays a straight sequence of direct preparations
+// when there is no helper to overlap with.
+inline bool serial() { return pool().workers() <= 1; }
+
+struct AdaptiveState {
+  std::atomic<double> serialUs{0.0};
+  std::atomic<unsigned> samples{0};
+  std::atomic<unsigned> strikes{0};
+  std::atomic<unsigned> parallelSamples{0};
+  std::atomic<unsigned> cooldown{0};
+  std::atomic<bool> parallel{false};
+};
+
+// One state per batch, fixed in size: the instances of one body prepare
+// their batches on different threads at once and share the state.
+inline AdaptiveState &stateFor(unsigned batch) {
+  static std::vector<AdaptiveState> states(4096);
+  static AdaptiveState never;
+  return batch < states.size() ? states[batch] : never;
+}
+
+template <class T> inline T load(const std::atomic<T> &value) noexcept {
+  return value.load(std::memory_order_relaxed);
+}
+
+template <class T>
+inline void store(std::atomic<T> &target, T value) noexcept {
+  target.store(value, std::memory_order_relaxed);
+}
+
+template <class Body>
+inline void invokeSerial(Body &body, unsigned batch, unsigned count) {
+  for (unsigned index = 0; index < count; ++index) {
+    testLoad(batch);
+    body(index);
+  }
+}
+
+template <class Body>
+inline void run(unsigned batch, unsigned count, Body &&body) {
+  if (count == 0)
+    return;
+  if (pool().workers() <= 1) {
+    invokeSerial(body, batch, count);
+    return;
+  }
+  const Options &config = options();
+  AdaptiveState &state = stateFor(batch);
+  if (!load(state.parallel)) {
+    const double start = nowMicros();
+    invokeSerial(body, batch, count);
+    const double elapsed = nowMicros() - start;
+    const unsigned samples = load(state.samples);
+    store(state.serialUs, samples == 0
+                              ? elapsed
+                              : load(state.serialUs) * 0.75 + elapsed * 0.25);
+    store(state.samples, samples + 1);
+    if (config.log && samples < 3)
+      std::fprintf(stderr,
+                   "[pyc_bpar] batch=%u n=%u serial=%.2fus avg=%.2fus\n",
+                   batch, count, elapsed, load(state.serialUs));
+    const unsigned cooldown = load(state.cooldown);
+    if (samples + 1 >= (cooldown != 0 ? cooldown : 3) &&
+        load(state.serialUs) > config.thresholdUs) {
+      store(state.parallel, true);
+      store(state.strikes, 0u);
+      store(state.parallelSamples, 0u);
+      store(state.cooldown, 0u);
+      if (config.log)
+        std::fprintf(stderr,
+                     "[pyc_bpar] batch=%u n=%u enable parallel avg=%.2fus "
+                     "threshold=%.2fus\n",
+                     batch, count, load(state.serialUs), config.thresholdUs);
+    }
+    return;
+  }
+  Job job;
+  job.invoke = [](void *context, unsigned index) {
+    (*static_cast<Body *>(context))(index);
+  };
+  job.context = &body;
+  job.count = count;
+  job.batch = batch;
+  const double start = nowMicros();
+  if (!pool().dispatch(job)) {
+    invokeSerial(body, batch, count);
+    return;
+  }
+  const double span = nowMicros() - start;
+  const unsigned parallelSamples = load(state.parallelSamples);
+  if (config.log && parallelSamples < 3)
+    std::fprintf(stderr,
+                 "[pyc_bpar] batch=%u n=%u parallel span=%.2fus serial=%.2fus\n",
+                 batch, count, span, load(state.serialUs));
+  store(state.parallelSamples, parallelSamples + 1);
+  const double serialUs = load(state.serialUs);
+  const bool profitable =
+      span + config.minGainUs <= serialUs && span < serialUs * 0.95;
+  if (!profitable) {
+    const unsigned strikes = load(state.strikes) + 1;
+    store(state.strikes, strikes);
+    if (strikes >= 2) {
+      const unsigned cooldown = load(state.cooldown);
+      store(state.parallel, false);
+      store(state.samples, 0u);
+      store(state.strikes, 0u);
+      store(state.cooldown, cooldown == 0 ? 16u : std::min(cooldown * 2, 512u));
+      if (config.log)
+        std::fprintf(stderr,
+                     "[pyc_bpar] batch=%u n=%u revert serial span=%.2fus "
+                     "serial=%.2fus\n",
+                     batch, count, span, serialUs);
+    }
+  } else {
+    store(state.strikes, 0u);
+  }
+}
+} // namespace pyc_bpar
+)cpp";

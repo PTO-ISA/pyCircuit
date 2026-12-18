@@ -29,6 +29,7 @@ void BehavioralEmitter::planPrivatePreparation() {
   queriesEdgeWork.resize(count);
   queriesMemoWork.resize(count);
   preparationBatches.resize(count);
+  adaptiveBatches.resize(count);
   totalGetterWires.reserve(count);
   // Instance layout owns all state, outputs, FIFOs, and memo storage unless a
   // Method routes into another instance or a Rule writes the System sink.
