@@ -91,35 +91,35 @@ def Slot(
     # Free, runnable, in flight, completed but still owned by the PE.
     phase: ac.u2 = 0
     kind: ac.u2 = 0
-    desc: Descriptor = Descriptor(
-        event_id=0,
-        peer=0,
-        rows=0,
-        length=0,
-        src=0,
-        dst=0,
-        src_stride=0,
-        dst_stride=0,
-        notify=0,
-        offset=0,
-        value=0,
-    )
+    # Reads of the event key and row count are on the admission path.
+    # Keep them independent of the addresses, strides and notification.
+    event_id: ac.u64 = 0
+    peer: ac.u6 = 0
+    rows: ac.u32 = 0
+    length: ac.u32 = 0
+    src: ac.u32 = 0
+    dst: ac.u32 = 0
+    src_stride: ac.u32 = 0
+    dst_stride: ac.u32 = 0
+    notify: ac.u1 = 0
+    offset: ac.u32 = 0
+    value: ac.u32 = 0
     # An accepted row owns its PGAS tag through final GET writeback or PUT ACK.
     returned = phase == 2 and not outstanding
-    final = returned and desc.rows == 1
+    final = returned and rows == 1
     result = Completion(
         finished=1 if final else 0,
-        event_id=desc.event_id,
-        notify=1 if final and desc.notify else 0,
-        offset=desc.offset,
-        value=desc.value,
+        event_id=event_id,
+        notify=1 if final and notify else 0,
+        offset=offset,
+        value=value,
     )
     row = DmaRow(
         kind=kind,
-        peer=desc.peer,
-        local_addr=desc.src if kind == 2 else desc.dst,
-        remote_addr=desc.dst if kind == 2 else desc.src,
-        length=desc.length,
+        peer=peer,
+        local_addr=src if kind == 2 else dst,
+        remote_addr=dst if kind == 2 else src,
+        length=length,
         slot=tag,
     )
     view = SlotView(
@@ -136,7 +136,17 @@ def Slot(
         # In capture mode a replacement can arrive on the completion edge.
         # The departing notification above still reads the previous descriptor.
         if allocate:
-            desc = cmd.desc
+            event_id = cmd.desc.event_id
+            peer = cmd.desc.peer
+            rows = cmd.desc.rows
+            length = cmd.desc.length
+            src = cmd.desc.src
+            dst = cmd.desc.dst
+            src_stride = cmd.desc.src_stride
+            dst_stride = cmd.desc.dst_stride
+            notify = cmd.desc.notify
+            offset = cmd.desc.offset
+            value = cmd.desc.value
             kind = cmd.kind[:2]
             phase = 1
         elif release_event or (final and auto_release):
@@ -144,9 +154,9 @@ def Slot(
         elif final:
             phase = 3
         elif returned:
-            desc.rows = desc.rows - 1
-            desc.src = desc.src + desc.src_stride
-            desc.dst = desc.dst + desc.dst_stride
+            rows = rows - 1
+            src = src + src_stride
+            dst = dst + dst_stride
             phase = 1
         elif launched:
             phase = 2
@@ -154,8 +164,7 @@ def Slot(
     return view
 
 
-@ac.module
-def Match(event_id: ac.u64, slot: SlotView) -> ac.u1:
+def matches_event(event_id: ac.u64, slot: SlotView) -> ac.u1:
     return 1 if slot.occupied and slot.result.event_id == event_id else 0
 
 
@@ -173,14 +182,14 @@ def Lookup(
 ) -> ac.u8:
     key = cmd.desc.event_id
     return ac.concat(
-        Match(key, s7),
-        Match(key, s6),
-        Match(key, s5),
-        Match(key, s4),
-        Match(key, s3),
-        Match(key, s2),
-        Match(key, s1),
-        Match(key, s0),
+        matches_event(key, s7),
+        matches_event(key, s6),
+        matches_event(key, s5),
+        matches_event(key, s4),
+        matches_event(key, s3),
+        matches_event(key, s2),
+        matches_event(key, s1),
+        matches_event(key, s0),
     )
 
 
@@ -276,7 +285,7 @@ def Dispatch(
     s5: SlotView,
     s6: SlotView,
     s7: SlotView,
-) -> tuple[DmaRow, DmaStatus, ac.u8, ac.u8, ac.u8]:
+) -> tuple[DmaRow, ac.u1, ac.u1, ac.u1, ac.u1, DmaStatus, ac.u8, ac.u8, ac.u8]:
     auto = requests.auto_release
     runnable = ac.concat(
         s7.ready, s6.ready, s5.ready, s4.ready, s3.ready, s2.ready, s1.ready, s0.ready
@@ -330,13 +339,25 @@ def Dispatch(
         c6=s6.result,
         c7=s7.result,
     )
-    return row, status, alloc, freed, issued
+    # Each PE depends only on its own admission. Keep the combined mask
+    # in the public status for observers.
+    return (
+        row,
+        p0.advance,
+        p1.advance,
+        p2.advance,
+        p3.advance,
+        status,
+        alloc,
+        freed,
+        issued,
+    )
 
 
 @ac.module
 def Dma(
     requests: CoreRequests, outstanding: ac.u8, launched: ac.u1
-) -> tuple[DmaRow, DmaStatus]:
+) -> tuple[DmaRow, ac.u1, ac.u1, ac.u1, ac.u1, DmaStatus]:
     auto = requests.auto_release
     s0 = Slot(
         requests.pe0, 0, alloc[0:1], freed[0:1], auto, issued[0:1], outstanding[0:1]
@@ -362,7 +383,7 @@ def Dma(
     s7 = Slot(
         requests.pe3, 7, alloc[7:8], freed[7:8], auto, issued[7:8], outstanding[7:8]
     )
-    row, status, alloc, freed, issued = Dispatch(
-        requests, launched, s0, s1, s2, s3, s4, s5, s6, s7
+    row, advance0, advance1, advance2, advance3, status, alloc, freed, issued = (
+        Dispatch(requests, launched, s0, s1, s2, s3, s4, s5, s6, s7)
     )
-    return row, status
+    return row, advance0, advance1, advance2, advance3, status

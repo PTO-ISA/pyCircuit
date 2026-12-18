@@ -33,20 +33,14 @@ def MissingGroups(task: CoreRequests) -> ac.u8:
 def Processor(
     task0: CoreRequests, own: ac.u6, net: Network, released: ac.u8
 ) -> tuple[Injection, CoreStatus]:
-    task, dma_status = Dma(task0, pgas.outstanding, pgas.launched)
+    task, advance0, advance1, advance2, advance3, dma_status = Dma(
+        task0, pgas.outstanding, pgas.launched
+    )
     tx, pgas = Agent(task, own, net)
-    p0 = PE(
-        task0.pe0.pto, task0.pe0.ctrl, task0.pe0.kind, dma_status.advance[0:1], released
-    )
-    p1 = PE(
-        task0.pe1.pto, task0.pe1.ctrl, task0.pe1.kind, dma_status.advance[1:2], released
-    )
-    p2 = PE(
-        task0.pe2.pto, task0.pe2.ctrl, task0.pe2.kind, dma_status.advance[2:3], released
-    )
-    p3 = PE(
-        task0.pe3.pto, task0.pe3.ctrl, task0.pe3.kind, dma_status.advance[3:4], released
-    )
+    p0 = PE(task0.pe0.pto, task0.pe0.ctrl, task0.pe0.kind, advance0, released)
+    p1 = PE(task0.pe1.pto, task0.pe1.ctrl, task0.pe1.kind, advance1, released)
+    p2 = PE(task0.pe2.pto, task0.pe2.ctrl, task0.pe2.kind, advance2, released)
+    p3 = PE(task0.pe3.pto, task0.pe3.ctrl, task0.pe3.kind, advance3, released)
     done = (
         p0.halted
         and p1.halted
