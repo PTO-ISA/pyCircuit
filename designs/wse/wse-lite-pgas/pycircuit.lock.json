@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/PTO-ISA/pyCircuit",
+  "revision": "a0a0e4f0dff0a50ad1c572e0d124cceee71c091f",
+  "patches": [
+    "pycircuit.patch"
+  ],
+  "note": "Tested with Clang 22.1.8 and explicit DenseMap initialization. Apply the patch at the repository root before building the pinned compiler."
+}

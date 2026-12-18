@@ -1,4 +1,4 @@
-# WSE-Lite
+# WSE-Lite Calendar
 
 WSE-Lite 用 pyCircuit 逐拍模拟 Calendar Mesh 的通信时序。拓扑固定为 5×8，
 节点按行编号 0 至 39。134 条有向链路和节点内的 TX、RX FIFO 均为深度 4、延迟 1 拍。
@@ -31,8 +31,8 @@ Local Memory 只保存一拍的请求元信息。通信独占 1 读 1 写，计�
 为 DenseMap 添加显式初始化。构建脚本不会自动修改编译器。
 
 ```bash
-git apply --check designs/wse/wse-lite/pycircuit.patch
-git apply designs/wse/wse-lite/pycircuit.patch
+git apply --check designs/wse/wse-lite-calendar/pycircuit.patch
+git apply designs/wse/wse-lite-calendar/pycircuit.patch
 ```
 
 按[安装说明](../../../docs/getting-started/installation.md)在当前仓库构建 CompilerDev
@@ -40,7 +40,7 @@ git apply designs/wse/wse-lite/pycircuit.patch
 `.pycircuit_out/build`，可用 `PYC_BUILD_DIR` 指向本源码树的其他构建目录。
 
 ```bash
-cd designs/wse/wse-lite
+cd designs/wse/wse-lite-calendar
 bash build.sh
 ./build/behavioral/wse-task --case workloads/ffn_allgather
 ```

@@ -1,0 +1,6 @@
+{"op":"TLOAD","dst":"L0","addr":5120,"bytes":1024}
+{"op":"TLOAD","dst":"L1","addr":6144,"bytes":1024}
+{"op":"TADD","dst":"L2","lhs":"L0","rhs":"L1"}
+{"op":"TSUB","dst":"L3","lhs":"L0","rhs":"L1"}
+{"op":"TMAX","dst":"L4","lhs":"L2","rhs":"L3"}
+{"op":"TSTORE","src":"L4","addr":7168,"bytes":1024}

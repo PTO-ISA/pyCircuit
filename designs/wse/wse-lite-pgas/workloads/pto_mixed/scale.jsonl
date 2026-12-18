@@ -1,0 +1,5 @@
+{"op":"TLOAD","dst":"L0","addr":8192,"bytes":1024}
+{"op":"TMOV","dst":"L1","src":"L0"}
+{"op":"TADDS","dst":"L2","src":"L1","scalar":1.5}
+{"op":"TMUL","dst":"L3","lhs":"L2","rhs":"L0"}
+{"op":"TSTORE","src":"L3","addr":9216,"bytes":1024}

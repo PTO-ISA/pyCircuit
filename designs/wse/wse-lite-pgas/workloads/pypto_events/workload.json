@@ -1,0 +1,47 @@
+{
+  "groups": [
+    {"id": 0, "members": [{"core_id": 0, "pe_id": 0}, {"core_id": 8, "pe_id": 0}]}
+  ],
+  "pes": [
+    {
+      "core_id": 0, "pe_id": 0,
+      "instructions": [
+        {
+          "op": "DMA_PUT", "request_id": 1,
+          "dst_core": 8, "src_offset": 0, "dst_offset": 4096,
+          "rows": 2, "row_bytes": 512, "src_stride_bytes": 1024, "dst_stride_bytes": 768,
+          "notify_offset": 0, "notify_value": 7
+        },
+        {
+          "op": "DMA_GET", "request_id": 2,
+          "src_core": 1, "src_offset": 0, "dst_offset": 2048,
+          "rows": 1, "row_bytes": 16
+        },
+        {"op": "BARRIER", "group": 0},
+        {"op": "WAIT_EVENT", "request_id": 2},
+        {"op": "RELEASE_EVENT", "request_id": 2},
+        {
+          "op": "DMA_GET", "request_id": 3,
+          "src_core": 1, "src_offset": 32, "dst_offset": 2064,
+          "rows": 1, "row_bytes": 16
+        },
+        {"op": "WAIT_ALL"},
+        {"op": "RELEASE_EVENT", "request_id": 1},
+        {"op": "RELEASE_EVENT", "request_id": 3},
+        {"op": "BARRIER", "group": 0}
+      ]
+    },
+    {
+      "core_id": 8, "pe_id": 0,
+      "instructions": [
+        {"op": "BARRIER", "group": 0},
+        {"op": "WAIT_FLAG", "offset": 0, "value": 7},
+        {"op": "TLOAD", "dst": "L0", "addr": 4096, "bytes": 512},
+        {"op": "TLOAD", "dst": "L1", "addr": 8192, "bytes": 512},
+        {"op": "TADD", "dst": "L2", "lhs": "L0", "rhs": "L1", "shape": [1, 128], "dtype": "fp32"},
+        {"op": "TSTORE", "src": "L2", "addr": 12288, "bytes": 512},
+        {"op": "BARRIER", "group": 0}
+      ]
+    }
+  ]
+}

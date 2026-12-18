@@ -1,0 +1,9 @@
+{
+  "pes": [
+    {"core_id": 0, "pe_id": 0, "trace_file": "matrix.jsonl"},
+    {"core_id": 0, "pe_id": 1, "trace_file": "shared.jsonl"},
+    {"core_id": 0, "pe_id": 2, "trace_file": "vector.jsonl"},
+    {"core_id": 0, "pe_id": 3, "trace_file": "scale.jsonl"},
+    {"core_id": 8, "pe_id": 0, "trace_file": "consumer.jsonl"}
+  ]
+}
