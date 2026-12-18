@@ -1,0 +1,43 @@
+{
+  "pes": [
+    {
+      "core_id": 2, "pe_id": 2,
+      "instructions": [
+        {"op": "WAIT_FLAG", "offset": 0, "value": 1},
+        {"op": "SIGNAL", "offset": 4, "value": 1}
+      ]
+    },
+    {
+      "core_id": 6, "pe_id": 2,
+      "instructions": [
+        {"op": "SIGNAL", "offset": 0, "value": 1},
+        {"op": "WAIT_FLAG", "offset": 4, "value": 1},
+        {
+          "op": "DMA_GET", "request_id": 1, "slot": 4,
+          "src_core": 2, "src_offset": 0, "dst_offset": 0,
+          "rows": 3, "row_bytes": 64, "src_stride_bytes": 256, "dst_stride_bytes": 96,
+          "notify_offset": 12, "notify_value": 1
+        },
+        {"op": "SIGNAL", "offset": 8, "value": 1},
+        {"op": "WAIT_FLAG", "offset": 16, "value": 1},
+        {"op": "WAIT_EVENT", "request_id": 1},
+        {"op": "RELEASE_EVENT", "request_id": 1}
+      ]
+    },
+    {
+      "core_id": 6, "pe_id": 3,
+      "instructions": [
+        {"op": "WAIT_FLAG", "offset": 8, "value": 1},
+        {
+          "op": "DMA_GET", "request_id": 2, "slot": 6,
+          "src_core": 2, "src_offset": 640, "dst_offset": 320,
+          "rows": 1, "row_bytes": 64, "src_stride_bytes": 64, "dst_stride_bytes": 64,
+          "notify_offset": 16, "notify_value": 1
+        },
+        {"op": "WAIT_FLAG", "offset": 12, "value": 1},
+        {"op": "WAIT_EVENT", "request_id": 2},
+        {"op": "RELEASE_EVENT", "request_id": 2}
+      ]
+    }
+  ]
+}
