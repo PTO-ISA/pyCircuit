@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace wse {
 using Mask = std::uint64_t;
@@ -14,19 +15,14 @@ inline void check(bool ok, const std::string &message) {
     throw std::runtime_error(message);
 }
 
-enum Kind { Idle, Get, Put, Compute, WaitEvent, ReleaseEvent, WaitAll };
-struct Add {
-  unsigned lhs, rhs, dst, bytes;
-};
-inline void check_add(const Add &a) {
-  check(a.bytes && !(a.bytes % 4), "ADD requires complete FP32 words");
-  for (auto addr : {a.lhs, a.rhs, a.dst})
-    check(!(addr % 4) && Mask{addr} + a.bytes <= bit(32),
-          "unaligned or out-of-range ADD operand");
+// PE encoding. Opcode 0 is a bubble. Preserve all operands in the trace
+// record even when the one-cycle unit only needs the instruction ticket.
+constexpr std::array<std::string_view, 20> opcodes = {
+    "",        "TLOAD",       "TSTORE",        "TMOV",
+    "TMATMUL", "TMATMUL_ACC", "TADD",          "TADDS",
+    "TMUL",    "TSUB",        "TMAX",          "TDUP",
+    "TEXP",    "TMULS",       "TROWMAX",       "TROWEXPANDSUB",
+    "TROWSUM", "TCVT",        "TROWEXPANDMUL", "TROWEXPANDDIV"};
 
-  for (auto src : {a.lhs, a.rhs})
-    check(src == a.dst || Mask{src} + a.bytes <= a.dst ||
-              Mask{a.dst} + a.bytes <= src,
-          "misaligned in-place ADD");
-}
+enum Kind { Idle, Get, Put, WaitEvent, ReleaseEvent, WaitAll };
 } // namespace wse

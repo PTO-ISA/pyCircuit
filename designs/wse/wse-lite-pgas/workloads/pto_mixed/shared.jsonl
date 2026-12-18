@@ -1,0 +1,4 @@
+{"op":"TLOAD","dst":"L0","addr":3072,"bytes":1024}
+{"op":"TDUP","dst":"L1","scalar":0,"shape":[16,16],"dtype":"fp32"}
+{"op":"TMATMUL_ACC","acc":"L1","lhs":"L0","inputs":[{"memory_space":"SharedTileReg","id":0,"version":1}],"dst":"L2","shape":[16,16,16],"dtype":"fp32"}
+{"op":"TSTORE","src":"L2","addr":4096,"bytes":1024}

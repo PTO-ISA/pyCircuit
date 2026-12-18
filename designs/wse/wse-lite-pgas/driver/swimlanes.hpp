@@ -8,7 +8,7 @@
 namespace wse {
 
 // Chrome trace event format. One synthetic microsecond represents one cycle.
-// Labels are fixed and all workload fields in the JSON are numeric.
+// PTO operands are serialized once by the JSON reader.
 class Swimlanes {
   struct Lane {
     unsigned pid = 0, tid = 0;
@@ -16,11 +16,6 @@ class Swimlanes {
     Mask start = 0, duration = 0, address = 0, bytes = 0;
   };
   enum Detail {
-    Left,
-    Right,
-    AddIssue,
-    AddWrite,
-    AddDone,
     Remote,
     Service,
     Queued,
@@ -57,7 +52,7 @@ class Swimlanes {
         file << ",\"notify_offset\":" << offset
              << ",\"notify_value\":" << value;
     }
-    if (name == "SIGNAL" || name == "WAIT_FLAG")
+    if (name == "SIGNAL" || name == "WAIT_FLAG" || name == "External WAIT_FLAG")
       file << ",\"offset\":" << offset << ",\"value\":" << value;
     if (name == "BARRIER")
       file << ",\"group\":" << group;
@@ -108,19 +103,17 @@ class Swimlanes {
   }
 
 public:
-  explicit Swimlanes(const char *path) {
+  Swimlanes(const char *path, unsigned first_core) {
     file.open(path);
     check(file.good(), std::string("cannot open trace output: ") + path);
     file.exceptions(std::ios::badbit | std::ios::failbit);
     file << "{\"traceEvents\":[";
     constexpr std::array labels = {
-        "ADD read A", "ADD read B",       "ADD issue",      "ADD write",
-        "ADD done",   "PGAS initiator",   "PGAS responder", "PGAS stall",
-        "PUT read",   "GET service read", "PUT write done", "GET write done",
-        "PGAS switch"};
+        "PGAS initiator",   "PGAS responder", "PGAS stall",     "PUT read",
+        "GET service read", "PUT write done", "GET write done", "PGAS switch"};
     static_assert(labels.size() == Details);
-    for (unsigned n = 0; n < nodes; ++n) {
-      if (n)
+    for (unsigned n = first_core; n < first_core + requests.size(); ++n) {
+      if (n != first_core)
         file << ",\n";
       metadata(n + 2, 0,
                "Core " + std::to_string(n) + " (" + std::to_string(n / cols) +
@@ -130,17 +123,12 @@ public:
     }
   }
 
-  void node(Mask cycle, unsigned n, const node::NodeStatus &s) {
+  void node(Mask cycle, unsigned n, const core::CoreStatus &s) {
     auto &lanes = detail[n];
     auto memory = [&](Detail i, const char *name, const types::Access &access) {
       if (access.valid.value())
         record(lanes[i], cycle, name, access.addr.value(), access.size.value());
     };
-    memory(Left, "ADD read A", s.compute.lhs);
-    memory(Right, "ADD read B", s.compute.rhs);
-    memory(AddIssue, "ADD issue", s.compute.issue);
-    memory(AddWrite, "ADD write", s.compute.write_req);
-    memory(AddDone, "ADD done", s.compute.write_done);
     const auto &p = s.pgas;
     if (p.outstanding.value())
       record(lanes[Remote], cycle, "Outstanding");
@@ -163,6 +151,20 @@ public:
           Mask end, unsigned offset, unsigned value, unsigned group) {
     operation(n, pe, "PE " + std::to_string(pe), name, id, start,
               end - start + 1, 0, offset, value, group);
+  }
+  void pto(unsigned n, unsigned pe, std::string_view name, const char *unit,
+           const pe::Token &done, Mask cycle, const std::string &record) {
+    auto &lane = replay_lanes[n][pe];
+    if (!lane.pid)
+      label(lane, n + 2, Details + 5 + pe, "PE " + std::to_string(pe));
+    file << ",\n{\"ph\":\"X\",\"cat\":\"pto\",\"name\":\"" << name
+         << "\",\"pid\":" << lane.pid << ",\"tid\":" << lane.tid
+         << ",\"ts\":" << cycle - 1 << ",\"dur\":1,\"args\":{\"core_id\":" << n
+         << ",\"pe_id\":" << pe << ",\"seq\":" << done.ticket.value() - 1
+         << ",\"shared_access\":" << done.shared.value() << ",\"unit\":\""
+         << unit << "\",\"start_cycle\":" << cycle - 1
+         << ",\"complete_cycle\":" << cycle << ",\"instruction\":" << record
+         << "}}";
   }
   void dma(unsigned n, unsigned tag, const std::string &name, Mask id,
            Mask start, Mask end, Mask bytes, int notify, unsigned value) {

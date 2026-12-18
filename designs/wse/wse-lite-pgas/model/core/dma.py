@@ -3,7 +3,8 @@
 
 import pycircuit as ac
 
-from types import AddTask, Instruction
+from types import DmaRow
+from pe import Token
 
 
 @ac.struct
@@ -23,12 +24,12 @@ class Descriptor:
 
 @ac.struct
 class Command:
-    # Idle, GET, PUT, ADD, WAIT_EVENT, RELEASE_EVENT, WAIT_ALL.
+    # Idle, GET, PUT, WAIT_EVENT, RELEASE_EVENT, WAIT_ALL.
     kind: ac.u3
     fixed: ac.u1
     slot: ac.u1
     desc: Descriptor
-    add: AddTask
+    pto: Token
 
 
 @ac.struct
@@ -54,7 +55,7 @@ class SlotView:
     occupied: ac.u1
     ready: ac.u1
     done: ac.u1
-    row: Instruction
+    row: DmaRow
     result: Completion
 
 
@@ -63,7 +64,7 @@ class DmaStatus:
     advance: ac.u4
     fault: ac.u4
     allocated: ac.u8
-    selected: Instruction
+    selected: DmaRow
     c0: Completion
     c1: Completion
     c2: Completion
@@ -110,14 +111,13 @@ def Slot(
         offset=desc.offset,
         value=desc.value,
     )
-    row = Instruction(
+    row = DmaRow(
         kind=kind,
         peer=desc.peer,
         local_addr=desc.src if kind == 2 else desc.dst,
         remote_addr=desc.dst if kind == 2 else desc.src,
         length=desc.length,
         slot=tag,
-        add=AddTask(lhs=0, rhs=0, dst=0, length=0),
     )
     view = SlotView(
         occupied=1 if phase != 0 and not (final and auto_release) else 0,
@@ -195,7 +195,6 @@ def Admit(
     high: SlotView,
     matches: ac.u8,
     done: ac.u8,
-    add_done: ac.u1,
     auto_release: ac.u1,
 ) -> Admission:
     submit = cmd.kind == 1 or cmd.kind == 2
@@ -206,67 +205,41 @@ def Admit(
     drained = (not low.occupied or low.done) and (not high.occupied or high.done)
     advance = (
         use
-        or add_done
-        or ((cmd.kind == 4 or cmd.kind == 5) and completed)
-        or (cmd.kind == 6 and drained)
+        or ((cmd.kind == 3 or cmd.kind == 4) and completed)
+        or (cmd.kind == 5 and drained)
     )
     fault = (
         (submit and full and not auto_release)
-        or (cmd.kind == 4 and matches == 0)
-        or (cmd.kind == 5 and not completed)
+        or (cmd.kind == 3 and matches == 0)
+        or (cmd.kind == 4 and not completed)
     )
     return Admission(
         allocate=(2 if second else 1) if use else 0,
-        free=matches if cmd.kind == 5 and completed else 0,
+        free=matches if cmd.kind == 4 and completed else 0,
         advance=1 if advance else 0,
         fault=1 if fault else 0,
     )
 
 
 @ac.module
-def WantsAdd(cmd: Command) -> ac.u1:
-    return 1 if cmd.kind == 3 else 0
-
-
-@ac.module
-def Schedule(
-    requests: CoreRequests, runnable: ac.u8, computing: ac.u1
-) -> tuple[ac.u12, ac.u4]:
-    # Low eight bits select runnable rows, high four select PE additions.
-    # Rotate on an offer. A blocked injector must not hold the ADD port.
-    priority: ac.u12 = 4095
-    owner: ac.u4 = 0
-    adds = ac.concat(
-        WantsAdd(requests.pe3),
-        WantsAdd(requests.pe2),
-        WantsAdd(requests.pe1),
-        WantsAdd(requests.pe0),
-    )
-    choices = ac.concat(adds if owner == 0 else 0, runnable)
-    preferred = choices & priority
-    candidates = preferred if preferred != 0 else choices
+def Schedule(runnable: ac.u8) -> ac.u8:
+    # Rotate across runnable DMA slots. The four Vec units issue independently.
+    priority: ac.u8 = 255
+    preferred = runnable & priority
+    candidates = preferred if preferred != 0 else runnable
     grant = candidates & (~candidates + 1)
-    add_done = owner if not computing else 0
 
     @ac.rule
     def rotate() -> None:
         if grant != 0:
             priority = ~(grant | (grant - 1))
 
-    @ac.rule
-    def compute_owner() -> None:
-        if grant[8:12] != 0:
-            owner = grant[8:12]
-        elif not computing:
-            owner = 0
-
-    return grant, add_done
+    return grant
 
 
 @ac.module
 def SelectRow(
-    grant: ac.u12,
-    requests: CoreRequests,
+    grant: ac.u8,
     s0: SlotView,
     s1: SlotView,
     s2: SlotView,
@@ -275,7 +248,7 @@ def SelectRow(
     s5: SlotView,
     s6: SlotView,
     s7: SlotView,
-) -> Instruction:
+) -> DmaRow:
     a = s1.row if grant[1:2] else s0.row
     b = s3.row if grant[3:4] else s2.row
     c = s5.row if grant[5:6] else s4.row
@@ -283,32 +256,14 @@ def SelectRow(
     lo = b if grant[2:4] != 0 else a
     hi = d if grant[6:8] != 0 else c
     row = hi if grant[4:8] != 0 else lo
-    add = (
-        requests.pe3.add
-        if grant[11:12]
-        else (
-            requests.pe2.add
-            if grant[10:11]
-            else (requests.pe1.add if grant[9:10] else requests.pe0.add)
-        )
-    )
-    other = Instruction(
-        kind=3 if grant[8:12] != 0 else 0,
-        peer=0,
-        local_addr=0,
-        remote_addr=0,
-        length=0,
-        slot=0,
-        add=add,
-    )
-    return row if grant[:8] != 0 else other
+    idle = DmaRow(kind=0, peer=0, local_addr=0, remote_addr=0, length=0, slot=0)
+    return row if grant != 0 else idle
 
 
 @ac.module
 def Dispatch(
     requests: CoreRequests,
     launched: ac.u1,
-    computing: ac.u1,
     s0: SlotView,
     s1: SlotView,
     s2: SlotView,
@@ -317,7 +272,7 @@ def Dispatch(
     s5: SlotView,
     s6: SlotView,
     s7: SlotView,
-) -> tuple[Instruction, DmaStatus, ac.u8, ac.u8, ac.u8]:
+) -> tuple[DmaRow, DmaStatus, ac.u8, ac.u8, ac.u8]:
     auto = requests.auto_release
     runnable = ac.concat(
         s7.ready, s6.ready, s5.ready, s4.ready, s3.ready, s2.ready, s1.ready, s0.ready
@@ -325,17 +280,17 @@ def Dispatch(
     done = ac.concat(
         s7.done, s6.done, s5.done, s4.done, s3.done, s2.done, s1.done, s0.done
     )
-    grant, add_done = Schedule(requests, runnable, computing)
-    issued = grant[:8] if launched else 0
-    row = SelectRow(grant, requests, s0, s1, s2, s3, s4, s5, s6, s7)
+    grant = Schedule(runnable)
+    issued = grant if launched else 0
+    row = SelectRow(grant, s0, s1, s2, s3, s4, s5, s6, s7)
     m0 = Lookup(requests.pe0, s0, s1, s2, s3, s4, s5, s6, s7)
-    p0 = Admit(requests.pe0, s0, s1, m0, done, add_done[0:1], auto)
+    p0 = Admit(requests.pe0, s0, s1, m0, done, auto)
     m1 = Lookup(requests.pe1, s0, s1, s2, s3, s4, s5, s6, s7)
-    p1 = Admit(requests.pe1, s2, s3, m1, done, add_done[1:2], auto)
+    p1 = Admit(requests.pe1, s2, s3, m1, done, auto)
     m2 = Lookup(requests.pe2, s0, s1, s2, s3, s4, s5, s6, s7)
-    p2 = Admit(requests.pe2, s4, s5, m2, done, add_done[2:3], auto)
+    p2 = Admit(requests.pe2, s4, s5, m2, done, auto)
     m3 = Lookup(requests.pe3, s0, s1, s2, s3, s4, s5, s6, s7)
-    p3 = Admit(requests.pe3, s6, s7, m3, done, add_done[3:4], auto)
+    p3 = Admit(requests.pe3, s6, s7, m3, done, auto)
     alloc = ac.concat(p3.allocate, p2.allocate, p1.allocate, p0.allocate)
     freed = p0.free | p1.free | p2.free | p3.free
     # Multiple PEs may wait on the same event, but it has one release.
@@ -368,8 +323,8 @@ def Dispatch(
 
 @ac.module
 def Dma(
-    requests: CoreRequests, outstanding: ac.u8, launched: ac.u1, computing: ac.u1
-) -> tuple[Instruction, DmaStatus]:
+    requests: CoreRequests, outstanding: ac.u8, launched: ac.u1
+) -> tuple[DmaRow, DmaStatus]:
     auto = requests.auto_release
     s0 = Slot(
         requests.pe0, 0, alloc[0:1], freed[0:1], auto, issued[0:1], outstanding[0:1]
@@ -396,6 +351,6 @@ def Dma(
         requests.pe3, 7, alloc[7:8], freed[7:8], auto, issued[7:8], outstanding[7:8]
     )
     row, status, alloc, freed, issued = Dispatch(
-        requests, launched, computing, s0, s1, s2, s3, s4, s5, s6, s7
+        requests, launched, s0, s1, s2, s3, s4, s5, s6, s7
     )
     return row, status

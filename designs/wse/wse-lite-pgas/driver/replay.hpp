@@ -16,7 +16,8 @@ namespace wse {
 class Replay {
   static constexpr unsigned count = nodes * pes;
   struct Op {
-    std::string name;
+    std::string name, record;
+    bool external = false;
     dma::Command cmd{};
     unsigned offset{}, value{}, group{};
   };
@@ -24,13 +25,16 @@ class Replay {
     std::vector<Op> code;
     size_t pc = 0;
     Mask since = 1;
+    const Op *issued = nullptr;
     const Op *head() const { return pc < code.size() ? &code[pc] : nullptr; }
   };
   std::array<PE, count> streams;
   std::array<std::array<DescriptorMonitor, tags>, nodes> monitors{};
   std::array<std::set<unsigned>, 8> members;
   std::map<unsigned, unsigned> words;
+  unsigned first_core;
   bool traffic = false;
+  Mask cube = 0, vec = 0, lsu = 0, pto_issued = 0;
   Mask submitted = 0, completed = 0, notifications = 0, wait_cycles = 0,
        peak = 0;
   size_t remaining = 0;
@@ -63,19 +67,13 @@ class Replay {
     } else if (name == "WAIT_ALL") {
       cmd.kind = Bits<3>{WaitAll};
     } else {
-      check(name == "ADD", "unknown PE instruction");
-      Add a{};
-      row >> a.lhs >> a.rhs >> a.dst >> a.bytes;
-      check_add(a);
-      cmd.kind = Bits<3>{Compute};
-      cmd.add = {Bits<32>{a.lhs}, Bits<32>{a.rhs}, Bits<32>{a.dst},
-                 Bits<32>{a.bytes}};
+      throw std::runtime_error("unknown PE instruction " + name);
     }
     return cmd;
   }
 
 public:
-  explicit Replay(std::istream &input) {
+  Replay(std::istream &input, unsigned selected) : first_core(selected) {
     std::string line;
     std::getline(input, line);
     check(line == "traffic" || line == "program",
@@ -96,10 +94,27 @@ public:
         continue;
       }
       unsigned lane = std::stoul(first);
-      check(lane < count, "invalid PE");
+      check(lane / pes >= first_core &&
+                lane / pes < first_core + requests.size(),
+            "invalid PE");
       auto &op = streams[lane].code.emplace_back();
       row >> op.name;
-      if (op.name == "WAIT_FLAG" || op.name == "SIGNAL") {
+      if (op.name == "EXTERNAL_FLAG") {
+        op.external = true;
+        op.name = "WAIT_FLAG";
+      }
+      if (op.name == "PTO") {
+        unsigned shared{};
+        row >> op.name >> shared;
+        auto it = std::find(opcodes.begin() + 1, opcodes.end(), op.name);
+        check(it != opcodes.end() && shared <= 3,
+              "unsupported PTO op " + op.name);
+        auto ticket = streams[lane].code.size();
+        check(ticket <= UINT32_MAX, "PE trace too long");
+        op.cmd.pto = {gfsim::Bits<5>{unsigned(it - opcodes.begin())},
+                      gfsim::Bits<32>{ticket}, gfsim::Bits<2>{shared}};
+        std::getline(row >> std::ws, op.record);
+      } else if (op.name == "WAIT_FLAG" || op.name == "SIGNAL") {
         row >> op.offset >> op.value;
       } else if (op.name == "BARRIER") {
         row >> op.group;
@@ -124,8 +139,38 @@ public:
     return {gfsim::Bits<1>{traffic}, head(0), head(1), head(2), head(3)};
   }
 
+  // Compare each hardware completion against the previous accepted instruction,
+  // including bubbles, back-to-back issues and the last one after PC
+  // exhaustion.
+  void observe(unsigned n, const core::CoreStatus &s, Mask cycle,
+               Swimlanes *trace) {
+    for (unsigned i = 0; i < pes; ++i) {
+      auto &stream = streams[n * pes + i];
+      const auto &e = s.*engines[i];
+      const Op *op = stream.issued;
+      auto retire = [&](const pe::Token &done, const char *unit,
+                        Mask &counter) {
+        if (!done.opcode.value())
+          return;
+        check(op && done.ticket == op->cmd.pto.ticket &&
+                  done.opcode == op->cmd.pto.opcode &&
+                  done.shared == op->cmd.pto.shared && stream.since == cycle,
+              "unexpected PTO completion");
+        if (trace)
+          trace->pto(n, i, op->name, unit, done, cycle, op->record);
+        ++counter;
+        op = nullptr;
+      };
+      retire(e.cube, "Cube", cube);
+      retire(e.vec, "Vec", vec);
+      retire(e.lsu, "LSU", lsu);
+      check(!op, "missing PTO completion");
+      stream.issued = nullptr;
+    }
+  }
+
   bool pending() const { return remaining || submitted != completed; }
-  bool advance(Mask cycle, const std::array<node::NodeStatus, nodes> &status,
+  bool advance(Mask cycle, const std::array<core::CoreStatus, nodes> &status,
                Swimlanes *trace) {
     bool progress = false;
     std::map<unsigned, unsigned> writes;
@@ -142,7 +187,7 @@ public:
             auto *op = streams[m].head();
             return op && op->name == "BARRIER" && op->group == g;
           });
-    for (unsigned n = 0; n < nodes; ++n) {
+    for (unsigned n = first_core; n < first_core + requests.size(); ++n) {
       const auto &s = status[n];
       const auto &hw = s.dma;
       auto &watch = monitors[n];
@@ -187,13 +232,19 @@ public:
               " rejected " + op->name + " request " +
               std::to_string(op->cmd.desc.event_id.value()));
         bool pass = hw.advance.value() & bit(pe);
-        if (op->name == "BARRIER")
+        if (op->cmd.pto.opcode.value()) {
+          check((s.*engines[pe]).accepted.value(),
+                "PTO instruction not accepted");
+          stream.issued = op;
+          ++pto_issued;
+          pass = true;
+        } else if (op->name == "BARRIER")
           pass = release[op->group];
         else if (op->name == "SIGNAL") {
           publish(op->offset, op->value);
           pass = true;
         } else if (op->name == "WAIT_FLAG")
-          pass = words[op->offset] == op->value;
+          pass = op->external || words[op->offset] == op->value;
         if (!pass) {
           if (op->name.starts_with("WAIT") || op->name == "BARRIER")
             ++wait_cycles;
@@ -205,9 +256,10 @@ public:
           watch[2 * pe + (bits == 2)].submitted(op->cmd, cycle);
           ++submitted;
         }
-        if (trace)
-          trace->pe(n, pe, op->name, op->cmd.desc.event_id.value(),
-                    stream.since, cycle, op->offset, op->value, op->group);
+        if (trace && !stream.issued)
+          trace->pe(n, pe, op->external ? "External WAIT_FLAG" : op->name,
+                    op->cmd.desc.event_id.value(), stream.since, cycle,
+                    op->offset, op->value, op->group);
         ++stream.pc;
         --remaining;
         stream.since = cycle + 1;
@@ -238,6 +290,10 @@ public:
 
   void report() const {
     check(submitted == completed && !remaining, "unfinished PE program");
+    check(pto_issued == cube + vec + lsu, "missing PTO instruction");
+    if (pto_issued)
+      std::cout << "pto,completed," << pto_issued << ",cube," << cube << ",vec,"
+                << vec << ",lsu," << lsu << '\n';
     std::cout << "pypto,mode," << (traffic ? "traffic" : "program")
               << ",dma_completed," << completed << ",notifications,"
               << notifications << ",peak_core_inflight," << peak

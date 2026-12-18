@@ -1,7 +1,10 @@
 # WSE-Lite PGAS
 
-WSE-Lite 对 PyPTO 的单设备 PGAS 通信做逐拍仿真。固定 5×8 Mesh 上的 40 个 Core 按行编号，
-每个 Core 支持 4 个 PE，每个 PE 有两个 DMA 槽。模型使用 pyCircuit 编写，构建目标为行为级 C++。
+用同一份静态指令流回放单个 Core 或 5×8 Mesh 上的全部 40 个 Core。每个 Core 有四个 PE，
+每个 PE 独立拥有 Cube、Vec、LSU 和两个 DMA 槽。模型使用 pyCircuit 编写，只生成行为级 C++。
+
+**V1 用于验证指令接收、分发和完成。** PTO 执行单元固定一拍，不执行真实运算，也不等待 Tile 就绪。
+PGAS 继续模拟实际的分片、路由、拥塞、写回和事件。混合程序的总周期不能作为硬件性能预测。
 
 ## 快速运行
 
@@ -19,32 +22,114 @@ git apply designs/wse/wse-lite-pgas/pycircuit.patch
 
 ```bash
 cd designs/wse/wse-lite-pgas
+# 只编译一个 Core，回放 Core 0 的四条流
+bash test.sh --target core
+bash test.sh --target core --no-build --core-id 0 --case workloads/pto_mixed --trace build/core-mixed.json
+
+# 默认目标是 SoC，同一份输入还会执行 Core 8 的消费程序
 bash test.sh
-bash test.sh --no-build --case workloads/pypto_events --trace build/events.json
+bash test.sh --no-build --case workloads/pto_mixed --trace build/soc-mixed.json
 ```
 
-[测试脚本](test.sh) 默认先调用 [build.sh](build.sh) 编译模型，再验证两份 PE 程序和原生 DMA 记录的读取。
-更换输入时可复用已构建的模型。构建和测试命令、退出码及日志保存在 `build/logs/`。
+[测试脚本](test.sh) 先调用 [build.sh](build.sh) 编译所选目标，再执行相应的回归。
+单核与整网产物分别位于 `build/core/behavioral/` 和 `build/behavioral/`。换输入可使用 `--no-build`。
+构建和测试命令、退出码及日志保存在 `build/logs/`。
 
 | 负载 | 通信过程 | 观察重点 |
 | --- | --- | --- |
+| [tp40_matmul](workloads/tp40_matmul/generate.py) | 40 个 Core 沿 K 维切分矩阵乘，随后做树形 AllReduce | 160 条 PE 指令流、部分和来源与结果广播 |
+| [pto_mixed](workloads/pto_mixed/manifest.json) | Core 0 四个 PE 并行回放，PE 0 向 Core 8 发 PUT，Core 8 等通知后执行向量指令 | 四 PE 独立发射、Shared Tile 参数、跨核通知 |
 | [pypto_dma](workloads/pypto_dma/workload.json) | 两个 PE 从同一远端 Core 拉取数据 | 二维步长、交叉通知、乱序完成 |
-| [pypto_events](workloads/pypto_events/workload.json) | PUT 和 GET 重叠，接收端等通知后执行 ADD | 双槽复用、会合和数据就绪的区别 |
+| [pypto_events](workloads/pypto_events/workload.json) | PUT 和 GET 重叠，接收端等通知后执行两次 TLOAD、TADD 和 TSTORE | 双槽复用、会合和数据就绪的区别 |
+
+## TP40 矩阵乘
+
+在本项目目录执行 [TP40 测试](tests/tp40_matmul.py)，生成静态输入，运行 SoC 并检查输出分片。
+已构建 SoC 时可以跳过第一步。
+
+```bash
+bash build.sh
+python3 tests/tp40_matmul.py
+```
+
+[负载生成器](workloads/tp40_matmul/generate.py) 产生 `build/tp40_matmul/workload.json`。
+测试将 Perfetto 泳道图写入 `build/tp40_matmul/trace.json`。只重放时可运行
+`bash test.sh --no-build --case build/tp40_matmul --trace build/tp40_matmul/trace.json`。
+
+- 输入为 FP16 的 A[128, 5120] 和 B[5120, 32]。Core r 的 SRAM 已放好 K 维
+  `[128r, 128(r+1))` 的两个紧凑分片，省略初始分发。四个 PE 各负责 32 行，沿 K 分两次执行
+  `TMATMUL` 和 `TMATMUL_ACC`，生成 32×32 的 FP32 部分和。
+- 四条输出行带各自归约。每行八个 Core 先向行首归约，五个行首再向 Core 0 归约。
+  每条边用 `DMA_PUT` 传输 4 KiB，接收 PE 等通知后用两次 `TLOAD`、`TADD` 和 `TSTORE` 合并。
+  各子节点写入不同的暂存区。每条行带完成后沿反向树广播，行带之间没有全局 Barrier。
+- 测试按 Trace 中的完成时间跟踪 K 分片来源，检查每个 Core 在字节地址 40960 处的 16 KiB
+  输出覆盖全部 K 分片，且每份贡献恰好出现一次。该检查不验证浮点数值。PTO 仍按每条一拍回放。
+
+## 静态 PTO 指令流
+
+功能模拟器先展开实际执行路径，确定每个 PE 的指令顺序、操作数和地址。回放不依赖原始时间戳。
+目录可提供 `manifest.json` 或 `workload.json`。每个 PE 在 `pes` 中用 `core_id` 和 `pe_id` 定位，
+使用内联 `instructions`，或用 `trace_file` 指向相对清单目录的 JSONL 文件。
+同一条流可以混排 PTO、DMA 和同步。参见 [PE 0](workloads/pto_mixed/matrix.jsonl)
+和[远端消费者](workloads/pto_mixed/consumer.jsonl)。
+
+```json
+{"pes":[{"core_id":0,"pe_id":0,"instructions":[
+  {"op":"TLOAD","dst":"L0","addr":0,"bytes":1024},
+  {"op":"TADDS","dst":"L1","src":"L0","scalar":1.5},
+  {"op":"TSTORE","src":"L1","addr":1024,"bytes":1024}
+]}]}
+```
+
+也可用 `bash test.sh --no-build --case /path/to/capture` 读取已完成的 Capture v2 / SSNPU v1 目录。
+加载器根据 `instances[].mapping` 选取物理 Core 和 PE，按清单顺序拼接映射到同一 PE 的线程记录，
+检查线程标识、记录条数和 `instance_op_sequence`。例如 `pto.tmatmul.acc` 对应 `TMATMUL_ACC`。
+没有 PTO 操作码的转置、重塑和视图别名单独计数，不发射。未知指令会报错。
+此入口只回放逐线程指令，不根据任务图、`events.jsonl` 或依赖字段构造新的同步和通信。
+
+| 每 PE 的执行单元 | 支持的 PTO 操作码 |
+| --- | --- |
+| LSU | `TLOAD`、`TSTORE`、`TMOV` |
+| Cube | `TMATMUL`、`TMATMUL_ACC` |
+| Vec | `TADD`、`TADDS`、`TMUL`、`TSUB`、`TMAX`、`TDUP`、`TEXP`、`TMULS`、`TCVT`、`TROWMAX`、`TROWSUM`、`TROWEXPANDSUB`、`TROWEXPANDMUL`、`TROWEXPANDDIV` |
+
+[Core](model/core/core.py) 实例化四个 [PE](model/core/pe.py)。每个 PE 每拍最多接受一条指令。
+Driver 保存完整记录，向 PE 传入操作码、流内编号和 Shared Tile 读写标记。硬件按操作码分发，
+下一拍由执行单元返回完成标记，Driver 逐拍检查编号与操作码，包括最后一条指令。
+`TLOAD`、`TSTORE` 只经过 LSU 占位流水线，不产生 DMA 流量。V1 不校验操作数形状、类型或数据依赖，
+不实现 TileReg 容量、发布、竞争或跨 PE 的真实可见性。
+
+在 Perfetto 查看 `pto` 类别事件。每条记录用 `core_id`、`pe_id`、从 0 开始的 `seq` 标识，
+包含实际返回的 `unit`、`start_cycle`、`complete_cycle` 和原始 `instruction`。
+`shared_access` 的低两位分别表示 `inputs`、`outputs` 中出现 `memory_space=SharedTileReg`。
+非标准 JSON 常量（如 `-Infinity`）以字符串保留。输出的 `pto` 行按单元统计完成数。
+
+向量加法统一使用 `TADD`。以 [pypto_events](workloads/pypto_events/workload.json) 为例，
+Core 8 的 PE 0 收到通知后，用两条 `TLOAD` 将地址 4096 和 8192 处的 512 B 分别装入 L0、L1。
+`TADD` 以这两个 Tile 为输入，结果 Tile L2 由 `TSTORE` 写到地址 12288。
+四条指令的完成记录都在 PE 0 的泳道，模拟器只记录上述操作的参数和时序。
+
+### 单核外部响应
+
+`--target core` 默认选择 Core 0，`--core-id N` 保留原始编号。
+[外部响应模型](driver/peer.hpp) 直接接收 DMA 请求，每拍最多返回一片 GET 数据或一个 PUT ACK。
+Barrier 只等待被选 Core 内的参与者。若其他 Core 的指令会写入指定同步字和值，
+对应等待按外部已满足处理，在泳道图中显示为 `External WAIT_FLAG`。
+这只用于检查单核能否消费指令流。验证跨核数据就绪、通知、链路和拥塞时使用 `--target soc`。
 
 ## 微架构
 
-- [Mesh](model/mesh.py) 连接 134 条有向链路。[路由器](model/noc.py) 先沿列坐标、再沿行坐标转发。
+- [Mesh](model/soc/mesh.py) 连接 134 条有向链路。[路由器](model/soc/router.py) 先沿列坐标、再沿行坐标转发。
   每个路由器每拍最多选择一个入口，响应优先于请求，同类可转发入口之间轮询。
   请求和响应各有深度 4、延迟 1 拍的 FIFO，共用每方向每拍一个 Flit 的带宽。
-- [DMA 控制器](model/dma.py) 每拍接收四个 PE 各自的队首指令。每个 PE 可以向自己的两个槽提交完整描述符。
-  控制器在八个 DMA 槽和四个 PE 的 ADD 之间轮询，每拍向单行传输引擎或计算核心发射一条指令。
-- [PGAS 传输引擎](model/pgas.py) 按槽标记在途请求、数据和 ACK。发起端可在等待请求完成时服务其他 Core。
+- [DMA 控制器](model/core/dma.py) 每拍接收四个 PE 各自的队首指令。每个 PE 可以向自己的两个槽提交完整描述符。
+  控制器仅在八个 DMA 槽之间轮询，每拍最多发射一行传输。各 PE 的 PTO 指令独立发射。
+- [PGAS 传输引擎](model/core/pgas.py) 按槽标记在途请求、数据和 ACK。发起端可在等待请求完成时服务其他 Core。
   每个 Flit 最多携带 52 B 有效数据，尾片占一拍。
-- [本地虚拟内存](model/memory.py) 只模拟访问地址、长度和一拍延迟。DMA 发起端和服务端各有独立的读写端口。
-  [计算核心](model/compute.py) 有两个读口、一个写口和四拍加法流水线。每拍最多处理 13 个 FP32 元素。
+- [本地虚拟内存](model/core/memory.py) 只模拟访问地址、长度和一拍延迟。DMA 发起端和服务端各有独立的读写端口。
   模型不保存实际载荷，不校验算术结果，也不模拟 Bank 冲突。
 - [运行器](driver/driver.cpp) 在每拍提交前检查仿真输出。[检查器](driver/checker.hpp) 根据原始描述符
-  独立核对行地址、分片、回写、ACK、完成通知和 ADD 流水时序。[泳道图导出器](driver/swimlanes.hpp) 输出 Chrome Trace JSON。
+  独立核对行地址、分片、回写、ACK 和完成通知。[泳道图导出器](driver/swimlanes.hpp) 输出 Chrome Trace JSON。
 
 ### DMA 槽的生命周期
 
@@ -61,9 +146,9 @@ bash test.sh --no-build --case workloads/pypto_events --trace build/events.json
 ## PyPTO PGAS 离线接入
 
 使用 [JSON 加载器](driver/pypto.py) 运行。Python 只负责解析文件，
-[C++ Driver](driver/replay.hpp) 在 PE 端口上保持当前指令。模型接受 DMA、满足 Event 等待条件、
-释放槽位或完成 ADD 后，对应 PE 才推进到下一条指令。
-两种输入都使用同一套 Mesh 和 DMA 时序。
+[C++ Driver](driver/replay.hpp) 在 PE 端口上保持当前指令。模型接受 DMA 或 PTO 指令、
+满足等待条件或释放槽位后，对应 PE 才推进到下一条指令。
+两种 PGAS 输入使用同一套 DMA 时序。
 
 ```bash
 # 含显式等待和同步的示例
@@ -121,14 +206,14 @@ Core 6 的 PE 2 与 PE 3 从 Core 2 分别读取三行和一行，每行 64 B，
 | `WAIT_ALL` | 等待本 PE 的 DMA 全部完成，保留事件 |
 | `SIGNAL`、`WAIT_FLAG` | 以字节 `offset` 指定共享同步字，分别写入 `value` 或等到该字等于 `value` |
 | `BARRIER` | 等待 `group` 内所有 PE 到达同一次会合。需要排空本 PE 的 DMA 时先写 `WAIT_ALL` |
-| `ADD` | `lhs`、`rhs`、`dst` 和 `bytes` 按 4 B 对齐，当前 PE 等到结果写回。其他 PE 和 DMA 可继续执行 |
+| `TADD` | `lhs` 和 `rhs` 指定输入 Tile，`dst` 指定结果 Tile，由当前 PE 的 Vec 单元执行 |
 
 - `request_id` 是本次运行中每个 Core 内唯一的 64 位请求编号。每 PE 独占两槽，
   编号为 `2 * pe_id` 和 `2 * pe_id + 1`，省略 `slot` 时自动选择空槽。
   提交时已经占满两槽会报错。提交顺序不限制完成顺序。
 - 地址使用 32 位字节偏移。行数和行长必须为正，两端步长按相邻行起点计算，
   默认等于 `row_bytes`。源行可以重叠，目标行不能重叠。单个请求按行顺序传输。
-  每个 Core 的 DMA 行和 ADD 轮询共用一个发射口。模型按槽标记在途请求和响应。
+  模型按槽标记在途请求和响应。
 - `notify_offset` 与 `notify_value` 成对选填。完整 DMA 完成后只通知一次。
   Driver 用稀疏表保存 512 KiB Sync SRAM 中按 4 B 对齐的 32 位同步字，初值为零。
   通知和 SIGNAL 在下一拍对所有 PE 可见，同拍写同一个字会报冲突。
@@ -142,7 +227,7 @@ Core 6 的 PE 2 与 PE 3 从 Core 2 分别读取三行和一行，每行 64 B，
 ### 查看结果
 
 `pypto` 输出模式、完成的 DMA 数、通知数、单 Core 同时在途的最大行数和累计 PE 等待拍数。
-`mesh` 输出实际发射的行与 ADD 总数、有效字节、转发跳数和拥塞。
+`mesh` 输出实际发射的 DMA 行数（`issued_dma_rows`）、有效字节、转发跳数和拥塞。
 `benchmark` 中的 `cycles` 包含复位，`wall_seconds` 是 C++ 仿真耗时。
 在 [Perfetto](https://ui.perfetto.dev/) 中打开 Trace。时间轴上 1 µs 代表一个模拟周期。
 展开 **Core 6**，对照 **PE 2**、**PE 3** 与 **DMA slot 4**、**DMA slot 6**。

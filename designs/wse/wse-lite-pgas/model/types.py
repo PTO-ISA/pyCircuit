@@ -4,23 +4,14 @@ import pycircuit as ac
 
 
 @ac.struct
-class AddTask:
-    lhs: ac.u32
-    rhs: ac.u32
-    dst: ac.u32
-    length: ac.u32
-
-
-@ac.struct
-class Instruction:
-    # One Core port issues a DMA row or an ADD. Kind 0 denotes an idle port.
+class DmaRow:
+    # Kind 0 is idle, 1 is GET and 2 is PUT.
     kind: ac.u2
     peer: ac.u6
     local_addr: ac.u32
     remote_addr: ac.u32
     length: ac.u32
     slot: ac.u3
-    add: AddTask
 
 
 @ac.struct

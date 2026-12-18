@@ -1,0 +1,7 @@
+{"op":"TLOAD","addr":0,"stride":64,"shape":[16,16],"dtype":"fp32","outputs":[{"memory_space":"LocalTileReg","id":0,"role":"Left"}]}
+{"op":"TLOAD","addr":1024,"stride":64,"shape":[16,16],"dtype":"fp32","pe_mask":8,"outputs":[{"memory_space":"SharedTileReg","id":0,"version":1,"role":"Right"}]}
+{"op":"TMATMUL","lhs":"L0","inputs":[{"memory_space":"SharedTileReg","id":0,"version":1}],"dst":"L1","shape":[16,16,16],"dtype":"fp32"}
+{"op":"TSTORE","src":"L1","addr":2048,"bytes":1024}
+{"op":"DMA_PUT","request_id":4,"dst_core":8,"src_offset":2048,"dst_offset":4096,"row_bytes":1024,"rows":1,"notify_offset":4,"notify_value":1}
+{"op":"WAIT_EVENT","request_id":4}
+{"op":"RELEASE_EVENT","request_id":4}

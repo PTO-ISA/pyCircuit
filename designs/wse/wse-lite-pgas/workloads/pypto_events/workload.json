@@ -36,7 +36,10 @@
       "instructions": [
         {"op": "BARRIER", "group": 0},
         {"op": "WAIT_FLAG", "offset": 0, "value": 7},
-        {"op": "ADD", "lhs": 4096, "rhs": 8192, "dst": 12288, "bytes": 512},
+        {"op": "TLOAD", "dst": "L0", "addr": 4096, "bytes": 512},
+        {"op": "TLOAD", "dst": "L1", "addr": 8192, "bytes": 512},
+        {"op": "TADD", "dst": "L2", "lhs": "L0", "rhs": "L1", "shape": [1, 128], "dtype": "fp32"},
+        {"op": "TSTORE", "src": "L2", "addr": 12288, "bytes": 512},
         {"op": "BARRIER", "group": 0}
       ]
     }

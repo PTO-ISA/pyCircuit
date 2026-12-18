@@ -5,7 +5,7 @@ WSE-Lite 提供两个独立版本，均在 5×8 Mesh 上运行行为级 C++ 仿�
 
 | 版本 | 运行时输入 | 典型用例 |
 | --- | --- | --- |
-| [wse-lite-pgas](wse-lite-pgas/README.md) | PyPTO DMA 记录或每个 PE 的 JSON 指令流 | DMA GET / PUT、事件等待、同步通知 |
+| [wse-lite-pgas](wse-lite-pgas/README.md) | PyPTO DMA 记录或每个 PE 的静态 PTO 和通信指令流 | 单 Core 回放、跨核 GET / PUT、TP40 矩阵乘和树形 AllReduce |
 | [wse-lite-calendar](wse-lite-calendar/README.md) | 每个用例的 `workload.tsv` 和 `calreg.tsv` | FFN AllGather、分块 AllReduce、Broadcast |
 
 两个版本分别维护模型、Driver、负载和测试，使用本仓库编译器，构建产物和泳道图保存在各自的 `build/` 下。

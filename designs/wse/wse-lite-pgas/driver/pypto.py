@@ -1,4 +1,4 @@
-"""Read a PGAS workload or a native PyPTO chip swimlane capture."""
+"""Replay PE instruction streams, Capture v2 or native PyPTO DMA records."""
 
 import argparse
 import json
@@ -64,23 +64,120 @@ def transfer(r, put):
     )
 
 
-def instructions(data):
+def load_program(path, trace, core):
+    """Materialize one ordered stream per instance, without using host time."""
+    if path.is_dir():
+        path /= (
+            "manifest.json" if (path / "manifest.json").exists() else "workload.json"
+        )
+
+    def protect(src):
+        if trace and (
+            src.resolve() == trace.resolve() or (trace.exists() and trace.samefile(src))
+        ):
+            raise ValueError("trace would overwrite input")
+
+    # Some captures encode FP sentinels such as -Infinity. Carry their
+    # spelling as text so the output remains standard JSON.
+    protect(path)
+    data = json.loads(path.read_text(), parse_constant=str)
+    capture = "instances" in data
+    if capture:
+        if (data["format_version"], data["ssnpu_spec_version"], data["complete"]) != (
+            2,
+            1,
+            True,
+        ):
+            raise ValueError("expected complete Capture v2 / SSNPU v1")
+        streams = data["instances"]
+        data["pes"] = []
+    else:
+        streams = data.get("pes", [data])
+    views = 0
+    for stream in streams:
+        if not capture and "trace_file" not in stream:
+            continue
+        if "instructions" in stream:
+            raise ValueError("choose inline instructions or trace_file")
+        src = path.parent / stream["trace_file"]
+        protect(src)
+        if capture and core is not None and stream["mapping"]["core_id"] != core:
+            continue
+        records = [
+            json.loads(line, parse_constant=str)
+            for line in src.read_text().splitlines()
+            if line.strip()
+        ]
+        if not capture:
+            stream["instructions"] = records
+            continue
+        if len(records) != stream["operation_count"]:
+            raise ValueError("incorrect operation_count")
+        code = []
+        for seq, r in enumerate(records):
+            if r["instance_op_sequence"] != seq or any(
+                r[key] != stream[key]
+                for key in ("task_id", "block_id", "subblock_id", "thread_id")
+            ):
+                raise ValueError("capture thread or sequence mismatch")
+            # View records change metadata without issuing a PTO instruction.
+            if not r.get("pto_op") and r.get("ir_op") in (
+                "tile.transpose_view",
+                "tile.reshape_view",
+                "tile.view",
+                "tile.reshape",
+            ):
+                views += 1
+            else:
+                code.append(r)
+        data["pes"].append({**stream["mapping"], "instructions": code})
+    if views:
+        print(f"capture,metadata_views,{views}", flush=True)
+    return data
+
+
+def shared_access(r):
+    def shared(operands):
+        return any(x.get("memory_space") == "SharedTileReg" for x in operands)
+
+    return int(shared(r.get("inputs", []))) | (int(shared(r.get("outputs", []))) << 1)
+
+
+def instructions(data, core=None):
     # The capture describes traffic only. Do not replay CPU timings or infer
     # waits from the order in which the host happened to complete requests.
     if "dma_records" in data:
         if "pes" in data:
             raise ValueError("choose either pes or dma_records")
         for r in data["dma_records"]:
-            if r["phase"] == "submit":
+            if r["phase"] == "submit" and (core is None or r["core_id"] == core):
                 yield lane(r), "DMA_GET", *transfer(r, False)
         return
     for group in data.get("groups", []):
-        yield "GROUP", unsigned(group["id"], 7), *map(lane, group["members"])
+        members = [
+            lane(m) for m in group["members"] if core is None or m["core_id"] == core
+        ]
+        if members or core is None:
+            yield "GROUP", unsigned(group["id"], 7), *members
     streams = [data] if "instructions" in data else data["pes"]
+    # Standalone Core: model a flag produced by an omitted peer as external.
+    external = set()
+    if core is not None:
+        for pe in streams:
+            if pe["core_id"] != core:
+                for r in pe["instructions"]:
+                    if r.get("op") == "SIGNAL":
+                        external.add((r["offset"], r["value"]))
+                    if "notify_offset" in r:
+                        external.add((r["notify_offset"], r["notify_value"]))
     for pe in streams:
         index = lane(pe)
+        if core is not None and pe["core_id"] != core:
+            continue
         for r in pe["instructions"]:
-            op = r["op"]
+            op = r.get("op")
+            if not op and r.get("pto_op"):
+                op = r["pto_op"].removeprefix("pto.").upper().replace(".", "_")
             if op in ("DMA_GET", "DMA_PUT"):
                 descriptor = {**pe, **r}
                 if lane(descriptor) != index:
@@ -90,43 +187,49 @@ def instructions(data):
                 args = (request_id(r),)
             elif op in ("SIGNAL", "WAIT_FLAG"):
                 args = sync_offset(r["offset"]), unsigned(r["value"])
+                if op == "WAIT_FLAG" and args in external:
+                    op = "EXTERNAL_FLAG"
             elif op == "BARRIER":
                 args = (unsigned(r["group"], 7),)
-            elif op == "ADD":
-                args = tuple(unsigned(r[k]) for k in ("lhs", "rhs", "dst", "bytes"))
+            elif isinstance(op, str) and op.startswith("T") and op.isidentifier():
+                record = json.dumps(
+                    r, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+                )
+                yield index, "PTO", op, shared_access(r), record
+                continue
             elif op == "WAIT_ALL":
                 args = ()
             else:
-                raise ValueError(f"unsupported PGAS instruction {op!r}")
+                raise ValueError(f"unsupported PE instruction {op!r}")
             yield index, op, *args
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "input", type=Path, help="workload.json or chip_swimlane_records.json"
-    )
+    parser.add_argument("input", type=Path, help="workload file or capture directory")
+    parser.add_argument("--target", choices=("core", "soc"), default="soc")
+    parser.add_argument("--core-id", type=int, choices=range(40), metavar="N")
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
-    command = [
-        Path(__file__).resolve().parents[1] / "build/behavioral/wse-task",
-    ]
+    build = Path(__file__).resolve().parents[1] / "build"
+    if args.target == "core":
+        core = args.core_id or 0
+        command = [build / "core/behavioral/wse-task", "--core-id", str(core)]
+    else:
+        if args.core_id is not None:
+            parser.error("--core-id requires --target core")
+        core = None
+        command = [build / "behavioral/wse-task"]
     if args.trace:
-        if args.trace.resolve() == args.input.resolve() or (
-            args.trace.exists() and args.trace.samefile(args.input)
-        ):
-            parser.error("trace would overwrite input")
         command.extend(["--trace", args.trace])
     try:
-        data = json.loads(args.input.read_text())
+        data = load_program(args.input, args.trace, core)
         mode = "traffic" if "dma_records" in data else "program"
-        lines = [" ".join(map(str, row)) for row in instructions(data)]
+        lines = [" ".join(map(str, row)) for row in instructions(data, core)]
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.error(f"{args.input}: {error}")
     if not lines:
-        parser.error("no PGAS instructions")
-    # Only decoded fields cross stdin. All issue and completion times come
-    # from the C++ simulation, independently of the Python process.
+        parser.error("no instructions for selected target")
     result = subprocess.run(command, input="\n".join([mode, *lines]), text=True)
     raise SystemExit(result.returncode)
 

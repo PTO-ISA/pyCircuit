@@ -11,6 +11,13 @@ using Outputs = pyc_dut::Outputs;
 constexpr unsigned rows = 5, cols = 8, nodes = rows * cols;
 constexpr unsigned pes = 4, tags = 2 * pes, payload = 52;
 
+constexpr std::array engines = {&core::CoreStatus::pe0, &core::CoreStatus::pe1,
+                                &core::CoreStatus::pe2, &core::CoreStatus::pe3};
+
+#ifdef WSE_CORE_ONLY
+constexpr std::array requests = {&Inputs::task0};
+constexpr std::array statuses = {&Outputs::result_1};
+#else
 // Four PE command heads and one status bundle per Core, in row-major order.
 constexpr std::array requests = {
     &Inputs::task0,  &Inputs::task1,  &Inputs::task2,  &Inputs::task3,
@@ -39,6 +46,7 @@ constexpr std::array statuses = {
     &Outputs::result_36, &Outputs::result_37, &Outputs::result_38,
     &Outputs::result_39};
 static_assert(requests.size() == nodes && statuses.size() == nodes);
+#endif
 constexpr std::array completions = {&dma::DmaStatus::c0, &dma::DmaStatus::c1,
                                     &dma::DmaStatus::c2, &dma::DmaStatus::c3,
                                     &dma::DmaStatus::c4, &dma::DmaStatus::c5,

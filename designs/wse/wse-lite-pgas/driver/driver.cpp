@@ -1,5 +1,8 @@
 #include "checker.hpp"
 #include "replay.hpp"
+#ifdef WSE_CORE_ONLY
+#include "peer.hpp"
+#endif
 #include <chrono>
 #include <optional>
 
@@ -14,7 +17,16 @@ struct Simulation {
   Inputs pins{};
   Mask cycles = 0;
 
-  Simulation() {
+  unsigned first;
+#ifdef WSE_CORE_ONLY
+  Peer peer;
+#endif
+
+  explicit Simulation(unsigned first_core) : first(first_core) {
+#ifdef WSE_CORE_ONLY
+    pins.own = decltype(pins.own)::known(Bits<6>{first});
+    pins.net = decltype(pins.net)::known({});
+#endif
     dut.system().Build();
     dut.system().Reset();
     for (auto port : requests)
@@ -37,37 +49,40 @@ struct Simulation {
 };
 
 void run(Simulation &sim, Replay &program, Swimlanes *trace) {
-  std::array<Add, nodes> adds{};
-  std::array<Mask, nodes> add_start{};
+#ifndef WSE_CORE_ONLY
   PgasMonitor transfers;
-  Mask issued = 0, stalls = 0, hops = 0, gets = 0, puts = 0, added = 0,
-       reads = 0, writes = 0, idle = 0;
+#endif
+  Mask issued = 0, stalls = 0, hops = 0, gets = 0, puts = 0, reads = 0,
+       writes = 0, idle = 0;
   for (;;) {
-    for (unsigned n = 0; n < nodes; ++n)
-      sim.pins.*requests[n] =
-          decltype(sim.pins.task0)::known(program.inputs(n));
+    for (unsigned i = 0; i < requests.size(); ++i)
+      sim.pins.*requests[i] =
+          decltype(sim.pins.task0)::known(program.inputs(sim.first + i));
+#ifdef WSE_CORE_ONLY
+    sim.pins.net = decltype(sim.pins.net)::known(sim.peer.next());
+#endif
     sim.edge(false);
     auto out = sim.dut.sample();
+#ifdef WSE_CORE_ONLY
+    check(out.result_0.isFullyKnown(), "unknown Core injection");
+    sim.peer.accept(out.result_0.value());
+#endif
     bool finished = !program.pending();
     bool progress = false;
-    std::array<node::NodeStatus, nodes> status{};
-    for (unsigned n = 0; n < nodes; ++n) {
+    std::array<core::CoreStatus, nodes> status{};
+    for (unsigned i = 0; i < statuses.size(); ++i) {
+      unsigned n = sim.first + i;
       auto &s = status[n];
-      check((out.*statuses[n]).isFullyKnown(), "unknown Core status");
-      s = (out.*statuses[n]).value();
+      check((out.*statuses[i]).isFullyKnown(), "unknown Core status");
+      s = (out.*statuses[i]).value();
       const auto &pg = s.pgas;
+      program.observe(n, s, sim.cycles, trace);
+#ifndef WSE_CORE_ONLY
       transfers.observe(n, pg);
-      if (adds[n].bytes) {
-        auto elapsed = sim.cycles - add_start[n];
-        check_compute(s, adds[n], unsigned(elapsed + 1));
-        if (!s.computing.value()) {
-          check(elapsed > 7 + (adds[n].bytes - 1) / payload,
-                "early ADD completion");
-          adds[n] = {};
-        }
-      }
-      if (s.computing.value() || pg.outstanding.value() || pg.queued.value() ||
-          pg.serving.value())
+#else
+      progress |= out.result_0.value().req_valid.value();
+#endif
+      if (pg.outstanding.value() || pg.queued.value() || pg.serving.value())
         finished = false;
       if (trace)
         trace->node(sim.cycles, n, s);
@@ -98,23 +113,17 @@ void run(Simulation &sim, Replay &program, Swimlanes *trace) {
       };
       reads += bytes(pg.get_read) + bytes(pg.put_read);
       writes += bytes(pg.get_done) + bytes(pg.put_done);
-      added += bytes(s.compute.write_done);
-      progress |= s.compute.write_done.valid.value() ||
-                  pg.get_done.valid.value() || pg.put_done.valid.value();
-      const auto &row = s.dma.selected;
-      if (row.kind.value() == Compute) {
-        const auto &a = row.add;
-        adds[n] = {unsigned(a.lhs.value()), unsigned(a.rhs.value()),
-                   unsigned(a.dst.value()), unsigned(a.length.value())};
-        add_start[n] = sim.cycles;
-      } else if (pg.launched.value()) {
-        const bool put = row.kind.value() == Put;
-        transfers.issue(n, put, row.peer.value(), row.local_addr.value(),
-                        row.remote_addr.value(), row.length.value(),
-                        row.slot.value());
-        (put ? puts : gets) += row.length.value();
-      } else
+      progress |= pg.get_done.valid.value() || pg.put_done.valid.value();
+      if (!pg.launched.value())
         continue;
+      const auto &row = s.dma.selected;
+      const bool put = row.kind.value() == Put;
+#ifndef WSE_CORE_ONLY
+      transfers.issue(n, put, row.peer.value(), row.local_addr.value(),
+                      row.remote_addr.value(), row.length.value(),
+                      row.slot.value());
+#endif
+      (put ? puts : gets) += row.length.value();
       progress = true;
       ++issued;
     }
@@ -126,25 +135,38 @@ void run(Simulation &sim, Replay &program, Swimlanes *trace) {
       throw std::runtime_error(program.blocked());
     sim.commit();
   }
+#ifdef WSE_CORE_ONLY
+  check(reads == puts && writes == gets, "incomplete local DMA");
+  std::cout << "core,id," << sim.first << ",remote_responses,synthetic\n";
+#else
   check(reads == gets + puts && writes == reads, "incomplete PGAS transfer");
+#endif
   program.report();
-  std::cout << "mesh,issued_rows_and_adds," << issued << ",get_bytes," << gets
+  std::cout << "mesh,issued_dma_rows," << issued << ",get_bytes," << gets
             << ",put_bytes," << puts << ",pgas_hops," << hops
-            << ",pgas_stall_node_cycles," << stalls << ",add_bytes," << added
-            << '\n';
+            << ",pgas_stall_node_cycles," << stalls << '\n';
 }
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    Replay replay(std::cin);
+    unsigned first = 0;
+#ifdef WSE_CORE_ONLY
+    check(argc >= 3 && std::string_view(argv[1]) == "--core-id",
+          "expected --core-id N");
+    first = std::stoul(argv[2]);
+    check(first < nodes, "invalid Core");
+    argv += 2;
+    argc -= 2;
+#endif
+    Replay replay(std::cin, first);
     std::optional<Swimlanes> trace;
     if (argc == 3 && std::string_view(argv[1]) == "--trace")
-      trace.emplace(argv[2]);
+      trace.emplace(argv[2], first);
     else
       check(argc == 1, "expected [--trace file]");
     auto start = std::chrono::steady_clock::now();
-    Simulation sim;
+    Simulation sim(first);
     auto setup = sim.cycles;
     run(sim, replay, trace ? &*trace : nullptr);
     if (trace)

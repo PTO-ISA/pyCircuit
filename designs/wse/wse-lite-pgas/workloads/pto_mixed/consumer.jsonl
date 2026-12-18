@@ -1,0 +1,4 @@
+{"op":"WAIT_FLAG","offset":4,"value":1}
+{"op":"TLOAD","dst":"L0","addr":4096,"bytes":1024}
+{"op":"TADDS","dst":"L1","src":"L0","scalar":-1.5}
+{"op":"TSTORE","src":"L1","addr":5120,"bytes":1024}

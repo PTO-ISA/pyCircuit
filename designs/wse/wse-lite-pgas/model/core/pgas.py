@@ -5,7 +5,7 @@ import pycircuit as ac
 
 from config import PAYLOAD_BYTES
 from memory import MemoryPort
-from types import Access, Instruction
+from types import Access, DmaRow
 
 
 @ac.struct
@@ -25,6 +25,24 @@ class Forward:
     # 0 idle, 1..4 north/east/south/west, 5 ejection.
     port: ac.u3
     packet: Packet
+
+
+@ac.struct
+class Injection:
+    request: Packet
+    response: Packet
+    req_valid: ac.u1
+    rsp_valid: ac.u1
+    serving: ac.u1
+
+
+@ac.struct
+class Network:
+    sent: Forward
+    req_take: ac.u1
+    rsp_take: ac.u1
+    queued: ac.u1
+    stalled: ac.u1
 
 
 @ac.struct
@@ -67,14 +85,13 @@ def ReadStream(
 
 @ac.module
 def Agent(
-    inst: Instruction,
+    inst: DmaRow,
     own: ac.u6,
-    incoming: Forward,
-    request_taken: ac.u1,
-    response_taken: ac.u1,
-) -> tuple[
-    Packet, Packet, ac.u1, ac.u1, ac.u8, ac.u1, ac.u1, Access, Access, Access, Access
-]:
+    net: Network,
+) -> tuple[Injection, PgasStatus]:
+    incoming = net.sent
+    request_taken = net.req_take
+    response_taken = net.rsp_take
     # Four PEs share an injector. Each has two tags for outstanding rows.
     outstanding: ac.u8 = 0
     destinations: ac.table[8, ac.u32] = 0
@@ -162,7 +179,7 @@ def Agent(
             remote = inst.remote_addr
             length = inst.length
             pending = 1 if inst.kind == 1 else 0
-        elif request_taken:
+        elif request_taken and (pending or payload.valid):
             pending = 0
             if request.last:
                 sending = 0
@@ -185,16 +202,23 @@ def Agent(
         elif response_taken and response.last:
             service = 0
 
-    return (
-        request,
-        response,
-        pending | payload.valid,
-        1 if reply.valid or service == 3 else 0,
-        outstanding,
-        1 if launch else 0,
-        1 if service != 0 else 0,
-        put_read,
-        get_read,
-        put_done,
-        get_done,
+    tx = Injection(
+        request=request,
+        response=response,
+        req_valid=pending | payload.valid,
+        rsp_valid=1 if reply.valid or service == 3 else 0,
+        serving=1 if service != 0 else 0,
     )
+    status = PgasStatus(
+        outstanding=outstanding,
+        launched=1 if launch else 0,
+        serving=tx.serving,
+        queued=net.queued,
+        stalled=net.stalled,
+        sent=incoming,
+        put_read=put_read,
+        get_read=get_read,
+        put_done=put_done,
+        get_done=get_done,
+    )
+    return tx, status

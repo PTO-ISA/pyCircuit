@@ -4,8 +4,9 @@
 import pycircuit as ac
 
 from config import FIFO_DEPTH, LINK_LATENCY
-from pgas import Agent, Forward, Packet, PgasStatus
-from types import Instruction
+from pgas import Forward, Injection, Network, Packet
+from core import Core, CoreStatus
+from dma import CoreRequests
 
 
 @ac.module
@@ -133,7 +134,7 @@ def Select(rsp: Forward, req: Forward) -> Forward:
 
 @ac.module
 def PgasRouter(
-    inst: Instruction,
+    tx: Injection,
     own: ac.u6,
     north: Forward,
     east: Forward,
@@ -143,37 +144,24 @@ def PgasRouter(
     e_space: ac.u8,
     s_space: ac.u8,
     w_space: ac.u8,
-) -> tuple[Forward, ac.u8, PgasStatus]:
-    (
-        request,
-        response,
-        req_valid,
-        rsp_valid,
-        outstanding,
-        launched,
-        serving,
-        put_read,
-        get_read,
-        put_done,
-        get_done,
-    ) = Agent(inst, own, sent, req_take, rsp_take)
+) -> tuple[Forward, ac.u8, Network]:
     # Credits for the opposite port at each peer. Responses always have a sink.
     rsp_space = ac.concat(
         ac.four_state("1"), w_space[5:6], s_space[4:5], e_space[7:8], n_space[6:7]
     )
     req_space = ac.concat(
-        ~serving, w_space[1:2], s_space[0:1], e_space[3:4], n_space[2:3]
+        ~tx.serving, w_space[1:2], s_space[0:1], e_space[3:4], n_space[2:3]
     )
     rsp, rsp_credit, rsp_take, rsp_pending = Channel(
-        own, 1, 1, rsp_space, response, rsp_valid, north, east, south, west
+        own, 1, 1, rsp_space, tx.response, tx.rsp_valid, north, east, south, west
     )
     req, req_credit, req_take, req_pending = Channel(
         own,
         0,
         1 if rsp.port == 0 else 0,
         req_space,
-        request,
-        req_valid,
+        tx.request,
+        tx.req_valid,
         north,
         east,
         south,
@@ -181,16 +169,31 @@ def PgasRouter(
     )
     sent = Select(rsp, req)
     queued = req_pending | rsp_pending
-    status = PgasStatus(
-        outstanding=outstanding,
-        launched=launched,
-        serving=serving,
+    net = Network(
+        sent=sent,
+        req_take=req_take,
+        rsp_take=rsp_take,
         queued=queued,
         stalled=1 if queued and sent.port == 0 else 0,
-        sent=sent,
-        put_read=put_read,
-        get_read=get_read,
-        put_done=put_done,
-        get_done=get_done,
     )
-    return sent, ac.concat(rsp_credit, req_credit), status
+    return sent, ac.concat(rsp_credit, req_credit), net
+
+
+@ac.module
+def Node(
+    requests: CoreRequests,
+    own: ac.u6,
+    north: Forward,
+    east: Forward,
+    south: Forward,
+    west: Forward,
+    n_space: ac.u8,
+    e_space: ac.u8,
+    s_space: ac.u8,
+    w_space: ac.u8,
+) -> tuple[Forward, ac.u8, CoreStatus]:
+    tx, status = Core(requests, own, net)
+    sent, credit, net = PgasRouter(
+        tx, own, north, east, south, west, n_space, e_space, s_space, w_space
+    )
+    return sent, credit, status

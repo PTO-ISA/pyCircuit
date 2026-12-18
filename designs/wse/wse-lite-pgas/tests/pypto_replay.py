@@ -98,8 +98,19 @@ assert begin < first[0] < first[1] < done
 assert first[1] < second[0]
 assert memory(events, 8, "PUT write done") == [(4096, 512), (4864, 512)]
 assert intervals(events, 8, "PGAS switch", "PUT ACK")[-1][1] <= done
-assert intervals(events, 8, "ADD issue", "ADD issue")[0][0] > done
+consumer = sorted(
+    (start, end, op, args["unit"])
+    for core, lane, op, start, end, args in events
+    if core == 8 and lane == "PE 0" and "unit" in args
+)
+assert [(op, unit) for _, _, op, unit in consumer] == [
+    ("TLOAD", "LSU"),
+    ("TLOAD", "LSU"),
+    ("TADD", "Vec"),
+    ("TSTORE", "LSU"),
+]
+assert consumer[0][0] > done
 a, b = (intervals(events, n, "PE 0", "BARRIER") for n in (0, 8))
 assert [end for _, end in a] == [end for _, end in b]
-assert a[0][1] < done < a[1][1]
+assert a[0][1] < done < consumer[-1][1] <= b[1][0]
 print("PASS PyPTO DMA geometry, events, Sync SRAM notifications and PE rendezvous")

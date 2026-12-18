@@ -15,24 +15,6 @@ struct Transfer {
   }
 };
 
-// The first read follows instruction acceptance. Derive every
-// expected access from the launch tick, including the final partial vector.
-inline void check_compute(const node::NodeStatus &s, const Add &a,
-                          unsigned tick) {
-  auto access = [&](unsigned base, unsigned first) -> Transfer {
-    if (tick < first || Mask{tick - first} * payload >= a.bytes)
-      return {};
-    unsigned offset = (tick - first) * payload;
-    return {base + offset, std::min(payload, a.bytes - offset)};
-  };
-  const auto &c = s.compute;
-  access(a.lhs, 2).verify(c.lhs, "ADD left operand");
-  access(a.rhs, 2).verify(c.rhs, "ADD right operand");
-  access(a.dst, 3).verify(c.issue, "ADD input timing");
-  access(a.dst, 7).verify(c.write_req, "ADD result");
-  access(a.dst, 8).verify(c.write_done, "ADD completion");
-}
-
 // Observe allocation and issue pulses. These expected addresses never feed the
 // DUT.
 struct DescriptorMonitor {
@@ -47,7 +29,7 @@ struct DescriptorMonitor {
     issued = 0;
     complete = false;
   }
-  void observe(const types::Instruction &row) {
+  void observe(const types::DmaRow &row) {
     auto &d = command.desc;
     Mask src = d.src.value() + issued * d.src_stride.value();
     Mask dst = d.dst.value() + issued * d.dst_stride.value();
