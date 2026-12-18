@@ -1,5 +1,5 @@
-# ruff: noqa: N802
-"""One PTO issue per PE per cycle. Each engine returns its own tag one cycle later."""
+# ruff: noqa: F823, F841, N802
+"""Per-PE fetch, synchronization and one-cycle PTO execution."""
 
 import pycircuit as ac
 
@@ -13,8 +13,30 @@ class Token:
 
 
 @ac.struct
+class SyncCommand:
+    # 0 idle, 1 SIGNAL, 2 WAIT_FLAG, 3 BARRIER, 4 external completion.
+    kind: ac.u3
+    group: ac.u3
+    membership: ac.u8
+    offset: ac.u32
+    value: ac.u32
+    word: ac.u32
+
+
+@ac.struct
+class WordWrite:
+    valid: ac.u1
+    offset: ac.u32
+    value: ac.u32
+
+
+@ac.struct
 class Execution:
+    pc: ac.u32
+    fetch: ac.u32
     accepted: ac.u1
+    halted: ac.u1
+    store: WordWrite
     cube: Token
     vec: Token
     lsu: Token
@@ -47,12 +69,50 @@ def Lsu(op: Token) -> Token:
 
 
 @ac.module
-def PE(op: Token) -> Execution:
+def Missing(cmd: SyncCommand) -> ac.u8:
+    # One bit per group. An idle or finished member still blocks its peers.
+    arrival = ac.four_state("00000001") << cmd.group
+    return cmd.membership & ~arrival if cmd.kind == 3 else cmd.membership
+
+
+@ac.module
+def PE(
+    op: Token,
+    ctrl: SyncCommand,
+    dma_kind: ac.u3,
+    dma_accepted: ac.u1,
+    released: ac.u8,
+) -> Execution:
+    pc: ac.u32 = 0
     cube = Cube(op)
     vec = Vec(op)
     lsu = Lsu(op)
+    mask = ac.four_state("00000001") << ctrl.group
+    advance = (
+        (op.opcode != 0 and op.opcode <= 19)
+        or dma_accepted
+        or ctrl.kind == 1
+        or (ctrl.kind == 2 and ctrl.word == ctrl.value)
+        or (ctrl.kind == 3 and (released & mask) != 0)
+        or ctrl.kind == 4
+    )
+    halted = op.opcode == 0 and dma_kind == 0 and ctrl.kind == 0
+    fetch = pc + 1 if advance else pc
+    store = WordWrite(
+        valid=1 if ctrl.kind == 1 else 0, offset=ctrl.offset, value=ctrl.value
+    )
+
+    @ac.rule
+    def step() -> None:
+        if advance:
+            pc = fetch
+
     return Execution(
-        accepted=1 if op.opcode != 0 and op.opcode <= 19 else 0,
+        pc=pc,
+        fetch=fetch,
+        accepted=1 if advance else 0,
+        halted=1 if halted else 0,
+        store=store,
         cube=cube,
         vec=vec,
         lsu=lsu,

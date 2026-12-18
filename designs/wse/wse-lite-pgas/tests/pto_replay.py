@@ -69,3 +69,34 @@ if target == "core":
 else:
     replay(None)
 print("PASS four PE streams, unit selection, operand preservation and completion")
+
+# A same-edge read sees the old word. Two barriers in succession must each
+# take one issue slot, even with the first PE already waiting for its peer.
+members = [{"core_id": 0, "pe_id": i} for i in (0, 3)]
+flag = {"offset": 524284, "value": 17}
+barrier = {"op": "BARRIER", "group": 7}
+streams = [
+    [dict(op="SIGNAL", **flag), barrier, barrier],
+    [dict(op="WAIT_FLAG", **flag), barrier, barrier],
+]
+program = {
+    "groups": [{"id": 7, "members": members}],
+    "pes": [dict(m, instructions=ops) for m, ops in zip(members, streams, strict=True)],
+}
+path = Path(f"build/test-sync-{target}.json")
+path.write_text(json.dumps(program))
+trace = path.with_suffix(".trace.json")
+subprocess.run(
+    [sys.executable, "driver/pypto.py", path, "--target", target, "--trace", trace],
+    check=True,
+)
+events = [
+    e for e in json.loads(trace.read_text())["traceEvents"] if e.get("cat") == "pypto"
+]
+ends = {
+    pe: [(e["name"], e["ts"] + e["dur"]) for e in events if e["args"]["pe_id"] == pe]
+    for pe in (0, 3)
+}
+assert ends[0] == [("SIGNAL", 2), ("BARRIER", 4), ("BARRIER", 5)]
+assert ends[3] == [("WAIT_FLAG", 3), ("BARRIER", 4), ("BARRIER", 5)]
+print("PASS next-cycle flag visibility and repeated group rendezvous")

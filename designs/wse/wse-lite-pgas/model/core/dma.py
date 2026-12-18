@@ -4,7 +4,7 @@
 import pycircuit as ac
 
 from types import DmaRow
-from pe import Token
+from pe import SyncCommand, Token
 
 
 @ac.struct
@@ -30,6 +30,7 @@ class Command:
     slot: ac.u1
     desc: Descriptor
     pto: Token
+    ctrl: SyncCommand
 
 
 @ac.struct
@@ -52,6 +53,7 @@ class Completion:
 
 @ac.struct
 class SlotView:
+    active: ac.u1
     occupied: ac.u1
     ready: ac.u1
     done: ac.u1
@@ -61,6 +63,7 @@ class SlotView:
 
 @ac.struct
 class DmaStatus:
+    busy: ac.u1
     advance: ac.u4
     fault: ac.u4
     allocated: ac.u8
@@ -120,6 +123,7 @@ def Slot(
         slot=tag,
     )
     view = SlotView(
+        active=1 if phase == 1 or phase == 2 else 0,
         occupied=1 if phase != 0 and not (final and auto_release) else 0,
         ready=1 if phase == 1 else 0,
         done=1 if phase == 3 or final else 0,
@@ -300,6 +304,14 @@ def Dispatch(
         | (p3.free & (p0.free | p1.free | p2.free))
     )
     status = DmaStatus(
+        busy=s0.active
+        | s1.active
+        | s2.active
+        | s3.active
+        | s4.active
+        | s5.active
+        | s6.active
+        | s7.active,
         advance=ac.concat(p3.advance, p2.advance, p1.advance, p0.advance),
         fault=ac.concat(
             p3.fault if (p3.free & duplicate) == 0 else ac.four_state("1"),

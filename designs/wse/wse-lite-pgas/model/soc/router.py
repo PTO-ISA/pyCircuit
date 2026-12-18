@@ -5,7 +5,7 @@ import pycircuit as ac
 
 from config import FIFO_DEPTH, LINK_LATENCY
 from pgas import Forward, Injection, Network, Packet
-from core import Core, CoreStatus
+from core import CoreStatus, Processor
 from dma import CoreRequests
 
 
@@ -182,6 +182,7 @@ def PgasRouter(
 @ac.module
 def Node(
     requests: CoreRequests,
+    released: ac.u8,
     own: ac.u6,
     north: Forward,
     east: Forward,
@@ -192,7 +193,7 @@ def Node(
     s_space: ac.u8,
     w_space: ac.u8,
 ) -> tuple[Forward, ac.u8, CoreStatus]:
-    tx, status = Core(requests, own, net)
+    tx, status = Processor(requests, own, net, released)
     sent, credit, net = PgasRouter(
         tx, own, north, east, south, west, n_space, e_space, s_space, w_space
     )

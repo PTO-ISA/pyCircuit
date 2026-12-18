@@ -16,6 +16,7 @@ struct Simulation {
   pyc_dut dut;
   Inputs pins{};
   Mask cycles = 0;
+  SyncSram sync;
 
   unsigned first;
 #ifdef WSE_CORE_ONLY
@@ -44,6 +45,7 @@ struct Simulation {
   }
   void commit() {
     edge(true);
+    sync.commit();
     ++cycles;
   }
 };
@@ -54,10 +56,11 @@ void run(Simulation &sim, Replay &program, Swimlanes *trace) {
 #endif
   Mask issued = 0, stalls = 0, hops = 0, gets = 0, puts = 0, reads = 0,
        writes = 0, idle = 0;
+  std::array<core::CoreStatus, nodes> status{};
   for (;;) {
     for (unsigned i = 0; i < requests.size(); ++i)
-      sim.pins.*requests[i] =
-          decltype(sim.pins.task0)::known(program.inputs(sim.first + i));
+      sim.pins.*requests[i] = decltype(sim.pins.task0)::known(
+          program.inputs(sim.first + i, status[sim.first + i], sim.sync));
 #ifdef WSE_CORE_ONLY
     sim.pins.net = decltype(sim.pins.net)::known(sim.peer.next());
 #endif
@@ -67,23 +70,31 @@ void run(Simulation &sim, Replay &program, Swimlanes *trace) {
     check(out.result_0.isFullyKnown(), "unknown Core injection");
     sim.peer.accept(out.result_0.value());
 #endif
-    bool finished = !program.pending();
+    bool finished = true;
     bool progress = false;
-    std::array<core::CoreStatus, nodes> status{};
     for (unsigned i = 0; i < statuses.size(); ++i) {
       unsigned n = sim.first + i;
       auto &s = status[n];
       check((out.*statuses[i]).isFullyKnown(), "unknown Core status");
       s = (out.*statuses[i]).value();
       const auto &pg = s.pgas;
-      program.observe(n, s, sim.cycles, trace);
+      progress |= program.observe(n, s, sim.cycles, trace);
+      finished &= bool(s.done.value());
+      for (auto port : engines) {
+        const auto &store = (s.*port).store;
+        if (store.valid.value())
+          sim.sync.write(store.offset.value(), store.value.value());
+      }
+      for (auto port : completions) {
+        const auto &store = s.dma.*port;
+        if (store.notify.value())
+          sim.sync.write(store.offset.value(), store.value.value());
+      }
 #ifndef WSE_CORE_ONLY
       transfers.observe(n, pg);
 #else
       progress |= out.result_0.value().req_valid.value();
 #endif
-      if (pg.outstanding.value() || pg.queued.value() || pg.serving.value())
-        finished = false;
       if (trace)
         trace->node(sim.cycles, n, s);
       const auto &f = pg.sent;
@@ -129,10 +140,9 @@ void run(Simulation &sim, Replay &program, Swimlanes *trace) {
     }
     if (finished)
       break;
-    progress |= program.advance(sim.cycles, status, trace);
     idle = progress ? 0 : idle + 1;
     if (idle >= 64)
-      throw std::runtime_error(program.blocked());
+      throw std::runtime_error(program.blocked(status));
     sim.commit();
   }
 #ifdef WSE_CORE_ONLY

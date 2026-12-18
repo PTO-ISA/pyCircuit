@@ -94,7 +94,7 @@ python3 tests/tp40_matmul.py
 | Vec | `TADD`、`TADDS`、`TMUL`、`TSUB`、`TMAX`、`TDUP`、`TEXP`、`TMULS`、`TCVT`、`TROWMAX`、`TROWSUM`、`TROWEXPANDSUB`、`TROWEXPANDMUL`、`TROWEXPANDDIV` |
 
 [Core](model/core/core.py) 实例化四个 [PE](model/core/pe.py)。每个 PE 每拍最多接受一条指令。
-Driver 保存完整记录，向 PE 传入操作码、流内编号和 Shared Tile 读写标记。硬件按操作码分发，
+PE 根据自身 PC 取指。指令存储器保留完整记录，向 PE 返回操作码、流内编号和 Shared Tile 读写标记。硬件按操作码分发，
 下一拍由执行单元返回完成标记，Driver 逐拍检查编号与操作码，包括最后一条指令。
 `TLOAD`、`TSTORE` 只经过 LSU 占位流水线，不产生 DMA 流量。V1 不校验操作数形状、类型或数据依赖，
 不实现 TileReg 容量、发布、竞争或跨 PE 的真实可见性。
@@ -131,6 +131,18 @@ Barrier 只等待被选 Core 内的参与者。若其他 Core 的指令会写入
 - [运行器](driver/driver.cpp) 在每拍提交前检查仿真输出。[检查器](driver/checker.hpp) 根据原始描述符
   独立核对行地址、分片、回写、ACK 和完成通知。[泳道图导出器](driver/swimlanes.hpp) 输出 Chrome Trace JSON。
 
+### 取指和同步
+
+- [PE](model/core/pe.py) 保存自己的 32 位 PC，复位取第 0 条。PE 每拍给出下一次取指地址
+  `fetch`。指令被接受时地址加一，等待期间保持不变。流末返回空指令。
+- PE 对 `WAIT_FLAG` 比较当前读值，对 `SIGNAL` 发出写请求。DMA 的完成通知与 PE 写请求使用
+  同一个[虚拟 Sync SRAM](model/sync_sram.hpp)。这个 C++ 存储模型只处理读、写和时钟边沿提交。
+- 每个 PE 对自己加入的组报告尚未到达的组位图。[Mesh](model/soc/mesh.py) 汇总所有 Core
+  同一拍的位图，只有全组到齐才放行。单核模式仅汇总本 Core 的四个 PE。
+  `BARRIER` 允许 DMA 在途，需要排空时显式使用 `WAIT_ALL`。
+- 各 Core 在所有指令流结束且 DMA 与网络排空后给出 `done`。Driver 采样最后一拍的 PTO
+  返回结果，所有 Core 都完成后退出。超时监测、结果核对和 Trace 导出由 Driver 负责。
+
 ### DMA 槽的生命周期
 
 | 状态 | 模型行为 |
@@ -145,10 +157,8 @@ Barrier 只等待被选 Core 内的参与者。若其他 Core 的指令会写入
 
 ## PyPTO PGAS 离线接入
 
-使用 [JSON 加载器](driver/pypto.py) 运行。Python 只负责解析文件，
-[C++ Driver](driver/replay.hpp) 在 PE 端口上保持当前指令。模型接受 DMA 或 PTO 指令、
-满足等待条件或释放槽位后，对应 PE 才推进到下一条指令。
-两种 PGAS 输入使用同一套 DMA 时序。
+[JSON 加载器](driver/pypto.py) 解析指令流和成员表。[C++ Driver](driver/replay.hpp) 提供只读指令存储器，
+按 PE 给出的取指地址返回指令。两种 PGAS 输入使用同一套 DMA 时序。
 
 ```bash
 # 含显式等待和同步的示例
@@ -215,14 +225,13 @@ Core 6 的 PE 2 与 PE 3 从 Core 2 分别读取三行和一行，每行 64 B，
   默认等于 `row_bytes`。源行可以重叠，目标行不能重叠。单个请求按行顺序传输。
   模型按槽标记在途请求和响应。
 - `notify_offset` 与 `notify_value` 成对选填。完整 DMA 完成后只通知一次。
-  Driver 用稀疏表保存 512 KiB Sync SRAM 中按 4 B 对齐的 32 位同步字，初值为零。
+  [虚拟 Sync SRAM](model/sync_sram.hpp) 的容量为 512 KiB，按 4 B 对齐存储 32 位同步字，初值为零。
   通知和 SIGNAL 在下一拍对所有 PE 可见，同拍写同一个字会报冲突。
   完成通知表示数据就绪，消费完成及目标区复用需要另行同步。
 - 组号 0 至 7。两个 PE 的组定义和两次会合见 [pypto_events](workloads/pypto_events/workload.json)。
 - 目前建模单设备内 Core 间 SRAM 搬运。显式 DMA_PUT 是 WSE-Lite 扩展。
   不支持 GM 预取、跨设备 DMA、动态分支或从普通 TLOAD/TSTORE 自动推导 PGAS 请求。
-  DMA 控制器产生 Notify 写请求。Driver 提供虚拟 Sync SRAM，处理 SIGNAL、WAIT_FLAG 和 BARRIER，
-  未计入同步网络和 Sync SRAM 争用延迟。
+  DMA 控制器产生 Notify 写请求。同步网络和 Sync SRAM 端口争用延迟未建模。
 
 ### 查看结果
 
