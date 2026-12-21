@@ -4,7 +4,7 @@ FailureOr<std::string>
 BehavioralEmitter::expression(const gfir::StructuredWire &wire,
                              const gfir::StructuredDefinition &definition,
                              StringRef instancePrefix,
-                             const gfir::StructuredWire *packedTable) {
+                             const gfir::StructuredWire *packedTable, StringRef receiver) {
   auto *op = wire.endpoint.value.getDefiningOp();
   SmallVector<std::string> args;
   for (unsigned dep : wire.dependencies)
@@ -16,7 +16,8 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     if (program.definitions[wire.call->definition].outputs[wire.call->output].requiresPreparation)
       args.clear();
     usedOutputs[wire.call->definition].set(wire.call->output);
-    return instancePrefix.str() + *member + "." + functionName(wire.call->output) +
+    auto read = receiver.empty() ? instancePrefix.str() + *member : receiver.str();
+    return read + "." + functionName(wire.call->output) +
            "(" + join(args, ", ") + ")";
   }
   if (wire.fifoQuery) {
@@ -25,7 +26,7 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     auto name = instanceName(fifo.instance);
     if (failed(name))
       return failure();
-    std::string read = instancePrefix.str() + *name;
+    auto read = receiver.empty() ? instancePrefix.str() + *name : receiver.str();
     if (query == gfir::StructuredFifoQuery::Data)
       return graphLeaf(wire, read + ".data()");
     if (query == gfir::StructuredFifoQuery::Valid)
@@ -690,6 +691,116 @@ RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &defin
 
 } // namespace
 
+// The scheduled batch already has isolated callees and a stable, total input
+// cone. Keep the parallel capture path intact. In the serial loop each column
+// reads either a shared value, constants, or an exclusive producer by index.
+std::string BehavioralEmitter::indexedPreparation(
+    const gfir::StructuredDefinition &definition, ArrayRef<unsigned> calls,
+    ArrayRef<unsigned> owners) {
+  auto group = gfir::bindStructuredInstances(program, definition, calls);
+  if (!group)
+    return {};
+  const auto owner = calls.front() - definition.wires.size();
+  const auto parent = moduleName(&definition - program.definitions.data());
+  std::string declarations, body;
+  llvm::raw_string_ostream setup(declarations), loop(body);
+
+  // Store member pointers, never addresses into a particular model. Reuse
+  // the same permutation for all fields of an interface.
+  std::map<SmallVector<std::string>, std::string> permutations;
+  auto member = [&](ArrayRef<gfir::InstanceOp> instances) -> std::string {
+    SmallVector<std::string> names;
+    std::string first;
+    for (auto instance : instances) {
+      if (!instance) {
+        names.emplace_back("nullptr");
+        continue;
+      }
+      auto name = instanceName(instance);
+      if (failed(name))
+        return {};
+      names.push_back("&" + parent + "::" + *name);
+      if (first.empty())
+        first = names.back();
+    }
+    if (auto it = permutations.find(names); it != permutations.end())
+      return it->second;
+    auto id = std::to_string(permutations.size());
+    auto ref = "pyc_member_" + id;
+    setup << "      static constexpr decltype(" << first << ") pyc_map_" << id
+          << "[] = {" << join(names, ", ") << "};\n";
+    loop << "        const auto " << ref << " = pyc_map_" << id << "[pyc_i];\n";
+    permutations.emplace(std::move(names), ref);
+    return ref;
+  };
+  auto receiver = member(group->receivers);
+  if (receiver.empty())
+    return {};
+  SmallVector<std::string> args{"pyc_clock", "pyc_reset"};
+  for (const auto &[i, input] : llvm::enumerate(group->inputs)) {
+    unsigned first = input.wires.front();
+    if (input.wires.size() == 1 && owners[first] == sharedCapture) {
+      args.push_back(wireName(first));
+      continue;
+    }
+
+    SmallVector<gfir::InstanceOp> sources;
+    SmallVector<std::string> constants;
+    for (unsigned index : input.wires) {
+      const auto &wire = definition.wires[index];
+      if (wire.call || wire.fifoQuery) {
+        // The scalar capture block is absent here. No getter argument may
+        // refer to a temporary declared inside that block.
+        if (!input.projection || owners[index] != owner ||
+            llvm::any_of(wire.dependencies, [&](unsigned dep) {
+              return owners[dep] != sharedCapture;
+            }))
+          return {};
+        sources.push_back(wire.call ? wire.call->receiver
+            : definition.clocked->fifos[wire.fifoQuery->first].instance);
+      } else {
+        auto *op = wire.endpoint.value.getDefiningOp();
+        if (!isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(op))
+          return {};
+        auto value = bitExpression(op, wire.width, {});
+        if (failed(value))
+          return {};
+        constants.push_back(std::move(*value));
+        sources.emplace_back();
+      }
+    }
+
+    auto col = "pyc_input_" + std::to_string(i);
+    if (!input.projection) {
+      if (llvm::all_equal(constants)) {
+        args.push_back(constants.front());
+      } else {
+        setup << "      static const " << carrier(definition.wires[first].width)
+              << " " << col << "[] = {" << join(constants, ", ") << "};\n";
+        args.push_back(col + "[pyc_i]");
+      }
+      continue;
+    }
+    auto ref = member(sources);
+    if (ref.empty() || (!constants.empty() && !llvm::all_equal(constants)))
+      return {};
+    auto read = expression(definition.wires[*input.projection], definition, {}, nullptr,
+                           "(this->*" + ref + ")");
+    if (failed(read))
+      return {};
+    loop << "        const auto " << col << " = ";
+    if (constants.empty())
+      loop << *read;
+    else
+      loop << "(" << ref << " != nullptr ? " << *read << " : " << constants.front() << ")";
+    loop << ";\n";
+    args.push_back(col);
+  }
+  return declarations + "      for (unsigned pyc_i = 0; pyc_i < " +
+         std::to_string(calls.size()) + "; ++pyc_i) {\n" + body +
+         "        (this->*" + receiver + ").prepare(" + join(args, ", ") + ");\n      }\n";
+}
+
 LogicalResult BehavioralEmitter::emitWires(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> outputs, StringRef instancePrefix, bool groupSelects,
@@ -806,10 +917,11 @@ LogicalResult BehavioralEmitter::emitWires(
     if (index >= definition.firstClockedCallNode()) {
       const bool guarded = !callOwners.empty() &&
                            callOwners[index - definition.firstClockedCallNode()] == index;
+      StringRef captures;
       if (guarded) {
         out << "    if (!pyc_reuse_prepared) {\n";
         if (!deferredBodies.empty())
-          out << deferredBodies[index - definition.wires.size()];
+          captures = deferredBodies[index - definition.wires.size()];
       }
       if (adaptivePlan && adaptiveOrdinal < adaptivePlan->size() &&
           index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
@@ -826,12 +938,16 @@ LogicalResult BehavioralEmitter::emitWires(
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
-        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal)))
+        std::string indexed;
+        if (!captures.empty() && instancePrefix.empty())
+          indexed = indexedPreparation(definition, batch.calls, ruleCaptures.owners);
+        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal, captures, indexed)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
         ++batchOrdinal;
       } else {
+        out << captures;
         if (schedule)
           schedule->push_back({index, std::nullopt});
         if (failed(emitClockedCall(out, definition,

@@ -283,6 +283,8 @@ struct StructuredClockedCall {
   CallOp operation;
   InstanceOp receiver;
   unsigned definition;
+  /// Domain pair (if explicit), actual wires in child preparationInputs order,
+  /// availability inputs, then any state writers. Preserve duplicates.
   llvm::SmallVector<unsigned> dependencies;
   std::optional<std::pair<unsigned, unsigned>> domainInputs;
 };
@@ -349,6 +351,27 @@ struct StructuredProgram {
 };
 
 mlir::FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package);
+
+/// A column binds one formal leaf to its actual producers in receiver order.
+/// A single wire is shared. Otherwise each entry is a constant or a projection
+/// of the same committed interface. The projection names a representative wire.
+struct StructuredInstanceInput {
+  llvm::SmallVector<unsigned> wires;
+  std::optional<unsigned> projection;
+};
+
+struct StructuredInstanceGroup {
+  llvm::SmallVector<InstanceOp> receivers;
+  llvm::SmallVector<StructuredInstanceInput, 0> inputs;
+};
+
+/// Bind preparation nodes in [firstClockedCallNode(), order.size())
+/// whose input cones are already proven independent, total and stable for
+/// this sample. Keep the scalar schedule if indexing duplicates a field read.
+std::optional<StructuredInstanceGroup>
+bindStructuredInstances(const StructuredProgram &program, const StructuredDefinition &parent,
+                        llvm::ArrayRef<unsigned> calls);
+
 /// Recover a proven local row write in an already verified package.
 /// On change the old analysis no longer applies. Reverify before emission.
 bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &program);

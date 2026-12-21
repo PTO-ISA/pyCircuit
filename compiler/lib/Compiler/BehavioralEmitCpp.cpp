@@ -778,7 +778,8 @@ private:
   FailureOr<std::string> expression(const gfir::StructuredWire &wire,
                                     const gfir::StructuredDefinition &definition,
                                     StringRef instancePrefix,
-                                    const gfir::StructuredWire *packedTable = nullptr);
+                                    const gfir::StructuredWire *packedTable = nullptr,
+                                    StringRef receiver = {});
   LogicalResult emitWires(raw_ostream &out,
                           const gfir::StructuredDefinition &definition,
                           ArrayRef<unsigned> outputs, StringRef instancePrefix = {},
@@ -944,9 +945,12 @@ private:
   bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
                                 unsigned index) const;
   PreparationSchedule planPreparationBatches(unsigned module, const llvm::BitVector &needed);
+  std::string indexedPreparation(const gfir::StructuredDefinition &definition,
+                                 ArrayRef<unsigned> calls, ArrayRef<unsigned> owners);
   LogicalResult emitPreparationBatch(raw_ostream &out,
                                      const gfir::StructuredDefinition &definition,
-                                     const PreparationBatch &batch, unsigned ordinal);
+                                     const PreparationBatch &batch, unsigned ordinal,
+                                     StringRef captures, StringRef indexed);
   LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
   void planParallelLevels();
   void planAdaptiveBatches(unsigned module, const llvm::BitVector &needed,
