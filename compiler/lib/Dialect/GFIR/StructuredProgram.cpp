@@ -5,6 +5,7 @@
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "Dialect/GFIR/StructuredVerification.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
+#include "pycircuit/Transforms/GFIR/ReuseReads.h"
 #include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
@@ -2751,9 +2752,11 @@ public:
   }
 };
 
+} // namespace
+
 // Rewrites can change the provenance of table results and the writer graph.
 // Never verify the new graph against copied labels from the previous graph.
-LogicalResult verifyAfterRewrite(mlir::ModuleOp package) {
+LogicalResult detail::verifyAfterRewrite(mlir::ModuleOp package) {
   clearTableAnnotations(package);
   if (failed(mlir::verify(package)))
     return failure();
@@ -2764,6 +2767,9 @@ LogicalResult verifyAfterRewrite(mlir::ModuleOp package) {
   program->tables.annotate();
   return success();
 }
+
+namespace {
+using detail::verifyAfterRewrite;
 
 class RecoverStructuredRowWritePass
     : public PassWrapper<RecoverStructuredRowWritePass, OperationPass<mlir::ModuleOp>> {
@@ -2886,6 +2892,7 @@ FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
 
 void registerStructuredGFIRPasses() {
   registerTableAnalysisPass();
+  registerReuseReadsPass();
   PassRegistration<PrintTransactionsPass>();
   PassRegistration<VerifyStructuredPass>();
   PassRegistration<RecoverStructuredRowWritePass>();

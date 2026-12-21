@@ -320,7 +320,6 @@ def check_example(name, text):
                 *branch(
                     "root.sent ult #ac.math_int<4>",
                     "read root.sent",
-                    "read root.sent",
                     *call("root.pipeline.put", "queue root.pipeline.ingress.in"),
                     "read root.sent",
                     "write root.sent",
@@ -331,7 +330,6 @@ def check_example(name, text):
                 "read root.cycle",
                 "guard root.cycle uge #ac.math_int<6>",
                 *call("root.pipeline.get", "queue root.pipeline.egress.out"),
-                "read root.received",
                 "read root.received",
                 "write root.received",
                 "effect assert",
@@ -350,7 +348,6 @@ def check_example(name, text):
                 "read root.sent",
                 "read root.received",
                 "effect log",
-                "read root.cycle",
                 *branch("root.cycle eq #ac.math_int<5>", *checks),
                 "read root.cycle",
                 *branch("root.cycle eq #ac.math_int<10>", *checks),

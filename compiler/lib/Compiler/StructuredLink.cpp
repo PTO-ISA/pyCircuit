@@ -16,6 +16,7 @@
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Transforms/GFIR/ReuseReads.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/AttrTypeSubElements.h"
@@ -1805,8 +1806,10 @@ private:
         return failure();
     }
     if (failed(inlineStructuredHelpers(*package_)) ||
-        failed(lowerStructuredValueUpdates(*package_)) ||
-        failed(pruneUnusedStructuredRuleValues(*package_)))
+        failed(lowerStructuredValueUpdates(*package_)))
+      return failure();
+    gfir::reuseUnboundReads(*package_);
+    if (failed(pruneUnusedStructuredRuleValues(*package_)))
       return failure();
     selectClockedDefinitions();
     if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
@@ -1821,6 +1824,15 @@ private:
       auto program = gfir::analyzeStructured(*package_);
       if (failed(program))
         return failure();
+      // Resolve Methods only after the existing instance binding. A rewrite
+      // invalidates the borrowed plan, including table uses and call sites.
+      if (gfir::reuseBoundReads(*program)) {
+        if (failed(verify(*package_)))
+          return failure();
+        program = gfir::analyzeStructured(*package_);
+        if (failed(program))
+          return failure();
+      }
       program->tables.annotate();
     } else {
       gfir::TableAnalysis tables;

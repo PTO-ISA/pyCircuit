@@ -6,6 +6,10 @@
 
 namespace acir::gfir::detail {
 
+/// Drop stale table facts, reanalyze the rewritten package and publish its
+/// new table annotations. Never use the pre-rewrite analysis for this step.
+mlir::LogicalResult verifyAfterRewrite(mlir::ModuleOp package);
+
 /// Verify the package, select the root and analyze definitions in dependency
 /// order. The resulting program still needs hierarchy and execution checks.
 mlir::FailureOr<StructuredProgram>
