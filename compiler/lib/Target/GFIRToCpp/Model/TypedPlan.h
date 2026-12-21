@@ -3,6 +3,7 @@
 
 #include "Target/GFIRToCpp/Model/CppModel.h"
 #include "Target/GFIRToCpp/Model/SchedulePlan.h"
+#include "Target/GFIRToCpp/Model/StaticLoopPlan.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "mlir/IR/BuiltinOps.h"
 
@@ -18,6 +19,7 @@ struct ValueType {
 // Keep access paths relative to a shared module definition. Its parent binds
 // the borrowed members on each actual instance before the first Work.
 struct ModuleBindings {
+  StaticLayout layout;
   struct Reference {
     std::string member;
     unsigned definition;

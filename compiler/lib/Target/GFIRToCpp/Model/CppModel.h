@@ -96,6 +96,7 @@ struct Slot {
 // What the analysis reads off one verified package. It borrows the package's
 // operations and values, and lives as long as the emission.
 struct CppModel {
+  bool staticLoopReuse = true;
   // One bound execution plan shared by the module and system emitters.
   std::shared_ptr<TypedPlan> hierarchy;
   // An external driver may have no business pins. Driver choice is independent

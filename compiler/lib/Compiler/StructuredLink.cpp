@@ -347,6 +347,10 @@ public:
       attrs.erase("execution_model");
       attrs.erase("system_samples");
       attrs.erase("ac.declaration_role");
+      // Loop templates refer to instances within the authored definition.
+      // Closing transactions can merge definitions and rename their children.
+      if (hierarchy != HierarchyMode::Preserve)
+        attrs.erase("ac.static_loops");
       // Reference formals leave the data signature before anything reads them.
       if (hierarchy == HierarchyMode::Preserve &&
           (failed(referenceFormals(module, attrs)) ||

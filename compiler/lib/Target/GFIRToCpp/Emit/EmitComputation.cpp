@@ -287,16 +287,21 @@ LogicalResult ScheduledModule::expression(OpResult result) {
   return success();
 }
 
+void ScheduledModule::emitInput(unsigned definition, StringRef receiver, unsigned port,
+                                StringRef value, StringRef indent) {
+  unsigned defId = plan.definition.at(model.modules[definition].op);
+  out << indent << receiver << ".input_" << port;
+  if (plan.schedule.checked[defId][port])
+    out << ".assign([&] { return " << value << "; });\n";
+  else
+    out << " = " << value << ";\n";
+}
+
 void ScheduledModule::evaluate(const Evaluation &action) {
   if (action.child) {
     auto inst = cast<gfir::InstanceOp>(action.child);
     auto &child = module.instances[module.instanceByName.lookup(inst.getSymName())];
-    unsigned defId = plan.definition.at(model.modules[child.definition].op);
-    out << "    " << child.member << ".input_" << action.destination;
-    if (plan.schedule.checked[defId][action.destination])
-      out << ".assign([&] { return " << fields[action.field] << "; });\n";
-    else
-      out << " = " << fields[action.field] << ";\n";
+    emitInput(child.definition, child.member, action.destination, fields[action.field], "    ");
     return;
   }
   auto value = def.wires[action.field].endpoint.value;

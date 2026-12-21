@@ -14,7 +14,7 @@ namespace acir::gfir_to_cpp {
 // project. An operation outside the subset is diagnosed at its own location
 // and stops the emission.
 mlir::FailureOr<acir::target::EmitResult>
-emitGFIRToCpp(mlir::ModuleOp package);
+emitGFIRToCpp(mlir::ModuleOp package, bool staticLoopReuse = true);
 
 // A diagnostic projection of the same verified plan used for emission.
 mlir::FailureOr<std::string> describeSchedule(mlir::ModuleOp package);

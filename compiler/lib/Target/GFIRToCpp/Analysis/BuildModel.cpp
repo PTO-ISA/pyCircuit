@@ -31,7 +31,7 @@ LogicalResult unsupported(Operation *op, llvm::StringRef detail) {
 LogicalResult admitAttributes(Operation *op) {
   static const llvm::StringRef module[] = {
       "sym_name", "function_type", "source_owner", "input_names",
-      "output_names", "domains", "ref_formals"};
+      "output_names", "domains", "ref_formals", "ac.static_loops"};
   static const llvm::StringRef root[] = {
       "callee", "kind", "domains", "execution_policy", "system_samples",
       "ac.system_samples", "functional_step"};
@@ -375,8 +375,10 @@ LogicalResult Builder::planModules() {
 } // namespace
 
 FailureOr<CppModel> buildCppModel(mlir::ModuleOp package,
-                                  const gfir::StructuredProgram &program) {
+                                  const gfir::StructuredProgram &program,
+                                  bool staticLoopReuse) {
   Builder builder{package, program, {}, {}};
+  builder.model.staticLoopReuse = staticLoopReuse;
   if (failed(builder.run()))
     return failure();
   return std::move(builder.model);

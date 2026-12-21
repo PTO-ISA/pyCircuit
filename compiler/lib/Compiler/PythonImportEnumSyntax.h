@@ -20,6 +20,7 @@ enum class MarkerKind {
   Struct,
   Bits,
   Table,
+  Array,
   Queue,
   Concat,
   FourState,

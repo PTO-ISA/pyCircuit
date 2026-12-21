@@ -238,6 +238,7 @@ def scan_public_surface() -> list[str]:
             "struct",
             "bits",
             "table",
+            "array",
             "queue",
             "encoding",
             "enum_to_bits",

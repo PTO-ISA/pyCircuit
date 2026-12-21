@@ -17,7 +17,8 @@ namespace acir::gfir_to_cpp {
 // An operation outside the subset this backend translates is diagnosed at
 // its own location and stops the analysis.
 mlir::FailureOr<CppModel> buildCppModel(
-    mlir::ModuleOp package, const acir::gfir::StructuredProgram &program);
+    mlir::ModuleOp package, const acir::gfir::StructuredProgram &program,
+    bool staticLoopReuse = true);
 
 // The last step of buildCppModel: the observation slots of the instance tree
 // below the root, in instance order.

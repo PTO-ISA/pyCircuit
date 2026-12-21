@@ -7,7 +7,7 @@
 namespace acir::gfir_to_cpp {
 
 mlir::FailureOr<acir::target::EmitResult>
-emitGFIRToCpp(mlir::ModuleOp package) {
+emitGFIRToCpp(mlir::ModuleOp package, bool staticLoopReuse) {
   // Only a hierarchy link retains the instance bindings needed for scheduling.
   if (!package->hasAttr("gfir.hierarchy"))
     return package.emitOpError(
@@ -21,7 +21,7 @@ emitGFIRToCpp(mlir::ModuleOp package) {
   for (const auto &def : program->definitions)
     if (def.clocked && !def.clocked->memories.empty())
       return package.emitOpError("behavioral C++ does not support native memories");
-  auto model = buildCppModel(package, *program);
+  auto model = buildCppModel(package, *program, staticLoopReuse);
   if (mlir::failed(model))
     return mlir::failure();
   return emitBundle(*model);

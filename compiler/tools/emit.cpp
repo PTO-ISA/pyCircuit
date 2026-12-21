@@ -89,10 +89,15 @@ int main(int argc, char **argv) {
     return 0;
   }
   StringRef target, format = "json", rtlMode = "managed", inputStage;
-  bool optionsValid = argc >= 4 && (argc % 2 == 0);
-  for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
+  bool optionsValid = argc >= 4;
+  bool staticLoopReuse = true;
+  for (int i = 2; optionsValid && i < argc; ++i) {
     StringRef option(argv[i]);
-    if (StringRef(argv[i + 1]).empty()) {
+    if (option == "--no-static-loop-reuse" && staticLoopReuse) {
+      staticLoopReuse = false;
+      continue;
+    }
+    if (i + 1 == argc || StringRef(argv[i + 1]).empty()) {
       optionsValid = false;
       break;
     }
@@ -106,6 +111,7 @@ int main(int argc, char **argv) {
       inputStage = argv[i + 1];
     else
       optionsValid = false;
+    ++i;
   }
   if (!optionsValid || (target != "cpp" && target != "verilog") ||
       (format != "json" && format != "source" &&
@@ -113,11 +119,13 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
+      (!staticLoopReuse && inputStage != "gfir") ||
       (inputStage == "gfir" && target != "cpp")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
                     "       pycircuit-emit GFIR.mlir --input-stage gfir "
-                    "--target cpp [--format json|source|schedule]\n";
+                    "--target cpp [--format json|source|schedule] "
+                    "[--no-static-loop-reuse]\n";
     return 2;
   }
   // Split-file C++ straight from verified structured GFIR. The tool reads
@@ -135,7 +143,7 @@ int main(int argc, char **argv) {
       llvm::outs() << *plan;
       return 0;
     }
-    auto result = acir::gfir_to_cpp::emitGFIRToCpp(*package);
+    auto result = acir::gfir_to_cpp::emitGFIRToCpp(*package, staticLoopReuse);
     if (failed(result))
       return 1;
     if (format == "source") {

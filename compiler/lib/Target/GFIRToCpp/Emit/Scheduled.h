@@ -51,6 +51,15 @@ struct ScheduledModule {
   std::string assemble(mlir::Type type, llvm::ArrayRef<unsigned> ids) const;
   mlir::LogicalResult expression(mlir::OpResult result);
   void evaluate(const Evaluation &action);
+  void emitInput(unsigned definition, llvm::StringRef receiver, unsigned port,
+                 llvm::StringRef value, llvm::StringRef indent);
+  void invoke(unsigned definition, llvm::StringRef receiver, unsigned part,
+              llvm::StringRef failureName, llvm::StringRef indent);
+  void emitChildren();
+  void emitQueues();
+  void scheduledCalls(llvm::ArrayRef<const WorkSegment *> entries,
+                      llvm::StringRef failureName,
+                      llvm::function_ref<void(const WorkSegment &)> scalar);
   mlir::LogicalResult body(mlir::Operation *callable, const Rule *rule);
   void work();
   void lifecycle();
@@ -60,6 +69,9 @@ struct ScheduledModule {
   std::string rawReady(const gfir::StructuredFifo &fifo) const;
   std::string qname(const gfir::StructuredFifo &fifo) const {
     gfir::InstanceOp instance = fifo.instance;
+    const auto &layout = bindings.layout;
+    if (auto it = layout.queueIndex.find(instance); it != layout.queueIndex.end())
+      return layout.queues.access(*layout.queues.lanes[it->second]);
     return nameOf(instance);
   }
   const std::string &get(mlir::Value value) const { return graph.at(value); }

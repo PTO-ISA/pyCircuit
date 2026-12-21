@@ -7,8 +7,10 @@ target_sources(ACIRCodegen PRIVATE
   Analysis/ObservationPlan.cpp
   Analysis/WorkPartition.cpp
   Analysis/SchedulePlan.cpp
+  Analysis/StaticLoopPlan.cpp
   Analysis/TypedPlan.cpp
   Emit/EmitScheduled.cpp
+  Emit/EmitStaticLoops.cpp
   Emit/EmitComputation.cpp
   Emit/EmitRegion.cpp
   Emit/EmitHistory.cpp

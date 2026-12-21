@@ -239,6 +239,7 @@ LogicalResult planTypedModel(ModuleOp package, CppModel &model) {
   if (failed(schedule))
     return failure();
   plan.schedule = std::move(*schedule);
+  auto sources = indexLoopSources(model);
   plan.bindings.resize(model.modules.size());
   Registry registry{plan, {}};
   for (auto decl : package.getOps<ac::StructOp>())
@@ -307,7 +308,11 @@ LogicalResult planTypedModel(ModuleOp package, CppModel &model) {
       }
       return WalkResult::advance();
     });
-    if (walk.wasInterrupted() || failed(bindModule(model, index, def, calls)))
+    if (walk.wasInterrupted())
+      return failure();
+    if (auto rows = sources.lookup(module.op))
+      planStaticStorage(model, index, def, rows);
+    if (failed(bindModule(model, index, def, calls)))
       return failure();
   }
   const auto &analysis = *program.transactions;

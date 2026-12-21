@@ -12,6 +12,7 @@ __all__ = [
     "struct",
     "bits",
     "table",
+    "array",
     "queue",
     "encoding",
     "enum_to_bits",
@@ -119,6 +120,7 @@ class _SourceType:
 
 bits = _SourceType()
 table = _SourceType()
+array = _SourceType()
 queue = _SourceType()
 enum_from_bits = _SourceType()
 for _width in range(1, 65):

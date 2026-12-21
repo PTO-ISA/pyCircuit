@@ -40,34 +40,9 @@ LogicalResult ScheduledModule::declarations() {
       << "* " << ref.member << " = nullptr;\n";
   for (const auto &[formal, actual] : bindings.links)
     init += "    " + formal + " = " + actual + ";\n";
-  unsigned base = module.ownSites;
-  for (auto &instance : module.instances) {
-    const Module &child = model.modules[instance.definition];
-    h << "    " << child.qualifiedName() << " " << instance.member
-      << "{sink, site_base + " << base << ", path + "
-      << cppString("/" + pathComponent(instance.symbol)) << "};\n";
-    base += child.subtreeSites;
-    init += "    " + instance.member + ".Bind();\n";
-    clear += "    " + instance.member + ".Discard();\n";
-    reset += "    " + instance.member + ".Reset();\n";
-    commit += "    " + instance.member + ".Xfer();\n";
-    if (child.collectsQueues)
-      collect += "    valid &= " + instance.member + ".Collect();\n";
-  }
-  if (def.clocked) {
-    for (auto &fifo : def.clocked->fifos) {
-      std::string key = qname(fifo);
-      auto &type = plan.type(fifo.element);
-      gfir::InstanceOp inst = fifo.instance;
-      auto capacity = std::max(1u, plan.writers.lookup(inst));
-      h << "    gfsim::SimQueue<" << type << ", " << fifo.depth << ", "
-        << fifo.latency << "> queue_" << key << ";\n"
-        << "    gfsim::QueueSlot<" << type << ", " << capacity << "> req_" << key << ";\n";
-      clear += "    queue_" + key + ".discard();\n    req_" + key + ".clear();\n";
-      reset += "    queue_" + key + ".reset();\n";
-      commit += "    queue_" + key + ".commit();\n";
-    }
-  }
+  emitChildren();
+  if (def.clocked)
+    emitQueues();
   for (Operation &op : module.op->getRegion(0).front()) {
     if (auto var = dyn_cast<gfir::VarOp>(op)) {
       if (history)
@@ -114,17 +89,22 @@ std::string ScheduledModule::rawReady(const gfir::StructuredFifo &q) const {
          (q.downstreamPop ? " || " + rawPop(q) : "") + ")";
 }
 
+void ScheduledModule::invoke(unsigned definition, StringRef receiver, unsigned part,
+                             StringRef failureName, StringRef indent) {
+  auto defIndex = plan.definition.at(model.modules[definition].op);
+  out << indent << receiver << ".Work";
+  if (plan.schedule.segments[defIndex].size() > 1)
+    out << "_" << part;
+  out << "(" << failureName << ");\n";
+}
+
 void ScheduledModule::work() {
   auto cls = module.className;
   auto call = [&](const WorkSegment &entry, StringRef failureName) {
     if (entry.child) {
       auto instance = cast<gfir::InstanceOp>(entry.child);
       auto &child = module.instances[module.instanceByName.lookup(instance.getSymName())];
-      auto defIndex = plan.definition.at(model.modules[child.definition].op);
-      out << "    " << child.member << ".Work";
-      if (plan.schedule.segments[defIndex].size() > 1)
-        out << "_" << entry.childSegment;
-      out << "(" << failureName << ");\n";
+      invoke(child.definition, child.member, entry.childSegment, failureName, "    ");
     }
     for (const auto &action : entry.compute)
       evaluate(action);
@@ -150,7 +130,9 @@ void ScheduledModule::work() {
     for (auto [i, entry] : llvm::enumerate(segments)) {
       h << "    void " << segment(i) << "(gfsim::SimFailureInfo&);\n";
       out << "void " << cls << "::" << segment(i) << "([[maybe_unused]] gfsim::SimFailureInfo& detail) {\n";
-      call(entry, "detail");
+      const WorkSegment *single = &entry;
+      scheduledCalls({&single, 1}, "detail",
+                     [&](const WorkSegment &s) { call(s, "detail"); });
       out << "}\n";
     }
     return;
@@ -162,8 +144,10 @@ void ScheduledModule::work() {
   out << "bool " << cls << "::CanXfer() const noexcept {\n"
       << "    return prepared && failure.phase == gfsim::SimFailurePhase::None;\n}\n"
       << "void " << cls << "::Work() {\n    Discard();\n";
+  std::vector<const WorkSegment *> entries;
   for (const auto &step : plan.schedule.steps)
-    call(segments[step.rootSegment], "failure");
+    entries.push_back(&segments[step.rootSegment]);
+  scheduledCalls(entries, "failure", [&](const WorkSegment &s) { call(s, "failure"); });
   for (unsigned i = 0; i < signature(module.op).getNumResults(); ++i)
     out << "    try { output_" << i << " = read_output_" << i << "(); available_" << i
         << " = true; }\n    catch (pyc_model::Unavailable&) { available_" << i << " = false; }\n";
@@ -213,9 +197,13 @@ void ScheduledModule::lifecycle() {
 LogicalResult ScheduledModule::run() {
   const auto &cls = module.className;
   h << "#pragma once\n#include \"" << kSupportPath << "\"\n";
+  if (!bindings.layout.children.banks.empty() || !bindings.layout.queues.banks.empty())
+    h << "#include <array>\n";
   out << "#include \"" << module.headerPath << "\"\n";
+  llvm::DenseSet<unsigned> included;
   for (auto &instance : module.instances)
-    h << "#include \"" << model.modules[instance.definition].headerPath << "\"\n";
+    if (bindings.layout.children.banks.empty() || included.insert(instance.definition).second)
+      h << "#include \"" << model.modules[instance.definition].headerPath << "\"\n";
   for (const auto &ref : bindings.references)
     if (model.modules[ref.definition].op != module.op)
       h << "#include \"" << model.modules[ref.definition].headerPath << "\"\n";

@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringMap.h"
@@ -65,6 +66,17 @@ struct Port {
 };
 enum class ReturnShape { Mapping, Struct, Tuple, None };
 enum class SourceIndexAdmission { Proved, Deferred };
+// The captured AST is immutable. Only modules with static construction get
+// an expanded view, shared by graph inference and Source ACIR emission.
+struct StaticModuleGraph {
+  struct Statement {
+    AstNode node;
+    SmallVector<DictionaryAttr, 2> iterations;
+  };
+  SmallVector<Statement, 0> statements;
+  llvm::StringMap<Type> elementTypes;
+  ArrayAttr loops;
+};
 struct ModuleDecl {
   AstNode node;
   DictionaryAttr executionModel;
@@ -83,6 +95,14 @@ struct ModuleDecl {
   bool transactionEffects = false;
   size_t sourceInputCount = 0;
   ReturnShape returnShape = ReturnShape::Mapping;
+  std::optional<StaticModuleGraph> graph;
+
+  size_t graphSize() const {
+    return graph ? graph->statements.size() : node.array("body").size();
+  }
+  AstNode graphStatement(size_t i) const {
+    return graph ? graph->statements[i].node : node.item("body", i);
+  }
 };
 enum class NestedRulePhase { Future, Data, Declared };
 struct NestedRuleBinding {
@@ -498,6 +518,8 @@ private:
                llvm::StringMap<Instance *> &instances,
                llvm::StringMap<SmallVector<Value>> *captures = nullptr);
   LogicalResult scanModules();
+  class StaticGraphBuilder;
+  LogicalResult prepareStaticGraphs();
   LogicalResult scanSourceCallables();
   LogicalResult scanStaticInstanceReferences();
   llvm::StringMap<llvm::StringMap<StaticInstanceReference>> staticInstanceReferences;
@@ -607,7 +629,7 @@ private:
                        FlatSymbolRefAttr symbol,
                        llvm::StringMap<Value> &values,
                        llvm::StringMap<Instance *> &instances);
-  llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
+  llvm::StringMap<unsigned> sourceNameWrites(const ModuleDecl &module) const;
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
                                    bool allowScalar = false);
@@ -770,7 +792,8 @@ private:
                            BranchEnvironment &environment,
                            llvm::StringSet<> &owners, AstNode &returned,
                            size_t begin = 0,
-                           size_t end = std::numeric_limits<size_t>::max());
+                           size_t end = std::numeric_limits<size_t>::max(),
+                           const ModuleDecl *graph = nullptr);
   LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
                                       FlatSymbolRefAttr symbol,
                                       BranchEnvironment &environment);
@@ -1013,6 +1036,7 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportQueues.inc"
 #include "PythonImportValueHelpers.inc"
 #include "PythonImportSourceCalls.inc"
+#include "PythonImportStaticGraph.inc"
 #include "PythonImportTransactions.inc"
 #include "StructuredSourceModule.inc"
 #include "StructuredSourceStatements.inc"
@@ -5169,7 +5193,7 @@ LogicalResult Importer::prepare() {
   }
   if (failed(scanModules()) || failed(scanStaticInstanceReferences()) ||
       failed(prepareMemoryBindings()) ||
-      failed(inferModuleGraph()))
+      failed(prepareStaticGraphs()) || failed(inferModuleGraph()))
     return failure();
   ac::HardwareAnalysis declarationAnalysis(*body);
   for (auto &item : structs)

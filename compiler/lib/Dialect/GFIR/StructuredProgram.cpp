@@ -494,13 +494,79 @@ private:
   StructuredProgram result;
 };
 
+// Static construction templates are optional provenance. Check their shape
+// without interpreting expressions or expanding the loop a second time.
+LogicalResult verifyStaticLoops(ModuleOp module, Attribute raw,
+                                ac::detail::SourceCheckBudget &budget) {
+  auto loops = dyn_cast<ArrayAttr>(raw);
+  if (!loops)
+    return module.emitOpError("ac.static_loops requires an array");
+  auto nonnegative = [](IntegerAttr number) {
+    return number && number.getType().isSignlessInteger(64) && number.getInt() >= 0;
+  };
+  auto pathStep = [&](Attribute step) {
+    if (auto field = dyn_cast<StringAttr>(step))
+      return !field.getValue().empty();
+    return nonnegative(dyn_cast<IntegerAttr>(step));
+  };
+  llvm::DenseSet<Attribute> paths, seen;
+  SmallVector<Attribute> pending;
+  for (Attribute item : loops) {
+    auto loop = dyn_cast<DictionaryAttr>(item);
+    if (!loop || loop.size() != 4)
+      return module.emitOpError("ac.static_loops expects path, index, count and bindings");
+    auto path = loop.getAs<ArrayAttr>("path");
+    auto index = loop.getAs<StringAttr>("index");
+    auto bindings = loop.getAs<ArrayAttr>("bindings");
+    if (!path || path.empty() || !index || index.getValue().empty() ||
+        !nonnegative(loop.getAs<IntegerAttr>("count")) || !bindings)
+      return module.emitOpError("invalid ac.static_loops descriptor");
+    if (failed(budget.debit(1 + path.size() + bindings.size(), module)))
+      return failure();
+    if (!llvm::all_of(path, pathStep) || !paths.insert(path).second)
+      return module.emitOpError("invalid or duplicate ac.static_loops path");
+    for (Attribute entry : bindings) {
+      auto binding = dyn_cast<DictionaryAttr>(entry);
+      auto targets = binding ? binding.getAs<ArrayAttr>("targets") : ArrayAttr();
+      if (!targets || binding.size() != 2 || !binding.get("value"))
+        return module.emitOpError("ac.static_loops binding requires targets and value");
+      if (failed(budget.debit(targets.size(), module)))
+        return failure();
+      pending.append(targets.begin(), targets.end());
+      pending.push_back(binding.get("value"));
+    }
+  }
+  // MLIR can share subexpressions. Visit each distinct node only once.
+  while (!pending.empty()) {
+    Attribute node = pending.pop_back_val();
+    if (!seen.insert(node).second)
+      continue;
+    auto expr = dyn_cast<ArrayAttr>(node);
+    auto kind = expr && !expr.empty() ? dyn_cast<StringAttr>(expr[0]) : StringAttr();
+    if (!kind || kind.getValue().empty())
+      return module.emitOpError("ac.static_loops expression requires a node kind");
+    if (failed(budget.debit(expr.size(), module)))
+      return failure();
+    for (Attribute operand : expr.getValue().drop_front())
+      if (!isa<StringAttr>(operand))
+        pending.push_back(operand);
+  }
+  return success();
+}
+
 LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
                                        "input_names", "output_names", "domains",
                                        "ref_formals", "ac.port_domains",
-                                       "reset_kind"})))
+                                       "reset_kind", "ac.static_loops"})))
     return failure();
+  if (Attribute loops = module->getAttr("ac.static_loops")) {
+    if (!package->hasAttr("gfir.hierarchy"))
+      return module.emitOpError("ac.static_loops requires a preserved hierarchy");
+    if (failed(verifyStaticLoops(module, loops, budget)))
+      return failure();
+  }
   if (Attribute raw = module->getAttr("reset_kind")) {
     auto kind = dyn_cast<StringAttr>(raw);
     if (!clocked || !result.namedClockDomains || !kind ||

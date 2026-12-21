@@ -23,7 +23,7 @@ StringRef Importer::memoryKind(const AstNode &call) const {
              : StringRef();
 }
 llvm::StringMap<unsigned>
-Importer::sourceNameWrites(const AstNode &module) const {
+Importer::sourceNameWrites(const ModuleDecl &module) const {
   llvm::StringMap<unsigned> result;
   auto target = [&](auto &&self, const AstNode &node) -> void {
     if (auto root = assignmentRoot(node); !root.empty())
@@ -55,13 +55,13 @@ Importer::sourceNameWrites(const AstNode &module) const {
             self(self, node.item(name, i));
     }
   };
-  for (size_t i = 0; i < module.array("body").size(); ++i)
-    walk(walk, module.item("body", i));
+  for (size_t i = 0; i < module.graphSize(); ++i)
+    walk(walk, module.graphStatement(i));
   return result;
 }
 LogicalResult Importer::prepareMemoryBindings() {
   for (auto &decl : modules) {
-    auto writes = sourceNameWrites(decl.node);
+    auto writes = sourceNameWrites(decl);
     llvm::DenseMap<DictionaryAttr, AstNode> assignments;
     for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
       auto statement = decl.node.item("body", i);

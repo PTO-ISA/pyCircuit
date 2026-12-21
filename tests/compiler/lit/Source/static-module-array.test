@@ -1,0 +1,30 @@
+# A single source call site creates independent stateful children. Their
+# arguments come from a later, multi-output call in the same iteration.
+# RUN: out=$(mktemp -d %t.XXXXXX)
+# RUN: %python %S/Inputs/static-module-array.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --scratch "$out"
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+# RUN: for n in 2 40; do \
+# RUN:   d="$out/$n"; \
+# RUN:   %pycircuit_emit "$d/linked/design.gfir.mlir" --input-stage gfir --target cpp > "$d/dut.json" && \
+# RUN:   %python %inputs/unpack_bundle.py "$d/dut.json" "$d/model" && \
+# RUN:   %cxx -std=c++20 -pthread -I%include -I"$d/model" %S/Inputs/static-module-array.cpp @"$d/model/sources.rsp" "$RTLIB" -o "$d/sim" && \
+# RUN:   "$d/sim" || exit; \
+# RUN: done
+# Reuse is an emission choice. Stripping the template must recover scalar
+# emission, with the same logical schedule as the default.
+# RUN: d="$out/40"
+# RUN: grep -F 'bank_Accumulator_0[lane].Work(' "$d/model/sources/bank/Top.cpp"
+# RUN: %pycircuit_emit "$d/linked/design.gfir.mlir" --input-stage gfir --target cpp --no-static-loop-reuse > "$d/off.json"
+# RUN: %pycircuit_emit "$d/no-template.mlir" --input-stage gfir --target cpp > "$d/plain.json"
+# RUN: cmp "$d/off.json" "$d/plain.json"
+# RUN: %pycircuit_emit "$d/linked/design.gfir.mlir" --input-stage gfir --target cpp --format schedule > "$d/work"
+# RUN: %pycircuit_emit "$d/no-template.mlir" --input-stage gfir --target cpp --format schedule > "$d/plain-work"
+# RUN: cmp "$d/work" "$d/plain-work"
+# RUN: for mode in on off; do \
+# RUN:   d="$out/grid"; flag=""; if [ "$mode" = off ]; then flag="--no-static-loop-reuse"; fi; \
+# RUN:   %pycircuit_emit "$d/linked/design.gfir.mlir" --input-stage gfir --target cpp $flag > "$d/$mode.json" && \
+# RUN:   %python %inputs/unpack_bundle.py "$d/$mode.json" "$d/$mode" && \
+# RUN:   %cxx -std=c++20 -pthread -I%include -I"$d/$mode" %S/Inputs/static-module-grid.cpp @"$d/$mode/sources.rsp" "$RTLIB" -o "$d/sim-$mode" && \
+# RUN:   "$d/sim-$mode" || exit; \
+# RUN: done
+# RUN: grep -F 'std::array<gfsim::SimQueue<gfsim::Bits<8>, 2, 1>, 4>' "$out/grid/on/sources/bank/Top.hpp"

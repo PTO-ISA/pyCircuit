@@ -74,6 +74,10 @@ mlir::LogicalResult validateTableQueryLambda(const AstNode &node,
 mlir::FailureOr<CapturedSource>
 readSingleCapture(mlir::ModuleOp transport, ac::detail::EmitError emitError);
 
+/// Check the loop shape. The caller chooses the admitted bound expression.
+mlir::LogicalResult checkRangeForSyntax(const AstNode &node,
+                                      ac::detail::EmitError emitError,
+                                      bool allowElse = false);
 struct LiteralForSyntax {
   AstNode target;
   AstNode bound;
