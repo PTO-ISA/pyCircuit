@@ -713,6 +713,18 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   for (size_t i = 1; i < components.size(); ++i)
     header << "}\n";
 
+  auto leafValue = [&](unsigned index) {
+    const auto &output = definition.outputs[index];
+    SmallVector<std::string> actuals;
+    if (!preparesOutput(program.rootIndex, index))
+      for (unsigned input : output.inputs)
+        actuals.push_back(wireName(input));
+    const bool shared = rootSampleOutputs.test(index);
+    auto accessor = shared ? sampleOutputName(index) : functionName(index);
+    if (!shared)
+      usedOutputs[program.rootIndex].set(index);
+    return "pyc_body." + accessor + '(' + join(actuals, ", ") + ')';
+  };
   auto emitLeaf = [&](raw_ostream &target, StringRef indent, unsigned index) -> LogicalResult {
     const auto &output = definition.outputs[index];
     // The source leaf may be a scalar projected from a wider result port.
@@ -726,15 +738,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     });
     if (leaf == leaves->end())
       return root.emitOpError("unresolved behavioral output layout");
-    SmallVector<std::string> actuals;
-    if (!preparesOutput(program.rootIndex, index))
-      for (unsigned input : output.inputs)
-        actuals.push_back(wireName(input));
-    const bool shared = rootSampleOutputs.test(index);
-    auto accessor = shared ? sampleOutputName(index) : functionName(index);
-    auto value = "pyc_body." + accessor + '(' + join(actuals, ", ") + ')';
-    if (!shared)
-      usedOutputs[program.rootIndex].set(index);
+    auto value = leafValue(index);
     const auto &port = outputs[output.port.port];
     if (isa<ac::TableType>(portType)) {
       target << indent << port << " = " << value << ";\n";
@@ -827,6 +831,54 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     work << "    pyc_system_clock.prepare(" << clock << ", " << reset
            << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict") << ");\n";
 
+  // A public record is one demand. Evaluate its pure leaves together so
+  // nested calls can share work. Prepared fields still read their snapshots.
+  auto emitPacked = [&](unsigned first) -> FailureOr<bool> {
+    const unsigned port = definition.outputs[first].port.port;
+    auto record = dyn_cast<ac::StructType>(type.getResult(port));
+    if (!record || hasFifoReplay(definition) || observedReplay || !isClocked(definition))
+      return false;
+    auto leaves = analysis.getLeaves(record, {}, root);
+    if (failed(leaves))
+      return failure();
+    // Bound the generated concatenate fold to Clang's default nesting limit.
+    const auto end = first + leaves->size();
+    if (leaves->size() > 256 || end > definition.outputs.size())
+      return false;
+    SmallVector<unsigned> pending;
+    for (unsigned i = first; i < end; ++i) {
+      const auto &leaf = (*leaves)[i - first];
+      const auto &output = definition.outputs[i];
+      if (output.port.port != port || output.port.path != leaf.path ||
+          !isa<ac::BitsType>(leaf.type) || leaf.width > 64)
+        return false;
+      if (preparesOutput(program.rootIndex, i))
+        continue;
+      if (!pureWires[program.rootIndex].test(output.wire) ||
+          snapshotFields[program.rootIndex].contains(i))
+        return false;
+      pending.push_back(i);
+    }
+    if (pending.size() < 2)
+      return false;
+    auto ordinal = internOutputGroup(program.rootIndex, pending, /*reuseKnownness=*/false);
+    if (failed(ordinal))
+      return failure();
+    if (!*ordinal)
+      return false;
+    const auto &fields = outputGroups[program.rootIndex][**ordinal];
+    const auto name = "pyc_fields_" + std::to_string(port);
+    work << "    const auto " << name << " = pyc_body." << outputGroupName(**ordinal) << "(";
+    llvm::interleaveComma(fields.inputs, work, [&](unsigned input) { work << wireName(input); });
+    work << ");\n";
+    SmallVector<std::string> values;
+    for (unsigned i = first; i < end; ++i)
+      values.push_back(preparesOutput(program.rootIndex, i) ? leafValue(i)
+                                                           : name + "." + resultName(i));
+    work << "    " << outputs[port] << " = decltype(" << outputs[port]
+         << ")::fromPacked(pyc_behavior::concatenate(" << join(values, ", ") << "));\n";
+    return true;
+  };
   llvm::SmallDenseSet<unsigned> assigned;
   const bool reuseAll = reuseOutputs && pairedOutputs.all();
   if (reuseAll)
@@ -844,6 +896,17 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
                << wholeOutputName(output.port.port) << "();\n";
       }
       continue;
+    }
+    if (assigned.contains(output.port.port))
+      continue;
+    if (!index || definition.outputs[index - 1].port.port != output.port.port) {
+      auto packed = emitPacked(index);
+      if (failed(packed))
+        return failure();
+      if (*packed) {
+        assigned.insert(output.port.port);
+        continue;
+      }
     }
     if (!reuseAll && pairedOutputs.test(index))
       work << "    if (!pyc_reuse_low_outputs)\n  ";

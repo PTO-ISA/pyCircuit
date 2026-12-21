@@ -31,14 +31,8 @@ FourState<Out> slice(const FourState<In> &value, unsigned low) noexcept {
     return FourState<Out>::unknown();
   } else if constexpr (Out == In) {
     return low == 0 ? value : FourState<Out>::unknown();
-  } else if constexpr (In <= 64) {
-    return gfsim::extract<Out>(value, low);
   } else {
-    if (low > In - Out)
-      return FourState<Out>::unknown();
-    return FourState<Out>::fromMasks(sliceWords<Out>(value.value(), low),
-                                     sliceWords<Out>(value.knownMask(), low),
-                                     sliceWords<Out>(value.zMask(), low));
+    return gfsim::extract<Out>(value, low);
   }
 }
 

@@ -989,7 +989,6 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
   if (child.hasChecks() || !child.inputAvailability.empty())
     return false;
   const auto &initialOutput = child.outputs[call.output];
-  llvm::BitVector sharedWork;
   if (clocked) {
     // Keep alternate evaluation schedules and routed state on their existing
     // getters. The pure-wire proof reads only committed storage, total
@@ -1000,18 +999,6 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     };
     if (observedReplay || useWindow || routedState(definition) || routedState(child) ||
         !pureWires[call.definition].test(initialOutput.wire))
-      return false;
-    sharedWork = wireClosure(child, {initialOutput.wire});
-    for (unsigned index : sharedWork.set_bits()) {
-      const auto &wire = child.wires[index];
-      auto *op = wire.endpoint.value.getDefiningOp();
-      // Sharing a leaf or a projection alone does not save a computation.
-      if (isa<BlockArgument>(wire.endpoint.value) || wire.state ||
-          isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op,
-                          ac::StructCreateOp, ac::StructGetOp, ac::BitsExtractOp>(op))
-        sharedWork.reset(index);
-    }
-    if (sharedWork.none())
       return false;
   }
   SmallVector<unsigned> members;
@@ -1028,20 +1015,14 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
         !llvm::all_of(wire.dependencies, [&](unsigned input) { return emitted.test(input); }))
       continue;
     if (clocked) {
-      // Preserve this invocation's original ordered signature and actual SSA
-      // leaves, including any producer value already prepared at this point.
-      // Availability companions and snapshot aliases keep ordinary emission.
+      // Group only ready leaves of one invocation. Their input subsets may
+      // differ, including when they forward different fields of a nested call.
+      // The frontier below checks the actual binding of every shared input.
       if (wire.endpoint.value.getDefiningOp() != initial.endpoint.value.getDefiningOp() ||
-          !llvm::equal(output.inputs, initialOutput.inputs) ||
-          !llvm::equal(wire.dependencies, initial.dependencies) ||
           snapshotFields[call.definition].contains(wire.call->output) ||
           !pureWires[call.definition].test(output.wire) ||
           (!definition.wireAvailability.empty() &&
            !definition.wireAvailability[index].empty()))
-        continue;
-      auto closure = wireClosure(child, {output.wire});
-      closure &= sharedWork;
-      if (closure.none())
         continue;
     }
     // Actual SSA bindings, rather than port names or declaration order, own
