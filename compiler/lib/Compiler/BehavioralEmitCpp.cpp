@@ -410,6 +410,14 @@ struct PreparationSchedule {
   SmallVector<PreparationBatch> batches;
 };
 
+// Child preparations of one emitted body that form a parallel batch. The
+// runtime keeps a serial estimate per id and only overlaps a batch that is
+// long enough to pay off.
+struct AdaptiveBatch {
+  SmallVector<unsigned> calls;
+  unsigned id = 0;
+};
+
 struct GroupKnownness {
   llvm::SmallDenseSet<unsigned> checked;
   llvm::DenseMap<unsigned, unsigned> nativeResults;
@@ -922,7 +930,9 @@ private:
       StringRef instancePrefix = {});
   LogicalResult emitClockedCall(raw_ostream &out,
                                 const gfir::StructuredDefinition &definition,
-                                unsigned index, StringRef instancePrefix);
+                                unsigned index, StringRef instancePrefix,
+                                StringRef indent = "    ",
+                                bool breakAfter = false);
   FailureOr<SmallVector<std::string>>
   clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
                    StringRef instancePrefix);
@@ -938,6 +948,13 @@ private:
                                      const gfir::StructuredDefinition &definition,
                                      const PreparationBatch &batch, unsigned ordinal);
   LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
+  void planParallelLevels();
+  void planAdaptiveBatches(unsigned module, const llvm::BitVector &needed,
+                           ArrayRef<unsigned> order);
+  LogicalResult emitAdaptiveBatch(raw_ostream &out,
+                                  const gfir::StructuredDefinition &definition,
+                                  const AdaptiveBatch &batch,
+                                  StringRef instancePrefix);
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
@@ -980,6 +997,11 @@ private:
   llvm::BitVector queriesMemoWork;
   SmallVector<SmallVector<PreparationBatch>> preparationBatches;
   llvm::BitVector configuresBatches;
+  SmallVector<SmallVector<AdaptiveBatch>> adaptiveBatches;
+  llvm::DenseMap<unsigned, unsigned> parallelLevels;
+  unsigned parallelDepth = 0;
+  unsigned nextAdaptiveBatch = 0;
+  bool emittedAdaptiveBatch = false;
   SmallVector<uint64_t> groupWorkRemaining;
   llvm::DenseMap<Operation *, RecordStateLayout> recordLayouts;
   llvm::DenseMap<Value, RecordCaptureLayout> recordCaptures;
@@ -1952,12 +1974,17 @@ FailureOr<MemoryPortCalls> memoryPortCalls(const gfir::StructuredClocked &plan,
 #include "BehavioralPreparation.inc"
 
 #include "BehavioralHeldLow.inc"
+
+#include "BehavioralParallel.inc"
+
 #include "BehavioralRoot.inc"
 
 FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   if (program.atomicStep)
     return program.root->emitOpError(
         "behavioral C++ does not yet support the functional-step execution model");
+  parallelDepth = HardwareEmitContext::parallelDepth();
+  planParallelLevels();
   auto supported = common.package.walk([](Operation *operation) {
     if (isa<gfir::RegisterOp, gfir::ExplicitMemoryOp, gfir::AsyncRegOp,
             gfir::AsyncFifoOp, gfir::ClockSourceOp>(operation) ||
@@ -2100,6 +2127,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     return failure();
   if (failed(planNativeOutputInlining()) || failed(emitOutputCallables()))
     return failure();
+  if (emittedAdaptiveBatch)
+    support << behavioralParallelSupport;
   if (configuresBatches.any())
     support << preparationBatchSupport;
   // The prepare bodies identify which instances need an edge predicate.

@@ -103,10 +103,9 @@ public:
   }
   // IR use counts precede flattened port and field forwarding. Schedule once
   // with named planes to discover shared producers before deciding to inline.
-  static FailureOr<std::string> emitOutlined(HardwareEmitContext &ctx,
-                                             ac::ModuleOp definition,
-                                             CppWorkOutlining &outline,
-                                             bool known = false) {
+  static FailureOr<std::string>
+  emitOutlined(HardwareEmitContext &ctx, ac::ModuleOp definition,
+               CppWorkOutlining &outline, bool known = false) {
     llvm::DenseSet<Value> shared;
     llvm::raw_null_ostream discard;
     WorkEmitter plan(ctx, definition, discard, false, nullptr, false, known);
@@ -153,7 +152,12 @@ public:
         clockPlan && llvm::any_of(clockPlan->occurrences, [&](const auto &owner) {
           return owner.definition == scopes.front().definition;
         });
-    if (!causal) {
+    const unsigned splitDepth = HardwareEmitContext::parallelDepth();
+    const unsigned moduleLevel = ctx.parallelLevel(scopes.front().definition);
+    const bool splitAllowed = splitDepth > 0 && moduleLevel < splitDepth;
+    // With a depth budget, levels at or below the frontier stay inline; without
+    // one the historical causal-based delegation is unchanged.
+    if (splitDepth == 0 ? !causal : splitAllowed) {
       auto partitions =
           ctx.analysis.getIndependentWorkSubtrees(scopes.front().definition);
       if (failed(partitions))
@@ -178,10 +182,18 @@ public:
           return failure();
       }
     if (!delegated.empty()) {
+      // Longest-processing-time first: the heaviest subtrees start before the
+      // pool drains the light ones, so no single task lands after the batch.
+      SmallVector<Operation *> ordered(delegated.begin(), delegated.end());
+      if (splitDepth > 0)
+        llvm::stable_sort(ordered, [&](Operation *left, Operation *right) {
+          return taskCost(left, scopes.front()) > taskCost(right, scopes.front());
+        });
+      const bool modulePool = splitDepth > 0;
       statement();
-      out << "    std::array<gfsim::WorkItem, " << delegated.size()
+      out << "    std::array<gfsim::WorkItem, " << ordered.size()
           << "> pyc_tasks{{\n";
-      for (Operation *task : delegated) {
+      for (Operation *task : ordered) {
         auto child = id(
             task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
         if (failed(child))
@@ -191,8 +203,13 @@ public:
             << "static_cast<typename decltype(" << member
             << ")::element_type *>(instance)->Work(); }},\n";
       }
-      out << "    }};\n    if (pyc_work_executor_) "
-             "pyc_work_executor_->run(pyc_tasks);\n"
+      out << "    }};\n";
+      if (modulePool)
+        out << "    if (pyc_module_pool::instance().workers() > 1) "
+               "pyc_module_pool::instance().run(pyc_tasks);\n    else ";
+      else
+        out << "    ";
+      out << "if (pyc_work_executor_) pyc_work_executor_->run(pyc_tasks);\n"
              "    else for (auto task : pyc_tasks) task.work(task.instance);\n";
       statement();
     }
@@ -255,6 +272,123 @@ private:
       if (current->parent == &scopes.front())
         return llvm::is_contained(delegated, current->occurrence);
     return false;
+  }
+  // Table axes are lane planes: an operation over a table emits one step per
+  // element, so unresolved (symbolic) axes contribute a single step.
+  uint64_t tableLanes(Type type, const ac::HardwareBindings &bindings,
+                      Operation *site) {
+    uint64_t lanes = 1;
+    for (auto table = dyn_cast<ac::TableType>(type); table;
+         table = dyn_cast<ac::TableType>(table.getElementType()))
+      for (Attribute axis : table.getShape()) {
+        Attribute value = axis;
+        if (auto expression = dyn_cast<ac::StaticExprAttr>(axis)) {
+          auto evaluated = ctx.analysis.evaluateStatic(expression, bindings, site);
+          if (failed(evaluated))
+            continue;
+          value = *evaluated;
+        }
+        if (auto integer = dyn_cast<IntegerAttr>(value))
+          lanes *= integer.getInt();
+        else if (auto integer = dyn_cast<ac::MathIntAttr>(value)) {
+          llvm::APInt parsed;
+          if (!integer.getCanonicalValue().getAsInteger(10, parsed) &&
+              !parsed.isNegative() && parsed.getActiveBits() <= 63)
+            lanes *= parsed.getZExtValue();
+        }
+      }
+    return lanes;
+  }
+  uint64_t operationLanes(Operation &op, const ac::HardwareBindings &bindings) {
+    uint64_t lanes = 1;
+    for (Type type : op.getResultTypes())
+      lanes = std::max(lanes, tableLanes(type, bindings, &op));
+    for (Type type : op.getOperandTypes())
+      lanes = std::max(lanes, tableLanes(type, bindings, &op));
+    return lanes;
+  }
+  // Estimated dynamic Work steps: an operation counts once per lane of every
+  // enclosing collection and a child definition repeats that body per lane.
+  uint64_t subtreeCost(Region &region, const ac::HardwareBindings &bindings,
+                       uint64_t multiplicity,
+                       SmallVectorImpl<Operation *> &active) {
+    uint64_t cost = 0;
+    for (Block &block : region)
+      for (Operation &op : block) {
+        const uint64_t lanes = operationLanes(op, bindings);
+        cost += multiplicity * lanes;
+        if (isa<ac::InstanceOp, ac::CollectionOp>(op)) {
+          uint64_t children = 1;
+          if (auto collection = dyn_cast<ac::CollectionOp>(op)) {
+            auto extents = ctx.analysis.resolveShape(collection.getShape(),
+                                                     bindings, &op);
+            if (failed(extents))
+              continue;
+            for (uint64_t extent : *extents)
+              children *= extent;
+          }
+          auto child =
+              isa<ac::InstanceOp>(op)
+                  ? ctx.analysis.bindInstance(cast<ac::InstanceOp>(op), bindings)
+                  : ctx.analysis.bindInstance(cast<ac::CollectionOp>(op),
+                                              bindings);
+          if (failed(child))
+            continue;
+          auto *callee =
+              isa<ac::InstanceOp>(op)
+                  ? ctx.analysis.resolveCallee(cast<ac::InstanceOp>(op))
+                  : ctx.analysis.resolveCallee(cast<ac::CollectionOp>(op));
+          if (callee && callee->getNumRegions() != 0 &&
+              !llvm::is_contained(active, callee)) {
+            active.push_back(callee);
+            cost += subtreeCost(callee->getRegion(0), *child,
+                                multiplicity * children, active);
+            active.pop_back();
+          }
+          continue;
+        }
+        for (Region &nested : op.getRegions())
+          cost += subtreeCost(nested, bindings, multiplicity * lanes, active);
+      }
+    return cost;
+  }
+  // A cost is definition-local, so one family of instances walks its body once.
+  // A Collection task keeps its elements together, so its body repeats once per
+  // lane; missing that would rank the whole family as zero-cost work.
+  uint64_t taskCost(Operation *task, Scope &root) {
+    auto instance = dyn_cast<ac::InstanceOp>(task);
+    auto collection = dyn_cast<ac::CollectionOp>(task);
+    if (!instance && !collection)
+      return 0;
+    auto *callee = instance ? ctx.analysis.resolveCallee(instance)
+                            : ctx.analysis.resolveCallee(collection);
+    if (!callee || callee->getNumRegions() == 0)
+      return 0;
+    if (instance) {
+      auto cached = costs.find(callee);
+      if (cached != costs.end())
+        return cached->second;
+    }
+    uint64_t children = 1;
+    if (collection) {
+      auto extents = ctx.analysis.resolveShape(collection.getShape(),
+                                               root.bindings, task);
+      if (failed(extents))
+        return 0;
+      for (uint64_t extent : *extents)
+        children *= extent;
+    }
+    uint64_t cost = 0;
+    auto bindings =
+        instance ? ctx.analysis.bindInstance(instance, root.bindings)
+                 : ctx.analysis.bindInstance(collection, root.bindings);
+    if (succeeded(bindings)) {
+      SmallVector<Operation *, 8> active{callee};
+      cost = subtreeCost(callee->getRegion(0), *bindings, children, active);
+    }
+    if (instance)
+      costs[callee] = cost;
+    return cost;
   }
   FailureOr<std::string> id(StringRef raw, Operation *site) {
     return legalizeIdentifier(raw, [&] { return site->emitOpError(); });
@@ -1997,6 +2131,7 @@ private:
   llvm::StringSet<> constantScalars;
   bool tasksFinished = false;
   SmallVector<Operation *> delegated;
+  llvm::DenseMap<Operation *, uint64_t> costs;
   std::deque<Scope> scopes, regionScopes;
   SmallVector<Leaf> storage;
   SmallVector<Node> memo, active;
@@ -2282,6 +2417,18 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
         << " + pyc_site, pyc_value, pyc_event_bool, pyc_valid, pyc_path, "
            "pyc_sink_->system->cycle());\n"
            "  }\n";
+  // Children that Work already delegates own all of their state, so their
+  // Xfer commits are independent and can share the same pool. Only built when
+  // a parallel depth is set, with the same level gate Work uses; otherwise
+  // the emitted Xfer is unchanged.
+  SmallVector<Operation *> xferDelegated;
+  if (const unsigned xferDepth = HardwareEmitContext::parallelDepth();
+      xferDepth > 0 && ctx.parallelLevel(definition) < xferDepth) {
+    auto partitions = ctx.analysis.getIndependentWorkSubtrees(definition);
+    if (failed(partitions))
+      return failure();
+    xferDelegated = std::move(*partitions);
+  }
   std::string workBody;
   llvm::raw_string_ostream workStream(workBody);
   WorkEmitter work(ctx, definition, workStream, false, nullptr, true);
@@ -2382,6 +2529,7 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
   }
   for (StringRef method : {"Xfer", "DiscardNext"}) {
     out << "  void " << method << "() noexcept {\n";
+    SmallVector<const ChildInfo *> xferBatch;
     if (method == "Xfer" && causal)
       out << "    if (pyc_macrostep_active_) { pyc_publish_macrostep(); return; }\n";
     if (method == "DiscardNext") {
@@ -2395,6 +2543,11 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
     }
     for (auto &child : *children) {
       if (!child.leaf) {
+        if (method == "Xfer" && xferDelegated.size() >= 2 &&
+            llvm::is_contained(xferDelegated, child.op)) {
+          xferBatch.push_back(&child);
+          continue;
+        }
         out << "    " << child.name << "->" << method << "();\n";
         continue;
       }
@@ -2433,6 +2586,21 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
                "typename "
             << child.type << "::Outputs" << result << "; });\n";
       }
+    }
+    if (!xferBatch.empty()) {
+      out << "    std::array<gfsim::WorkItem, " << xferBatch.size()
+          << "> pyc_xfer_tasks{{\n";
+      for (const ChildInfo *child : xferBatch)
+        out << "      {" << child->name << ".get(), +[](void *instance) { "
+            << "static_cast<typename decltype(" << child->name
+            << ")::element_type *>(instance)->Xfer(); }},\n";
+      out << "    }};\n"
+             "    if (pyc_module_pool::instance().workers() > 1) "
+             "pyc_module_pool::instance().run(pyc_xfer_tasks);\n"
+             "    else if (pyc_work_executor_) "
+             "pyc_work_executor_->run(pyc_xfer_tasks);\n"
+             "    else for (auto task : pyc_xfer_tasks) "
+             "task.work(task.instance);\n";
     }
     if (method == "Xfer") {
       emitCppSamplingXfer(ctx, definition, out);
