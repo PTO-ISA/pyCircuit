@@ -51,14 +51,16 @@ struct Oracle {
 
   void verify(const pyc_root &root, Planes packet, unsigned index,
               unsigned query) const {
-    expect(root.projected, packet.data());
+    const auto projected = packet.data();
     const auto selected = rows[index];
     const unsigned difference = (selected.value ^ query) & selected.known;
     // Logical equality: a known mismatch is false; unresolved equality is X.
     const bool equal = difference == 0 && selected.known == 255;
     const bool decided = difference != 0 || equal;
-    expect(root.status, {(difference << 1) | equal,
-                         (selected.known << 1) | decided, 0});
+    expect(root.status,
+           {(projected.value << 17) | (selected.value << 9) | (difference << 1) | equal,
+            (projected.known << 17) | (selected.known << 9) | (selected.known << 1) | decided,
+            (projected.z << 17) | (selected.z << 9)});
     const auto queue = [&](unsigned i, const auto &ready, const auto &valid,
                            const auto &head) {
       expect(ready, {unsigned(queues[i].size() < 2), 1, 0});
