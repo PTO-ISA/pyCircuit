@@ -27,7 +27,7 @@ DictionaryAttr snapshot(MLIRContext *ctx, const llvm::StringMap<T> &values) {
 }
 
 FailureOr<ResolvedType> resolveOne(
-    Type input, const ac::HardwareBindings &bindings, Operation *site,
+    Type input, const BindingKey &scope, Operation *site,
     TypeResolution::Queries queries,
     llvm::function_ref<FailureOr<ResolvedType>(Type)> resolve) {
   using enum ResolutionState;
@@ -37,9 +37,11 @@ FailureOr<ResolvedType> resolveOne(
     auto owner = queries.declaration(input);
     if (failed(owner))
       return failure();
-    auto actual = bindings.types.lookup(formal.getName().getValue());
-    if (*owner != bindings.owner || !actual)
+    auto [bindingOwner, integers, types] = scope;
+    auto binding = types ? types.getAs<TypeAttr>(formal.getName()) : TypeAttr();
+    if (*owner != bindingOwner || !binding)
       return ResolvedType{input, Symbolic};
+    auto actual = binding.getValue();
     if (!isa<ac::BitsType, ac::StructType, ac::EnumType, ac::TableType,
              ac::TypeParamType>(actual))
       return error() << "hardware type parameter requires a finite hardware binding";
@@ -102,14 +104,16 @@ FailureOr<ResolvedType> resolveOne(
 
 } // namespace
 
-FailureOr<ResolvedType> TypeResolution::get(Type input,
-                                          const ac::HardwareBindings &bindings,
-                                          Operation *site, Queries queries) {
-  auto *ctx = input.getContext();
-  auto integers = snapshot(ctx, bindings.integers);
-  auto types = snapshot(ctx, bindings.types);
+BindingKey snapshotBindings(MLIRContext *ctx,
+                            const ac::HardwareBindings &bindings) {
+  return {bindings.owner, snapshot(ctx, bindings.integers),
+          snapshot(ctx, bindings.types)};
+}
+
+FailureOr<ResolvedType> TypeResolution::getInScope(
+    Type input, const BindingKey &scope, Operation *site, Queries queries) {
   auto resolve = [&](auto &&self, Type type) -> FailureOr<ResolvedType> {
-    Key key{type, bindings.owner, integers, types};
+    Key key{type, scope};
     auto [it, inserted] = results.try_emplace(key, std::nullopt);
     if (!inserted) {
       if (it->second)
@@ -118,7 +122,7 @@ FailureOr<ResolvedType> TypeResolution::get(Type input,
         return site->emitOpError("cyclic type parameter binding");
       return site->emitOpError("cyclic demanded hardware static expression");
     }
-    auto value = resolveOne(type, bindings, site, queries,
+    auto value = resolveOne(type, scope, site, queries,
                             [&](Type child) { return self(self, child); });
     // Recursion can rehash the table. Never keep an iterator into a child.
     if (failed(value)) {

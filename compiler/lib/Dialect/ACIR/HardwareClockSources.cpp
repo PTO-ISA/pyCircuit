@@ -106,11 +106,12 @@ public:
     if (failed(step(value, owner, depth)))
       return failure();
     auto &scope = plan.occurrences[owner];
-    auto width = analysis.getPackedWidth(value.getType(), scope.bindings,
-                                         scope.definition);
-    if (failed(width) || bit >= *width)
+    auto layout = analysis.getLayout(value.getType(), scope.bindings,
+                                     scope.definition);
+    if (failed(layout) || bit >= (*layout)->width)
       return reject(scope.definition,
                     "registered clock initial bit is out of range");
+    uint64_t width = (*layout)->width;
     if (auto constant = value.getDefiningOp<BitsConstantOp>()) {
       auto raw = analysis.evaluateStatic(constant.getValue(), scope.bindings,
                                          constant);
@@ -121,14 +122,14 @@ public:
             constant,
             "registered clock initializer is not an integer constant");
       llvm::APSInt bits(number.getCanonicalValue());
-      if (bits.isNegative() || bits.getActiveBits() > *width)
+      if (bits.isNegative() || bits.getActiveBits() > width)
         return reject(constant,
                       "registered clock initializer does not fit its payload");
       return bit < bits.getBitWidth() && bits[static_cast<unsigned>(bit)];
     }
     if (auto constant = value.getDefiningOp<BitsConstant4Op>()) {
       auto pattern = constant.getPattern();
-      if (pattern.size() != *width)
+      if (pattern.size() != width)
         return reject(
             constant,
             "registered clock initializer width disagrees with its pattern");
@@ -139,10 +140,7 @@ public:
     }
     auto *op = value.getDefiningOp();
     if (auto member = dyn_cast_or_null<EnumCreateOp>(op)) {
-      auto resolved =
-          analysis.resolveType(value.getType(), scope.bindings, member);
-      auto type =
-          succeeded(resolved) ? dyn_cast<EnumType>(*resolved) : EnumType();
+      auto type = dyn_cast<EnumType>((*layout)->type);
       auto declaration = type ? analysis.lookupEnum(type) : EnumOp();
       if (!declaration)
         return reject(member,
@@ -152,7 +150,7 @@ public:
         if (row.getAs<StringAttr>("name") != member.getMemberAttr())
           continue;
         llvm::APSInt bits(row.getAs<MathIntAttr>("code").getCanonicalValue());
-        if (bits.isNegative() || bits.getActiveBits() > *width)
+        if (bits.isNegative() || bits.getActiveBits() > width)
           return reject(
               member,
               "registered clock Enum initializer does not fit its payload");
@@ -163,16 +161,27 @@ public:
     }
     if (auto cast = dyn_cast_or_null<EnumToBitsOp>(op))
       return initialBit(cast->getOperand(0), owner, bit, depth + 1);
-    if (isa_and_nonnull<StructCreateOp, TableCreateOp>(op)) {
-      for (Value input : llvm::reverse(op->getOperands())) {
-        auto inputWidth =
-            analysis.getPackedWidth(input.getType(), scope.bindings, op);
-        if (failed(inputWidth))
-          return failure();
-        if (bit < *inputWidth)
-          return initialBit(input, owner, bit, depth + 1);
-        bit -= *inputWidth;
-      }
+    if (auto create = dyn_cast_or_null<StructCreateOp>(op)) {
+      const auto &fields = (*layout)->fields;
+      if (fields.size() != create.getValues().size())
+        return reject(create, "invalid registered clock field projection");
+      for (auto [index, field] : llvm::enumerate(fields))
+        if (bit >= field.low && bit - field.low < field.layout->width)
+          return initialBit(create.getValues()[index], owner, bit - field.low,
+                            depth + 1);
+    }
+    if (auto create = dyn_cast_or_null<TableCreateOp>(op)) {
+      const auto &table = (*layout)->table;
+      auto ordinal = table.elementOrdinal(bit);
+      auto inputs = create.getInputs();
+      if (!ordinal || inputs.empty() || table.shape->elementCount % inputs.size())
+        return reject(create, "registered clock initial bit is out of range");
+      // Binding a Table-valued formal flattens its dimensions. Each original
+      // operand then supplies a contiguous group of packed elements.
+      uint64_t group = table.shape->elementCount / inputs.size();
+      uint64_t inputWidth = width / inputs.size();
+      return initialBit(inputs[*ordinal / group], owner, bit % inputWidth,
+                        depth + 1);
     }
     if (auto splat = dyn_cast_or_null<TableSplatOp>(op)) {
       Value element = splat->getOperand(0);
@@ -343,26 +352,18 @@ private:
   }
   FailureOr<uint64_t> structFieldOffset(StructGetOp get, unsigned owner) {
     auto &bindings = plan.occurrences[owner].bindings;
-    auto resolved = analysis.resolveType(get.getValue().getType(), bindings, get);
-    auto record =
-        succeeded(resolved) ? dyn_cast<StructType>(*resolved) : StructType();
-    auto declaration = record ? analysis.lookupStruct(record) : StructOp();
-    if (!declaration)
+    auto layout = analysis.getLayout(get.getValue().getType(), bindings, get);
+    if (failed(layout) || !isa<StructType>((*layout)->type))
       return reject(get, "clock projection needs a resolved Struct");
-    uint64_t offset = 0;
-    for (auto raw : llvm::reverse(declaration.getFields())) {
-      if (failed(budget.debit(8, get)))
-        return failure();
-      auto field = cast<DictionaryAttr>(raw);
-      if (field.getAs<StringAttr>("name") == get.getFieldAttr())
-        return offset;
-      auto width = analysis.getPackedWidth(
-          field.getAs<TypeAttr>("type").getValue(), bindings, get);
-      if (failed(width) || *width > std::numeric_limits<uint64_t>::max() - offset)
-        return failure();
-      offset += *width;
-    }
-    return reject(get, "invalid registered clock field projection");
+    auto field = analysis.lookupField(
+        analysis.lookupStruct(cast<StructType>((*layout)->type)),
+        get.getFieldAttr(), get,
+        [&](uint64_t units, Operation *site) { return budget.debit(units, site); });
+    if (failed(field))
+      return failure();
+    if (!*field)
+      return reject(get, "invalid registered clock field projection");
+    return (*layout)->fields[(*field)->ordinal].low;
   }
   FailureOr<uint64_t> natural(StaticExprAttr expression, unsigned owner,
                               Operation *site) {

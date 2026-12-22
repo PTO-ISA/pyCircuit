@@ -242,8 +242,10 @@ FailureOr<Type> Importer::resolveConcatType(const AstNode &node,
                                   << " requires explicitly unsigned fixed bits";
     // Keep demanded width arithmetic in the common static expression language.
     // Bound concat validation checks positivity and overflow for every actual.
-    if (fixed.getLiteralWidth() ||
-        analysis.isStaticEvaluable(fixed.getWidth(), {})) {
+    auto symbolic = hasSymbolicBitsWidth(analysis, fixed, body->getOperation());
+    if (failed(symbolic))
+      return failure();
+    if (!*symbolic) {
       auto resolved = analysis.getPackedWidth(type, {}, body->getOperation());
       if (failed(resolved))
         return failure();
@@ -305,8 +307,10 @@ Importer::resolveFixedCountShape(const AstNode &node, Type operand,
     return mlir::emitError(loc)
            << name << " operand requires explicitly unsigned fixed bits";
   ac::HardwareAnalysis analysis(*body);
-  if (!fixed.getLiteralWidth() &&
-      !analysis.isStaticEvaluable(fixed.getWidth(), {}))
+  auto symbolic = hasSymbolicBitsWidth(analysis, fixed, body->getOperation());
+  if (failed(symbolic))
+    return failure();
+  if (*symbolic)
     return mlir::emitError(loc)
            << name << " operand requires a positive resolved width";
   auto width = analysis.getPackedWidth(operand, {}, body->getOperation());
@@ -661,8 +665,10 @@ FailureOr<SliceShape> Importer::resolveSlice(const AstNode &slice, Type base,
   Operation *site = body->getOperation();
   auto sourceType = cast<ac::BitsType>(base);
   std::optional<uint64_t> width;
-  if (sourceType.getLiteralWidth() ||
-      analysis.isStaticEvaluable(sourceType.getWidth(), {})) {
+  auto symbolic = hasSymbolicBitsWidth(analysis, sourceType, site);
+  if (failed(symbolic))
+    return failure();
+  if (!*symbolic) {
     auto resolved = analysis.getPackedWidth(base, {}, site);
     if (failed(resolved))
       return failure();
@@ -674,13 +680,13 @@ FailureOr<SliceShape> Importer::resolveSlice(const AstNode &slice, Type base,
     auto expression = staticExpr(value, symbol);
     if (failed(expression))
       return failure();
-    if (!analysis.isStaticEvaluable(*expression, {}))
-      return mlir::emitError(value.location(b.getContext(), source.path))
-             << "slice " << label << " must be a bound static Integer";
-    auto evaluated = analysis.evaluateStatic(*expression, {}, site);
+    auto evaluated = analysis.tryEvaluateStatic(*expression, {}, site);
     if (failed(evaluated))
       return failure();
-    auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+    if (!evaluated->isResolved())
+      return mlir::emitError(value.location(b.getContext(), source.path))
+             << "slice " << label << " must be a bound static Integer";
+    auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value);
     if (!integer)
       return mlir::emitError(value.location(b.getContext(), source.path))
              << "slice " << label << " must be a static Integer";
@@ -1015,9 +1021,12 @@ FailureOr<SourceIndexAdmission> Importer::proveIndex(Value table, Value index,
                                    const AstNode &node) {
   ac::HardwareAnalysis analysis(*body);
   auto type = cast<ac::TableType>(table.getType());
-  if (!analysis.isStaticEvaluable(type.getShape(), {})) {
-    Operation *site = table.getDefiningOp() ? table.getDefiningOp()
-        : cast<BlockArgument>(table).getOwner()->getParentOp();
+  Operation *site = table.getDefiningOp() ? table.getDefiningOp()
+      : cast<BlockArgument>(table).getOwner()->getParentOp();
+  auto resolved = analysis.areStaticsResolved(type.getShape(), {}, site);
+  if (failed(resolved))
+    return failure();
+  if (!*resolved) {
     ac::HardwareBindings lexical;
     lexical.owner = sourceHardwareOwner(site);
     if (failed(ac::detail::verifySourceTemplateType(analysis, type, lexical, site)))
@@ -1030,9 +1039,7 @@ FailureOr<SourceIndexAdmission> Importer::proveIndex(Value table, Value index,
           << "deferred checked Table reads are unsupported in query callbacks";
     return SourceIndexAdmission::Deferred;
   }
-  auto size = analysis.getTableSize(
-      type, {}, table.getDefiningOp() ? table.getDefiningOp()
-          : cast<BlockArgument>(table).getOwner()->getParentOp());
+  auto size = analysis.getTableSize(type, {}, site);
   if (failed(size))
     return failure();
   if (failed(proveIndexExtent(index, *size, node, "table"))) return failure();
@@ -1076,11 +1083,22 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
     ac::HardwareBindings lexical;
     auto *parent = at.getBlock()->getParentOp();
     lexical.owner = sourceHardwareOwner(parent);
-    bool contextualStaticConstant = *equivalent && constant &&
-        (!closed || !llvm::APSInt(closed.getCanonicalValue()).isNegative()) &&
-        ((!targetBits.getLiteralWidth() &&
-          !analysis.isStaticEvaluable(targetBits.getWidth(), lexical)) ||
-         !analysis.isStaticEvaluable(constant.getValue(), lexical));
+    bool contextualStaticConstant = false;
+    if (*equivalent && constant &&
+        (!closed || !llvm::APSInt(closed.getCanonicalValue()).isNegative())) {
+      auto symbolic =
+          hasSymbolicBitsWidth(analysis, targetBits, parent, lexical);
+      if (failed(symbolic))
+        return failure();
+      contextualStaticConstant = *symbolic;
+      if (!contextualStaticConstant) {
+        auto resolved =
+            analysis.tryEvaluateStatic(constant.getValue(), lexical, constant);
+        if (failed(resolved))
+          return failure();
+        contextualStaticConstant = !resolved->isResolved();
+      }
+    }
     if (contextualStaticConstant)
       if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
         if (failed(ac::StaticExprAttr::verify(

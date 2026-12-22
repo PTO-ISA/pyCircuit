@@ -116,11 +116,13 @@ Importer::prepareMatch(const AstNode &statement, OpBuilder &at,
     return diagnostic()
            << "match signed or mathematical Integer selectors are unsupported";
   ac::HardwareAnalysis analysis(*body);
-  if (scalar && !scalar.getLiteralWidth() &&
-      !analysis.isStaticEvaluable(scalar.getWidth(), {}))
+  auto *typeSite = at.getInsertionBlock()->getParentOp();
+  auto symbolic = hasSymbolicBitsWidth(analysis, scalar, typeSite);
+  if (failed(symbolic))
+    return failure();
+  if (*symbolic)
     return diagnostic() << "match selector requires a closed positive width";
-  auto width = analysis.getPackedWidth(subject->getType(), {},
-                                       at.getInsertionBlock()->getParentOp());
+  auto width = analysis.getPackedWidth(subject->getType(), {}, typeSite);
   if (failed(width))
     return failure();
   if (!*width || (boolean && *width != 1))

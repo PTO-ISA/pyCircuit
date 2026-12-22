@@ -101,8 +101,9 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
         [&](Attribute attribute, unsigned depth) -> LogicalResult {
       if (depth > 128) return state->emitOpError() << "initializer expression depth exceeded";
       if (auto expression = dyn_cast<StaticExprAttr>(attribute)) {
-        if (analysis.isStaticEvaluable(expression, bindings))
-          return success(succeeded(analysis.evaluateStatic(expression, bindings, operation)));
+        auto value = analysis.tryEvaluateStatic(expression, bindings, operation);
+        if (failed(value)) return failure();
+        if (value->isResolved()) return success();
         return checkAttribute(expression.getTree(), depth + 1);
       }
       if (auto array = dyn_cast<ArrayAttr>(attribute))
@@ -117,9 +118,10 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
     for (NamedAttribute attr : operation->getAttrs())
       if (failed(checkAttribute(attr.getValue(), 0))) return failure();
     auto nonnegative = [&](Attribute expression, StringRef description) -> LogicalResult {
-      if (!analysis.isStaticEvaluable(expression, bindings)) return success();
-      auto value = analysis.evaluateStatic(expression, bindings, operation);
-      auto integer = succeeded(value) ? dyn_cast<MathIntAttr>(*value) : MathIntAttr();
+      auto value = analysis.tryEvaluateStatic(expression, bindings, operation);
+      if (failed(value)) return failure();
+      if (!value->isResolved()) return success();
+      auto integer = dyn_cast<MathIntAttr>(value->value);
       if (!integer || llvm::APSInt(integer.getCanonicalValue()).isNegative())
         return operation->emitOpError() << description << " requires a nonnegative Integer";
       return success();

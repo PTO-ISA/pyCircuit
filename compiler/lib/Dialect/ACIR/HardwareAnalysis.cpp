@@ -45,66 +45,51 @@ Operation *HardwareAnalysis::resolveCallee(InstanceOp instance) const {
 Operation *HardwareAnalysis::resolveCallee(CollectionOp collection) const {
   return lookupDefinition(collection.getCallee());
 }
-bool HardwareAnalysis::isStaticEvaluable(
-    Attribute expression, const HardwareBindings &bindings) const {
-  if (isa_and_nonnull<MathIntAttr>(expression))
-    return true;
-  return detail::hardwareStaticEvaluable(
-      detail::substituteHardwareAttribute(expression, bindings), bindings,
-      *this);
-}
 StringRef HardwareAnalysis::getPrimitiveKind(Operation *definition) const {
   if (!isa_and_nonnull<ModuleImportOp>(definition))
     return {};
   auto attr = definition->getAttrOfType<StringAttr>("primitive_kind");
   return attr ? attr.getValue() : StringRef();
 }
-FailureOr<Attribute>
-HardwareAnalysis::evaluateStatic(StaticExprAttr expression,
-                                 const HardwareBindings &bindings,
-                                 Operation *site) const {
-  return detail::evaluateHardwareStatic(*this, expression, bindings, site);
-}
-FailureOr<Attribute>
-HardwareAnalysis::evaluateStatic(Attribute value,
-                                 const HardwareBindings &bindings,
-                                 Operation *site) const {
-  if (isa_and_nonnull<MathIntAttr>(value))
-    return value;
-  if (auto expression = dyn_cast_or_null<StaticExprAttr>(value))
-    return evaluateStatic(expression, bindings, site);
-  return site->emitOpError("expected an integer or static expression");
-}
 Attribute HardwareAnalysis::substituteAttribute(
     Attribute attribute, const HardwareBindings &bindings) const {
   return detail::substituteHardwareAttribute(attribute, bindings);
 }
+FailureOr<const analysis::FieldDecl *> HardwareAnalysis::lookupField(
+    StructOp declaration, StringAttr name, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  return fields.declarations.lookup(declaration, name, site, debit);
+}
+
+FailureOr<const analysis::FieldTree *> HardwareAnalysis::getFieldTree(
+    Type type, const HardwareBindings &bindings, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  if (debit && (!bindings.integers.empty() || !bindings.types.empty()) &&
+      failed(debit(detail::SourceCheckBudget::bindings(bindings), site)))
+    return failure();
+  auto scope = analysis::snapshotBindings(type.getContext(), bindings);
+  auto resolve = [&](Type input) {
+    return resolveInScope(input, bindings, scope, site);
+  };
+  return fields.get(type, scope, site, resolve, debit);
+}
+
+FailureOr<const analysis::LogicalLeaves *> HardwareAnalysis::getLogicalLeaves(
+    Type type, const HardwareBindings &bindings, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  auto tree = getFieldTree(type, bindings, site, debit);
+  if (failed(tree))
+    return failure();
+  return (*tree)->getLeaves(site, debit);
+}
+
 FailureOr<SmallVector<PackedLeaf>>
 HardwareAnalysis::getLeaves(Type type, const HardwareBindings &bindings,
                             Operation *site) const {
-  // Nominal fields may depend on occurrence bindings despite a resolved root.
-  // Cache only layouts established without an occurrence-dependent context.
-  bool cacheable = !bindings.owner && bindings.integers.empty() &&
-                   bindings.types.empty();
-  if (cacheable) {
-    auto cached = layouts.find(type);
-    if (cached != layouts.end())
-      return cached->second;
-  }
-  auto leaves = detail::collectPackedLeaves(*this, type, bindings, site);
-  if (failed(leaves))
+  auto layout = getLayout(type, bindings, site);
+  if (failed(layout))
     return failure();
-  if (cacheable)
-    layouts.try_emplace(type, *leaves);
-  return leaves;
-}
-FailureOr<uint64_t>
-HardwareAnalysis::getPackedWidth(Type type, const HardwareBindings &bindings,
-                                 Operation *site) const {
-  auto leaves = getLeaves(type, bindings, site);
-  if (failed(leaves))
-    return failure();
-  return detail::sumPackedLeaves(site, *leaves);
+  return llvm::to_vector((*layout)->getLeaves());
 }
 FailureOr<HardwareBindings>
 HardwareAnalysis::bindInstance(InstanceOp instance,
@@ -141,12 +126,12 @@ FailureOr<HardwareBindings> HardwareAnalysis::bindCallee(
     auto expr = dyn_cast<StaticExprAttr>(arg.value);
     if (!expr)
       return site->emitOpError() << "missing required static parameter";
-    auto evaluated = detail::normalizeHardwareStatic(*this, expr, arg.scope, site);
+    auto evaluated = tryEvaluateStatic(expr, arg.scope, site);
     if (failed(evaluated))
       return failure();
-    if (!isa<MathIntAttr, StaticExprAttr>(*evaluated))
+    if (!isa<MathIntAttr, StaticExprAttr>(evaluated->value))
       return site->emitOpError() << "integer formal requires mathematical integer";
-    return *evaluated;
+    return evaluated->value;
   };
   return analysis::bindParameters(
       callee, formals, analysis::ParameterList{actualParameters, actualTypes},

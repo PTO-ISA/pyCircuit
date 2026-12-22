@@ -349,21 +349,18 @@ void foldStructuredGraphProjections(Block &graph,
     auto declaration = hardware.lookupStruct(create.getResult().getType());
     if (!declaration || declaration.getFields().size() != create.getValues().size())
       continue;
-    for (auto [ordinal, raw] : llvm::enumerate(declaration.getFields())) {
-      auto field = cast<DictionaryAttr>(raw).getAs<StringAttr>("name");
-      if (field != get.getFieldAttr())
-        continue;
-      Value replacement = create.getValues()[ordinal];
-      if (replacement == get.getResult() ||
-          replacement.getType() != get.getResult().getType())
-        break;
-      for (Operation *user : get.getResult().getUsers())
-        if (user->getBlock() == &graph && isa<ac::StructGetOp>(user))
-          work.insert(user);
-      get.getResult().replaceAllUsesWith(replacement);
-      get.erase();
-      break;
-    }
+    auto field = hardware.lookupField(declaration, get.getFieldAttr(), get);
+    if (failed(field) || !*field)
+      continue;
+    Value replacement = create.getValues()[(*field)->ordinal];
+    if (replacement == get.getResult() ||
+        replacement.getType() != get.getResult().getType())
+      continue;
+    for (Operation *user : get.getResult().getUsers())
+      if (user->getBlock() == &graph && isa<ac::StructGetOp>(user))
+        work.insert(user);
+    get.getResult().replaceAllUsesWith(replacement);
+    get.erase();
   }
 }
 

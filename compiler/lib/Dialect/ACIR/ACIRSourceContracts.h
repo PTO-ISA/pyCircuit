@@ -39,6 +39,10 @@ mlir::LogicalResult shapeSchema(mlir::ArrayAttr shape,
 
 using EmitError = llvm::function_ref<mlir::InFlightDiagnostic()>;
 
+/// Both literal schema checks and concrete layouts enforce this same limit.
+mlir::FailureOr<uint64_t> appendTableExtent(MathIntAttr value,
+                                            uint64_t &product, EmitError error);
+
 // Queue geometry keeps the usual signless i64 representation and uses ui64
 // for the portion of the supported range above INT64_MAX.
 inline bool isPositiveQueueSize(mlir::IntegerAttr size) {

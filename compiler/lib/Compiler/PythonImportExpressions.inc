@@ -315,21 +315,30 @@ if (node.kind() == "Subscript") {
     // A symbolic slice still has fixed-bit authority. Range/value facts need
     // concrete widths and remain absent until actual binding proves them.
     auto type = cast<ac::BitsType>(shape->type);
-    if ((!type.getLiteralWidth() &&
-         !analysis.isStaticEvaluable(type.getWidth(), {})) ||
-        !analysis.isStaticEvaluable(shape->low, {})) {
+    auto defer = [&]() {
       remember(result, std::nullopt);
       fixedValues.insert(result);
       return result;
-    }
-    auto low = analysis.evaluateStatic(shape->low, {}, result.getDefiningOp());
-    auto width = analysis.getPackedWidth(shape->type, {}, result.getDefiningOp());
-    if (failed(low) || failed(width))
+    };
+    auto *site = result.getDefiningOp();
+    auto symbolic = hasSymbolicBitsWidth(analysis, type, site);
+    if (failed(symbolic))
+      return failure();
+    if (*symbolic)
+      return defer();
+    auto low = analysis.tryEvaluateStatic(shape->low, {}, site);
+    if (failed(low))
+      return failure();
+    if (!low->isResolved())
+      return defer();
+    auto width = analysis.getPackedWidth(shape->type, {}, site);
+    if (failed(width))
       return failure();
     auto info = valueInfo(*base);
     std::optional<IntegerInterval> interval;
     Attribute closed;
-    if (llvm::APSInt(cast<ac::MathIntAttr>(*low).getCanonicalValue()).isZero()) {
+    auto offset = cast<ac::MathIntAttr>(low->value);
+    if (llvm::APSInt(offset.getCanonicalValue()).isZero()) {
       // A low slice preserves a bound only when every possible value fits.
       if (info.interval && !info.interval->lower.isNegative() &&
           !info.interval->upper.isNegative()) {

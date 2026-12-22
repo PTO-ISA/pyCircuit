@@ -21,7 +21,8 @@ struct Expansion {
 };
 struct Allocation {
   Operation *operation;
-  SmallVector<uint64_t> shape;
+  const analysis::TableShape *shape = nullptr; // Only collection occurrences.
+  size_t rank() const { return shape ? shape->dimensions.size() : 0; }
   std::optional<size_t> child;
   StringAttr primitive;
   uint64_t count = 1;
@@ -1676,10 +1677,10 @@ private:
           if (failed(budget.debit(collection.getShape().size(), allocation)))
             return failure();
           auto shape =
-              analysis.resolveShape(collection.getShape(), scope, collection);
+              analysis.getShapeInfo(collection.getShape(), scope, collection);
           if (failed(shape))
             return failure();
-          edge.shape = std::move(*shape);
+          edge.shape = *shape;
         }
         auto primitive = analysis.getPrimitiveKind(child->owner);
         if (!primitive.empty()) {
@@ -1711,7 +1712,7 @@ private:
   }
   static uint64_t stepCost(const Allocation &edge) {
     return Budget::add(Budget::bytes(sizeof(HardwareCheckOccurrenceStep)),
-                       edge.shape.size());
+                       edge.rank());
   }
   static uint64_t ownerCost(const BoundDefinition &node) {
     return Budget::add(
@@ -1742,8 +1743,8 @@ private:
                 1, Budget::bytes(sizeof(HardwareCheckSamplingOccurrence)))));
     for (auto &edge : node.allocations) {
       if (edge.combinationalExternal || edge.deferredLogicalResource) continue;
-      for (uint64_t extent : edge.shape)
-        edge.count = Budget::multiply(edge.count, extent);
+      if (edge.shape)
+        edge.count = Budget::multiply(1, edge.shape->elementCount);
       if (edge.child) {
         auto child = summarize(*edge.child);
         if (failed(child))
@@ -1757,7 +1758,7 @@ private:
         result.sampling = Budget::add(
             result.sampling, Budget::multiply(edge.count, child->sampling));
         uint64_t cost = Budget::add(
-            edge.shape.size(),
+            edge.rank(),
             Budget::add(child->cost,
                         Budget::multiply(Budget::multiply(2, child->owners),
                                          stepCost(edge))));
@@ -1767,7 +1768,7 @@ private:
         result.commits = Budget::add(result.commits, edge.count);
         uint64_t cost = Budget::add(
             1, Budget::add(Budget::bytes(sizeof(HardwareCheckCommitEndpoint)),
-                           edge.shape.size()));
+                           edge.rank()));
         result.cost =
             Budget::add(result.cost, Budget::multiply(edge.count, cost));
       }
@@ -1834,14 +1835,10 @@ private:
       if (edge.combinationalExternal || edge.deferredLogicalResource) continue;
       for (uint64_t lane = 0; lane < edge.count; ++lane) {
         // Debit before creating either coordinate or copied path payload.
-        if (failed(budget.debit(edge.shape.size(), edge.operation)))
+        if (failed(budget.debit(edge.rank(), edge.operation)))
           return failure();
-        SmallVector<uint64_t> coordinates(edge.shape.size());
-        uint64_t remainder = lane;
-        for (size_t dimension = edge.shape.size(); dimension > 0; --dimension) {
-          coordinates[dimension - 1] = remainder % edge.shape[dimension - 1];
-          remainder /= edge.shape[dimension - 1];
-        }
+        auto coordinates = edge.shape ? edge.shape->coordinates(lane)
+                                      : SmallVector<uint64_t>{};
         if (edge.child) {
           uint64_t pathCost = stepCost(edge);
           for (const auto &step : path)

@@ -43,21 +43,17 @@
           auto declaration = record ? analysis.lookupStruct(record) : StructOp();
           if (!declaration)
             return rule->emitOpError() << "write domain field requires its nominal Struct";
-          Type member;
-          for (Attribute rawField : declaration.getFields()) {
-            if (failed(budget.debit(1, rule))) return failure();
-            auto item = cast<DictionaryAttr>(rawField);
-            if (item.getAs<StringAttr>("name") == field) {
-              auto type = analysis.resolveType(item.getAs<TypeAttr>("type").getValue(),
-                                                target->ownerBindings, rule);
-              if (failed(type)) return failure();
-              member = *type;
-              break;
-            }
-          }
-          if (!member) return rule->emitOpError() << "write domain selects an unknown Struct field";
+          auto entry = analysis.lookupField(
+              declaration, field, rule, [&](uint64_t work, Operation *site) {
+                return budget.debit(work, site);
+              });
+          if (failed(entry)) return failure();
+          if (!*entry) return rule->emitOpError() << "write domain selects an unknown Struct field";
+          auto member = analysis.resolveType((*entry)->declaredType,
+                                             target->ownerBindings, rule);
+          if (failed(member)) return failure();
           (table ? suffix : prefix).push_back(field);
-          selected = member;
+          selected = *member;
           continue;
         }
         auto axis = selector.getAs<IntegerAttr>("index");
@@ -83,8 +79,14 @@
         auto width = analysis.getPackedWidth(maskTable.getElementType(), bindings, rule);
         if (failed(width) || *width != 1)
           return rule->emitOpError() << "write domain mask requires exact Bits1 elements";
-        if (analysis.isStaticEvaluable(table.getShape(), target->ownerBindings) &&
-            analysis.isStaticEvaluable(maskTable.getShape(), bindings)) {
+        auto shapesClosed = analysis.areStaticsResolved(
+            table.getShape(), target->ownerBindings, rule);
+        if (failed(shapesClosed)) return failure();
+        if (*shapesClosed) {
+          shapesClosed = analysis.areStaticsResolved(maskTable.getShape(), bindings, rule);
+          if (failed(shapesClosed)) return failure();
+        }
+        if (*shapesClosed) {
           auto shape = analysis.getTableShape(table, target->ownerBindings, rule);
           auto maskShape = analysis.getTableShape(maskTable, bindings, rule);
           if (failed(shape) || failed(maskShape) || *shape != *maskShape)

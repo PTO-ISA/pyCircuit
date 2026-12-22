@@ -3,6 +3,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "pycircuit/Analysis/Common/DeclarationIndex.h"
+#include "pycircuit/Analysis/Common/FieldAnalysis.h"
 #include "pycircuit/Dialect/ACIR/RegisterContracts.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysisContext.h"
 #include "pycircuit/Dialect/ACIR/HardwarePackedWidth.h"
@@ -272,26 +273,21 @@ public:
   getViewSourceOrdinal(TableViewOp view, uint64_t ordinal,
                        const HardwareBindings &bindings = {}) const;
   llvm::StringRef getPrimitiveKind(mlir::Operation *definition) const;
-  mlir::FailureOr<mlir::Attribute>
-  evaluateStatic(StaticExprAttr expression, const HardwareBindings &bindings,
-                 mlir::Operation *site) const override;
-  mlir::FailureOr<mlir::Attribute>
-  evaluateStatic(mlir::Attribute value, const HardwareBindings &bindings,
-                 mlir::Operation *site) const;
   /// Substitute static actuals without changing immutable source provenance.
   mlir::Attribute substituteAttribute(mlir::Attribute attribute,
                                       const HardwareBindings &bindings) const;
-  bool isStaticEvaluable(mlir::Attribute expression,
-                         const HardwareBindings &bindings) const;
-  mlir::FailureOr<uint64_t> getPackedWidth(mlir::Type type,
-                                           const HardwareBindings &bindings,
-                                           mlir::Operation *site) const override;
-  /// The resolver's shared demanded-expression cycle guard (r8 review).
-  llvm::SmallVector<std::pair<mlir::Attribute, mlir::Operation *>> &
-  activeStatic() const override {
-    return demandedStatic;
-  }
-  /// Shape-only paths retain opaque type formals and symbolic bit widths.
+  /// Logical queries borrow data from this immutable package analysis.
+  mlir::FailureOr<const analysis::FieldDecl *>
+  lookupField(StructOp declaration, mlir::StringAttr name,
+              mlir::Operation *site, const analysis::FieldDebit &debit = {}) const;
+  mlir::FailureOr<const analysis::FieldTree *>
+  getFieldTree(mlir::Type type, const HardwareBindings &bindings,
+               mlir::Operation *site, const analysis::FieldDebit &debit = {}) const;
+  mlir::FailureOr<const analysis::LogicalLeaves *>
+  getLogicalLeaves(mlir::Type type, const HardwareBindings &bindings,
+                   mlir::Operation *site,
+                   const analysis::FieldDebit &debit = {}) const;
+  /// Compatibility copy. Opaque type formals and symbolic widths are leaves.
   mlir::FailureOr<llvm::SmallVector<FieldPath>> getFieldPaths(
       mlir::Type type, const HardwareBindings &bindings, mlir::Operation *site,
       const std::function<mlir::LogicalResult(uint64_t, mlir::Operation *)>
@@ -299,6 +295,7 @@ public:
   mlir::FailureOr<llvm::SmallVector<OutputDependency>>
   getImportDependencies(ModuleImportOp imported,
                         const HardwareBindings &bindings = {}) const;
+  /// Compatibility copy. Prefer getLayout(...)->getLeaves() for borrowed data.
   mlir::FailureOr<llvm::SmallVector<PackedLeaf>>
   getLeaves(mlir::Type type, const HardwareBindings &bindings,
             mlir::Operation *site) const;
@@ -399,11 +396,9 @@ private:
                                        const HardwareBindings &parent) const;
   mutable mlir::ModuleOp package;
   analysis::DeclarationIndex symbols;
+  mutable analysis::FieldAnalysis fields;
   llvm::SmallVector<ModuleOp> definitions;
   llvm::SmallVector<StructOp> structures;
-  mutable llvm::DenseMap<mlir::Type, llvm::SmallVector<PackedLeaf>> layouts;
-  mutable llvm::SmallVector<std::pair<mlir::Attribute, mlir::Operation *>>
-      demandedStatic;
 };
 
 } // namespace acir::ac

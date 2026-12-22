@@ -53,35 +53,29 @@ LogicalResult scalarRegion(Operation *op, TypeRange args, TypeRange results) {
              << "table region accepts only closed pure scalar operations";
   return success();
 }
-FailureOr<Type> fieldType(const HardwareAnalysis &a, Type type, ArrayAttr path,
-                          const HardwareBindings &b, Operation *site) {
-  auto resolved = a.resolveType(type, b, site);
-  if (failed(resolved))
-    return failure();
-  type = *resolved;
+// A merge projects Struct fields only. A Table may be replaced as a whole,
+// but the logical descendants of its element are not legal merge selectors.
+FailureOr<analysis::FieldRef> mergeField(const analysis::FieldTree &root,
+                                         ArrayAttr path, Operation *site) {
+  if (!path)
+    return site->emitOpError("merge requires static field paths");
+  auto *node = &root;
+  analysis::FieldID id = 0;
+  unsigned ordinal = 0;
   for (auto raw : path) {
     auto name = dyn_cast<StringAttr>(raw);
-    auto record = dyn_cast<StructType>(type);
-    if (!name || name.getValue().empty() || !record)
+    if (!name || name.getValue().empty() || !isa<StructType>(node->type))
       return site->emitOpError()
              << "merge path requires existing struct fields";
-    auto decl = a.lookupStruct(record);
-    bool found = false;
-    for (auto rawField : decl.getFields()) {
-      auto field = cast<DictionaryAttr>(rawField);
-      if (field.getAs<StringAttr>("name") == name) {
-        type = field.getAs<TypeAttr>("type").getValue();
-        found = true;
-        break;
-      }
-    }
-    if (!found)
+    auto *field = node->find(name);
+    if (!field)
       return site->emitOpError() << "merge path names unknown field";
+    ordinal = field - node->getFields().data();
+    id += field->startID;
+    node = field->child;
   }
-  return a.resolveType(type, b, site);
-}
-bool prefix(ArrayAttr a, ArrayAttr b) {
-  return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+  return analysis::FieldRef{&root, node, id, node->nodeCount, node->type,
+                            ordinal};
 }
 FailureOr<llvm::APSInt> integerStatic(const HardwareAnalysis &a, Attribute raw,
                                       const HardwareBindings &b,
@@ -199,22 +193,27 @@ LogicalResult viewSchema(StringRef kind, DictionaryAttr p, unsigned rank,
 }
 FailureOr<SmallVector<uint64_t>>
 viewShape(const HardwareAnalysis &a, StringRef kind, DictionaryAttr p,
-          ArrayRef<uint64_t> in, const HardwareBindings &b, Operation *site) {
-  SmallVector<uint64_t> out(in);
+          const analysis::TableShape &input, const HardwareBindings &b,
+          Operation *site) {
   if (kind == "reshape") {
-    auto shape = a.resolveShape(cast<ArrayAttr>(p.get("shape")), b, site);
+    auto shape = a.getShapeInfo(cast<ArrayAttr>(p.get("shape")), b, site);
     if (failed(shape))
       return failure();
-    if (detail::shapeProduct(*shape) != detail::shapeProduct(in))
+    if ((*shape)->elementCount != input.elementCount)
       return site->emitOpError() << "reshape must preserve element count";
-    return *shape;
+    return (*shape)->dimensions;
   }
+  const auto &in = input.dimensions;
+  SmallVector<uint64_t> out(in);
   if (kind == "slice") {
     auto offsets = exactVector(a, p.get("offsets"), b, site);
     auto sizes = exactVector(a, p.get("sizes"), b, site);
     auto strides = exactVector(a, p.get("strides"), b, site);
     if (failed(offsets) || failed(sizes) || failed(strides))
       return failure();
+    if (offsets->size() != in.size() || sizes->size() != in.size() ||
+        strides->size() != in.size())
+      return site->emitOpError() << "view parameter rank mismatch";
     for (unsigned i = 0; i < in.size(); ++i) {
       auto &offset = (*offsets)[i], &size = (*sizes)[i],
            &stride = (*strides)[i];
@@ -237,6 +236,8 @@ viewShape(const HardwareAnalysis &a, StringRef kind, DictionaryAttr p,
     auto axes = vectorStatic(a, p.get("axes"), b, site);
     if (failed(axes))
       return failure();
+    if (axes->size() != in.size())
+      return site->emitOpError() << "view parameter rank mismatch";
     SmallVector<bool> seen(in.size(), false);
     for (unsigned i = 0; i < in.size(); ++i) {
       auto axis = (*axes)[i];
@@ -258,51 +259,57 @@ viewShape(const HardwareAnalysis &a, StringRef kind, DictionaryAttr p,
   return out;
 }
 
-
 } // namespace
-
-
 
 FailureOr<SmallVector<uint64_t>> HardwareAnalysis::resolveShape(
     ArrayAttr shape, const HardwareBindings &bindings, Operation *site) const {
-  return detail::resolveHardwareShape(*this, shape, bindings, site);
+  auto info = getShapeInfo(shape, bindings, site);
+  if (failed(info))
+    return failure();
+  return (*info)->dimensions;
 }
 FailureOr<SmallVector<uint64_t>> HardwareAnalysis::getTableShape(
     TableType table, const HardwareBindings &bindings, Operation *site) const {
-  return detail::hardwareTableShape(*this, table, bindings, site);
+  auto info = getShapeInfo(table, bindings, site);
+  if (failed(info))
+    return failure();
+  return (*info)->dimensions;
 }
 FailureOr<uint64_t> HardwareAnalysis::getTableSize(
     TableType table, const HardwareBindings &bindings, Operation *site) const {
-  return detail::hardwareTableSize(*this, table, bindings, site);
+  auto info = getShapeInfo(table, bindings, site);
+  if (failed(info))
+    return failure();
+  return (*info)->elementCount;
 }
 FailureOr<uint64_t>
 HardwareAnalysis::getViewSourceOrdinal(TableViewOp view, uint64_t ordinal,
                                        const HardwareBindings &bindings) const {
-  auto in = getTableShape(view.getInput().getType(), bindings, view);
-  auto out = getTableShape(view.getResult().getType(), bindings, view);
+  auto in = getShapeInfo(view.getInput().getType(), bindings, view);
+  auto out = getShapeInfo(view.getResult().getType(), bindings, view);
   if (failed(in) || failed(out))
     return failure();
-  if (ordinal >= detail::shapeProduct(*out))
+  if (ordinal >= (*out)->elementCount)
     return view.emitOpError() << "view output ordinal out of range";
-  SmallVector<uint64_t> coords(out->size()), source(in->size());
-  for (size_t i = out->size(); i-- > 0;) {
-    coords[i] = ordinal % (*out)[i];
-    ordinal /= (*out)[i];
-  }
   auto p = view.getParameters();
   auto kind = view.getKind();
   if (kind == "reshape") {
-    uint64_t n = 0;
-    for (unsigned i = 0; i < out->size(); ++i)
-      n = n * (*out)[i] + coords[i];
-    return n;
+    if ((*in)->elementCount != (*out)->elementCount)
+      return view.emitOpError() << "reshape must preserve element count";
+    return ordinal;
   }
-  source = coords;
+  const auto &dims = (*in)->dimensions;
+  if (dims.size() != (*out)->dimensions.size())
+    return view.emitOpError() << "table.view result shape mismatch";
+  auto coords = (*out)->coordinates(ordinal);
+  auto source = coords;
   if (kind == "slice") {
     auto offsets = exactVector(*this, p.get("offsets"), bindings, view);
     auto strides = exactVector(*this, p.get("strides"), bindings, view);
     if (failed(offsets) || failed(strides))
       return failure();
+    if (offsets->size() != dims.size() || strides->size() != dims.size())
+      return view.emitOpError() << "view parameter rank mismatch";
     for (unsigned i = 0; i < source.size(); ++i) {
       unsigned bits =
           std::max<unsigned>(65, std::max((*offsets)[i].getBitWidth(),
@@ -317,22 +324,27 @@ HardwareAnalysis::getViewSourceOrdinal(TableViewOp view, uint64_t ordinal,
     auto axes = vectorStatic(*this, p.get("axes"), bindings, view);
     if (failed(axes))
       return failure();
-    for (unsigned i = 0; i < source.size(); ++i)
-      source[(*axes)[i]] = coords[i];
+    if (axes->size() != dims.size())
+      return view.emitOpError() << "view parameter rank mismatch";
+    for (auto [i, axis] : llvm::enumerate(*axes)) {
+      if (axis < 0 || uint64_t(axis) >= dims.size())
+        return view.emitOpError() << "transpose axes must be a rank permutation";
+      source[axis] = coords[i];
+    }
   } else if (kind == "rotate") {
     auto axis = signedStatic(*this, p.get("axis"), bindings, view);
-    if (failed(axis) || *axis < 0 || uint64_t(*axis) >= in->size())
+    if (failed(axis) || *axis < 0 || uint64_t(*axis) >= dims.size())
       return failure();
-    uint64_t extent = (*in)[*axis];
+    uint64_t extent = dims[*axis];
     auto shift = rotateOffset(*this, p.get("offset"), extent, bindings, view);
     if (failed(shift))
       return failure();
     source[*axis] = (coords[*axis] + *shift) % extent;
   }
-  uint64_t n = 0;
-  for (unsigned i = 0; i < in->size(); ++i)
-    n = n * (*in)[i] + source[i];
-  return n;
+  auto mapped = (*in)->ordinal(source);
+  if (!mapped)
+    return view.emitOpError() << "view source coordinate out of range";
+  return *mapped;
 }
 LogicalResult HardwareAnalysis::normalizeMergeOperands(
     Type baseType, SmallVectorImpl<ArrayAttr> &paths,
@@ -341,31 +353,28 @@ LogicalResult HardwareAnalysis::normalizeMergeOperands(
   if (paths.size() != guards.size() || paths.size() != values.size())
     return site->emitOpError()
            << "merge paths, guards and values must have equal lengths";
-  auto leaves = getFieldPaths(baseType, bindings, site);
-  if (failed(leaves))
+  auto root = getFieldTree(baseType, bindings, site);
+  if (failed(root))
     return failure();
-  SmallVector<std::pair<size_t, size_t>> order;
+  SmallVector<std::pair<analysis::FieldRef, size_t>> order;
   for (auto [i, path] : llvm::enumerate(paths)) {
-    if (!path || failed(fieldType(*this, baseType, path, bindings, site)))
+    auto target = mergeField(**root, path, site);
+    if (failed(target))
       return failure();
-    for (size_t j = 0; j < i; ++j)
-      if (prefix(path, paths[j]) || prefix(paths[j], path))
-        return site->emitOpError() << "merge paths overlap";
-    FieldPath names;
-    for (auto raw : path)
-      names.push_back(cast<StringAttr>(raw));
-    size_t position = 0;
-    while (
-        position < leaves->size() &&
-        !(names.size() <= (*leaves)[position].size() &&
-          std::equal(names.begin(), names.end(), (*leaves)[position].begin())))
-      ++position;
-    order.push_back({position, i});
+    order.emplace_back(*target, i);
   }
-  llvm::sort(order);
+  // Preorder places every subtree in a contiguous range. Any overlapping
+  // targets therefore include an overlapping adjacent pair after sorting.
+  llvm::sort(order, [](const auto &a, const auto &b) {
+    return a.first.id < b.first.id;
+  });
   SmallVector<ArrayAttr> sortedPaths;
   SmallVector<Value> sortedGuards, sortedValues;
-  for (auto [position, i] : order) {
+  const analysis::FieldRef *previous = nullptr;
+  for (const auto &[target, i] : order) {
+    if (previous && previous->overlaps(target))
+      return site->emitOpError("merge paths overlap");
+    previous = &target;
     sortedPaths.push_back(paths[i]);
     sortedGuards.push_back(guards[i]);
     sortedValues.push_back(values[i]);
@@ -392,15 +401,35 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     return *x == *y ? success()
                     : LogicalResult(error() << "table payload type mismatch");
   };
-  auto shape = [&](ArrayAttr s) -> LogicalResult {
+  // In a template, defer a check at its first unresolved input. In a bound
+  // operation go straight to the strict layout or parameter query.
+  auto ready = [&](ArrayRef<Attribute> inputs) -> FailureOr<bool> {
+    if (requireResolved)
+      return true;
+    for (Attribute input : inputs) {
+      auto resolved = areStaticsResolved(input, bindings, op);
+      if (failed(resolved) || !*resolved)
+        return resolved;
+    }
+    return true;
+  };
+  // A successful null shape means a valid, still-symbolic template.
+  using Shape = FailureOr<const analysis::TableShape *>;
+  auto shape = [&](ArrayAttr s) -> Shape {
+    auto known = ready({s});
+    if (failed(known))
+      return failure();
+    if (*known)
+      return getShapeInfo(s, bindings, op);
     if (failed(detail::shapeSchema(s, error)))
       return failure();
-    if (requireResolved || isStaticEvaluable(s, bindings))
-      return success(succeeded(resolveShape(s, bindings, op)));
-    return success();
+    return nullptr;
   };
   auto width = [&](BitsType t, uint64_t expected) -> LogicalResult {
-    if (!requireResolved && !isStaticEvaluable(t.getWidthSpec(), bindings))
+    auto known = ready({t.getWidthSpec()});
+    if (failed(known))
+      return failure();
+    if (!*known)
       return success();
     auto w = getPackedWidth(t, bindings, op);
     if (failed(w))
@@ -410,13 +439,14 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
                : LogicalResult(error() << "table bit width mismatch: expected "
                                        << expected);
   };
-  auto count = [&](TableType t) -> std::optional<uint64_t> {
-    if (!requireResolved && !isStaticEvaluable(t.getShape(), bindings))
-      return std::nullopt;
-    auto n = getTableSize(t, bindings, op);
-    if (failed(n))
-      return std::nullopt;
-    return *n;
+  auto boundShape = [&](TableType t) -> Shape {
+    auto known = ready({t.getShape()});
+    if (failed(known))
+      return failure();
+    if (!*known)
+      return nullptr;
+    // Type binding can expose additional dimensions.
+    return getShapeInfo(t, bindings, op);
   };
   for (Type t : op->getOperandTypes())
     if (auto table = dyn_cast<TableType>(t))
@@ -435,6 +465,7 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
         return error() << "unsupported collection layout or hint";
     if (auto layout = c.getLayoutAttr()) {
       ArrayAttr current = c.getShape();
+      std::optional<analysis::TableShape> currentShape;
       for (auto raw : layout) {
         auto step = dyn_cast<DictionaryAttr>(raw);
         auto kind = step ? step.getAs<StringAttr>("kind") : StringAttr();
@@ -448,41 +479,40 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
                             "and rotate steps";
         if (failed(viewSchema(kind.getValue(), parameters, current.size(), op)))
           return failure();
-        if (requireResolved || (isStaticEvaluable(current, bindings) &&
-                                isStaticEvaluable(parameters, bindings))) {
-          auto in = resolveShape(current, bindings, op);
-          if (failed(in))
-            return failure();
-          auto out =
-              viewShape(*this, kind.getValue(), parameters, *in, bindings, op);
+        auto known = currentShape ? ready({parameters})
+                                  : ready({current, parameters});
+        if (failed(known))
+          return failure();
+        if (*known) {
+          if (!currentShape) {
+            auto in = getShapeInfo(current, bindings, op);
+            if (failed(in))
+              return failure();
+            currentShape = **in;
+          }
+          auto out = viewShape(*this, kind.getValue(), parameters, *currentShape,
+                               bindings, op);
           if (failed(out))
             return failure();
+          // Physical layout steps preserve the count. Only this local copy
+          // follows the permutation; cached shapes remain immutable.
+          currentShape->dimensions = std::move(*out);
+        } else {
+          currentShape.reset();
         }
-        // Later steps use the reshaped rank. Transpose keeps rank; dimensions
-        // themselves are validated on the concrete layout walk below.
+        // Even symbolic reshapes establish the rank for later schema checks.
         if (kind.getValue() == "reshape")
           current = cast<ArrayAttr>(parameters.get("shape"));
-      }
-      if (requireResolved || isStaticEvaluable(layout, bindings)) {
-        auto currentShape = resolveShape(c.getShape(), bindings, op);
-        if (failed(currentShape))
-          return failure();
-        for (auto raw : layout) {
-          auto step = cast<DictionaryAttr>(raw);
-          auto out = viewShape(*this, step.getAs<StringAttr>("kind").getValue(),
-                               step.getAs<DictionaryAttr>("parameters"),
-                               *currentShape, bindings, op);
-          if (failed(out))
-            return failure();
-          currentShape = *out;
-        }
       }
     }
     return verifyInstance(c, bindings);
   }
   if (auto create = dyn_cast<TableCreateOp>(op)) {
     auto t = create.getResult().getType();
-    if (auto n = count(t); n && *n != create.getInputs().size())
+    auto info = boundShape(t);
+    if (failed(info))
+      return failure();
+    if (*info && (*info)->elementCount != create.getInputs().size())
       return error() << "table.create input count must equal shape product";
     for (Value v : create.getInputs())
       if (failed(equal(v.getType(), t.getElementType())))
@@ -494,18 +524,20 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
                                    splat.getInput().getType());
     return equal(expected, splat.getResult().getType());
   } else if (auto map = dyn_cast<TableMapOp>(op)) {
-    if (failed(shape(map.getShape())) || map.getResults().empty())
+    auto mapShape = shape(map.getShape());
+    if (failed(mapShape))
+      return failure();
+    if (map.getResults().empty())
       return error() << "table.map requires shape and at least one result";
     // All three sets of shapes have passed schema and required extent checks.
     // A map has no element type of its own, so compare normalized extents.
     auto normalizeShape = [&](ArrayAttr dims) -> FailureOr<ArrayAttr> {
       SmallVector<Attribute> values;
       for (Attribute dim : dims) {
-        auto value = detail::normalizeHardwareStatic(
-            *this, cast<StaticExprAttr>(dim), bindings, op);
-        if (failed(value))
+        auto normalized = tryEvaluateStatic(dim, bindings, op);
+        if (failed(normalized))
           return failure();
-        values.push_back(*value);
+        values.push_back(normalized->value);
       }
       return ArrayAttr::get(op->getContext(), values);
     };
@@ -527,11 +559,9 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
           dyn_cast<BitsType>(map.getBody().front().getArgument(0).getType());
       if (!ordinal)
         return error() << "table.map ordinal requires bits";
-      if (requireResolved || isStaticEvaluable(map.getShape(), bindings)) {
-        auto s = resolveShape(map.getShape(), bindings, op);
-        if (failed(s) || failed(width(ordinal, indexWidth(detail::shapeProduct(*s)))))
-          return failure();
-      }
+      if (*mapShape &&
+          failed(width(ordinal, indexWidth((*mapShape)->elementCount))))
+        return failure();
     }
   } else if (auto view = dyn_cast<TableViewOp>(op)) {
     auto in = view.getInput().getType(), out = view.getResult().getType();
@@ -539,32 +569,31 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
         failed(viewSchema(view.getKind(), view.getParameters(),
                           in.getShape().size(), op)))
       return failure();
-    if (requireResolved ||
-        (isStaticEvaluable(in.getShape(), bindings) &&
-         isStaticEvaluable(out.getShape(), bindings) &&
-         isStaticEvaluable(view.getParameters(), bindings))) {
-      auto s = getTableShape(in, bindings, op),
-           r = getTableShape(out, bindings, op);
+    auto known = ready({in.getShape(), out.getShape(), view.getParameters()});
+    if (failed(known))
+      return failure();
+    if (*known) {
+      auto s = getShapeInfo(in, bindings, op),
+           r = getShapeInfo(out, bindings, op);
       if (failed(s) || failed(r))
         return failure();
-      auto expected = viewShape(*this, view.getKind(), view.getParameters(), *s,
+      auto expected = viewShape(*this, view.getKind(), view.getParameters(), **s,
                                 bindings, op);
       if (failed(expected))
         return failure();
-      if (*expected != *r)
+      if (*expected != (*r)->dimensions)
         return error() << "table.view result shape mismatch";
     }
   } else if (auto index = dyn_cast<TableIndexOp>(op)) {
-    if (failed(shape(index.getShape())))
+    auto indexShape = shape(index.getShape());
+    if (failed(indexShape))
       return failure();
     if (index.getCoords().size() != index.getShape().size())
       return error() << "table.index coordinate rank mismatch";
-    if (requireResolved || isStaticEvaluable(index.getShape(), bindings)) {
-      auto s = resolveShape(index.getShape(), bindings, op);
-      if (failed(s) ||
-          failed(width(index.getResult().getType(), countWidth(detail::shapeProduct(*s)))))
-        return failure();
-    }
+    if (*indexShape &&
+        failed(width(index.getResult().getType(),
+                     countWidth((*indexShape)->elementCount))))
+      return failure();
   } else if (auto read = dyn_cast<TableReadOp>(op)) {
     auto input = read.getInput().getType();
     if (input.getShape().size() != 1 ||
@@ -574,9 +603,11 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
         failed(detail::verifySourceTemplateType(*this, input, bindings, op)) ||
         failed(detail::verifySourceTemplateType(*this, read.getIndex().getType(), bindings, op)))
       return failure();
-    if (requireResolved ||
-        (isStaticEvaluable(input.getShape(), bindings) &&
-         isStaticEvaluable(read.getIndex().getType().getWidthSpec(), bindings)))
+    auto known =
+        ready({input.getShape(), read.getIndex().getType().getWidthSpec()});
+    if (failed(known))
+      return failure();
+    if (*known)
       return verifySourceIndex(read.getIndex(), input, bindings, op,
                                additionalCapture, ordinalLimit);
   } else if (auto get = dyn_cast<TableGetOp>(op)) {
@@ -585,8 +616,11 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
         failed(width(get.getInRange().getType(), 1)))
       return failure();
   } else if (auto match = dyn_cast<TableMatchOp>(op)) {
-    if (auto n = count(match.getInput().getType())) {
-      if (failed(width(match.getMask().getType(), *n)))
+    auto info = boundShape(match.getInput().getType());
+    if (failed(info))
+      return failure();
+    if (*info) {
+      if (failed(width(match.getMask().getType(), (*info)->elementCount)))
         return failure();
       // Same width-one rejection the native verifyRegions used before the
       // r3 residual split, evaluated with the current bindings. Only runs
@@ -624,14 +658,18 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     if (!match || match.getInput() != choose.getInput())
       return error() << "table.choose mask must come from match of the same "
                         "table SSA value";
-    if (auto n = count(choose.getInput().getType())) {
-      if (uint64_t(c) > *n)
+    auto info = boundShape(choose.getInput().getType());
+    if (failed(info))
+      return failure();
+    if (*info) {
+      auto n = (*info)->elementCount;
+      if (uint64_t(c) > n)
         return error() << "table.choose count exceeds element count";
-      if (failed(width(choose.getMask().getType(), *n)))
+      if (failed(width(choose.getMask().getType(), n)))
         return failure();
       for (auto [i, v] : llvm::enumerate(choose.getResults()))
         if (failed(width(cast<BitsType>(v.getType()),
-                         i < uint64_t(c) ? indexWidth(*n) : 1)))
+                         i < uint64_t(c) ? indexWidth(n) : 1)))
           return failure();
     }
   } else if (auto fold = dyn_cast<TableFoldOp>(op)) {
@@ -659,39 +697,22 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
         if (!path || !path.empty())
           return error() << "whole-Table merge requires empty value paths";
       }
-    SmallVector<ArrayAttr> paths;
+    auto root = getFieldTree(merge.getBase().getType(), bindings, op);
+    if (failed(root))
+      return failure();
+    std::optional<analysis::FieldRef> previous;
     for (auto [i, raw] : llvm::enumerate(merge.getPaths())) {
-      auto path = dyn_cast<ArrayAttr>(raw);
-      if (!path)
-        return error() << "merge requires static field paths";
-      for (auto other : paths)
-        if (prefix(path, other) || prefix(other, path))
-          return error() << "merge paths overlap";
-      auto target =
-          fieldType(*this, merge.getBase().getType(), path, bindings, op);
-      if (failed(target) ||
-          failed(equal(*target, merge.getValues()[i].getType())) ||
+      auto target = mergeField(**root, dyn_cast<ArrayAttr>(raw), op);
+      if (failed(target))
+        return failure();
+      if (previous && previous->overlaps(*target))
+        return error() << "merge paths overlap";
+      if (previous && previous->id > target->id)
+        return error() << "merge paths must follow declaration field order";
+      if (failed(equal(target->type, merge.getValues()[i].getType())) ||
           failed(width(cast<BitsType>(merge.getGuards()[i].getType()), 1)))
         return failure();
-      paths.push_back(path);
-    }
-    auto leaves = getFieldPaths(merge.getBase().getType(), bindings, op);
-    if (failed(leaves))
-      return failure();
-    std::optional<size_t> previous;
-    for (auto path : paths) {
-      size_t pos = 0;
-      for (; pos < leaves->size(); ++pos) {
-        FieldPath p;
-        for (auto raw : path)
-          p.push_back(cast<StringAttr>(raw));
-        if (p.size() <= (*leaves)[pos].size() &&
-            std::equal(p.begin(), p.end(), (*leaves)[pos].begin()))
-          break;
-      }
-      if (previous && pos <= *previous)
-        return error() << "merge paths must follow declaration field order";
-      previous = pos;
+      previous = *target;
     }
   }
   return success();

@@ -46,13 +46,11 @@ FailureOr<APSInt> knownInteger(Attribute expression, Operation *site,
       site ? site->getParentOfType<mlir::ModuleOp>() : mlir::ModuleOp();
   if (package) {
     ac::HardwareAnalysis analysis(package);
-    if (analysis.isStaticEvaluable(expression, {})) {
-      auto value = analysis.evaluateStatic(expression, {}, site);
-      if (failed(value))
-        return failure();
-      if (auto integer = dyn_cast<ac::MathIntAttr>(*value))
-        return APSInt(integer.getCanonicalValue());
-    }
+    auto value = analysis.tryEvaluateStatic(expression, {}, site);
+    if (failed(value))
+      return failure();
+    if (auto integer = dyn_cast<ac::MathIntAttr>(value->value))
+      return APSInt(integer.getCanonicalValue());
   }
   return diagnostic(where)()
          << "integer lowering requires a proven static integer";

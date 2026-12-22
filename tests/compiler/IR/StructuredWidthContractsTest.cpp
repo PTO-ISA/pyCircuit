@@ -229,18 +229,44 @@ TEST_F(StructuredWidthContractsTest, StaticSelectRequiresABooleanCondition) {
     EXPECT_EQ(cast<ac::MathIntAttr>(*value).getCanonicalValue(), "3");
   }
 
-  // A select whose condition is an integer is evaluable, so only evaluation
-  // owns the rejection.
+  // Both entry points must reject an invalid demanded condition.
   auto invalid = select(integer(1), integer(3), unbound());
   ac::HardwareAnalysis analysis(*package);
   ac::HardwareBindings bindings;
   bindings.owner = module;
-  EXPECT_TRUE(analysis.isStaticEvaluable(invalid, bindings));
+  EXPECT_TRUE(failed(capture([&] {
+    return analysis.tryEvaluateStatic(invalid, bindings, module);
+  })));
   auto value = evaluate(invalid);
   ASSERT_TRUE(failed(value));
   ASSERT_NE(diagnostics.find("static select requires bool condition"),
             std::string::npos)
       << diagnostics;
+}
+
+TEST_F(StructuredWidthContractsTest, OptionalAndRequiredStaticQueries) {
+  ac::HardwareAnalysis analysis(*package);
+  ac::HardwareBindings bindings;
+  bindings.owner = module;
+  auto d = unbound();
+  auto values = b.getDictionaryAttr({
+      b.getNamedAttr("shape", b.getArrayAttr({d, integer(4)}))});
+  auto open = analysis.areStaticsResolved(values, bindings, module);
+  ASSERT_TRUE(succeeded(open));
+  EXPECT_FALSE(*open);
+  EXPECT_TRUE(failed(capture([&] {
+    return analysis.evaluateStatic(d, bindings, module);
+  })));
+  auto known = analysis.tryEvaluateStatic(boolean(false), bindings, module);
+  ASSERT_TRUE(succeeded(known) && known->isResolved());
+  EXPECT_EQ(known->value, b.getBoolAttr(false));
+  bindings.integers["D"] = integer(8);
+  auto closed = analysis.areStaticsResolved(values, bindings, module);
+  ASSERT_TRUE(succeeded(closed));
+  EXPECT_TRUE(*closed);
+  auto result = analysis.evaluateStatic(d, bindings, module);
+  ASSERT_TRUE(succeeded(result));
+  EXPECT_EQ(cast<ac::MathIntAttr>(*result).getCanonicalValue(), "8");
 }
 
 class StructuredMemoryPortContractsTest : public StructuredLoweredPackageTest {

@@ -50,6 +50,7 @@ bool fitsWidth(ac::MathIntAttr number) {
 
 struct Registry {
   TypedPlan &plan;
+  const ac::HardwareAnalysis &hardware;
 
   FailureOr<TypeId> add(Type t, Operation *site) {
     auto found = plan.ids.find(t);
@@ -68,15 +69,16 @@ struct Registry {
         return site->emitOpError("expected a declared Enum with a representable width");
       entry.cpp = nominalName(name.getValue());
     } else if (auto table = dyn_cast<ac::TableType>(t)) {
-      auto dims = table.getShape();
-      if (dims.size() != 1)
+      auto shape = hardware.getShapeInfo(table, {}, site);
+      if (failed(shape))
+        return failure();
+      if ((*shape)->dimensions.size() != 1)
         return site->emitOpError("scheduled C++ expects a rank-one Table");
-      auto rows = literalInteger(dims[0]);
       auto row = add(table.getElementType(), site);
-      if (failed(row) || !rows || !*rows)
-        return site->emitOpError("expected a positive, concrete Table shape");
+      if (failed(row))
+        return failure();
       entry.cpp = "gfsim::Table<" + plan.types[*row].cpp + ", " +
-                  std::to_string(*rows) + ">";
+                  std::to_string((*shape)->elementCount) + ">";
     } else if (auto record = dyn_cast<ac::StructType>(t)) {
       StringRef name = record.getName().getValue();
       auto decl = plan.declarations.lookup<ac::StructOp>(name);
@@ -231,7 +233,8 @@ LogicalResult bindPorts(CppModel &model) {
 }
 } // namespace
 
-LogicalResult planTypedModel(CppModel &model) {
+LogicalResult planTypedModel(CppModel &model,
+                             const ac::HardwareAnalysis &hardware) {
   auto &plan = *model.hierarchy;
   auto &program = plan.program;
   auto schedule = buildSchedulePlan(program);
@@ -240,7 +243,7 @@ LogicalResult planTypedModel(CppModel &model) {
   plan.schedule = std::move(*schedule);
   auto sources = indexLoopSources(model);
   plan.bindings.resize(model.modules.size());
-  Registry registry{plan};
+  Registry registry{plan, hardware};
   for (auto [id, def] : llvm::enumerate(program.definitions)) {
     gfir::ModuleOp op = def.module;
     unsigned index = model.bySymbol.lookup(op.getSymName());
@@ -265,6 +268,12 @@ LogicalResult planTypedModel(CppModel &model) {
           return failure();
     SmallVector<gfir::CallOp, 4> calls;
     auto walk = op->walk([&](Operation *item) -> WalkResult {
+      if (auto index = dyn_cast<ac::TableIndexOp>(item)) {
+        auto shape = hardware.getShapeInfo(index.getShape(), {}, item);
+        if (failed(shape))
+          return WalkResult::interrupt();
+        plan.indexShapes.try_emplace(index.getShape(), *shape);
+      }
       for (Type type : item->getResultTypes())
         if (failed(registry.add(type, item)))
           return WalkResult::interrupt();

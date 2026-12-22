@@ -169,11 +169,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (ac::areEquivalentHardwareTypes(actual, expected))
           return boundaryBitsIdentity(value, type, node, builder, decl.symbol);
         ac::HardwareAnalysis analysis(*body);
-        auto unbound = [&](ac::BitsType bits) {
-          return !bits.getLiteralWidth() &&
-                 !analysis.isStaticEvaluable(bits.getWidth(), {});
-        };
-        if (unbound(actual) || unbound(expected)) {
+        for (auto bits : {actual, expected}) {
+          auto symbolic = hasSymbolicBitsWidth(
+              analysis, bits, builder.getInsertionBlock()->getParentOp());
+          if (failed(symbolic))
+            return failure();
+          if (!*symbolic)
+            continue;
           // A parameterized value must match the declared Bits width at each
           // actual binding. Lower the identity only after checking that width.
           Value boundary = boundaryBitsIdentity(value, type, node, builder,
@@ -291,13 +293,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
         Value source = extract.getInput();
         if (source.getType() != value.getType() ||
-            !isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp()) ||
-            !analysis.isStaticEvaluable(extract.getLow(), {}))
+            !isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp()))
           return value;
-        auto low = analysis.evaluateStatic(extract.getLow(), {}, extract);
+        auto low = analysis.tryEvaluateStatic(extract.getLow(), {}, extract);
         if (failed(low))
           return failure();
-        auto integer = dyn_cast<ac::MathIntAttr>(*low);
+        auto integer = dyn_cast<ac::MathIntAttr>(low->value);
         if (!integer ||
             !llvm::APSInt(integer.getCanonicalValue()).isZero())
           return value;
@@ -1784,8 +1785,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               if (arguments->back()) {
                 ac::HardwareAnalysis analysis(*body);
                 auto payload = dyn_cast<ac::BitsType>(element);
-                if (payload && !payload.getLiteralWidth() &&
-                    !analysis.isStaticEvaluable(payload.getWidth(), {})) {
+                auto symbolic =
+                    hasSymbolicBitsWidth(analysis, payload, allocation);
+                if (failed(symbolic))
+                  return failure();
+                if (*symbolic) {
                   auto binary = [&](StringRef mode, ac::StaticExprAttr lhs,
                                     unsigned rhs) {
                     NamedAttrList expr(literal(0, call, decl.symbol).getTree());

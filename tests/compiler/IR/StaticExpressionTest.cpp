@@ -1,6 +1,7 @@
 #include "pycircuit/Analysis/Common/StaticExpression.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
+#include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -18,7 +19,7 @@ protected:
   Builder b{&context};
   OwningOpRef<ModuleOp> module{ModuleOp::create(b.getUnknownLoc())};
   ac::HardwareBindings bindings;
-  SmallVector<std::pair<Attribute, Operation *>> active;
+  StaticExpressionAnalysis statics;
 
   void SetUp() override {
     context.loadDialect<ac::ACIRDialect>();
@@ -52,7 +53,11 @@ protected:
       ADD_FAILURE() << "unexpected layout demand";
       return failure();
     };
-    return normalizeStaticExpr(value, bindings, bindings.owner, active, width);
+    auto result = statics.resolveStatic(value, bindings,
+        snapshotBindings(&context, bindings), bindings.owner, width);
+    if (failed(result))
+      return failure();
+    return result->value;
   }
 };
 
@@ -103,6 +108,98 @@ TEST_F(StaticExpressionTest, DeferredChoiceCapturesBindingsWithoutEvaluating) {
                             binary("eq", width, number(0))));
   ASSERT_TRUE(succeeded(skipped));
   EXPECT_EQ(*skipped, b.getBoolAttr(false));
+}
+
+TEST_F(StaticExpressionTest, DeferredWidthCapturesTheOriginalTypeAndSizes) {
+  auto t = ac::TypeParamType::get(&context, FlatSymbolRefAttr::get(&context, "Core"),
+                                 b.getStringAttr("T"));
+  auto width = expr("type_width", {b.getNamedAttr("type", TypeAttr::get(t))});
+  auto choice = expr("select", {
+      b.getNamedAttr("condition", binary("eq", ref("D"), number(0))),
+      b.getNamedAttr("yes", width),
+      b.getNamedAttr("no", asStaticExpr(number(7)))});
+  bindings.types["T"] = ac::TableType::get(&context, b.getArrayAttr({ref("N")}),
+                                           ac::BitsType::get(&context, ref("W")));
+  bindings.integers["N"] = number(2);
+  bindings.integers["W"] = number(40);
+  auto pending = run(choice);
+  ASSERT_TRUE(succeeded(pending));
+  bindings.integers["W"] = number(0);
+  auto unused = run(choice);
+  ASSERT_TRUE(succeeded(unused));
+
+  ac::HardwareAnalysis analysis(*module);
+  bindings.types["T"] = ac::BitsType::get(&context, number(8));
+  bindings.integers.clear();
+  bindings.integers["D"] = number(0);
+  auto result = analysis.evaluateStatic(*pending, bindings, bindings.owner);
+  ASSERT_TRUE(succeeded(result));
+  EXPECT_EQ(*result, number(80));
+  bindings.integers["D"] = number(1);
+  auto skipped = analysis.evaluateStatic(*unused, bindings, bindings.owner);
+  ASSERT_TRUE(succeeded(skipped));
+  EXPECT_EQ(*skipped, number(7));
+}
+
+TEST_F(StaticExpressionTest, SharedDemandUsesTheEffectiveBindings) {
+  auto bits = ac::BitsType::get(&context, ref("W"));
+  auto width = expr("type_width", {b.getNamedAttr("type", TypeAttr::get(bits))});
+  unsigned calls = 0;
+  auto lookup = [&](Type type) -> FailureOr<StaticWidth> {
+    ++calls;
+    EXPECT_EQ(type, bits);
+    auto w = bindings.integers.lookup("W");
+    if (!w)
+      return StaticWidth(type);
+    return StaticWidth(w == number(8) ? uint64_t(8) : uint64_t(32));
+  };
+  auto query = [&](ac::StaticExprAttr input) {
+    return statics.resolveStatic(input, bindings, snapshotBindings(&context, bindings),
+                                 bindings.owner, lookup);
+  };
+  // A shared leaf is reusable even when first visited in a larger expression.
+  auto sum = binary("add", width, width);
+  auto open = query(sum);
+  ASSERT_TRUE(succeeded(open));
+  EXPECT_FALSE(open->isResolved());
+  auto leaf = query(width);
+  ASSERT_TRUE(succeeded(leaf));
+  EXPECT_FALSE(leaf->isResolved());
+  EXPECT_EQ(calls, 1u);
+  for (int w : {8, 32, 8}) {
+    bindings.integers["W"] = number(w);
+    auto result = query(sum);
+    ASSERT_TRUE(succeeded(result));
+    ASSERT_TRUE(result->isResolved());
+    EXPECT_EQ(result->value, number(2 * w));
+  }
+  RecordProperty("layout_queries", calls);
+  EXPECT_EQ(calls, 3u);
+}
+
+TEST_F(StaticExpressionTest, DeferredWidthAndFailedQueryDoNotPolluteCache) {
+  auto width = expr("type_width", {b.getNamedAttr(
+      "type", TypeAttr::get(ac::BitsType::get(&context, number(9))))});
+  auto choice = expr("select", {
+      b.getNamedAttr("condition", binary("eq", ref("N"), number(0))),
+      b.getNamedAttr("yes", width),
+      b.getNamedAttr("no", asStaticExpr(number(0)))});
+  ASSERT_TRUE(succeeded(run(choice)));
+  unsigned calls = 0;
+  auto query = [&]() {
+    return statics.resolveStatic(width, bindings, snapshotBindings(&context, bindings),
+        bindings.owner, [&](Type) -> FailureOr<StaticWidth> {
+          if (++calls == 1)
+            return failure();
+          return StaticWidth(uint64_t(9));
+        });
+  };
+  EXPECT_TRUE(failed(query()));
+  auto retried = query();
+  ASSERT_TRUE(succeeded(retried));
+  EXPECT_EQ(retried->value, number(9));
+  EXPECT_TRUE(succeeded(query()));
+  EXPECT_EQ(calls, 2u);
 }
 
 TEST_F(StaticExpressionTest, DemandedCycleFailsWithoutPoisoningLaterQueries) {

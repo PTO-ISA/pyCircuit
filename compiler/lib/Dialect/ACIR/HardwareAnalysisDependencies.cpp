@@ -7,6 +7,7 @@
 #include "llvm/ADT/StringSet.h"
 #include <map>
 #include <optional>
+#include <set>
 using namespace mlir;
 namespace acir::ac {
 namespace {
@@ -14,9 +15,6 @@ Type dependencyPayload(Type type) {
   while (auto table = dyn_cast<TableType>(type))
     type = table.getElementType();
   return type;
-}
-bool prefix(ArrayRef<StringAttr> a, ArrayRef<StringAttr> b) {
-  return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 struct Engine {
   using Budget = detail::SourceCheckBudget;
@@ -89,156 +87,25 @@ struct Engine {
     }
     return Budget::bytes(size);
   }
-  FailureOr<SmallVector<FieldPath>>
-  computePaths(Type type, const HardwareBindings &bindings, Operation *site,
-               FieldPath base = {}) {
-    if (failed(charge(detail::SourceCheckBudget::add(1, base.size()), site)))
-      return failure();
-    auto resolved = analysis.resolveType(type, bindings, site);
-    if (failed(resolved))
-      return failure();
-    SmallVector<FieldPath> out;
-    if (auto table = dyn_cast<TableType>(*resolved))
-      return computePaths(table.getElementType(), bindings, site, base);
-    if (auto record = dyn_cast<StructType>(*resolved)) {
-      auto decl = analysis.lookupStruct(record);
-      if (!decl)
-        return failure();
-      for (Attribute raw : decl.getFields()) {
-        auto field = cast<DictionaryAttr>(raw);
-        if (failed(
-                charge(detail::SourceCheckBudget::add(1, base.size()), site)))
-          return failure();
-        auto path = base;
-        path.push_back(field.getAs<StringAttr>("name"));
-        auto children = computePaths(field.getAs<TypeAttr>("type").getValue(),
-                                     bindings, site, path);
-        if (failed(children))
-          return failure();
-        for (const auto &child : *children)
-          if (failed(charge(
-                  detail::SourceCheckBudget::add(
-                      detail::SourceCheckBudget::bytes(sizeof(FieldPath)),
-                      child.size()),
-                  site)))
-            return failure();
-        llvm::append_range(out, *children);
-      }
-    } else if (failed(charge(
-                   detail::SourceCheckBudget::add(
-                       detail::SourceCheckBudget::bytes(sizeof(FieldPath)),
-                       base.size()),
-                   site)))
-      return failure();
-    else
-      out.push_back(base);
-    return out;
-  }
-  // Repeated operands share a resolved layout within this immutable
-  // invocation. Both aggregate field paths and the scalar empty path stay
-  // borrowed; parameterized occurrences keep their bound resolution path.
-  using FieldLayout = SmallVector<FieldPath>;
-  llvm::DenseMap<std::pair<Operation *, Type>, std::unique_ptr<FieldLayout>>
-      pathLayouts{};
-  static bool hasSharedLayout(const HardwareBindings &bindings) {
-    return bindings.integers.empty() && bindings.types.empty();
-  }
-  FailureOr<const FieldLayout *>
-  sharedLayout(Type type, const HardwareBindings &bindings, Operation *site) {
-    if (failed(charge(4, site)))
-      return failure();
-    auto key = std::make_pair(bindings.owner, type);
-    if (auto found = pathLayouts.find(key); found != pathLayouts.end())
-      return found->second.get();
-    auto result = computePaths(type, bindings, site);
-    if (failed(result))
-      return failure();
-    using Budget = detail::SourceCheckBudget;
-    using Bucket = decltype(pathLayouts)::value_type;
-    uint64_t old = pathLayouts.getMemorySize() / sizeof(Bucket),
-             capacity = std::max(uint64_t(64), old);
-    while ((pathLayouts.size() + 1) * 4 >= capacity * 3) {
-      if (failed(charge(1, site)))
-        return failure();
-      capacity = Budget::multiply(capacity, 2);
-    }
-    uint64_t copy = 16 + Budget::bytes(sizeof(FieldLayout));
-    if (capacity > old)
-      copy = Budget::add(
-          copy, Budget::add(old, Budget::bytes(Budget::multiply(
-                                     capacity - old, sizeof(Bucket)))));
-    if (failed(charge(copy, site)))
-      return failure();
-    auto inserted = pathLayouts.try_emplace(
-        key, std::make_unique<FieldLayout>(std::move(*result)));
-    return inserted.first->second.get();
-  }
-  FailureOr<FieldLayout>
-  paths(Type type, const HardwareBindings &bindings, Operation *site) {
-    if (!hasSharedLayout(bindings))
-      return computePaths(type, bindings, site);
-    auto layout = sharedLayout(type, bindings, site);
-    if (failed(layout))
-      return failure();
-    uint64_t cost = Budget::bytes(sizeof(FieldLayout));
-    for (const auto &path : **layout)
-      cost = Budget::add(cost, Budget::add(path.size(), Budget::bytes(
-          sizeof(FieldPath) + path.size() * sizeof(StringAttr))));
-    if (failed(charge(cost, site)))
-      return failure();
-    return **layout;
-  }
-
   LogicalResult withPaths(Type type, const HardwareBindings &bindings,
                           Operation *site,
                           llvm::function_ref<LogicalResult(const FieldPath &)> use) {
-    auto each = [&](ArrayRef<FieldPath> paths) {
-      for (const FieldPath &path : paths)
-        if (failed(use(path)))
-          return failure();
-      return success();
-    };
-    if (hasSharedLayout(bindings)) {
-      auto layout = sharedLayout(type, bindings, site);
-      // The field layout has stable ownership if recursing into a newly
-      // encountered type grows the cache.
-      return failed(layout) ? failure() : each(**layout);
-    }
-    auto resolved = computePaths(type, bindings, site);
-    return failed(resolved) ? failure() : each(*resolved);
+    auto leaves = analysis.getLogicalLeaves(type, bindings, site, debit);
+    if (failed(leaves))
+      return failure();
+    for (const FieldPath &path : (*leaves)->paths)
+      if (failed(charge(Budget::add(1, path.size()), site)) || failed(use(path)))
+        return failure();
+    return success();
   }
 
-  FailureOr<Type> subtree(Type type, ArrayRef<StringAttr> path,
-                          const HardwareBindings &bindings, Operation *site) {
-    auto resolved = analysis.resolveType(type, bindings, site);
-    if (failed(resolved))
-      return failure();
-    type = *resolved;
-    for (auto name : path) {
-      if (auto table = dyn_cast<TableType>(type))
-        type = table.getElementType();
-      auto record = dyn_cast<StructType>(type);
-      if (!record)
-        return site->emitOpError()
-               << "dependency path projects a non-struct payload";
-      auto decl = analysis.lookupStruct(record);
-      bool found = false;
-      for (auto raw : decl.getFields()) {
-        auto field = cast<DictionaryAttr>(raw);
-        if (field.getAs<StringAttr>("name") != name)
-          continue;
-        type = field.getAs<TypeAttr>("type").getValue();
-        found = true;
-        break;
-      }
-      if (!found)
-        return site->emitOpError() << "dependency path names unknown field";
-    }
-    return type;
-  }
-  FailureOr<PortEndpoint> endpoint(Attribute raw, TypeRange types,
-                                   const HardwareBindings &bindings,
-                                   Operation *site) {
+  struct Projection {
+    PortEndpoint endpoint;
+    analysis::FieldRef field;
+  };
+  FailureOr<Projection> endpoint(Attribute raw, TypeRange types,
+                                 const HardwareBindings &bindings,
+                                 Operation *site) {
     auto dict = dyn_cast<DictionaryAttr>(raw);
     auto port = dict ? dict.getAs<IntegerAttr>("port") : IntegerAttr();
     auto path = dict ? dict.getAs<ArrayAttr>("path") : ArrayAttr();
@@ -261,9 +128,13 @@ struct Engine {
         return site->emitOpError() << "dependency path requires field names";
       out.path.push_back(name);
     }
-    if (failed(subtree(types[out.port], out.path, bindings, site)))
+    auto root = analysis.getFieldTree(types[out.port], bindings, site, debit);
+    if (failed(root))
       return failure();
-    return out;
+    auto field = (*root)->lookup(out.path, site, debit);
+    if (failed(field))
+      return failure();
+    return Projection{std::move(out), *field};
   }
   FailureOr<SmallVector<OutputDependency>>
   summary(ModuleImportOp imported, const HardwareBindings &bindings) {
@@ -274,6 +145,8 @@ struct Engine {
              << "hardware dependencies cannot consume a transactions import";
     auto sig = imported.getFunctionType();
     SmallVector<OutputDependency> out;
+    using OutputKey = std::pair<unsigned, analysis::FieldID>;
+    std::set<OutputKey> covered;
     for (Attribute raw : imported.getDependencySummaryAttr()) {
       if (failed(
               charge(detail::SourceCheckBudget::bytes(sizeof(OutputDependency)),
@@ -288,73 +161,74 @@ struct Engine {
           endpoint(item.get("output"), sig.getResults(), bindings, imported);
       if (failed(output))
         return failure();
-      auto outputType = subtree(sig.getResult(output->port), output->path,
-                                bindings, imported);
-      if (failed(outputType))
-        return failure();
-      Type outputPayload = dependencyPayload(*outputType);
-      auto outputPaths = paths(*outputType, bindings, imported);
-      if (failed(outputPaths))
-        return failure();
-      for (auto suffix : *outputPaths) {
-        if (failed(charge(
-                detail::SourceCheckBudget::add(
-                    detail::SourceCheckBudget::bytes(sizeof(OutputDependency)),
-                    output->path.size() + suffix.size()),
-                imported)))
-          return failure();
-        OutputDependency entry;
-        entry.output = *output;
-        llvm::append_range(entry.output.path, suffix);
-        for (auto rawInput : inputs) {
-          if (failed(charge(detail::SourceCheckBudget::add(
-                                1, detail::SourceCheckBudget::bytes(
-                                       sizeof(PortEndpoint))),
-                            imported)))
-            return failure();
-          auto input = endpoint(rawInput, sig.getInputs(), bindings, imported);
-          if (failed(input))
-            return failure();
-          auto inputType = subtree(sig.getInput(input->port), input->path,
-                                   bindings, imported);
-          if (failed(inputType))
-            return failure();
-          Type inputPayload = dependencyPayload(*inputType);
-          if (!isa<BitsType, EnumType>(inputPayload)) {
-            if (inputPayload != outputPayload)
-              return imported.emitOpError()
-                     << "aggregate dependency endpoint types must match";
-            llvm::append_range(input->path, suffix);
-          }
-          if (failed(charge(detail::SourceCheckBudget::add(input->path.size(),
-                                                           entry.inputs.size()),
-                            imported)))
-            return failure();
-          if (llvm::is_contained(entry.inputs, *input))
-            return imported.emitOpError()
-                   << "duplicate dependency input endpoint";
-          entry.inputs.push_back(*input);
-        }
-        if (failed(charge(out.size(), imported)))
-          return failure();
-        for (const auto &previous : out)
-          if (previous.output == entry.output)
-            return imported.emitOpError()
-                   << "overlapping dependency output prefixes";
-        out.push_back(entry);
-      }
-    }
-    for (auto [port, type] : llvm::enumerate(sig.getResults())) {
-      auto leaves = paths(type, bindings, imported);
+      Type outputPayload = dependencyPayload(output->field.type);
+      auto leaves = output->field.child->getLeaves(imported, debit);
       if (failed(leaves))
         return failure();
-      for (auto path : *leaves)
-        if (llvm::count_if(out, [&](auto &e) {
-              return e.output.port == port && e.output.path == path;
-            }) != 1)
-          return imported.emitOpError() << "dependency summary must cover "
-                                           "every output leaf exactly once";
+
+      // Resolve each input prefix once, independently of output subtree size.
+      SmallVector<Projection> sources;
+      if (failed(charge(Budget::multiply(inputs.size(), Budget::bytes(
+                            sizeof(Projection))), imported)))
+        return failure();
+      sources.reserve(inputs.size());
+      for (Attribute rawInput : inputs) {
+        auto input = endpoint(rawInput, sig.getInputs(), bindings, imported);
+        if (failed(input))
+          return failure();
+        Type payload = dependencyPayload(input->field.type);
+        if (!isa<BitsType, EnumType>(payload) && payload != outputPayload)
+          return imported.emitOpError()
+                 << "aggregate dependency endpoint types must match";
+        sources.push_back(std::move(*input));
+      }
+
+      // IDs are relative to the selected subtree. Qualify them by the port
+      // and the prefix offset before comparing coverage in the result root.
+      for (auto [suffix, id] : llvm::zip_equal((*leaves)->paths, (*leaves)->ids)) {
+        if (failed(charge(Budget::orderedInsertCost(
+                              covered.size(), sizeof(OutputKey)), imported)))
+          return failure();
+        if (!covered.emplace(output->endpoint.port, output->field.id + id).second)
+          return imported.emitOpError()
+                 << "overlapping dependency output prefixes";
+        if (failed(charge(Budget::add(Budget::bytes(sizeof(OutputDependency)),
+                                      output->endpoint.path.size() + suffix.size()),
+                          imported)))
+          return failure();
+        OutputDependency entry;
+        entry.output = output->endpoint;
+        llvm::append_range(entry.output.path, suffix);
+        for (const auto &source : sources) {
+          bool aggregate = !isa<BitsType, EnumType>(dependencyPayload(source.field.type));
+          auto length = source.endpoint.path.size() + (aggregate ? suffix.size() : 0);
+          if (failed(charge(Budget::add(Budget::bytes(sizeof(PortEndpoint)),
+                                        Budget::add(length, entry.inputs.size())),
+                            imported)))
+            return failure();
+          auto input = source.endpoint;
+          if (aggregate)
+            llvm::append_range(input.path, suffix);
+          if (llvm::is_contained(entry.inputs, input))
+            return imported.emitOpError()
+                   << "duplicate dependency input endpoint";
+          entry.inputs.push_back(std::move(input));
+        }
+        out.push_back(std::move(entry));
+      }
     }
+    // Every recorded endpoint is a distinct valid output leaf. Comparing
+    // cardinalities now proves completeness without rescanning all the rows.
+    uint64_t expected = 0;
+    for (Type type : sig.getResults()) {
+      auto tree = analysis.getFieldTree(type, bindings, imported, debit);
+      if (failed(tree))
+        return failure();
+      expected = Budget::add(expected, (*tree)->leafCount);
+    }
+    if (expected != covered.size())
+      return imported.emitOpError() << "dependency summary must cover "
+                                       "every output leaf exactly once";
     return out;
   }
   FailureOr<ArrayRef<OutputDependency>>
@@ -431,15 +305,14 @@ struct Engine {
       if (endpoint.path.empty())
         return create.emitOpError() << "struct dependency requires leaf path";
       auto decl = analysis.lookupStruct(create.getResult().getType());
-      for (auto [index, raw] : llvm::enumerate(decl.getFields()))
-        if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
-            endpoint.path.front()) {
-          out.push_back(
-              {create.getValues()[index],
-               FieldPath(endpoint.path.begin() + 1, endpoint.path.end())});
-          return out;
-        }
-      return create.emitOpError() << "unknown struct dependency field";
+      auto field = analysis.lookupField(decl, endpoint.path.front(), op, debit);
+      if (failed(field))
+        return failure();
+      if (!*field || (*field)->ordinal >= create.getValues().size())
+        return create.emitOpError() << "unknown struct dependency field";
+      out.push_back({create.getValues()[(*field)->ordinal],
+                     FieldPath(endpoint.path.begin() + 1, endpoint.path.end())});
+      return out;
     }
     if (auto rule = dyn_cast<RuleOp>(op)) {
       auto yield = cast<YieldOp>(rule.getBody().front().back());
@@ -521,15 +394,30 @@ struct Engine {
         return out;
       }
       out.push_back({merge.getBase(), endpoint.path});
+      auto root = analysis.getFieldTree(merge.getBase().getType(), bindings,
+                                        op, debit);
+      if (failed(root))
+        return failure();
+      auto selected = (*root)->lookup(endpoint.path, op, debit);
+      if (failed(selected))
+        return failure();
       for (auto [i, raw] : llvm::enumerate(merge.getPaths())) {
+        auto names = cast<ArrayAttr>(raw);
+        if (failed(charge(Budget::add(1, names.size()), op)))
+          return failure();
         FieldPath path;
-        for (auto n : cast<ArrayAttr>(raw))
+        for (auto n : names)
           path.push_back(cast<StringAttr>(n));
-        if (prefix(path, endpoint.path)) {
+        auto target = (*root)->lookup(path, op, debit);
+        if (failed(target))
+          return failure();
+        if (target->contains(*selected)) {
           out.push_back({merge.getGuards()[i], {}});
           out.push_back({merge.getValues()[i],
                          FieldPath(endpoint.path.begin() + path.size(),
                                    endpoint.path.end())});
+          // Verified merge targets are disjoint.
+          break;
         }
       }
       return out;
@@ -639,10 +527,9 @@ struct Engine {
     ModuleAnalysis result;
     // Reuse the same compact key to mark an endpoint active or complete.
     // The stack preserves the exact cycle path for diagnostics.
-    using EndpointKey = std::pair<Value, ArrayAttr>;
+    using EndpointKey = std::pair<Value, analysis::FieldID>;
     SmallVector<EndpointKey> visiting;
     llvm::DenseMap<EndpointKey, size_t> activeEndpoints, doneEndpoints;
-    llvm::DenseMap<StringAttr, ArrayAttr> singleFieldPaths;
     auto reserveEndpoint = [&](auto &map) -> LogicalResult {
       using Budget = detail::SourceCheckBudget;
       using Bucket =
@@ -674,28 +561,20 @@ struct Engine {
     visit = [&](WireEndpoint e) -> FailureOr<size_t> {
       if (failed(charge(1, module)))
         return failure();
-      ArrayAttr keyPath;
-      if (e.path.size() == 1) {
-        if (failed(charge(2, module)))
+      // Value fixes the root type, and this walk has only one binding scope.
+      // The empty path always denotes its root, including for scalar values.
+      analysis::FieldID id = 0;
+      if (!e.path.empty()) {
+        auto root = analysis.getFieldTree(e.value.getType(), bindings, module,
+                                          debit);
+        if (failed(root))
           return failure();
-        StringAttr field = e.path.front();
-        if (auto found = singleFieldPaths.find(field);
-            found != singleFieldPaths.end()) {
-          keyPath = found->second;
-        } else {
-          if (failed(reserveEndpoint(singleFieldPaths)) ||
-              failed(charge(Budget::bytes(sizeof(Attribute)), module)))
-            return failure();
-          keyPath = ArrayAttr::get(module.getContext(), {field});
-          singleFieldPaths.try_emplace(field, keyPath);
-        }
-      } else if (!e.path.empty()) {
-        if (failed(charge(4 + 3 * e.path.size(), module)))
+        auto field = (*root)->lookup(e.path, module, debit);
+        if (failed(field))
           return failure();
-        SmallVector<Attribute> path(e.path.begin(), e.path.end());
-        keyPath = ArrayAttr::get(module.getContext(), path);
+        id = field->id;
       }
-      EndpointKey key{e.value, keyPath};
+      EndpointKey key{e.value, id};
       if (auto found = doneEndpoints.find(key); found != doneEndpoints.end())
         return found->second;
       if (auto found = activeEndpoints.find(key); found != activeEndpoints.end()) {
@@ -830,10 +709,13 @@ struct Engine {
     };
     auto yield = cast<YieldOp>(module.getBody().front().back());
     for (auto [port, value] : llvm::enumerate(yield.getValues())) {
-      auto leaves = paths(value.getType(), bindings, module);
+      auto leaves = analysis.getLogicalLeaves(value.getType(), bindings, module,
+                                              debit);
       if (failed(leaves))
         return failure();
-      for (auto path : *leaves) {
+      for (const auto &path : (*leaves)->paths) {
+        if (failed(charge(Budget::add(1, path.size()), module)))
+          return failure();
         auto inputs = visit({value, path});
         if (failed(inputs))
           return failure();
@@ -992,9 +874,21 @@ struct Engine {
 FailureOr<SmallVector<FieldPath>> HardwareAnalysis::getFieldPaths(
     Type type, const HardwareBindings &bindings, Operation *site,
     const std::function<LogicalResult(uint64_t, Operation *)> &debit) const {
-  Engine engine{*this, {}};
-  engine.debit = debit;
-  return engine.paths(type, bindings, site);
+  auto leaves = getLogicalLeaves(type, bindings, site, debit);
+  if (failed(leaves))
+    return failure();
+  // This compatibility API promises an owned, mutable copy. Charge the
+  // traversal and path storage even when the common result was cached.
+  if (debit) {
+    using Budget = detail::SourceCheckBudget;
+    uint64_t work = Budget::bytes(sizeof(SmallVector<FieldPath>));
+    for (const auto &path : (*leaves)->paths)
+      work = Budget::add(work, Budget::add(
+          Budget::bytes(sizeof(FieldPath)), Budget::multiply(2, path.size())));
+    if (failed(debit(work, site)))
+      return failure();
+  }
+  return (*leaves)->paths;
 }
 FailureOr<SmallVector<OutputDependency>>
 HardwareAnalysis::getImportDependencies(

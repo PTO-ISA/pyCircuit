@@ -1,5 +1,7 @@
 add_acir_library(PycircuitAnalysisCommon SOURCES
   Condition.cpp
+  FieldAnalysis.cpp
+  PackedLayout.cpp
   ParameterBinding.cpp
   StaticExpression.cpp
   TypeResolution.cpp

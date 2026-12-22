@@ -171,7 +171,9 @@ def snapshots(cpp, rtl):
         prior = text[: match.start()].splitlines()[-1]
         group = re.search(r"begin : (\w+)", prior)
         if group:
-            count = int(re.search(r"\* \((\d+)\)", prior)[1])
+            bound = re.search(r"< \((?:(\d+)|\(1 \* \((\d+)\)\))\);", prior)
+            assert bound, prior
+            count = int(bound[1] or bound[2])
             paths = [f"dut.dut.{group[1]}[{i}].{match[1]}" for i in range(count)]
         else:
             paths = ["dut.dut." + match[1]]

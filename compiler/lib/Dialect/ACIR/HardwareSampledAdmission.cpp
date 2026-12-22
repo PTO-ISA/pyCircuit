@@ -6556,9 +6556,13 @@ verifyTransactionWiring(const HardwareAnalysis &analysis,
     for (Attribute raw : definition.getParameters()) {
       auto name = cast<DictionaryAttr>(raw).getAs<StringAttr>("name");
       auto found = bindings.integers.find(name.getValue());
-      if (found == bindings.integers.end() ||
-          (isa<StaticExprAttr>(found->second) &&
-           !analysis.isStaticEvaluable(found->second, bindings))) concrete = false;
+      if (found == bindings.integers.end()) {
+        concrete = false;
+      } else if (isa<StaticExprAttr>(found->second)) {
+        auto value = analysis.tryEvaluateStatic(found->second, bindings, module);
+        if (failed(value)) return failure();
+        concrete &= value->isResolved();
+      }
     }
     if (!concrete) continue;
     bool verified = false;

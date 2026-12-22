@@ -52,12 +52,10 @@ class Importer::StaticGraphBuilder {
     // lazily, once for all the loops and slots in this Module.
     if (!hardware)
       hardware.emplace(*imp.body);
-    if (!hardware->isStaticEvaluable(*expr, {}))
-      return error(site) << "static construction requires a closed Integer";
-    auto raw = hardware->evaluateStatic(*expr, {}, imp.body->getOperation());
+    auto raw = hardware->tryEvaluateStatic(*expr, {}, imp.body->getOperation());
     if (failed(raw))
       return failure();
-    auto value = dyn_cast<ac::MathIntAttr>(*raw);
+    auto value = dyn_cast<ac::MathIntAttr>(raw->value);
     if (!value)
       return error(site) << "static construction requires a closed Integer";
     return value;

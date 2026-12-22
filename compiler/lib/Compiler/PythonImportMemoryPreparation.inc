@@ -144,8 +144,11 @@ LogicalResult Importer::prepareMemoryBindings() {
         auto payloadBits = dyn_cast<ac::BitsType>(*payload);
         // Transaction Memory geometry is checked again for each linked
         // specialization. A generic payload carries its declared width.
-        if (!named || !payloadBits || payloadBits.getLiteralWidth() ||
-            analysis.isStaticEvaluable(payloadBits.getWidth(), {})) {
+        auto deferred = hasSymbolicBitsWidth(
+            analysis, named ? payloadBits : ac::BitsType(), body->getOperation());
+        if (failed(deferred))
+          return failure();
+        if (!*deferred) {
           auto width =
               analysis.getPackedWidth(*payload, {}, body->getOperation());
           if (failed(width))

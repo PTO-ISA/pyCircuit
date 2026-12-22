@@ -240,16 +240,16 @@ LogicalResult descend(HardwareEmitContext &context, Address &address,
     return failure();
   address.logical += "/" + raw.getValue().str();
   if (auto collection = dyn_cast<ac::CollectionOp>(allocation)) {
-    auto shape = context.analysis.resolveShape(collection.getShape(),
+    auto shape = context.analysis.getShapeInfo(collection.getShape(),
                                                address.bindings, collection);
     if (failed(shape))
       return failure();
-    uint64_t lane = 0;
-    for (auto [extent, index] : llvm::zip_equal(*shape, coordinates)) {
-      lane = lane * extent + index;
+    auto lane = (*shape)->ordinal(coordinates);
+    if (!lane)
+      return collection.emitOpError("invalid collection occurrence coordinates");
+    for (uint64_t index : coordinates)
       address.logical += "[" + std::to_string(index) + "]";
-    }
-    address.rtl += ".pyc_instances_" + *name + "[" + std::to_string(lane) + "]";
+    address.rtl += ".pyc_instances_" + *name + "[" + std::to_string(*lane) + "]";
   }
   address.rtl += ".pyc_instance_" + *name;
   if (ac::isQueueInstance(dyn_cast<ac::InstanceOp>(allocation)))

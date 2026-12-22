@@ -11,6 +11,7 @@
 #include "StructuredTransactionClosure.h"
 #include "StructuredValueUpdates.h"
 #include "pycircuit/Analysis/Common/DeclarationIndex.h"
+#include "pycircuit/Analysis/Common/FieldAnalysis.h"
 #include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
@@ -308,9 +309,11 @@ public:
   StructuredCloner(ModuleOp package, IRMapping &mapping,
                    const llvm::StringMap<Operation *> &modules,
                    const analysis::DeclarationIndex &declarations,
+                   analysis::FieldIndex &fieldIndex,
                    HierarchyMode hierarchy = HierarchyMode::Default)
       : package(package), context(package.getContext()), mapping(mapping),
-        modules(modules), declarations(declarations), hierarchy(hierarchy) {
+        modules(modules), declarations(declarations), fieldIndex(fieldIndex),
+        hierarchy(hierarchy) {
     captureBudget.setPhase("structured Method data captures");
   }
 
@@ -821,13 +824,11 @@ private:
                                   : ac::StructOp{};
         if (!declaration)
           return refuse();
-        auto declared = declaration.getFields();
-        auto field = llvm::find_if(declared, [&](Attribute entry) {
-          return cast<DictionaryAttr>(entry).get("name") == raw;
-        });
-        if (field == declared.end())
+        auto field = fieldIndex.lookup(declaration, dyn_cast<StringAttr>(raw),
+                                       load);
+        if (failed(field) || !*field)
           return refuse();
-        type = cast<DictionaryAttr>(*field).getAs<TypeAttr>("type").getValue();
+        type = (*field)->declaredType;
         OperationState state(load.getLoc(), ac::StructGetOp::getOperationName());
         state.addOperands(chain.back()->getResult(0));
         state.addTypes(type);
@@ -935,6 +936,7 @@ private:
   IRMapping &mapping;
   const llvm::StringMap<Operation *> &modules;
   const analysis::DeclarationIndex &declarations;
+  analysis::FieldIndex &fieldIndex;
   HierarchyMode hierarchy;
   // Reference formals of the module being cloned, by ordinal.
   struct ReferenceFormal { StringAttr name; FlatSymbolRefAttr target; };
@@ -1601,7 +1603,7 @@ private:
     if (emissionFailed_) return failure();
     IRMapping mapping;
     StructuredCloner cloner(*package_, mapping, modules_, emittedDeclarations_,
-                            hierarchy);
+                            emittedFields_, hierarchy);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
@@ -1634,7 +1636,7 @@ private:
         return failure();
     IRMapping mapping;
     StructuredCloner cloner(*package_, mapping, modules_, emittedDeclarations_,
-                            hierarchy);
+                            emittedFields_, hierarchy);
     OwningOpRef<ac::SourceModuleOp> queueStatus;
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
       auto captured = captureStructuredQueueStatus(module);
@@ -1959,6 +1961,7 @@ private:
   // Target declarations are complete before any module is projected. Keep
   // live package lookups for resources created while cloning definitions.
   analysis::DeclarationIndex emittedDeclarations_;
+  analysis::FieldIndex emittedFields_;
   llvm::StringMap<Operation *> storageImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
   DenseMap<Operation *, ArrayAttr> sourceSites_;

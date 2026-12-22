@@ -131,12 +131,8 @@ FailureOr<std::string> tableExpression(const TypedPlan &plan, OpResult result,
     return cpp + "::splat(" + args[0] + ")";
   if (auto index = dyn_cast<ac::TableIndexOp>(op)) {
     std::string parameters = cpp + "::kWidth";
-    for (Attribute dim : index.getShape()) {
-      auto extent = literalInteger(dim);
-      if (!extent || !*extent)
-        return index.emitOpError("expected positive concrete Table index extents");
-      parameters += ", " + std::to_string(*extent);
-    }
+    for (uint64_t extent : plan.indexShapes.at(index.getShape())->dimensions)
+      parameters += ", " + std::to_string(extent);
     return "gfsim::tableIndex<" + parameters + ">(" + target::join(args, ", ") + ")";
   }
   if (auto map = dyn_cast<ac::TableMapOp>(op))

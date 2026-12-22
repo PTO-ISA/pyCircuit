@@ -323,6 +323,7 @@ struct StructuredDefinition {
   llvm::SmallVector<StructuredAvailability> wireAvailability;
   llvm::SmallVector<StructuredAvailabilitySelect> availabilitySelects;
   llvm::SmallVector<StructuredFieldOutput> fieldOutputs;
+  /// In logical leaf order, parallel to the root FieldTree's sorted leaf IDs.
   llvm::DenseMap<mlir::Value, llvm::SmallVector<unsigned>> valueWires;
   std::optional<StructuredClocked> clocked;
   llvm::SmallVector<StructuredChildState> childStates;

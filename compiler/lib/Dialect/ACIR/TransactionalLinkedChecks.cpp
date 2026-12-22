@@ -1,8 +1,7 @@
 // The transactional closed-payload width verification (r8 review): the
 // enum/struct/table and symbolic-Bits payload width checks over one package
-// under an empty binding context. The shared packed-width core
-// (HardwarePackedWidth.cpp, this target) runs through the closed resolver
-// below. Both paths share Common's type queries without linking ACIRAnalysis.
+// under an empty binding context. The resolver below uses Common's type and
+// layout queries without linking ACIRAnalysis.
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Analysis/Common/DeclarationIndex.h"
 #include "pycircuit/Dialect/ACIR/HardwarePackedWidth.h"
@@ -40,25 +39,10 @@ public:
     return detail::resolveNominalEnum(
         type, site, [this](StringRef name) { return lookupDefinition(name); });
   }
-  FailureOr<Attribute> evaluateStatic(StaticExprAttr expression,
-                                      const HardwareBindings &bindings,
-                                      Operation *site) const override {
-    return detail::evaluateHardwareStatic(*this, expression, bindings, site);
-  }
-  FailureOr<uint64_t> getPackedWidth(Type type,
-                                     const HardwareBindings &bindings,
-                                     Operation *site) const override {
-    return detail::packedHardwareWidth(*this, type, bindings, site);
-  }
-  llvm::SmallVector<std::pair<Attribute, Operation *>> &
-  activeStatic() const override {
-    return active;
-  }
 
 private:
   mlir::ModuleOp package;
   analysis::DeclarationIndex symbols;
-  mutable llvm::SmallVector<std::pair<Attribute, Operation *>> active;
 };
 Type payload(Type type) {
   if (auto t = dyn_cast<PrimitiveType>(type)) return t.getPayload();
@@ -89,7 +73,7 @@ LogicalResult verifyTransactionalLinkedPackage(mlir::ModuleOp package) {
     HardwareBindings bindings;
     bindings.owner = isa<ModuleOp, ModuleImportOp>(site) ? site : site->getParentOfType<ModuleOp>().getOperation();
     if (bindings.owner && failed(detail::verifyHardwareTypeScope(type, bindings.owner))) return failure();
-    return success(succeeded(detail::packedHardwareWidth(resolver, type, bindings, site)));
+    return success(succeeded(resolver.getPackedWidth(type, bindings, site)));
   };
   auto fail = package.walk([&](Operation *op) {
     if (op == package.getOperation()) return WalkResult::advance();

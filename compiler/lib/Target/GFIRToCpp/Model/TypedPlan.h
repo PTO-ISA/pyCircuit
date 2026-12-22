@@ -49,6 +49,8 @@ struct TypedPlan {
   struct Credit { bool earlier = false, external = false; };
   llvm::DenseMap<mlir::Operation *, Credit> pushCredit;
   llvm::DenseMap<mlir::Type, TypeId> ids;
+  // Borrow shape-only results for table.index from the package analysis.
+  llvm::DenseMap<mlir::ArrayAttr, const analysis::TableShape *> indexShapes;
   std::vector<ValueType> types;
   unsigned popCapacity = 0;
   const std::string &type(mlir::Type t) const { return types.at(ids.at(t)).cpp; }
@@ -59,7 +61,8 @@ std::string identifier(llvm::StringRef name);
 gfir::VarOp stateForAccess(const gfir::StructuredDefinition &definition,
                            mlir::Operation *access);
 bool isTypeOrResource(mlir::Operation *operation);
-mlir::LogicalResult planTypedModel(CppModel &model);
+mlir::LogicalResult planTypedModel(CppModel &model,
+                                   const ac::HardwareAnalysis &hardware);
 std::string typedSupport(const TypedPlan &plan);
 struct ModuleFiles { std::string header, source; };
 mlir::FailureOr<ModuleFiles> emitScheduled(const CppModel &model, unsigned index);

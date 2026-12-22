@@ -45,16 +45,13 @@ Value constructedField(Value value, ac::StructGetOp projection,
   if (!create)
     return {};
   auto record = analysis.lookupStruct(create.getResult().getType());
-  for (auto [index, field] : llvm::enumerate(record.getFields())) {
-    if (cast<DictionaryAttr>(field).getAs<StringAttr>("name") !=
-        projection.getFieldAttr())
-      continue;
-    Value source = create.getValues()[index];
-    if (ac::areEquivalentHardwareTypes(source.getType(),
-                                       projection.getResult().getType()))
-      return source;
-    break;
-  }
+  auto field = analysis.lookupField(record, projection.getFieldAttr(), projection);
+  if (failed(field) || !*field || (*field)->ordinal >= create.getValues().size())
+    return {};
+  Value source = create.getValues()[(*field)->ordinal];
+  if (ac::areEquivalentHardwareTypes(source.getType(),
+                                     projection.getResult().getType()))
+    return source;
   return {};
 }
 

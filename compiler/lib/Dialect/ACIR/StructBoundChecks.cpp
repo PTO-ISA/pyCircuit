@@ -70,17 +70,16 @@ LogicalResult HardwareAnalysis::verifyStructOperation(
     auto declaration = lookupStruct(get.getValue().getType());
     if (!declaration)
       return get.emitOpError() << "cannot resolve nominal struct declaration";
-    for (Attribute raw : declaration.getFields()) {
-      auto field = cast<DictionaryAttr>(raw);
-      if (field.getAs<StringAttr>("name") != get.getFieldAttr())
-        continue;
-      if (!areEquivalentHardwareTypes(field.getAs<TypeAttr>("type").getValue(),
-                                      get.getResult().getType()))
-        return get.emitOpError() << "struct.get result type mismatch";
-      return success();
-    }
-    return get.emitOpError() << "unknown struct field '" << get.getField()
-                             << "'";
+    auto field = lookupField(declaration, get.getFieldAttr(), get);
+    if (failed(field))
+      return failure();
+    if (!*field)
+      return get.emitOpError() << "unknown struct field '" << get.getField()
+                               << "'";
+    if (!areEquivalentHardwareTypes((*field)->declaredType,
+                                    get.getResult().getType()))
+      return get.emitOpError() << "struct.get result type mismatch";
+    return success();
   }
   return operation->emitOpError() << "operation is not a struct-family check";
 }

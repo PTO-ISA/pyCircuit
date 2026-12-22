@@ -2,7 +2,6 @@
 #include "ExecutionProjection.h"
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
-#include "Dialect/ACIR/HardwareGrantProof.h"
 #include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceDeclarationContext.h"
 #include "SourceRuleWrites.h"
@@ -37,8 +36,10 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <variant>
 
 using namespace mlir;
@@ -404,8 +405,6 @@ std::string moduleName(DictionaryAttr owner) {
   }
   return result;
 }
-
-#include "PythonImportGrantProof.inc"
 
 struct LoopAdmissionSummary {
   uint64_t nodes = 0;
@@ -985,7 +984,6 @@ private:
   llvm::StringMap<CapturedEnumSyntax> enums;
   llvm::StringMap<ArrayAttr> structFields;
   llvm::StringMap<SmallVector<AstNode>> structDefaults;
-  std::unique_ptr<OwnerEnableProof> grantProof;
   TableQueryBudget queryBudget;
   // Nominal declarations are frozen before body emission. Successful
   // admissions belong to the exact source type and actual lexical Module.
@@ -1022,6 +1020,19 @@ private:
 };
 
 ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
+
+// Only a symbolic Bits width can defer a check until specialization.
+// Keep literal widths on the fast path and propagate invalid expressions.
+FailureOr<bool>
+hasSymbolicBitsWidth(const ac::HardwareAnalysis &analysis, ac::BitsType bits,
+                     Operation *site, const ac::HardwareBindings &bindings = {}) {
+  if (!bits || bits.getLiteralWidth())
+    return false;
+  auto width = analysis.tryEvaluateStatic(bits.getWidth(), bindings, site);
+  if (failed(width))
+    return failure();
+  return !width->isResolved();
+}
 
 #include "PythonImportAggregates.inc"
 #include "PythonImportAssignments.inc"
@@ -1105,10 +1116,10 @@ void Importer::remember(Value value, std::optional<ac::detail::ValueKind> kind,
       site = argument.getOwner()->getParentOp();
     ac::HardwareAnalysis analysis(*body);
     auto integer = bits ? bits.getLiteralWidth() : ac::MathIntAttr();
-    if (bits && !integer && analysis.isStaticEvaluable(bits.getWidth(), {})) {
-      auto width = analysis.evaluateStatic(bits.getWidth(), {}, site);
+    if (bits && !integer) {
+      auto width = analysis.tryEvaluateStatic(bits.getWidth(), {}, site);
       if (succeeded(width))
-        integer = dyn_cast<ac::MathIntAttr>(*width);
+        integer = dyn_cast<ac::MathIntAttr>(width->value);
     }
     if (integer) {
       llvm::APSInt amount(integer.getCanonicalValue());
@@ -2230,13 +2241,14 @@ LogicalResult Importer::stageEnums() {
       if (failed(expression))
         return failure();
       ac::HardwareAnalysis analysis(*body);
-      if (!analysis.isStaticEvaluable(*expression, {}))
-        return error()
-               << "enum width and codes require closed Integer expressions";
-      auto raw = analysis.evaluateStatic(*expression, {}, body->getOperation());
+      auto raw =
+          analysis.tryEvaluateStatic(*expression, {}, body->getOperation());
       if (failed(raw))
         return failure();
-      auto result = dyn_cast<ac::MathIntAttr>(*raw);
+      if (!raw->isResolved())
+        return error()
+               << "enum width and codes require closed Integer expressions";
+      auto result = dyn_cast<ac::MathIntAttr>(raw->value);
       if (!result)
         return error() << "enum width and codes require mathematical Integer, "
                           "never Boolean";
@@ -2394,12 +2406,12 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     if (failed(width))
       return failure();
     ac::HardwareAnalysis analysis(*body);
-    if (analysis.isStaticEvaluable(*width, {})) {
-      auto evaluated =
-          analysis.evaluateStatic(*width, {}, body->getOperation());
-      if (failed(evaluated))
-        return failure();
-      auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+    auto evaluated =
+        analysis.tryEvaluateStatic(*width, {}, body->getOperation());
+    if (failed(evaluated))
+      return failure();
+    if (evaluated->isResolved()) {
+      auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value);
       if (!integer)
         return error() << "bits width must be a static Integer";
       return Type(ac::BitsType::get(b.getContext(), integer));
@@ -2462,14 +2474,14 @@ FailureOr<Type> Importer::portType(const AstNode &node,
   if (failed(expression))
     return failure();
   ac::HardwareAnalysis analysis(*body);
-  if (!analysis.isStaticEvaluable(*expression, {}))
-    return error() << "integer port range requires a closed power-of-two bound "
-                      "or symbolic 1 << WIDTH";
   auto evaluated =
-      analysis.evaluateStatic(*expression, {}, body->getOperation());
+      analysis.tryEvaluateStatic(*expression, {}, body->getOperation());
   if (failed(evaluated))
     return failure();
-  auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+  if (!evaluated->isResolved())
+    return error() << "integer port range requires a closed power-of-two bound "
+                      "or symbolic 1 << WIDTH";
+  auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value);
   if (!integer)
     return error()
            << "integer port range bound must be an Integer, not Boolean";
@@ -3033,11 +3045,12 @@ FailureOr<Type> Importer::substitute(Type type, StringAttr owner,
   if (auto literal = bound.getLiteralWidth())
     return Type(ac::BitsType::get(b.getContext(), literal));
   ac::HardwareAnalysis analysis(*body);
-  if (analysis.isStaticEvaluable(bound.getWidth(), {})) {
-    auto width = analysis.evaluateStatic(bound.getWidth(), {}, body->getOperation());
-    if (failed(width))
-      return failure();
-    auto integer = dyn_cast<ac::MathIntAttr>(*width);
+  auto width =
+      analysis.tryEvaluateStatic(bound.getWidth(), {}, body->getOperation());
+  if (failed(width))
+    return failure();
+  if (width->isResolved()) {
+    auto integer = dyn_cast<ac::MathIntAttr>(width->value);
     if (!integer)
       return error() << "specialized Bits width requires a static Integer";
     return Type(ac::BitsType::get(b.getContext(), integer));
@@ -3320,13 +3333,11 @@ FailureOr<Value> Importer::expression(
     if (failed(expression))
       return std::nullopt;
     ac::HardwareAnalysis analysis(*body);
-    if (!analysis.isStaticEvaluable(*expression, {}))
-      return std::nullopt;
-    auto value = analysis.evaluateStatic(*expression, {},
-                                         at.getInsertionBlock()->getParentOp());
+    auto value = analysis.tryEvaluateStatic(
+        *expression, {}, at.getInsertionBlock()->getParentOp());
     if (failed(value))
       return std::nullopt;
-    auto integer = dyn_cast<ac::MathIntAttr>(*value);
+    auto integer = dyn_cast<ac::MathIntAttr>(value->value);
     return integer ? std::optional<llvm::APSInt>(
                          llvm::APSInt(integer.getCanonicalValue()))
                    : std::nullopt;
@@ -3338,10 +3349,8 @@ FailureOr<Value> Importer::expression(
         info.interval->lower.isNegative())
       return false;
     ac::HardwareAnalysis analysis(*body);
-    if (!analysis.isStaticEvaluable(constant.getValue(), {}))
-      return false;
-    auto result = analysis.evaluateStatic(constant.getValue(), {}, constant);
-    auto integer = succeeded(result) ? dyn_cast<ac::MathIntAttr>(*result)
+    auto result = analysis.tryEvaluateStatic(constant.getValue(), {}, constant);
+    auto integer = succeeded(result) ? dyn_cast<ac::MathIntAttr>(result->value)
                                      : ac::MathIntAttr();
     return integer && !llvm::APSInt(integer.getCanonicalValue()).isNegative();
   };
@@ -3386,33 +3395,28 @@ FailureOr<Value> Importer::expression(
       if (failed(lowered))
         return failure();
       expression = *lowered;
-      if (analysis.isStaticEvaluable(expression, {})) {
-        auto evaluated = analysis.evaluateStatic(
-            expression, {}, at.getInsertionBlock()->getParentOp());
-        if (failed(evaluated))
-          return failure();
-        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
-          known = llvm::APSInt(integer.getCanonicalValue());
-      }
+      auto evaluated = analysis.tryEvaluateStatic(
+          expression, {}, at.getInsertionBlock()->getParentOp());
+      if (failed(evaluated))
+        return failure();
+      if (auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value))
+        known = llvm::APSInt(integer.getCanonicalValue());
     }
     Type type;
     if (expected && !known)
       type = *expected;
     if (expected && known && !known->isNegative()) {
       auto hint = cast<ac::BitsType>(*expected);
-      auto width = hint.getLiteralWidth();
-      if (!width && !analysis.isStaticEvaluable(hint.getWidth(), {})) {
+      auto resolved = analysis.tryEvaluateStatic(
+          hint.getWidthSpec(), {}, at.getInsertionBlock()->getParentOp());
+      if (failed(resolved))
+        return failure();
+      if (!resolved->isResolved()) {
         // An unresolved parameter remains contextual; its default is not a
         // proof for all bindings. Mathematical consumers require later proof.
         type = *expected;
       } else {
-        if (!width) {
-          auto resolved = analysis.evaluateStatic(
-              hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
-          if (failed(resolved))
-            return failure();
-          width = dyn_cast<ac::MathIntAttr>(*resolved);
-        }
+        auto width = dyn_cast<ac::MathIntAttr>(resolved->value);
         if (!width)
           return error() << "integer literal hint requires an integer width";
         llvm::APSInt amount(width.getCanonicalValue());
@@ -5200,8 +5204,6 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
-  grantProof =
-      std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)
     if (failed(emitModule(decl)))
       return failure();

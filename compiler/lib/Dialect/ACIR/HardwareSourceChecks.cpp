@@ -59,16 +59,20 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
     pending.push_back({value, FieldPath(path.begin(), path.end())});
     return success();
   };
-  auto results = [&](Operation *operation) -> LogicalResult {
-    for (Value result : operation->getResults()) {
-      auto paths =
-          analysis.getFieldPaths(result.getType(), bindings, operation, debit);
-      if (failed(paths))
+  auto pushLeaves = [&](Value result, Operation *site) -> LogicalResult {
+    auto leaves = analysis.getLogicalLeaves(result.getType(), bindings, site, debit);
+    if (failed(leaves))
+      return failure();
+    // push charges each visited path and any copies retained by this walk.
+    for (const auto &path : (*leaves)->paths)
+      if (failed(push(result, path, site)))
         return failure();
-      for (const auto &path : *paths)
-        if (failed(push(result, path, operation)))
-          return failure();
-    }
+    return success();
+  };
+  auto results = [&](Operation *operation) -> LogicalResult {
+    for (Value result : operation->getResults())
+      if (failed(pushLeaves(result, operation)))
+        return failure();
     return success();
   };
   auto scan = definition.walk([&](Operation *operation) {
@@ -138,13 +142,8 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (unchanged)
         continue;
-      auto paths =
-          analysis.getFieldPaths(result.getType(), bindings, branch, debit);
-      if (failed(paths))
+      if (failed(pushLeaves(result, branch)))
         return failure();
-      for (const auto &path : *paths)
-        if (failed(push(result, path, branch)))
-          return failure();
     }
     return success();
   };
@@ -161,16 +160,19 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
     if (found == edges.end()) {
       SmallVector<ResultEdges, 0> described;
       for (Value result : operation->getResults()) {
-        auto paths = analysis.getFieldPaths(result.getType(), bindings,
-                                            operation, debit);
-        if (failed(paths))
+        auto leaves = analysis.getLogicalLeaves(result.getType(), bindings,
+                                                operation, debit);
+        if (failed(leaves))
           return failure();
-        for (const auto &path : *paths) {
+        for (const auto &path : (*leaves)->paths) {
+          if (failed(debit(Budget::add(1, path.size()), operation)))
+            return failure();
           auto dependencies =
               analysis.getDependencies(result, path, bindings, debit);
           if (failed(dependencies))
             return failure();
-          uint64_t storage = sizeof(ResultEdges);
+          uint64_t storage = Budget::add(
+              sizeof(ResultEdges), Budget::multiply(path.size(), sizeof(StringAttr)));
           for (const auto &endpoint : *dependencies)
             storage = Budget::add(
                 storage, Budget::add(sizeof(WireEndpoint),
@@ -260,19 +262,24 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
         for (Region &region : user->getRegions())
           for (Block &block : region)
             for (BlockArgument argument : block.getArguments()) {
-              auto paths = analysis.getFieldPaths(argument.getType(), bindings,
-                                                  user, debit);
-              if (failed(paths))
+              auto leaves = analysis.getLogicalLeaves(argument.getType(), bindings,
+                                                       user, debit);
+              if (failed(leaves))
                 return failure();
-              for (const auto &path : *paths) {
+              for (const auto &path : (*leaves)->paths) {
+                if (failed(debit(Budget::add(1, path.size()), user)))
+                  return failure();
                 auto dependencies =
                     analysis.getDependencies(argument, path, bindings, debit);
                 if (failed(dependencies))
                   return failure();
-                for (const auto &dependency : *dependencies)
+                for (const auto &dependency : *dependencies) {
+                  if (failed(debit(Budget::add(1, dependency.path.size()), user)))
+                    return failure();
                   if (dependency == endpoint &&
                       failed(push(argument, path, user)))
                     return failure();
+                }
               }
             }
         continue;

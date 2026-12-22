@@ -6,6 +6,7 @@
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -21,41 +22,33 @@ describeStateFields(const ac::HardwareAnalysis &hardware,
                     ac::detail::SourceCheckBudget &budget, Type type,
                     ArrayAttr fields, Operation *op) {
   StructuredWritePath path{fields, {}, 0, 0};
+  auto root = hardware.getLayout(type, {}, op);
+  if (failed(root))
+    return op->emitOpError("field path exceeds the supported packed width");
+  const auto *layout = *root;
   uint64_t low = 0;
   for (Attribute raw : fields) {
-    auto structure = dyn_cast<ac::StructType>(type);
-    auto declaration = structure ? hardware.lookupStruct(structure) : ac::StructOp();
-    if (!declaration)
+    if (!isa<ac::StructType>(layout->type))
       return op->emitOpError("field path requires a declared Struct at every step");
-    if (failed(budget.debit(declaration.getFields().size(), op)))
+    auto index = hardware.lookupField(
+        hardware.lookupStruct(cast<ac::StructType>(layout->type)),
+        dyn_cast<StringAttr>(raw), op,
+        [&](uint64_t work, Operation *site) { return budget.debit(work, site); });
+    if (failed(index))
       return failure();
-    Type selected;
-    uint64_t offset = 0;
-    for (Attribute item : llvm::reverse(declaration.getFields())) {
-      auto field = cast<DictionaryAttr>(item);
-      Type fieldType = field.getAs<TypeAttr>("type").getValue();
-      if (field.getAs<StringAttr>("name") == raw) {
-        selected = fieldType;
-        break;
-      }
-      auto width = hardware.getPackedWidth(fieldType, {}, op);
-      if (failed(width) || *width > std::numeric_limits<unsigned>::max() - offset)
-        return op->emitOpError("field path exceeds the supported packed width");
-      offset += *width;
-    }
-    if (!selected)
+    if (!*index)
       return op->emitOpError("field path names an undeclared Struct field");
-    if (offset > std::numeric_limits<unsigned>::max() - low)
+    const auto &field = layout->fields[(*index)->ordinal];
+    if (field.low > std::numeric_limits<unsigned>::max() - low)
       return op->emitOpError("field path exceeds the supported packed width");
-    low += offset;
-    type = selected;
-    path.types.push_back(type);
+    low += field.low;
+    path.types.push_back(field.declaredType);
+    layout = field.layout;
   }
-  auto width = hardware.getPackedWidth(type, {}, op);
-  if (failed(width) || *width > std::numeric_limits<unsigned>::max() - low)
+  if (layout->width > std::numeric_limits<unsigned>::max() - low)
     return op->emitOpError("field path exceeds the supported packed width");
   path.low = low;
-  path.width = *width;
+  path.width = layout->width;
   return path;
 }
 
@@ -91,12 +84,14 @@ LogicalResult verifyValueType(const ac::HardwareAnalysis &hardware, Type type,
   }
   if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(type))
     return site->emitOpError("clocked GFIR requires a closed hardware value type");
-  auto leaves = hardware.getLeaves(type, {}, site);
-  if (failed(leaves))
+  auto layout = hardware.getLayout(type, {}, site);
+  if (failed(layout))
     return failure();
-  if (leaves->empty() || llvm::any_of(*leaves, [](const ac::PackedLeaf &leaf) {
-        return !isStructuredLeaf(leaf.type) || leaf.width == 0 ||
-               leaf.width > std::numeric_limits<unsigned>::max() - leaf.low;
+  if ((*layout)->width > std::numeric_limits<unsigned>::max())
+    return site->emitOpError("clocked GFIR value has an unsupported layout");
+  auto leaves = (*layout)->getLeaves();
+  if (leaves.empty() || llvm::any_of(leaves, [](const ac::PackedLeaf &leaf) {
+        return !isStructuredLeaf(leaf.type) || leaf.width == 0;
       }))
     return site->emitOpError("clocked GFIR value has an unsupported layout");
   return success();

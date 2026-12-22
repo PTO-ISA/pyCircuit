@@ -259,8 +259,9 @@ LogicalResult verifySourceTemplateType(
     // dependencies may defer evaluation; closed subexpressions still diagnose
     // invalid computation before a provider is published.
     if (depth > 128) return site->emitOpError() << "excessive static layout expression";
-    if (analysis.isStaticEvaluable(value, bindings))
-      return success(succeeded(analysis.evaluateStatic(value, bindings, site)));
+    auto result = analysis.tryEvaluateStatic(value, bindings, site);
+    if (failed(result)) return failure();
+    if (result->isResolved()) return success();
     auto tree = value.getTree();
     if (auto type = tree.getAs<TypeAttr>("type"))
       if (failed(check(type.getValue(), depth + 1))) return failure();
@@ -290,15 +291,17 @@ LogicalResult verifySourceTemplateType(
     if (failed(resolved)) return failure();
     Type value = *resolved;
     if (auto bits = dyn_cast<BitsType>(value)) {
-      if (!analysis.isStaticEvaluable(bits.getWidthSpec(), bindings)) {
+      if (!bits.getLiteralWidth()) {
         closed = false;
         return success();
       }
     } else if (auto table = dyn_cast<TableType>(value)) {
       // ResolveType checks closed axes even when another axis is symbolic.
-      if (!analysis.isStaticEvaluable(table.getShape(), bindings)) closed = false;
+      auto shapeClosed = analysis.areStaticsResolved(table.getShape(), bindings, site);
+      if (failed(shapeClosed)) return failure();
+      if (!*shapeClosed) closed = false;
       if (failed(check(table.getElementType(), depth + 1))) return failure();
-      if (!analysis.isStaticEvaluable(table.getShape(), bindings)) return success();
+      if (!*shapeClosed) return success();
       if (failed(analysis.getTableSize(table, bindings, site))) return failure();
       // An unresolved element makes the aggregate a declaration-only type.
       if (!closed) return success();

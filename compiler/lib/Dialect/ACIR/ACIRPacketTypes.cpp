@@ -1,3 +1,4 @@
+#include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -29,6 +30,18 @@ bool isPositive(MathIntAttr integer) {
 namespace acir::ac {
 
 namespace detail {
+FailureOr<uint64_t> appendTableExtent(MathIntAttr value, uint64_t &product,
+                                      EmitError error) {
+  llvm::APSInt n(value.getCanonicalValue());
+  if (n.isNegative() || n.isZero() || n.getActiveBits() > 63)
+    return error() << "table extent must be positive and fit signed 64 bits";
+  uint64_t extent = n.getZExtValue();
+  if (product > uint64_t(std::numeric_limits<int64_t>::max()) / extent)
+    return error() << "table element count exceeds signed 64 bits";
+  product *= extent;
+  return extent;
+}
+
 LogicalResult shapeSchema(ArrayAttr shape,
                           function_ref<InFlightDiagnostic()> error) {
   if (!shape || shape.empty())
@@ -41,15 +54,8 @@ LogicalResult shapeSchema(ArrayAttr shape,
     auto tree = expr.getTree();
     auto value = tree.getAs<DictionaryAttr>("value");
     auto literal = value ? value.getAs<MathIntAttr>("value") : MathIntAttr();
-    if (!literal)
-      continue;
-    llvm::APSInt n(literal.getCanonicalValue());
-    if (n.isNegative() || n.isZero() || n.getActiveBits() > 63)
-      return error() << "table extent must be positive and fit signed 64 bits";
-    if (product >
-        uint64_t(std::numeric_limits<int64_t>::max()) / n.getZExtValue())
-      return error() << "table element count exceeds signed 64 bits";
-    product *= n.getZExtValue();
+    if (literal && failed(appendTableExtent(literal, product, error)))
+      return failure();
   }
   return success();
 }
