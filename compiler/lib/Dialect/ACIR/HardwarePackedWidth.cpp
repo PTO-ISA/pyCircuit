@@ -1,12 +1,7 @@
-// The shared packed-width core (r8 review): the static-expression
-// substitution/evaluable/evaluation machinery, the hardware type resolution,
-// the table shape grammar and the packed-layout walk moved verbatim out of
-// HardwareAnalysis.cpp and CollectionAnalysis.cpp behind the
-// PackedWidthResolver interface. HardwareAnalysis delegates its binding-aware
-// members here, and the transactional closed-payload verifier (a dialect TU)
-// runs the same core under an empty binding context — one semantic authority
-// for nominal widths, recursion cycle detection and the overflow texts.
+// Bridge the package's declaration and layout queries to the shared type and
+// expression analysis. Both staged and closed-payload checks use this walk.
 #include "pycircuit/Dialect/ACIR/HardwarePackedWidth.h"
+#include "pycircuit/Analysis/Common/StaticExpression.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceValueSemantics.h"
 #include "mlir/IR/Builders.h"
@@ -212,10 +207,10 @@ LogicalResult visitPackedLayout(const PackedWidthResolver &resolver, Type type,
                                 Operation *site, llvm::DenseSet<Type> &active,
                                 SmallVector<PackedLeaf> *leaves, FieldPath path,
                                 uint64_t &low) {
-  auto resolved = resolver.resolveType(type, bindings, site);
+  auto resolved = resolver.getResolvedType(type, bindings, site);
   if (failed(resolved))
     return failure();
-  type = *resolved;
+  type = resolved->canonicalType;
   if (!active.insert(type).second)
     return site->emitOpError() << "recursive packed struct layout";
   llvm::scope_exit cleanup([&] { active.erase(type); });
@@ -233,26 +228,25 @@ LogicalResult visitPackedLayout(const PackedWidthResolver &resolver, Type type,
     if (failed(naturalWidth))
       return failure();
     width = *naturalWidth;
-  } else if (auto enumeration = dyn_cast<EnumType>(type)) {
-    auto definition = resolver.resolveEnum(enumeration, site);
-    if (failed(definition))
-      return failure();
-    width = definition->width;
+  } else if (isa<EnumType>(type)) {
+    // Resolution already checked the encoding, members and finite width.
+    auto declaration = cast<EnumOp>(resolved->declaration);
+    width = llvm::APSInt(declaration.getWidthAttr().getCanonicalValue())
+                .getZExtValue();
   } else if (auto table = dyn_cast<TableType>(type)) {
-    auto count = hardwareTableSize(resolver, table, bindings, site);
-    if (failed(count))
+    auto shape = resolveHardwareShape(resolver, table.getShape(), bindings, site);
+    if (failed(shape))
       return failure();
+    uint64_t count = shapeProduct(*shape);
     uint64_t elementWidth = 0;
     if (failed(visitPackedLayout(resolver, table.getElementType(), bindings,
                                site, active, nullptr, {}, elementWidth)))
       return failure();
-    if (elementWidth > std::numeric_limits<uint64_t>::max() / *count)
+    if (elementWidth > std::numeric_limits<uint64_t>::max() / count)
       return site->emitOpError() << "table packed width overflow";
-    width = *count * elementWidth;
-  } else if (auto record = dyn_cast<StructType>(type)) {
-    auto declaration = resolver.lookupStruct(record);
-    if (!declaration)
-      return failure();
+    width = count * elementWidth;
+  } else if (isa<StructType>(type)) {
+    auto declaration = cast<StructOp>(resolved->declaration);
     // Walking backward gives field zero the most significant packed position.
     for (Attribute raw : llvm::reverse(declaration.getFields())) {
       auto field = dyn_cast<DictionaryAttr>(raw);
@@ -305,96 +299,34 @@ bool hardwareStaticEvaluable(Attribute attribute,
   return evaluable(attribute, bindings, active, resolver);
 }
 FailureOr<Attribute>
+normalizeHardwareStatic(const PackedWidthResolver &resolver,
+                        StaticExprAttr expression,
+                        const HardwareBindings &bindings, Operation *site) {
+  auto width = [&](Type type) -> FailureOr<analysis::StaticWidth> {
+    auto resolved = resolver.getResolvedType(type, bindings, site);
+    if (failed(resolved))
+      return failure();
+    if (resolved->state == analysis::ResolutionState::Symbolic)
+      return analysis::StaticWidth(resolved->canonicalType);
+    auto size = resolver.getPackedWidth(type, bindings, site);
+    if (failed(size))
+      return failure();
+    return analysis::StaticWidth(*size);
+  };
+  return analysis::normalizeStaticExpr(expression, bindings, site,
+                                       resolver.activeStatic(), width);
+}
+
+FailureOr<Attribute>
 evaluateHardwareStatic(const PackedWidthResolver &resolver,
                        StaticExprAttr expression,
                        const HardwareBindings &bindings, Operation *site) {
-  expression = cast<StaticExprAttr>(substitute(expression, bindings));
-  auto key = std::make_pair(Attribute(expression), bindings.owner);
-  auto &active = resolver.activeStatic();
-  if (llvm::is_contained(active, key))
-    return site->emitOpError() << "cyclic demanded hardware static expression";
-  active.push_back(key);
-  llvm::scope_exit cleanup([&] { active.pop_back(); });
-  auto tree = expression.getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  if (!kind)
-    return site->emitOpError() << "static expression requires kind";
-  StringRef tag = kind.getValue();
-  if (tag == "reference") {
-    auto ref = tree.getAs<DictionaryAttr>("ref");
-    auto owner = ref ? ref.getAs<FlatSymbolRefAttr>("owner") : FlatSymbolRefAttr();
-    auto name = ref ? ref.getAs<StringAttr>("name") : StringAttr();
-    if (!bindings.owner || !owner || !name ||
-        owner.getValue() != SymbolTable::getSymbolName(bindings.owner).getValue() ||
-        !bindings.integers.contains(name.getValue()))
-      return site->emitOpError() << "unresolved hardware static expression";
-    // Follow only explicit bindings. The active expression guard rejects cycles;
-    // no declaration default or source-local alias becomes a static fact.
-    return evaluateHardwareStatic(resolver, expression, bindings, site);
-  }
-  if (tag == "literal") {
-    auto value = tree.getAs<DictionaryAttr>("value");
-    auto result = value ? value.get("value") : Attribute();
-    if (isa_and_nonnull<MathIntAttr, BoolAttr>(result))
-      return result;
-    return site->emitOpError()
-           << "hardware static literal requires integer or bool";
-  }
-  if (tag == "type_width") {
-    auto type = tree.getAs<TypeAttr>("type");
-    if (!type)
-      return site->emitOpError() << "type_width requires hardware type";
-    auto width = resolver.getPackedWidth(type.getValue(), bindings, site);
-    if (failed(width))
-      return failure();
-    return Attribute(MathIntAttr::get(
-        site->getContext(), llvm::APSInt(llvm::APInt(65, *width), false)));
-  }
-  if (tag == "select") {
-    auto condition =
-        evaluateHardwareStatic(resolver, tree.getAs<StaticExprAttr>("condition"),
-                               bindings, site);
-    if (failed(condition))
-      return failure();
-    auto boolean = dyn_cast<BoolAttr>(*condition);
-    if (!boolean)
-      return site->emitOpError() << "static select requires bool condition";
-    return evaluateHardwareStatic(
-        resolver, tree.getAs<StaticExprAttr>(boolean.getValue() ? "yes" : "no"),
-        bindings, site);
-  }
-  if (tag != "unary" && tag != "binary")
-    return site->emitOpError() << "unresolved hardware static expression";
-  auto opcode =
-      detail::parseValueOpcode(tree.getAs<StringAttr>("operator").getValue());
-  if (!opcode)
-    return site->emitOpError() << "unknown static operator";
-  auto info = detail::getValueOpcodeInfo(*opcode);
-  auto lhs = evaluateHardwareStatic(
-      resolver, tree.getAs<StaticExprAttr>(tag == "unary" ? "operand" : "lhs"),
-      bindings, site);
-  if (failed(lhs))
+  auto value = normalizeHardwareStatic(resolver, expression, bindings, site);
+  if (failed(value))
     return failure();
-  if (info.evaluation != detail::ValueEvaluation::Strict) {
-    auto boolean = dyn_cast<BoolAttr>(*lhs);
-    if (!boolean)
-      return site->emitOpError() << "static boolean operator requires bool";
-    if ((info.evaluation == detail::ValueEvaluation::AndShortCircuit &&
-         !boolean.getValue()) ||
-        (info.evaluation == detail::ValueEvaluation::OrShortCircuit &&
-         boolean.getValue()))
-      return *lhs;
-  }
-  SmallVector<Attribute> operands{*lhs};
-  if (tag == "binary") {
-    auto rhs = evaluateHardwareStatic(
-        resolver, tree.getAs<StaticExprAttr>("rhs"), bindings, site);
-    if (failed(rhs))
-      return failure();
-    operands.push_back(*rhs);
-  }
-  return detail::evaluateValue(*opcode, operands,
-                               [&] { return site->emitOpError(); });
+  if (isa<StaticExprAttr>(*value))
+    return site->emitOpError("unresolved hardware static expression");
+  return value;
 }
 FailureOr<EnumDefinitionView>
 resolveNominalEnum(EnumType type, Operation *site,
@@ -406,123 +338,42 @@ resolveNominalEnum(EnumType type, Operation *site,
                                << type.getName().getValue() << "'";
   return validateEnumDeclaration(declaration, site);
 }
-// Resolution keeps whichever provenance fields the input carries.
-static StaticExprAttr resolvedLiteral(StaticExprAttr expression,
-                                      Attribute value) {
-  auto tree = expression.getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  auto origin = tree.get("origin");
-  auto location = tree.get("location");
-  auto container = tree.getAs<DictionaryAttr>("value");
-  auto valueKind =
-      container ? container.getAs<StringAttr>("kind") : StringAttr();
-  size_t literalFields = 2 + (origin ? 1 : 0) + (location ? 1 : 0);
-  if (tree.size() == literalFields && kind && kind.getValue() == "literal" &&
-      container && container.size() == 2 && valueKind &&
-      valueKind.getValue() == "integer" && container.get("value") == value)
-    return expression;
-
-  Builder builder(expression.getContext());
-  NamedAttrList literal;
-  literal.append("kind", builder.getStringAttr("literal"));
-  if (origin)
-    literal.append("origin", origin);
-  if (location)
-    literal.append("location", location);
-  literal.append("value",
-                 builder.getDictionaryAttr({
-                     builder.getNamedAttr("kind", builder.getStringAttr("integer")),
-                     builder.getNamedAttr("value", value)}));
-  return StaticExprAttr::get(expression.getContext(),
-                             literal.getDictionary(expression.getContext()));
-}
-FailureOr<Type> resolveHardwareType(const PackedWidthResolver &resolver,
-                                    Type type, const HardwareBindings &bindings,
-                                    Operation *site) {
-  if (auto table = dyn_cast<TableType>(type)) {
-    SmallVector<Attribute> shape;
-    bool unchanged = true;
-    for (auto raw : table.getShape()) {
-      auto expr = dyn_cast<StaticExprAttr>(raw);
-      if (!expr)
-        return site->emitOpError() << "table extent requires StaticExpr";
-      expr = cast<StaticExprAttr>(substitute(expr, bindings));
-      if (hardwareStaticEvaluable(expr, bindings, resolver)) {
-        auto value = resolver.evaluateStatic(expr, bindings, site);
-        if (failed(value) || failed(naturalHardwareStatic(*value, site, true)))
-          return failure();
-        expr = resolvedLiteral(expr, *value);
-      }
-      unchanged &= expr == raw;
-      shape.push_back(expr);
-    }
-    auto element = resolveHardwareType(resolver, table.getElementType(),
-                                       bindings, site);
-    if (failed(element))
-      return failure();
-    // Returning the incoming type keeps pointer identity stable for the
-    // downstream DenseMap caches; resolve every element before reusing it.
-    if (unchanged && *element == table.getElementType())
-      return type;
-    return Type(TableType::get(
-        type.getContext(), ArrayAttr::get(type.getContext(), shape), *element));
-  }
-  if (isa<TypeParamType>(type)) {
-    SmallVector<Type> aliases;
-    while (auto formal = dyn_cast<TypeParamType>(type)) {
-      auto owner = resolver.lookupDefinition(formal.getOwner().getValue());
+FailureOr<analysis::ResolvedType> PackedWidthResolver::getResolvedType(
+    Type type, const HardwareBindings &bindings, Operation *site) const {
+  auto declaration = [&](Type input) -> FailureOr<Operation *> {
+    if (auto formal = dyn_cast<TypeParamType>(input)) {
+      auto *owner = lookupDefinition(formal.getOwner().getValue());
       auto names = owner ? owner->getAttrOfType<ArrayAttr>("type_parameters")
                          : ArrayAttr();
       if (!names || !llvm::is_contained(names, Attribute(formal.getName())))
-        return site->emitOpError() << "unknown hardware type parameter";
-      if (owner != bindings.owner)
-        return type;
-      if (llvm::is_contained(aliases, type))
-        return site->emitOpError() << "cyclic type parameter binding";
-      aliases.push_back(type);
-      auto found = bindings.types.find(formal.getName().getValue());
-      if (found == bindings.types.end())
-        return type;
-      if (!isa<BitsType, StructType, EnumType, TableType, TypeParamType>(found->second))
-        return site->emitOpError()
-               << "hardware type parameter requires a finite hardware binding";
-      type = found->second;
+        return site->emitOpError("unknown hardware type parameter");
+      return owner;
     }
-    if (auto enumeration = dyn_cast<EnumType>(type))
-      if (failed(resolver.resolveEnum(enumeration, site)))
-        return failure();
-    return type;
-  }
-  if (auto bits = dyn_cast<BitsType>(type)) {
-    if (auto integer = bits.getLiteralWidth()) {
-      if (failed(naturalHardwareStatic(integer, site, true)))
-        return failure();
-      return type;
+    if (auto record = dyn_cast<StructType>(input)) {
+      auto decl = lookupStruct(record);
+      if (!decl)
+        return site->emitOpError("unresolved nominal hardware struct");
+      return decl.getOperation();
     }
-    auto width = cast<StaticExprAttr>(substitute(bits.getWidth(), bindings));
-    if (hardwareStaticEvaluable(width, bindings, resolver)) {
-      auto value = resolver.evaluateStatic(width, bindings, site);
-      if (failed(value) || failed(naturalHardwareStatic(*value, site, true)))
-        return failure();
-      width = resolvedLiteral(width, *value);
-    }
-    if (width == bits.getWidth())
-      return type;
-    return Type(BitsType::get(type.getContext(), width));
-  }
-  if (auto record = dyn_cast<StructType>(type)) {
-    if (!resolver.lookupStruct(record))
-      return site->emitOpError() << "unresolved nominal hardware struct";
-    return type;
-  }
-  if (auto enumeration = dyn_cast<EnumType>(type)) {
-    if (failed(resolver.resolveEnum(enumeration, site)))
+    auto checked = resolveEnum(cast<EnumType>(input), site);
+    if (failed(checked))
       return failure();
-    return type;
-  }
-  return site->emitOpError()
-         << "expected bits, packed struct, enum or declared type parameter";
+    return checked->declaration;
+  };
+  auto normalize = [&](StaticExprAttr expr) {
+    return normalizeHardwareStatic(*this, expr, bindings, site);
+  };
+  return types.get(type, bindings, site, {declaration, normalize});
 }
+
+FailureOr<Type> PackedWidthResolver::resolveType(
+    Type type, const HardwareBindings &bindings, Operation *site) const {
+  auto resolved = getResolvedType(type, bindings, site);
+  if (failed(resolved))
+    return failure();
+  return resolved->canonicalType;
+}
+
 FailureOr<SmallVector<uint64_t>>
 resolveHardwareShape(const PackedWidthResolver &resolver, ArrayAttr shape,
                      const HardwareBindings &bindings, Operation *site) {
@@ -559,7 +410,7 @@ uint64_t shapeProduct(ArrayRef<uint64_t> shape) {
 FailureOr<SmallVector<uint64_t>>
 hardwareTableShape(const PackedWidthResolver &resolver, TableType table,
                    const HardwareBindings &bindings, Operation *site) {
-  auto resolved = resolveHardwareType(resolver, table, bindings, site);
+  auto resolved = resolver.resolveType(table, bindings, site);
   if (failed(resolved))
     return failure();
   return resolveHardwareShape(resolver, cast<TableType>(*resolved).getShape(),
@@ -577,13 +428,10 @@ FailureOr<uint64_t> hardwareTableSize(const PackedWidthResolver &resolver,
 FailureOr<SmallVector<PackedLeaf>>
 collectPackedLeaves(const PackedWidthResolver &resolver, Type type,
                     const HardwareBindings &bindings, Operation *site) {
-  auto rootType = resolveHardwareType(resolver, type, bindings, site);
-  if (failed(rootType))
-    return failure();
   SmallVector<PackedLeaf> leaves;
   llvm::DenseSet<Type> active;
   uint64_t width = 0;
-  if (failed(visitPackedLayout(resolver, *rootType, bindings, site, active,
+  if (failed(visitPackedLayout(resolver, type, bindings, site, active,
                                &leaves, {}, width)))
     return failure();
   std::reverse(leaves.begin(), leaves.end());

@@ -71,6 +71,13 @@ target_link_libraries(ACIRCoreStandaloneTests PRIVATE
 add_test(NAME ACIRCoreStandaloneTests COMMAND ACIRCoreStandaloneTests)
 set_tests_properties(ACIRCoreStandaloneTests PROPERTIES LABELS "api;gate;nightly")
 
+# Common must link without operation verifiers, staged analysis or a backend.
+add_executable(AnalysisCommonStandaloneTests ParameterBindingTest.cpp)
+target_link_libraries(AnalysisCommonStandaloneTests PRIVATE
+  "$<LINK_LIBRARY:WHOLE_ARCHIVE,PycircuitAnalysisCommon>" GTest::gtest_main)
+add_test(NAME AnalysisCommonStandaloneTests COMMAND AnalysisCommonStandaloneTests)
+set_tests_properties(AnalysisCommonStandaloneTests PROPERTIES LABELS "api;gate;nightly")
+
 # Final package validation must remain independent of GFIR and codegen.
 add_executable(HWIRValidationStandaloneTests LayerProbesTest.cpp)
 target_compile_definitions(HWIRValidationStandaloneTests PRIVATE
@@ -155,7 +162,8 @@ add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
-add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp)
+add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp
+    StaticExpressionTest.cpp)
 add_acir_api_test(ACIRSourceIdentifierTests SourceIdentifierTest.cpp SourceIdentifierOracleTest.cpp
   SourceIdentityContractsTest.cpp)
 target_link_libraries(ACIRSourceIdentifierTests PRIVATE Threads::Threads)
@@ -267,7 +275,7 @@ add_custom_target(check-pycircuit
     ACIRWorkExecutorTests
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
-    HWIRValidationStandaloneTests
+    AnalysisCommonStandaloneTests HWIRValidationStandaloneTests
     ACIRAdmissionContractsTests ACIRAvailabilityContractsTests
     ACIRQueueContractsTests ACIRPrimitiveContractsTests
     ACIRClockContractsTests ACIRWidthContractsTests

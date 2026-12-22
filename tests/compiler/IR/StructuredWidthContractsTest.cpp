@@ -167,7 +167,7 @@ module attributes {ac.stage = "final"} {
                                 ArrayRef<NamedAttribute> fields) {
     auto origin = b.getDictionaryAttr({
         b.getNamedAttr("site", b.getDictionaryAttr({
-            b.getNamedAttr("definition", module.getSymNameAttr()),
+            b.getNamedAttr("definition", FlatSymbolRefAttr::get(module.getSymNameAttr())),
             b.getNamedAttr("ast_path", b.getArrayAttr({}))})),
         b.getNamedAttr("expansion", b.getArrayAttr({}))});
     auto location = b.getDictionaryAttr({
@@ -204,7 +204,7 @@ module attributes {ac.stage = "final"} {
   ac::StaticExprAttr unbound() {
     return expression("reference", {b.getNamedAttr("ref", b.getDictionaryAttr({
         b.getNamedAttr("kind", b.getStringAttr("parameter")),
-        b.getNamedAttr("owner", module.getSymNameAttr()),
+        b.getNamedAttr("owner", FlatSymbolRefAttr::get(module.getSymNameAttr())),
         b.getNamedAttr("name", b.getStringAttr("D"))}))});
   }
   FailureOr<Attribute> evaluate(ac::StaticExprAttr value) {

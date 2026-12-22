@@ -74,6 +74,7 @@ std::string compactJson(const llvm::json::Value &value) {
 struct Builder {
   mlir::ModuleOp package;
   const gfir::StructuredProgram &program;
+  const analysis::DeclarationIndex &declarations;
   CppModel model;
   llvm::SmallPtrSet<Operation *, 8> clocked;
 
@@ -87,7 +88,7 @@ struct Builder {
 
 LogicalResult Builder::run() {
   model.sourceSites = package->getAttrOfType<ArrayAttr>("ac.source_sites");
-  model.hierarchy = std::make_shared<TypedPlan>(program);
+  model.hierarchy = std::make_shared<TypedPlan>(program, declarations);
   for (const auto &definition : program.definitions)
     if (definition.clocked)
       clocked.insert(definition.module);
@@ -343,7 +344,7 @@ LogicalResult Builder::recordObservation(Operation *op, Module &module,
 }
 
 LogicalResult Builder::planModules() {
-  if (failed(planTypedModel(package, model)))
+  if (failed(planTypedModel(model)))
     return failure();
   for (auto &module : model.modules) {
     for (Rule &rule : module.rules) {
@@ -374,10 +375,11 @@ LogicalResult Builder::planModules() {
 
 } // namespace
 
-FailureOr<CppModel> buildCppModel(mlir::ModuleOp package,
+FailureOr<CppModel> buildCppModel(const ac::HardwareAnalysis &hardware,
                                   const gfir::StructuredProgram &program,
                                   bool staticLoopReuse) {
-  Builder builder{package, program, {}, {}};
+  Builder builder{hardware.getPackage(), program, hardware.getDeclarations(),
+                  {}, {}};
   builder.model.staticLoopReuse = staticLoopReuse;
   if (failed(builder.run()))
     return failure();

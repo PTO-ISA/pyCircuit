@@ -5,7 +5,6 @@
 // members after the IX reroute severed the native staged calls
 // (CollectionLocalVerifies.cpp keeps only local grammar).
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
-#include "AnalysisResolver.h"
 #include "ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 
@@ -14,24 +13,6 @@ using namespace mlir;
 namespace acir::ac {
 namespace {
 
-Attribute semantic(Attribute attr) {
-  if (auto expr = dyn_cast_or_null<StaticExprAttr>(attr))
-    return semantic(expr.getTree());
-  if (auto dict = dyn_cast_or_null<DictionaryAttr>(attr)) {
-    NamedAttrList fields;
-    for (auto field : dict)
-      if (field.getName() != "origin" && field.getName() != "location")
-        fields.append(field.getName(), semantic(field.getValue()));
-    return fields.getDictionary(attr.getContext());
-  }
-  if (auto array = dyn_cast_or_null<ArrayAttr>(attr)) {
-    SmallVector<Attribute> out;
-    for (auto item : array)
-      out.push_back(semantic(item));
-    return ArrayAttr::get(attr.getContext(), out);
-  }
-  return attr;
-}
 bool equivalentTypes(TypeRange lhs, TypeRange rhs) {
   if (lhs.size() != rhs.size())
     return false;
@@ -284,18 +265,15 @@ viewShape(const HardwareAnalysis &a, StringRef kind, DictionaryAttr p,
 
 FailureOr<SmallVector<uint64_t>> HardwareAnalysis::resolveShape(
     ArrayAttr shape, const HardwareBindings &bindings, Operation *site) const {
-  return detail::resolveHardwareShape(AnalysisResolver(*this), shape, bindings,
-                                      site);
+  return detail::resolveHardwareShape(*this, shape, bindings, site);
 }
 FailureOr<SmallVector<uint64_t>> HardwareAnalysis::getTableShape(
     TableType table, const HardwareBindings &bindings, Operation *site) const {
-  return detail::hardwareTableShape(AnalysisResolver(*this), table, bindings,
-                                    site);
+  return detail::hardwareTableShape(*this, table, bindings, site);
 }
 FailureOr<uint64_t> HardwareAnalysis::getTableSize(
     TableType table, const HardwareBindings &bindings, Operation *site) const {
-  return detail::hardwareTableSize(AnalysisResolver(*this), table, bindings,
-                                   site);
+  return detail::hardwareTableSize(*this, table, bindings, site);
 }
 FailureOr<uint64_t>
 HardwareAnalysis::getViewSourceOrdinal(TableViewOp view, uint64_t ordinal,
@@ -411,9 +389,8 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     auto x = type(a), y = type(b);
     if (failed(x) || failed(y))
       return failure();
-    return areEquivalentHardwareTypes(*x, *y)
-               ? success()
-               : LogicalResult(error() << "table payload type mismatch");
+    return *x == *y ? success()
+                    : LogicalResult(error() << "table payload type mismatch");
   };
   auto shape = [&](ArrayAttr s) -> LogicalResult {
     if (failed(detail::shapeSchema(s, error)))
@@ -421,19 +398,6 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     if (requireResolved || isStaticEvaluable(s, bindings))
       return success(succeeded(resolveShape(s, bindings, op)));
     return success();
-  };
-  auto sameShape = [&](ArrayAttr a, ArrayAttr b) -> LogicalResult {
-    if (failed(shape(a)) || failed(shape(b)))
-      return failure();
-    if (isStaticEvaluable(a, bindings) && isStaticEvaluable(b, bindings)) {
-      auto x = resolveShape(a, bindings, op), y = resolveShape(b, bindings, op);
-      if (failed(x) || failed(y))
-        return failure();
-      if (*x == *y)
-        return success();
-    } else if (semantic(a) == semantic(b))
-      return success();
-    return error() << "table shapes must match";
   };
   auto width = [&](BitsType t, uint64_t expected) -> LogicalResult {
     if (!requireResolved && !isStaticEvaluable(t.getWidthSpec(), bindings))
@@ -532,14 +496,31 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
   } else if (auto map = dyn_cast<TableMapOp>(op)) {
     if (failed(shape(map.getShape())) || map.getResults().empty())
       return error() << "table.map requires shape and at least one result";
-    for (Value v : map.getTables())
-      if (failed(sameShape(cast<TableType>(v.getType()).getShape(),
-                           map.getShape())))
-        return failure();
-    for (Value v : map.getResults())
-      if (failed(sameShape(cast<TableType>(v.getType()).getShape(),
-                           map.getShape())))
-        return failure();
+    // All three sets of shapes have passed schema and required extent checks.
+    // A map has no element type of its own, so compare normalized extents.
+    auto normalizeShape = [&](ArrayAttr dims) -> FailureOr<ArrayAttr> {
+      SmallVector<Attribute> values;
+      for (Attribute dim : dims) {
+        auto value = detail::normalizeHardwareStatic(
+            *this, cast<StaticExprAttr>(dim), bindings, op);
+        if (failed(value))
+          return failure();
+        values.push_back(*value);
+      }
+      return ArrayAttr::get(op->getContext(), values);
+    };
+    auto expected = normalizeShape(map.getShape());
+    if (failed(expected))
+      return failure();
+    for (ValueRange values :
+         {ValueRange(map.getTables()), ValueRange(map.getResults())})
+      for (Value v : values) {
+        auto actual = normalizeShape(cast<TableType>(v.getType()).getShape());
+        if (failed(actual))
+          return failure();
+        if (*actual != *expected)
+          return error() << "table shapes must match";
+      }
     if (!map.getBody().empty() &&
         !map.getBody().front().getArguments().empty()) {
       auto ordinal =

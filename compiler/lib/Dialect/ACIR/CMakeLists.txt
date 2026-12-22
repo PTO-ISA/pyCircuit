@@ -71,6 +71,7 @@ add_dependencies(ACIRDialect
 )
 target_link_libraries(ACIRDialect PUBLIC
   ACIRCore
+  PycircuitAnalysisCommon
   PycircuitStateInterfaces
   LLVMCore
   MLIRArithDialect
@@ -138,6 +139,7 @@ add_dependencies(ACIRAnalysis
 target_link_libraries(ACIRAnalysis PUBLIC
   ACIRCore
   ACIRDialect
+  PycircuitAnalysisCommon
   PycircuitStateInterfaces
   LLVMCore
   MLIRArithDialect

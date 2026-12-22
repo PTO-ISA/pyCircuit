@@ -64,7 +64,7 @@
                 uint64_t ordinal = path.getArgNumber();
                 if (!data || data.getOwner() != path.getOwner() || !entry.payload.scope.path.empty() ||
                     data.getArgNumber() != ordinal + 1 || (ordinal - start) % 2 ||
-                    !areEquivalentHardwareTypes(entry.payload.resolvedType, value.resolvedType))
+                    entry.payload.resolvedType != value.resolvedType)
                   return module->emitOpError() << "Memory incoming route mixes physical path/data pairs";
                 auto fallback = peelSelection(value, entry.condition, entry.payload);
                 if (failed(fallback)) return failure();

@@ -14,6 +14,9 @@ enum class TableDemand { Fields, WholeRows };
 /// The result borrows the IR. Reanalyze after rewriting the package.
 mlir::FailureOr<StructuredProgram> analyzeProgram(
     mlir::ModuleOp package, TableDemand demand = TableDemand::Fields);
+/// Reuse the caller's analysis for an unchanged package through emission.
+mlir::FailureOr<StructuredProgram> analyzeProgram(ac::HardwareAnalysis &hardware,
+                                                 TableDemand demand);
 
 /// Passes use getAnalysis<ProgramAnalysis>() to share the same result until
 /// a rewrite invalidates it. Direct callers own the result of analyzeProgram.

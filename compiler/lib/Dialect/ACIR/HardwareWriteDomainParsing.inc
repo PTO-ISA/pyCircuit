@@ -92,8 +92,7 @@
         } else {
           // Catalog schemas retain the already substituted logical shapes;
           // every actual scope re-enters the concrete branch above.
-          auto shaped = TableType::get(rule.getContext(), table.getShape(), maskTable.getElementType());
-          if (!areEquivalentHardwareTypes(shaped, maskTable))
+          if (table.getShape() != maskTable.getShape())
             return rule->emitOpError() << "write domain mask shape differs from selected state Table";
         }
       }

@@ -204,7 +204,7 @@ FailureOr<CDCPrimitiveLayout> getCDCPrimitiveLayout(
     auto a = analysis.resolveType(actual, parent, instance);
     auto e = analysis.resolveType(expected, *bindings, instance);
     if (failed(a) || failed(e)) return failure();
-    if (!areEquivalentHardwareTypes(*a, *e))
+    if (*a != *e)
       return instance.emitOpError("CDC pin type differs from canonical signature");
     return success();
   };

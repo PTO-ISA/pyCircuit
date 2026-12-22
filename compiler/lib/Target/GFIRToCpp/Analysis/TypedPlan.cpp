@@ -50,7 +50,6 @@ bool fitsWidth(ac::MathIntAttr number) {
 
 struct Registry {
   TypedPlan &plan;
-  llvm::StringMap<ac::StructOp> records;
 
   FailureOr<TypeId> add(Type t, Operation *site) {
     auto found = plan.ids.find(t);
@@ -64,7 +63,7 @@ struct Registry {
       entry.cpp = "gfsim::Bits<" + width.getCanonicalValue().str() + ">";
     } else if (auto enumeration = dyn_cast<ac::EnumType>(t)) {
       auto name = enumeration.getName();
-      auto decl = site->getParentOfType<ModuleOp>().lookupSymbol<ac::EnumOp>(name);
+      auto decl = plan.declarations.lookup<ac::EnumOp>(name.getValue());
       if (!decl || !fitsWidth(decl.getWidth()))
         return site->emitOpError("expected a declared Enum with a representable width");
       entry.cpp = nominalName(name.getValue());
@@ -80,7 +79,7 @@ struct Registry {
                   std::to_string(*rows) + ">";
     } else if (auto record = dyn_cast<ac::StructType>(t)) {
       StringRef name = record.getName().getValue();
-      auto decl = records.lookup(name);
+      auto decl = plan.declarations.lookup<ac::StructOp>(name);
       if (!decl)
         return site->emitOpError("unknown Struct type ") << name;
       entry.cpp = nominalName(name);
@@ -232,7 +231,7 @@ LogicalResult bindPorts(CppModel &model) {
 }
 } // namespace
 
-LogicalResult planTypedModel(ModuleOp package, CppModel &model) {
+LogicalResult planTypedModel(CppModel &model) {
   auto &plan = *model.hierarchy;
   auto &program = plan.program;
   auto schedule = buildSchedulePlan(program);
@@ -241,9 +240,7 @@ LogicalResult planTypedModel(ModuleOp package, CppModel &model) {
   plan.schedule = std::move(*schedule);
   auto sources = indexLoopSources(model);
   plan.bindings.resize(model.modules.size());
-  Registry registry{plan, {}};
-  for (auto decl : package.getOps<ac::StructOp>())
-    registry.records.try_emplace(decl.getSymName(), decl);
+  Registry registry{plan};
   for (auto [id, def] : llvm::enumerate(program.definitions)) {
     gfir::ModuleOp op = def.module;
     unsigned index = model.bySymbol.lookup(op.getSymName());
@@ -398,8 +395,6 @@ template<unsigned W> unsigned amount(const gfsim::Bits<W>& v) noexcept {
     return v.value() > limit ? limit : static_cast<unsigned>(v.value());
 }
 using Frame = gfsim::RuleFrame<)cpp" << plan.popCapacity << ">;\n}\n";
-  gfir::RootOp root = plan.program.root;
-  auto package = root->getParentOfType<ModuleOp>();
   for (const auto &entry : plan.types) {
     if (!isa<ac::StructType, ac::EnumType>(entry.type))
       continue;
@@ -407,7 +402,8 @@ using Frame = gfsim::RuleFrame<)cpp" << plan.popCapacity << ">;\n}\n";
     if (!ns.empty())
       out << "namespace " << ns.drop_front(2) << " {\n";
     if (auto e = dyn_cast<ac::EnumType>(entry.type)) {
-      emitEnum(out, name, package.lookupSymbol<ac::EnumOp>(e.getName()));
+      emitEnum(out, name,
+               plan.declarations.lookup<ac::EnumOp>(e.getName().getValue()));
       if (!ns.empty())
         out << "}\n";
       out << "template<> struct gfsim::hardware_traits<" << entry.cpp

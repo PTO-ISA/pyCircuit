@@ -429,23 +429,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (declaredNames.contains(name) || moduleValues.contains(name))
       return error() << "explicit storage requires a fresh instance name";
     DictionaryAttr attrs = callee->getAttrDictionary();
-    auto parameters = bindParameters(attrs, call, decl.symbol);
-    auto typeArguments = bindTypeArguments(attrs, call, decl.symbol);
-    if (failed(parameters) || failed(typeArguments))
+    auto bindings = bindParameters(attrs, call, decl.symbol);
+    if (failed(bindings))
       return failure();
+    auto actuals = analysis::orderedParameters(
+        b.getContext(), analysis::ParameterList::declarations(attrs), *bindings);
     const bool memory = ac::detail::isExplicitMemoryImport(callee);
-    if (typeArguments->size() != 1)
+    if (actuals.types.size() != 1)
       return error() << "explicit storage requires one payload type argument";
 
     auto instance = std::make_unique<Instance>();
     instance->name = name.str();
     instance->node = statement;
     instance->callee = FlatSymbolRefAttr::get(callee.getSymNameAttr());
-    instance->parameters = std::move(*parameters);
-    instance->typeArguments = std::move(*typeArguments);
+    instance->parameters = actuals.integers.getValue();
+    instance->typeArguments = actuals.types.getValue();
     auto annotatePort = [&](StringRef portName, Type formal) -> FailureOr<Port> {
-      auto type = substitute(formal, attrs, instance->parameters,
-                             instance->typeArguments);
+      auto type = substitute(formal, callee.getSymNameAttr(), *bindings);
       if (failed(type))
         return failure();
       if (!isa<ac::TypeParamType>(formal)) {
@@ -492,11 +492,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<NamedAttribute> opAttrs{
         at.getNamedAttr("instance_name", at.getStringAttr(name)),
         at.getNamedAttr("callee", instance->callee),
-        at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
+        at.getNamedAttr("type_arguments", actuals.types),
         at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))};
     if (memory)
-      opAttrs.push_back(at.getNamedAttr("parameters",
-                                       at.getArrayAttr(instance->parameters)));
+      opAttrs.push_back(at.getNamedAttr("parameters", actuals.integers));
     instance->op = createOp(
         at, statement.location(b.getContext(), source.path),
         memory ? "ac.source.memory.explicit" : "ac.source.register", {}, resultTypes, opAttrs);
@@ -809,7 +808,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
     bool explicitPins = !bindingName.empty() && explicitPinNames.contains(bindingName);
-    SmallVector<Attribute> integerActuals;
+    ArrayAttr integerActuals;
     auto actuals = [&]() -> FailureOr<SmallVector<AstNode>> {
       if (!parameterFormals || parameterFormals.empty()) {
         if (explicitPins) {
@@ -836,9 +835,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                   /*directCall=*/!explicitPins);
       if (failed(bound))
         return failure();
-      integerActuals = std::move(*bound);
-
-      auto specialized = substitute(signature, callSignature, integerActuals, {});
+      integerActuals = analysis::orderedParameters(
+          b.getContext(), {parameterFormals, {}}, *bound).integers;
+      auto specialized = substitute(
+          signature, callSignature.getAs<StringAttr>("sym_name"), *bound);
       if (failed(specialized))
         return failure();
       signature = cast<FunctionType>(*specialized);
@@ -874,9 +874,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<NamedAttribute> instanceAttrs{
         at.getNamedAttr("sym_name", at.getStringAttr(name)),
         at.getNamedAttr("callee", binding->symbol)};
-    if (!integerActuals.empty())
-      instanceAttrs.push_back(at.getNamedAttr("integer_actuals",
-                                             at.getArrayAttr(integerActuals)));
+    if (integerActuals && !integerActuals.empty())
+      instanceAttrs.push_back(at.getNamedAttr("integer_actuals", integerActuals));
     Operation *instance = createOp(
         at, location, "ac.source.instance", pins.references, {handleType},
         instanceAttrs);
@@ -1993,8 +1992,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             } else {
               parameters = imported->getAttrDictionary();
             }
-            auto specialized =
-                substitute(methodType, parameters, integers.getValue(), {});
+            auto bindings = bindSourceArguments(
+                parameters, analysis::ParameterList{integers, {}});
+            if (failed(bindings))
+              return failure();
+            auto specialized = substitute(
+                methodType, parameters.getAs<StringAttr>("sym_name"), *bindings);
             if (failed(specialized))
               return failure();
             methodType = cast<FunctionType>(*specialized);

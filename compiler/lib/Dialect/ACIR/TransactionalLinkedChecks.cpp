@@ -2,9 +2,9 @@
 // enum/struct/table and symbolic-Bits payload width checks over one package
 // under an empty binding context. The shared packed-width core
 // (HardwarePackedWidth.cpp, this target) runs through the closed resolver
-// below, so the native transactional verifier tail calls this entry directly
-// and no analysis-layer symbol participates.
+// below. Both paths share Common's type queries without linking ACIRAnalysis.
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Analysis/Common/DeclarationIndex.h"
 #include "pycircuit/Dialect/ACIR/HardwarePackedWidth.h"
 #include "pycircuit/Dialect/ACIR/TransactionalContracts.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
@@ -25,13 +25,11 @@ public:
         !package->getRegion(0).hasOneBlock())
       return;
     for (Operation &op : *package.getBody())
-      if (auto name = op.getAttrOfType<StringAttr>("sym_name"))
-        symbols.try_emplace(name.getValue(), &op);
+      symbols.add(op);
   }
   mlir::ModuleOp getPackage() const override { return package; }
   Operation *lookupDefinition(StringRef name) const override {
-    auto found = symbols.find(name);
-    return found == symbols.end() ? nullptr : found->second;
+    return symbols.lookup(name);
   }
   StructOp lookupStruct(StructType type) const override {
     return dyn_cast_or_null<StructOp>(
@@ -47,10 +45,6 @@ public:
                                       Operation *site) const override {
     return detail::evaluateHardwareStatic(*this, expression, bindings, site);
   }
-  FailureOr<Type> resolveType(Type type, const HardwareBindings &bindings,
-                              Operation *site) const override {
-    return detail::resolveHardwareType(*this, type, bindings, site);
-  }
   FailureOr<uint64_t> getPackedWidth(Type type,
                                      const HardwareBindings &bindings,
                                      Operation *site) const override {
@@ -63,7 +57,7 @@ public:
 
 private:
   mlir::ModuleOp package;
-  llvm::StringMap<Operation *> symbols;
+  analysis::DeclarationIndex symbols;
   mutable llvm::SmallVector<std::pair<Attribute, Operation *>> active;
 };
 Type payload(Type type) {

@@ -279,6 +279,133 @@ TEST_F(TableHardwareAnalysisTest,
       badView.getOperation(), {}, /*requireResolved=*/true)));
 }
 
+TEST_F(TableHardwareAnalysisTest, EachLayoutEntryResolvesEachDeclarationOnce) {
+  struct CountingAnalysis : ac::HardwareAnalysis {
+    using HardwareAnalysis::HardwareAnalysis;
+    mutable unsigned lookups = 0;
+    ac::StructOp lookupStruct(ac::StructType type) const override {
+      ++lookups;
+      return HardwareAnalysis::lookupStruct(type);
+    }
+  };
+  auto unit = parse("");
+  ASSERT_TRUE(unit);
+  auto pair = record("types.Pair");
+  CountingAnalysis regular(*unit);
+  auto resolved = regular.getResolvedType(pair, {}, *unit);
+  ASSERT_TRUE(succeeded(resolved));
+  EXPECT_EQ(regular.lookups, 1u);
+  auto leaves = regular.getLeaves(pair, {}, *unit);
+  ASSERT_TRUE(succeeded(leaves));
+  EXPECT_EQ(leaves->size(), 2u);
+  EXPECT_EQ(regular.lookups, 1u);
+
+  // The closed-payload entry can start with an entirely cold resolver.
+  CountingAnalysis direct(*unit);
+  for (unsigned i = 0; i < 2; ++i) {
+    auto width = ac::detail::packedHardwareWidth(direct, pair, {}, *unit);
+    ASSERT_TRUE(succeeded(width));
+    EXPECT_EQ(*width, 9u);
+    EXPECT_EQ(direct.lookups, 1u);
+  }
+  OwningOpRef<mlir::ModuleOp> clone(unit->clone());
+  CountingAnalysis other(*clone);
+  auto rebound = other.getResolvedType(pair, {}, *clone);
+  ASSERT_TRUE(succeeded(rebound));
+  EXPECT_EQ(other.lookups, 1u);
+  EXPECT_NE(rebound->declaration, resolved->declaration);
+  EXPECT_EQ(rebound->declaration, SymbolTable::lookupSymbolIn(*clone, "types.Pair"));
+}
+
+TEST_F(TableHardwareAnalysisTest, ResolutionTracksTheWholeBindingAndNominalType) {
+  using acir::analysis::ResolutionState;
+  auto unit = parse(declaration("(!b8) -> !b8", "[\"T\"]"), false);
+  ASSERT_TRUE(unit);
+  auto owner = imported(*unit);
+  ac::HardwareBindings bindings;
+  bindings.owner = owner;
+  Builder b(&context);
+  auto symbol = FlatSymbolRefAttr::get(owner.getSymNameAttr());
+  auto t = ac::TypeParamType::get(&context, symbol, b.getStringAttr("T"));
+  auto ref = b.getDictionaryAttr({
+      b.getNamedAttr("kind", b.getStringAttr("parameter")),
+      b.getNamedAttr("owner", symbol),
+      b.getNamedAttr("name", b.getStringAttr("W"))});
+  auto expr = ac::StaticExprAttr::get(&context, b.getDictionaryAttr({
+      b.getNamedAttr("kind", b.getStringAttr("reference")),
+      b.getNamedAttr("ref", ref)}));
+  owner->setAttr("parameters", b.getArrayAttr({b.getDictionaryAttr({
+      b.getNamedAttr("name", b.getStringAttr("W")),
+      b.getNamedAttr("type", TypeAttr::get(ac::MathIntType::get(&context)))})}));
+  ac::HardwareAnalysis analysis(*unit);
+  bindings.types["T"] = ac::BitsType::get(&context, expr);
+  auto table = ac::TableType::get(&context, b.getArrayAttr({integer("3")}), t);
+  auto open = analysis.getResolvedType(table, bindings, owner);
+  ASSERT_TRUE(succeeded(open));
+  EXPECT_EQ(open->state, ResolutionState::Symbolic);
+  EXPECT_TRUE(failed(analysis.getPackedWidth(table, bindings, owner)));
+  auto viaWidth = ac::BitsType::get(
+      &context, ac::StaticExprAttr::get(&context, b.getDictionaryAttr({
+                    b.getNamedAttr("kind", b.getStringAttr("type_width")),
+                    b.getNamedAttr("type", TypeAttr::get(t))})));
+  auto bits = bindings.types.lookup("T");
+  auto shallow = analysis.getResolvedType(viaWidth, bindings, owner);
+  ASSERT_TRUE(succeeded(shallow));
+  EXPECT_EQ(shallow->state, ResolutionState::Symbolic);
+  bindings.types["T"] =
+      ac::TableType::get(&context, b.getArrayAttr({integer("3")}), bits);
+  auto deep = analysis.getResolvedType(viaWidth, bindings, owner);
+  ASSERT_TRUE(succeeded(deep));
+  EXPECT_EQ(deep->state, ResolutionState::Symbolic);
+  EXPECT_NE(shallow->canonicalType, deep->canonicalType);
+  bindings.types["T"] = t;
+  EXPECT_TRUE(failed(analysis.getResolvedType(t, bindings, owner)));
+  bindings.types["T"] = bits;
+  for (auto width : {8, 32, 8}) {
+    bindings.integers["W"] = ac::MathIntAttr::get(&context, llvm::APSInt::get(width));
+    auto result = analysis.getResolvedType(table, bindings, owner);
+    ASSERT_TRUE(succeeded(result));
+    EXPECT_EQ(result->state, ResolutionState::Resolved);
+    auto concrete = cast<ac::TableType>(result->canonicalType);
+    EXPECT_EQ(cast<ac::BitsType>(concrete.getElementType()).getWidthSpec(),
+              bindings.integers.lookup("W"));
+    EXPECT_FALSE(cast<ac::StaticExprAttr>(concrete.getShape()[0])
+                     .getTree().get("location"));
+    auto packed = analysis.getPackedWidth(table, bindings, owner);
+    ASSERT_TRUE(succeeded(packed));
+    EXPECT_EQ(*packed, 3u * width);
+    auto closed = analysis.resolveType(deep->canonicalType, bindings, owner);
+    ASSERT_TRUE(succeeded(closed));
+    auto expected = ac::MathIntAttr::get(&context, llvm::APSInt::get(3 * width));
+    EXPECT_EQ(*closed, ac::BitsType::get(&context, expected));
+  }
+  bindings.integers.clear();
+  auto again = analysis.getResolvedType(table, bindings, owner);
+  ASSERT_TRUE(succeeded(again));
+  EXPECT_EQ(again->state, ResolutionState::Symbolic);
+  EXPECT_EQ(again->canonicalType, open->canonicalType);
+  auto twice = analysis.resolveType(again->canonicalType, bindings, owner);
+  ASSERT_TRUE(succeeded(twice));
+  EXPECT_EQ(*twice, again->canonicalType);
+  NamedAttrList unknown(ref);
+  unknown.set("name", b.getStringAttr("Missing"));
+  NamedAttrList tree(expr.getTree());
+  tree.set("ref", unknown.getDictionary(&context));
+  auto invalid = ac::BitsType::get(
+      &context, ac::StaticExprAttr::get(&context, tree.getDictionary(&context)));
+  bindings.integers["Missing"] =
+      ac::MathIntAttr::get(&context, llvm::APSInt::get(8));
+  EXPECT_TRUE(failed(analysis.getResolvedType(invalid, bindings, owner)));
+  bindings.integers.clear();
+  for (StringRef name : {"types.Pair", "types.Other"}) {
+    bindings.types["T"] = record(name);
+    auto value = analysis.getResolvedType(t, bindings, owner);
+    ASSERT_TRUE(succeeded(value));
+    EXPECT_EQ(value->declaration, SymbolTable::lookupSymbolIn(*unit, name));
+    EXPECT_EQ(value->canonicalType, record(name));
+  }
+}
+
 TEST_F(TableHardwareAnalysisTest,
        NestedTablesKeepCompactLeavesAndMostSignificantFieldOrder) {
   auto unit = parse(R"mlir(

@@ -38,8 +38,11 @@ struct ModuleBindings {
 // definition is shared by all occurrences. Only slot bounds depend on actual
 // writers, so they use the maximum over occurrences of a declaration.
 struct TypedPlan {
-  explicit TypedPlan(const gfir::StructuredProgram &program) : program(program) {}
+  TypedPlan(const gfir::StructuredProgram &program,
+            const analysis::DeclarationIndex &declarations)
+      : program(program), declarations(declarations) {}
   const gfir::StructuredProgram &program;
+  const analysis::DeclarationIndex &declarations;
   SchedulePlan schedule;
   std::vector<ModuleBindings> bindings; // CppModel module index.
   llvm::DenseMap<mlir::Operation *, unsigned> definition, writers;
@@ -56,7 +59,7 @@ std::string identifier(llvm::StringRef name);
 gfir::VarOp stateForAccess(const gfir::StructuredDefinition &definition,
                            mlir::Operation *access);
 bool isTypeOrResource(mlir::Operation *operation);
-mlir::LogicalResult planTypedModel(mlir::ModuleOp package, CppModel &model);
+mlir::LogicalResult planTypedModel(CppModel &model);
 std::string typedSupport(const TypedPlan &plan);
 struct ModuleFiles { std::string header, source; };
 mlir::FailureOr<ModuleFiles> emitScheduled(const CppModel &model, unsigned index);

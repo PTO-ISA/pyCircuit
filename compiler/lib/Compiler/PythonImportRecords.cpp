@@ -20,6 +20,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -165,8 +166,9 @@ struct Instance {
   AstNode node;
   FlatSymbolRefAttr callee;
   Operation *declaration = nullptr;
-  SmallVector<Attribute> parameters;
-  SmallVector<Attribute> typeArguments;
+  // Views of immutable, context-owned argument arrays on explicit storage.
+  ArrayRef<Attribute> parameters;
+  ArrayRef<Attribute> typeArguments;
   SmallVector<Port> inputs, outputs;
   Operation *op = nullptr;
   bool bound = false;
@@ -884,20 +886,15 @@ private:
   FailureOr<DictionaryAttr> moduleSignatureAttrs(const ModuleDecl &target);
   FailureOr<SmallVector<AstNode>> moduleActuals(DictionaryAttr signature,
                                                 const AstNode &call);
-  FailureOr<SmallVector<Attribute>> bindParameters(DictionaryAttr calleeAttrs,
-                                                 const AstNode &call,
-                                                 FlatSymbolRefAttr parent,
-                                                 bool directCall = false);
-  FailureOr<SmallVector<Attribute>>
-  bindTypeArguments(DictionaryAttr calleeAttrs, const AstNode &call,
-                    FlatSymbolRefAttr parent);
-  FailureOr<Type> substitute(Type type, DictionaryAttr calleeAttrs,
-                            ArrayRef<Attribute> actuals,
-                            ArrayRef<Attribute> typeActuals);
-  Attribute substituteParameterAttribute(Attribute value,
-                                         DictionaryAttr calleeAttrs,
-                                         ArrayRef<Attribute> actuals,
-                                         ArrayRef<Attribute> typeActuals);
+  FailureOr<ac::HardwareBindings>
+  bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
+                 FlatSymbolRefAttr parent, bool directCall = false);
+  FailureOr<ac::HardwareBindings>
+  bindSourceArguments(DictionaryAttr attrs, analysis::ParameterArguments actuals);
+  FailureOr<Type> substitute(Type type, StringAttr owner,
+                             const ac::HardwareBindings &bindings);
+  Attribute substituteParameterAttribute(Attribute value, StringAttr owner,
+                                         const ac::HardwareBindings &bindings);
   FailureOr<Value>
   expression(const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
              llvm::StringMap<Value> &values,
@@ -1139,7 +1136,7 @@ Value Importer::captureValue(Block *block, Value original, Location location) {
 }
 FailureOr<bool> Importer::equivalentBoundaryTypes(Type actual, Type declared,
                                                   Operation *site) {
-  if (ac::areEquivalentHardwareTypes(actual, declared))
+  if (actual == declared)
     return true;
   ac::HardwareAnalysis analysis(*body);
   auto resolvedActual = analysis.resolveType(actual, {}, site);
@@ -1148,7 +1145,7 @@ FailureOr<bool> Importer::equivalentBoundaryTypes(Type actual, Type declared,
   auto resolvedDeclared = analysis.resolveType(declared, {}, site);
   if (failed(resolvedDeclared))
     return failure();
-  return ac::areEquivalentHardwareTypes(*resolvedActual, *resolvedDeclared);
+  return *resolvedActual == *resolvedDeclared;
 }
 Value Importer::boundaryBitsIdentity(Value value, Type target,
                                      const AstNode &node, OpBuilder &at,
@@ -2887,98 +2884,68 @@ Importer::moduleSignatureAttrs(const ModuleDecl &target) {
   return b.getDictionaryAttr(attrs);
 }
 
-FailureOr<SmallVector<Attribute>>
-Importer::bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
+FailureOr<ac::HardwareBindings>
+Importer::bindParameters(DictionaryAttr attrs, const AstNode &call,
                          FlatSymbolRefAttr parent, bool directCall) {
-  ArrayAttr formals = calleeAttrs.getAs<ArrayAttr>("parameters");
-  SmallVector<std::optional<Attribute>> values(formals.size());
   if (!directCall && !call.array("args").empty())
     return error() << "instance parameters are keyword-only";
+
+  auto formals = analysis::ParameterList::declarations(attrs);
+  NamedAttrList arguments;
   for (size_t i = 0; i < call.array("keywords").size(); ++i) {
     AstNode kw = call.item("keywords", i);
     auto name = dyn_cast_or_null<StringAttr>(kw.get("arg"));
-    auto typeFormals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-    if (name && typeFormals && llvm::is_contained(typeFormals, name))
+    if (!name)
+      return error() << "unknown or repeated instance parameter";
+    if (formals.types && llvm::is_contained(formals.types, name)) {
+      if (arguments.get(name))
+        return error() << "repeated instance type argument";
+      auto type = portType(kw.child("value"), parent);
+      if (failed(type))
+        return failure();
+      arguments.append(name, TypeAttr::get(*type));
       continue;
-    if (directCall && name) {
-      auto references = calleeAttrs.getAs<ArrayAttr>("ac.reference_parameters");
-      if (references && llvm::any_of(references, [&](Attribute raw) {
-            return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
-          })) continue;
-      auto hardware = calleeAttrs.getAs<ArrayAttr>("ac.parameters");
-      if (hardware && llvm::any_of(hardware, [&](Attribute raw) {
-            return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
-          }))
-        continue;
     }
-    size_t ordinal = formals.size();
-    for (size_t j = 0; name && j < formals.size(); ++j)
-      if (cast<DictionaryAttr>(formals[j])
-              .getAs<StringAttr>("name")
-              .getValue() == name.getValue())
-        ordinal = j;
-    if (ordinal == formals.size() || values[ordinal])
+
+    auto declares = [&](ArrayAttr parameters) {
+      return parameters && llvm::any_of(parameters, [&](Attribute raw) {
+        return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
+      });
+    };
+    if (directCall &&
+        (declares(attrs.getAs<ArrayAttr>("ac.reference_parameters")) ||
+         declares(attrs.getAs<ArrayAttr>("ac.parameters"))))
+      continue;
+    if (!declares(formals.integers) || arguments.get(name))
       return error() << "unknown or repeated instance parameter";
     auto value = staticExpr(kw.child("value"), parent,
                             /*locals=*/nullptr, /*recordSource=*/false);
     if (failed(value))
       return failure();
-    values[ordinal] = *value;
+    arguments.append(name, *value);
   }
-  SmallVector<Attribute> result;
-  for (size_t i = 0; i < formals.size(); ++i) {
-    if (values[i])
-      result.push_back(*values[i]);
-    else {
-      auto value =
-          cast<DictionaryAttr>(formals[i]).getAs<ac::StaticExprAttr>("default");
-      if (!value)
-        return error() << "missing required instance parameter";
-      // Defaults belong to the provider. Substitute earlier parameter actuals
-      // here before the completed list is used as caller-scoped instance args.
-      result.push_back(substituteParameterAttribute(value, calleeAttrs, result,
-                                                     {}));
-    }
-  }
-  return result;
+  return bindSourceArguments(attrs, arguments.getDictionary(b.getContext()));
 }
 
-FailureOr<SmallVector<Attribute>>
-Importer::bindTypeArguments(DictionaryAttr calleeAttrs, const AstNode &call,
-                            FlatSymbolRefAttr parent) {
-  auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-  if (!formals)
-    return error() << "callee has no type parameter declaration";
-  SmallVector<Attribute> values(formals.size());
-  for (size_t i = 0; i < call.array("keywords").size(); ++i) {
-    AstNode keyword = call.item("keywords", i);
-    auto name = dyn_cast_or_null<StringAttr>(keyword.get("arg"));
-    for (size_t j = 0; name && j < formals.size(); ++j) {
-      if (formals[j] != name)
-        continue;
-      if (values[j])
-        return error() << "repeated instance type argument";
-      auto type = portType(keyword.child("value"), parent);
-      if (failed(type))
-        return failure();
-      values[j] = TypeAttr::get(*type);
-    }
-  }
-  for (Attribute value : values)
-    if (!value)
-      return error() << "missing required instance type argument";
-  return values;
+FailureOr<ac::HardwareBindings>
+Importer::bindSourceArguments(DictionaryAttr attrs,
+                              analysis::ParameterArguments actuals) {
+  // Explicit expressions already refer to the caller. Rewrite only defaults
+  // in the provider's scope, retaining symbol references in the source unit.
+  auto owner = attrs.getAs<StringAttr>("sym_name");
+  auto bindInteger = [&](analysis::IntegerArgument arg) -> FailureOr<Attribute> {
+    if (!arg.fromDefault)
+      return arg.value;
+    return substituteParameterAttribute(arg.value, owner, arg.scope);
+  };
+  return analysis::bindParameters(
+      /*owner=*/nullptr, analysis::ParameterList::declarations(attrs), actuals,
+      /*parent=*/nullptr, error, bindInteger, /*resolveType=*/{},
+      {.missingInteger = "missing required instance parameter"});
 }
 
 Attribute Importer::substituteParameterAttribute(
-    Attribute value, DictionaryAttr calleeAttrs, ArrayRef<Attribute> actuals,
-    ArrayRef<Attribute> typeActuals) {
-  ArrayAttr formals = calleeAttrs.getAs<ArrayAttr>("parameters");
-  llvm::StringMap<ac::StaticExprAttr> replacements;
-  for (size_t i = 0; i < actuals.size(); ++i)
-    replacements[cast<DictionaryAttr>(formals[i])
-                     .getAs<StringAttr>("name")
-                     .getValue()] = cast<ac::StaticExprAttr>(actuals[i]);
+    Attribute value, StringAttr owner, const ac::HardwareBindings &bindings) {
   auto rewrite = [&](auto &&self, Attribute value) -> Attribute {
     if (auto expression = dyn_cast<ac::StaticExprAttr>(value)) {
       DictionaryAttr tree = expression.getTree();
@@ -2987,13 +2954,11 @@ Attribute Importer::substituteParameterAttribute(
       if (kind && kind.getValue() == "reference" && ref &&
           ref.getAs<StringAttr>("kind") &&
           ref.getAs<StringAttr>("kind").getValue() == "parameter" &&
-          ref.getAs<FlatSymbolRefAttr>("owner") &&
-          calleeAttrs.getAs<StringAttr>("sym_name") &&
-          ref.getAs<FlatSymbolRefAttr>("owner").getValue() ==
-              calleeAttrs.getAs<StringAttr>("sym_name").getValue()) {
+          owner && ref.getAs<FlatSymbolRefAttr>("owner") &&
+          ref.getAs<FlatSymbolRefAttr>("owner").getValue() == owner.getValue()) {
         auto found =
-            replacements.find(ref.getAs<StringAttr>("name").getValue());
-        if (found != replacements.end())
+            bindings.integers.find(ref.getAs<StringAttr>("name").getValue());
+        if (found != bindings.integers.end())
           return found->second;
       }
       SmallVector<NamedAttribute> fields;
@@ -3005,10 +2970,9 @@ Attribute Importer::substituteParameterAttribute(
     }
     if (auto typeAttr = dyn_cast<TypeAttr>(value)) {
       if (auto parameter = dyn_cast<ac::TypeParamType>(typeAttr.getValue())) {
-        auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-        for (auto [index, formal] : llvm::enumerate(formals))
-          if (formal == parameter.getName() && index < typeActuals.size())
-            return typeActuals[index];
+        auto found = bindings.types.find(parameter.getName().getValue());
+        if (found != bindings.types.end())
+          return TypeAttr::get(found->second);
       }
       return value;
     }
@@ -3030,14 +2994,13 @@ Attribute Importer::substituteParameterAttribute(
   return rewrite(rewrite, value);
 }
 
-FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
-                                   ArrayRef<Attribute> actuals,
-                                   ArrayRef<Attribute> typeActuals) {
+FailureOr<Type> Importer::substitute(Type type, StringAttr owner,
+                                     const ac::HardwareBindings &bindings) {
   if (auto signature = dyn_cast<FunctionType>(type)) {
     SmallVector<Type> specialized(signature.getInputs());
     llvm::append_range(specialized, signature.getResults());
     for (Type &entry : specialized) {
-      auto bound = substitute(entry, calleeAttrs, actuals, typeActuals);
+      auto bound = substitute(entry, owner, bindings);
       if (failed(bound))
         return failure();
       entry = *bound;
@@ -3048,17 +3011,17 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
                                   types.drop_front(inputCount)));
   }
   if (auto parameter = dyn_cast<ac::TypeParamType>(type)) {
-    auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-    for (auto [index, formal] : llvm::enumerate(formals))
-      if (formal == parameter.getName() && index < typeActuals.size())
-        return cast<TypeAttr>(typeActuals[index]).getValue();
+    auto found = bindings.types.find(parameter.getName().getValue());
+    if (found != bindings.types.end())
+      return found->second;
     return error() << "unbound instance type parameter";
   }
   if (auto table = dyn_cast<ac::TableType>(type)) {
-    auto element = substitute(table.getElementType(), calleeAttrs, actuals, typeActuals);
-    if (failed(element)) return failure();
-    auto shape = cast<ArrayAttr>(substituteParameterAttribute(
-        table.getShape(), calleeAttrs, actuals, typeActuals));
+    auto element = substitute(table.getElementType(), owner, bindings);
+    if (failed(element))
+      return failure();
+    auto shape = cast<ArrayAttr>(
+        substituteParameterAttribute(table.getShape(), owner, bindings));
     return Type(ac::TableType::get(b.getContext(), shape, *element));
   }
   auto bits = dyn_cast<ac::BitsType>(type);
@@ -3066,7 +3029,7 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
     return type;
   auto bound = ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
-                          bits.getWidth(), calleeAttrs, actuals, typeActuals)));
+                          bits.getWidth(), owner, bindings)));
   if (auto literal = bound.getLiteralWidth())
     return Type(ac::BitsType::get(b.getContext(), literal));
   ac::HardwareAnalysis analysis(*body);

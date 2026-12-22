@@ -191,12 +191,18 @@ LogicalResult Importer::prepareMemoryBindings() {
             plan.depth == 1 ? 1 : llvm::Log2_64(plan.depth - 1) + 1;
         auto *declaration =
             analysis.lookupDefinition(builtin.symbol.getValue());
-        ac::HardwareBindings bindings;
-        bindings.owner = declaration;
-        bindings.types["T"] = *payload;
-        bindings.integers["ADDR_WIDTH"] = ac::MathIntAttr::get(
-            b.getContext(), llvm::APSInt::getUnsigned(addressWidth));
-        bindings.integers["DEPTH"] = integer;
+        auto arguments = b.getDictionaryAttr({
+            b.getNamedAttr("T", TypeAttr::get(*payload)),
+            b.getNamedAttr("ADDR_WIDTH", ac::MathIntAttr::get(
+                b.getContext(), llvm::APSInt::getUnsigned(addressWidth))),
+            b.getNamedAttr("DEPTH", integer)});
+        auto formals = analysis::ParameterList::declarations(
+            builtin.declaration->getAttrDictionary());
+        auto bindings = analysis::bindParameters(
+            declaration, formals, arguments, /*parent=*/nullptr, diagnostic,
+            [](analysis::IntegerArgument arg) { return arg.value; });
+        if (failed(bindings))
+          return failure();
         auto signature = builtin.declaration.getFunctionType();
         auto inputNames = builtin.declaration.getInputNames();
         if (inputNames.size() < 2 ||
@@ -205,7 +211,7 @@ LogicalResult Importer::prepareMemoryBindings() {
           return diagnostic() << "canonical memory signature lacks physical "
                                  "domain positions";
         for (size_t i = 2; i < signature.getNumInputs(); ++i) {
-          auto type = analysis.resolveType(signature.getInput(i), bindings,
+          auto type = analysis.resolveType(signature.getInput(i), *bindings,
                                            body->getOperation());
           if (failed(type))
             return failure();
@@ -218,7 +224,7 @@ LogicalResult Importer::prepareMemoryBindings() {
         // sidebands remain compiler-owned and do not change source arity.
         for (auto [index, type] : llvm::enumerate(signature.getResults())) {
           auto resolved =
-              analysis.resolveType(type, bindings, body->getOperation());
+              analysis.resolveType(type, *bindings, body->getOperation());
           if (failed(resolved))
             return failure();
           plan.resultTypes.push_back(*resolved);

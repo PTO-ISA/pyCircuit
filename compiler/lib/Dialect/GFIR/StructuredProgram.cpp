@@ -277,8 +277,7 @@ LogicalResult verifyRequestInterface(
         egress.consumers.size() == 1 && egress.consumers.front() == *consume &&
         ingress.consumers.size() == 1 && ingress.consumers == egress.producers &&
         ingress.consumers.front() != *offer && ingress.consumers.front() != *consume &&
-        ac::areEquivalentHardwareTypes(ingress.element, request) &&
-        ac::areEquivalentHardwareTypes(egress.element, response))
+        ingress.element == request && egress.element == response)
       return success();
   }
   return error();
@@ -800,9 +799,10 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return failure();
       auto check = [&](Type actual, Type formal) -> LogicalResult {
         auto expected = hardware.resolveType(formal, *bindings, &op);
-        if (failed(expected))
+        auto supplied = hardware.resolveType(actual, {}, &op);
+        if (failed(expected) || failed(supplied))
           return failure();
-        if (!ac::areEquivalentHardwareTypes(actual, *expected))
+        if (*supplied != *expected)
           return op.emitOpError(memory ? "explicit Memory pin type differs from its declaration"
                                        : "explicit register pin type differs from its declaration");
         return success();
@@ -1021,8 +1021,12 @@ LogicalResult Analyzer::bindMethodFormals(StructuredDefinition &caller,
       bound.table = table;
       actual = table.getElementType();
     }
-    if (!ac::areEquivalentHardwareTypes(actual,
-                                        method.getFunctionType().getInput(formal)))
+    auto supplied = hardware.resolveType(actual, {}, call);
+    auto expected = hardware.resolveType(method.getFunctionType().getInput(formal),
+                                         {}, call);
+    if (failed(supplied) || failed(expected))
+      return failure();
+    if (*supplied != *expected)
       return call.emitOpError("writable binding payload must match the nominal formal type");
     StructuredStateRoute place{path->instances, owner, state};
     // An unknown or dynamic index may touch every row of the selected table.

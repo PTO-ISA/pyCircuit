@@ -13,7 +13,7 @@ using namespace mlir;
 namespace acir::ac {
 
 EnumOp HardwareAnalysis::lookupEnum(EnumType type) const {
-  return dyn_cast_or_null<EnumOp>(lookupDefinition(type.getName().getValue()));
+  return symbols.lookup<EnumOp>(type.getName().getValue());
 }
 
 FailureOr<EnumDefinitionView>

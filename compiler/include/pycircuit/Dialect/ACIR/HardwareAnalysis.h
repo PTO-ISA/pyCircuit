@@ -2,6 +2,7 @@
 #define PYCIRCUIT_DIALECT_ACIR_HARDWAREANALYSIS_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include "pycircuit/Analysis/Common/DeclarationIndex.h"
 #include "pycircuit/Dialect/ACIR/RegisterContracts.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysisContext.h"
 #include "pycircuit/Dialect/ACIR/HardwarePackedWidth.h"
@@ -248,6 +249,7 @@ public:
   explicit HardwareAnalysis(mlir::Operation *operation)
       : HardwareAnalysis(mlir::cast<mlir::ModuleOp>(operation)) {}
   mlir::ModuleOp getPackage() const override { return package; }
+  const analysis::DeclarationIndex &getDeclarations() const { return symbols; }
   llvm::SmallVector<ModuleOp> getDefinitions() const;
   llvm::SmallVector<StructOp> getStructs() const;
   mlir::Operation *lookupDefinition(llvm::StringRef name) const override;
@@ -281,9 +283,6 @@ public:
                                       const HardwareBindings &bindings) const;
   bool isStaticEvaluable(mlir::Attribute expression,
                          const HardwareBindings &bindings) const;
-  mlir::FailureOr<mlir::Type> resolveType(mlir::Type type,
-                                          const HardwareBindings &bindings,
-                                          mlir::Operation *site) const override;
   mlir::FailureOr<uint64_t> getPackedWidth(mlir::Type type,
                                            const HardwareBindings &bindings,
                                            mlir::Operation *site) const override;
@@ -399,7 +398,7 @@ private:
   mlir::LogicalResult verifyOccurrence(mlir::Operation *operation,
                                        const HardwareBindings &parent) const;
   mutable mlir::ModuleOp package;
-  llvm::StringMap<mlir::Operation *> symbols;
+  analysis::DeclarationIndex symbols;
   llvm::SmallVector<ModuleOp> definitions;
   llvm::SmallVector<StructOp> structures;
   mutable llvm::DenseMap<mlir::Type, llvm::SmallVector<PackedLeaf>> layouts;

@@ -1,4 +1,5 @@
 #include "HardwareSourceChecks.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "HardwarePhysicalEvents.h"
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
@@ -1115,41 +1116,32 @@ FailureOr<HardwareBindings> resolveHardwareEntryBindings(
   if (!root)
     return system.emitOpError()
            << "system entry must resolve to module definition";
-  HardwareBindings bindings;
-  bindings.owner = root;
-  auto parameters = entry.getAs<ArrayAttr>("parameters");
-  auto types = entry.getAs<ArrayAttr>("type_arguments");
-  if (!parameters)
-    parameters = ArrayAttr::get(package.getContext(), {});
-  if (!types)
-    types = ArrayAttr::get(package.getContext(), {});
-  if (types.size() != root.getTypeParameters().size() ||
-      parameters.size() > root.getParameters().size())
-    return system.emitOpError() << "system entry parameter arity mismatch";
-  for (auto [name, type] : llvm::zip(root.getTypeParameters(), types)) {
-    auto attr = dyn_cast<TypeAttr>(type);
-    if (!attr)
-      return system.emitOpError() << "system type argument must be TypeAttr";
-    bindings.types[cast<StringAttr>(name).getValue()] = attr.getValue();
-    if (failed(analysis.getPackedWidth(attr.getValue(), {}, system)))
+  const analysis::ParameterList formals{root.getParameters(),
+                                        root.getTypeParameters()};
+  const analysis::ParameterList actuals{entry.getAs<ArrayAttr>("parameters"),
+                                        entry.getAs<ArrayAttr>("type_arguments")};
+  auto checkType = [&](Type type) -> FailureOr<Type> {
+    if (failed(analysis.getPackedWidth(type, {}, system)))
       return failure();
-  }
-  for (auto [index, raw] : llvm::enumerate(root.getParameters())) {
-    auto formal = cast<DictionaryAttr>(raw);
-    auto expr = index < parameters.size()
-                    ? dyn_cast<StaticExprAttr>(parameters[index])
-                    : formal.getAs<StaticExprAttr>("default");
+    return type;
+  };
+  auto bindInteger = [&](analysis::IntegerArgument arg) -> FailureOr<Attribute> {
+    auto expr = dyn_cast<StaticExprAttr>(arg.value);
     if (!expr)
-      return system.emitOpError() << "missing root integer parameter";
-    auto value = analysis.evaluateStatic(expr, bindings, system);
+      return system.emitOpError("missing root integer parameter");
+    auto value = analysis.evaluateStatic(expr, arg.scope, system);
     if (failed(value))
       return failure();
     if (!isa<MathIntAttr>(*value))
-      return system.emitOpError()
-             << "root integer parameter requires math integer";
-    bindings.integers[formal.getAs<StringAttr>("name").getValue()] = *value;
-  }
-  return bindings;
+      return system.emitOpError("root integer parameter requires math integer");
+    return *value;
+  };
+  return analysis::bindParameters(
+      root, formals, actuals, /*parent=*/nullptr,
+      [&] { return system.emitOpError(); }, bindInteger, checkType,
+      {.arity = "system entry parameter arity mismatch",
+       .invalidType = "system type argument must be TypeAttr",
+       .missingInteger = "missing root integer parameter"});
 }
 } // namespace detail
 

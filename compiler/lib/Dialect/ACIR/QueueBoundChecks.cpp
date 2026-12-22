@@ -201,7 +201,7 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
       analysis.resolveType(payloadTypes[1], bindings, queue);
   if (failed(input) || failed(output))
     return failure();
-  if (!areEquivalentHardwareTypes(*input, *output))
+  if (*input != *output)
     return error() << "queue input and output payload types must match";
   auto payloadClosed = finite(*input);
   if (failed(payloadClosed))
@@ -347,8 +347,7 @@ FailureOr<ResolvedQueueConfig> checkQueue(const HardwareAnalysis &analysis,
       controls, bindings, requireResolved);
   if (failed(resolved))
     return failure();
-  if (!areEquivalentHardwareTypes(resolved->payloadType,
-                                  payloadBinding->second))
+  if (resolved->payloadType != payloadBinding->second)
     return error() << "canonical FIFO payload pins must match bound T";
   return resolved;
 }

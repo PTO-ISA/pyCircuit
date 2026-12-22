@@ -25,6 +25,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   LINK_LIBRARIES
     ACIRDialect
     ACIRAnalysis
+    PycircuitAnalysisCommon
     HWIRValidation
     GFIRStructured
     GFIRToHWIR

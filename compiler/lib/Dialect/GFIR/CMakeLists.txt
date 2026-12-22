@@ -30,6 +30,6 @@ add_acir_library(GFIRStructured SOURCES
   StructuredClocked.cpp
   StructuredHierarchy.cpp
   StructuredProgram.cpp
-  LINK_LIBRARIES GFIRDialect ACIRAnalysis MLIRPass
+  LINK_LIBRARIES GFIRDialect ACIRAnalysis PycircuitAnalysisCommon MLIRPass
 )
 target_include_directories(GFIRStructured PRIVATE "${PYCIRCUIT_SOURCE_DIR}/lib")

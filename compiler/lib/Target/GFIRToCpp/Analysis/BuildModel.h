@@ -5,6 +5,10 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LogicalResult.h"
 
+namespace acir::ac {
+class HardwareAnalysis;
+}
+
 namespace acir::gfir {
 struct StructuredProgram;
 }
@@ -17,7 +21,7 @@ namespace acir::gfir_to_cpp {
 // An operation outside the subset this backend translates is diagnosed at
 // its own location and stops the analysis.
 mlir::FailureOr<CppModel> buildCppModel(
-    mlir::ModuleOp package, const acir::gfir::StructuredProgram &program,
+    const ac::HardwareAnalysis &hardware, const gfir::StructuredProgram &program,
     bool staticLoopReuse = true);
 
 // The last step of buildCppModel: the observation slots of the instance tree

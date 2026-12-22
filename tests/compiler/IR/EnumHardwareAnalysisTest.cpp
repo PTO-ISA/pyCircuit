@@ -135,7 +135,18 @@ TEST_F(EnumHardwareAnalysisTest, NominalLeavesUseDeclaredWidthsAndFieldOrder) {
   auto table = ac::TableType::get(&context, shape, outer);
   auto packed = analysis.getLeaves(table, {}, *unit);
   ASSERT_TRUE(succeeded(packed)); ASSERT_EQ(packed->size(), 1u);
-  EXPECT_EQ(packed->front().type, table); EXPECT_TRUE(packed->front().path.empty());
+  // The layout uses the canonical dimensions. The declaration still carries
+  // the source locations that diagnostics use.
+  auto dimension = [&](unsigned n) {
+    return parseAttribute(
+        "#ac.static_expr<{kind = \"literal\", value = {kind = \"integer\", "
+        "value = #ac.math_int<" + std::to_string(n) + ">}}>", &context);
+  };
+  auto canonical = ac::TableType::get(
+      &context, ArrayAttr::get(&context, {dimension(2), dimension(3)}), outer);
+  EXPECT_EQ(packed->front().type, canonical);
+  EXPECT_TRUE(cast<ac::StaticExprAttr>(table.getShape()[0]).getTree().get("location"));
+  EXPECT_TRUE(packed->front().path.empty());
   EXPECT_EQ(packed->front().low, 0u); EXPECT_EQ(packed->front().width, 1194u);
 }
 

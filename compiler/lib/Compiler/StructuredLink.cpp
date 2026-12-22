@@ -10,6 +10,8 @@
 #include "StructuredSource.h"
 #include "StructuredTransactionClosure.h"
 #include "StructuredValueUpdates.h"
+#include "pycircuit/Analysis/Common/DeclarationIndex.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "pycircuit/Conversion/GFIRToHWIR.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -36,6 +38,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -304,9 +307,10 @@ class StructuredCloner {
 public:
   StructuredCloner(ModuleOp package, IRMapping &mapping,
                    const llvm::StringMap<Operation *> &modules,
+                   const analysis::DeclarationIndex &declarations,
                    HierarchyMode hierarchy = HierarchyMode::Default)
       : package(package), context(package.getContext()), mapping(mapping),
-        modules(modules), hierarchy(hierarchy) {
+        modules(modules), declarations(declarations), hierarchy(hierarchy) {
     captureBudget.setPhase("structured Method data captures");
   }
 
@@ -810,10 +814,11 @@ private:
     };
     Type type = read->getResult(0).getType();
     if (auto fields = load.getFieldsAttr()) {
-      ac::HardwareAnalysis hardware(package);
       for (Attribute raw : fields) {
         auto record = dyn_cast<ac::StructType>(type);
-        auto declaration = record ? hardware.lookupStruct(record) : ac::StructOp{};
+        auto declaration = record ? declarations.lookup<ac::StructOp>(
+                                        record.getName().getValue())
+                                  : ac::StructOp{};
         if (!declaration)
           return refuse();
         auto declared = declaration.getFields();
@@ -929,6 +934,7 @@ private:
   MLIRContext *context;
   IRMapping &mapping;
   const llvm::StringMap<Operation *> &modules;
+  const analysis::DeclarationIndex &declarations;
   HierarchyMode hierarchy;
   // Reference formals of the module being cloned, by ordinal.
   struct ReferenceFormal { StringAttr name; FlatSymbolRefAttr target; };
@@ -1091,6 +1097,10 @@ private:
     return success();
   }
 
+  // Specialization edits only clones. Keep one analysis per original unit,
+  // with stable references across recursive insertion of other units.
+  using SourceAnalyses = std::map<Operation *, ac::HardwareAnalysis>;
+
   LogicalResult specializeRoot(DictionaryAttr overrides) {
     if ((!overrides || overrides.empty()) &&
         llvm::none_of(modules_, [](auto &entry) {
@@ -1102,7 +1112,8 @@ private:
     specializedRootBody_ = OwningOpRef<ModuleOp>(ModuleOp::create(root_.getLoc()));
     originalModules_ = modules_;
     specializationBudget_.setPhase("structured integer specialization");
-    auto specialized = specializeModule(root_, {}, {}, overrides, root_);
+    SourceAnalyses analyses;
+    auto specialized = specializeModule(root_, {}, {}, overrides, root_, analyses);
     if (failed(specialized))
       return failure();
     stripStructuredProvenance(*specializedRootBody_);
@@ -1115,7 +1126,7 @@ private:
   FailureOr<ac::SourceModuleOp>
   specializeModule(ac::SourceModuleOp source, ArrayAttr actuals,
                    const ac::HardwareBindings &parent, DictionaryAttr overrides,
-                   Operation *site) {
+                   Operation *site, SourceAnalyses &analyses) {
     if (!activeSpecializations_.insert(source).second)
       return site->emitOpError("module instance graph is cyclic");
     auto leave = llvm::make_scope_exit(
@@ -1127,44 +1138,33 @@ private:
     if (actuals && actuals.size() != (parameters ? parameters.size() : 0))
       return site->emitOpError("integer instance parameter arity mismatch");
     auto sourceUnit = source->getParentOfType<ModuleOp>();
-    ac::HardwareAnalysis analysis(sourceUnit);
-    ac::HardwareBindings bindings;
-    bindings.owner = source.getOperation();
-    SmallVector<Attribute> boundValues;
-    if (parameters) {
-      for (auto [index, raw] : llvm::enumerate(parameters)) {
-        auto parameter = dyn_cast<DictionaryAttr>(raw);
-        auto name =
-            parameter ? parameter.getAs<StringAttr>("name") : StringAttr();
-        if (!name || bindings.integers.contains(name.getValue()))
-          return source.emitOpError("invalid or duplicate integer parameter");
-        Attribute value =
-            actuals ? actuals[index] : overrides ? overrides.get(name) : Attribute();
-        if (!value)
-          value = parameter.getAs<ac::StaticExprAttr>("default");
-        if (!value)
-          return source.emitOpError("missing required integer parameter ")
-                 << name;
-        auto evaluated = analysis.evaluateStatic(value,
-                                                 actuals ? parent : bindings,
-                                                 site);
-        if (failed(evaluated))
-          return failure();
-        if (!isa<ac::MathIntAttr>(*evaluated))
-          return source.emitOpError("integer parameter requires a static integer ")
-                 << name;
-        bindings.integers.try_emplace(name.getValue(), *evaluated);
-        boundValues.push_back(*evaluated);
-      }
-    }
-    if (overrides)
-      for (NamedAttribute binding : overrides)
-        if (!bindings.integers.contains(binding.getName().getValue()))
-          return source.emitOpError("unknown integer root parameter ")
-                 << binding.getName();
-
-    auto key = std::make_pair(source.getOperation(),
-                              Attribute(builder.getArrayAttr(boundValues)));
+    const auto &analysis =
+        analyses.try_emplace(sourceUnit.getOperation(), sourceUnit).first->second;
+    const analysis::ParameterList formals{parameters, {}};
+    analysis::ParameterArguments arguments = overrides;
+    if (actuals)
+      arguments = analysis::ParameterList{actuals, {}};
+    auto bindInteger = [&](analysis::IntegerArgument arg)
+        -> FailureOr<Attribute> {
+      auto evaluated = analysis.evaluateStatic(arg.value, arg.scope, site);
+      if (failed(evaluated))
+        return failure();
+      if (!isa<ac::MathIntAttr>(*evaluated))
+        return source.emitOpError("integer parameter requires a static integer ")
+               << arg.name;
+      return *evaluated;
+    };
+    auto bound = analysis::bindParameters(
+        source, formals, arguments, actuals ? &parent : nullptr,
+        [&] { return source.emitOpError(); }, bindInteger, /*resolveType=*/{},
+        {.missingInteger = "missing required integer parameter",
+         .unknownName = "unknown integer root parameter"});
+    if (failed(bound))
+      return failure();
+    const auto &bindings = *bound;
+    auto boundValues =
+        analysis::orderedParameters(context, formals, bindings).integers;
+    auto key = std::make_pair(source.getOperation(), Attribute(boundValues));
     if (ac::SourceModuleOp cached = specializations_.lookup(key))
       return cached;
 
@@ -1177,8 +1177,8 @@ private:
                << instance.getCallee();
       auto staticArguments =
           instance->getAttrOfType<ArrayAttr>("integer_actuals");
-      auto selected =
-          specializeModule(child, staticArguments, bindings, {}, instance);
+      auto selected = specializeModule(child, staticArguments, bindings, {},
+                                       instance, analyses);
       if (failed(selected))
         return failure();
       if (*selected != child || staticArguments)
@@ -1600,10 +1600,12 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_, hierarchy);
+    StructuredCloner cloner(*package_, mapping, modules_, emittedDeclarations_,
+                            hierarchy);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
+    emittedDeclarations_.add(**copy);
     emissionState_[declaration] = 2;
     return success();
   }
@@ -1631,7 +1633,8 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_, hierarchy);
+    StructuredCloner cloner(*package_, mapping, modules_, emittedDeclarations_,
+                            hierarchy);
     OwningOpRef<ac::SourceModuleOp> queueStatus;
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
       auto captured = captureStructuredQueueStatus(module);
@@ -1953,6 +1956,9 @@ private:
   llvm::StringMap<Operation *> functions_;
   SmallVector<func::FuncOp> helperSnapshots_;
   llvm::StringMap<Operation *> declarations_;
+  // Target declarations are complete before any module is projected. Keep
+  // live package lookups for resources created while cloning definitions.
+  analysis::DeclarationIndex emittedDeclarations_;
   llvm::StringMap<Operation *> storageImports_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
   DenseMap<Operation *, ArrayAttr> sourceSites_;

@@ -1,7 +1,7 @@
 #ifndef PYCIRCUIT_DIALECT_ACIR_HARDWAREPACKEDWIDTH_H
 #define PYCIRCUIT_DIALECT_ACIR_HARDWAREPACKEDWIDTH_H
 
-#include "pycircuit/Dialect/ACIR/HardwareAnalysisContext.h"
+#include "pycircuit/Analysis/Common/TypeResolution.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -29,9 +29,12 @@ public:
   virtual mlir::FailureOr<mlir::Attribute>
   evaluateStatic(StaticExprAttr expression, const HardwareBindings &bindings,
                  mlir::Operation *site) const = 0;
-  virtual mlir::FailureOr<mlir::Type>
+  mlir::FailureOr<analysis::ResolvedType>
+  getResolvedType(mlir::Type type, const HardwareBindings &bindings,
+                  mlir::Operation *site) const;
+  mlir::FailureOr<mlir::Type>
   resolveType(mlir::Type type, const HardwareBindings &bindings,
-              mlir::Operation *site) const = 0;
+              mlir::Operation *site) const;
   virtual mlir::FailureOr<uint64_t>
   getPackedWidth(mlir::Type type, const HardwareBindings &bindings,
                  mlir::Operation *site) const = 0;
@@ -40,6 +43,9 @@ public:
   /// paths see the same cycle state.
   virtual llvm::SmallVector<std::pair<mlir::Attribute, mlir::Operation *>> &
   activeStatic() const = 0;
+
+private:
+  mutable analysis::TypeResolution types;
 };
 
 // The shared packed-width core, moved from HardwareAnalysis.cpp and
@@ -60,6 +66,11 @@ naturalHardwareStatic(mlir::Attribute attribute, mlir::Operation *site,
 bool hardwareStaticEvaluable(mlir::Attribute attribute,
                              const HardwareBindings &bindings,
                              const PackedWidthResolver &resolver);
+/// Fold in the supplied scope. An unbound expression remains symbolic.
+mlir::FailureOr<mlir::Attribute>
+normalizeHardwareStatic(const PackedWidthResolver &resolver,
+                        StaticExprAttr expression,
+                        const HardwareBindings &bindings, mlir::Operation *site);
 /// The demanded static evaluator over one binding context (references
 /// resolve only through the supplied bindings).
 mlir::FailureOr<mlir::Attribute>
@@ -73,9 +84,6 @@ mlir::FailureOr<EnumDefinitionView>
 resolveNominalEnum(EnumType type, mlir::Operation *site,
                    llvm::function_ref<mlir::Operation *(llvm::StringRef)>
                        lookupDefinition);
-mlir::FailureOr<mlir::Type>
-resolveHardwareType(const PackedWidthResolver &resolver, mlir::Type type,
-                    const HardwareBindings &bindings, mlir::Operation *site);
 mlir::FailureOr<llvm::SmallVector<uint64_t>>
 resolveHardwareShape(const PackedWidthResolver &resolver, mlir::ArrayAttr shape,
                      const HardwareBindings &bindings, mlir::Operation *site);

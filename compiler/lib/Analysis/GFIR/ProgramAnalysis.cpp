@@ -11,8 +11,13 @@ namespace acir::gfir {
 
 mlir::FailureOr<StructuredProgram> analyzeProgram(mlir::ModuleOp package,
                                                    TableDemand demand) {
-  // Keep the same symbol/type queries and work budget across all phases.
   ac::HardwareAnalysis hardware(package);
+  return analyzeProgram(hardware, demand);
+}
+
+mlir::FailureOr<StructuredProgram> analyzeProgram(ac::HardwareAnalysis &hardware,
+                                                 TableDemand demand) {
+  auto package = hardware.getPackage();
   ac::detail::SourceCheckBudget budget{{}};
   auto program = detail::analyzeDefinitions(package, hardware, budget);
   if (mlir::failed(program))
