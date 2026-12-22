@@ -9,6 +9,7 @@ target_sources(ACIRCodegen PRIVATE
   Analysis/SchedulePlan.cpp
   Analysis/StaticLoopPlan.cpp
   Analysis/TypedPlan.cpp
+  Analysis/AggregateTransferPlan.cpp
   Emit/EmitScheduled.cpp
   Emit/EmitStaticLoops.cpp
   Emit/EmitComputation.cpp

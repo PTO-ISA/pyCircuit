@@ -321,6 +321,8 @@ LogicalResult planTypedModel(CppModel &model,
     if (failed(bindModule(model, index, def, calls)))
       return failure();
   }
+  if (failed(planAggregateTransfers(model, hardware)))
+    return failure();
   const auto &analysis = *program.transactions;
   for (auto &[key, state] : analysis.states) {
     auto &capacity = plan.writers[key.second];

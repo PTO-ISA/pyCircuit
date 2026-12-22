@@ -173,6 +173,7 @@ void ScheduledModule::scheduledCalls(
         continue;
       }
       LaneOp op{LaneOp::Input, dest->bank, action.destination, action.field};
+      op.aggregateDepth = action.aggregateDepth;
       const auto &wire = def.wires[action.field];
       if (wire.call) {
         auto source = bindings.graphCalls.at(wire.endpoint.value.getDefiningOp());
@@ -195,8 +196,8 @@ void ScheduledModule::scheduledCalls(
       auto value = op.kind == LaneOp::Transfer
           ? layout.banks[op.source].name + "[lane].read_field_" +
                 std::to_string(op.output) + "()"
-          : fields[op.source];
-      emitInput(definition, receiver, op.port, value, "        ");
+          : transferValue(op.source, op.aggregateDepth);
+      emitInput(definition, receiver, op.port, value, "        ", op.aggregateDepth);
     }
   };
   llvm::DenseSet<unsigned> defined;

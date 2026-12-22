@@ -9,10 +9,11 @@ std::string slot(unsigned field) { return "value_" + std::to_string(field); }
 
 // A Table remains a single C++ value even if the semantic graph distinguishes
 // fields of its rows. Only descend through actual Struct members.
-std::string project(const TypedPlan &plan, const gfir::StructuredWire &wire) {
+std::string project(const TypedPlan &plan, const gfir::StructuredWire &wire,
+                    unsigned aggregateDepth = 0) {
   auto type = plan.ids.at(wire.endpoint.value.getType());
   std::string path;
-  for (auto field : wire.endpoint.path) {
+  for (auto field : ArrayRef<StringAttr>(wire.endpoint.path).drop_back(aggregateDepth)) {
     const auto &fields = plan.types[type].fields;
     if (fields.empty())
       break;
@@ -25,6 +26,16 @@ std::string project(const TypedPlan &plan, const gfir::StructuredWire &wire) {
       }
   }
   return path;
+}
+
+std::string inputName(const TypedPlan &plan, const gfir::StructuredDefinition &def,
+                      unsigned slot, unsigned aggregateDepth = 0) {
+  const auto &wire = def.wires[slot];
+  auto value = wire.endpoint.value;
+  if (!plan.wholeStructs.contains(value))
+    return "input_" + std::to_string(slot);
+  return "input_" + std::to_string(def.valueWires.at(value).front()) +
+         project(plan, wire, aggregateDepth);
 }
 
 bool constantTable(const TypedPlan &plan, OpResult result) {
@@ -142,7 +153,11 @@ LogicalResult ScheduledModule::graphValues() {
       auto arg = cast<BlockArgument>(v);
       if (root)
         text = "input_" + std::to_string(arg.getArgNumber()) + project(plan, wire);
-      else {
+      else if (plan.wholeStructs.contains(v)) {
+        if (i == first(v))
+          declare(i, v.getType(), "input_" + std::to_string(i));
+        text = inputName(plan, def, i);
+      } else {
         unsigned input = plan.schedule.inputSlot[index][i];
         auto name = "input_" + std::to_string(input);
         if (input == i)
@@ -184,29 +199,22 @@ LogicalResult ScheduledModule::graphValues() {
     text += project(plan, wire);
   }
 
-  // Follow only the corresponding field. Constructing a whole record here
-  // would introduce false dependencies between valid and downstream ready.
-  for (auto [id, wire] : llvm::enumerate(def.wires)) {
-    if (!live[id] || !fields[id].empty())
-      continue;
-    SmallVector<unsigned> chain;
-    unsigned at = id;
-    while (fields[at].empty()) {
-      auto &current = def.wires[at];
-      auto *op = current.endpoint.value.getDefiningOp();
-      if (!isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp>(op))
-        break;
-      if (current.dependencies.size() != 1 || chain.size() >= def.wires.size())
-        return op->emitOpError("expected a unique source for each Struct field");
-      chain.push_back(at);
-      at = current.dependencies.front();
-    }
-    for (unsigned alias : chain)
-      fields[alias] = fields[at];
-  }
+  for (auto [id, source] : llvm::enumerate(bindings.fieldSources))
+    if (id != source)
+      fields[id] = fields[source];
 
-  for (auto &[v, ids] : def.valueWires)
-    graph[v] = assemble(v.getType(), ids);
+  // A whole-value consumer (e.g. a Rule capturing a packet for a state
+  // write) can use the same storage as a transfer. Projections still use
+  // fields[] so they never acquire dependencies on the other members.
+  for (auto &[v, ids] : def.valueWires) {
+    if (!plan.wholeStructs.contains(v)) {
+      graph[v] = assemble(v.getType(), ids);
+    } else if (auto arg = dyn_cast<BlockArgument>(v)) {
+      graph[v] = "input_" + std::to_string(root ? arg.getArgNumber() : ids.front());
+    } else {
+      graph[v] = slot(ids.front());
+    }
+  }
 
   for (Operation &op : module.op->getRegion(0).front()) {
     if (auto call = dyn_cast<gfir::CallOp>(op)) {
@@ -287,10 +295,15 @@ LogicalResult ScheduledModule::expression(OpResult result) {
   return success();
 }
 
+const std::string &ScheduledModule::transferValue(unsigned field, unsigned aggregateDepth) const {
+  return aggregateDepth ? get(def.wires[field].endpoint.value) : fields[field];
+}
+
 void ScheduledModule::emitInput(unsigned definition, StringRef receiver, unsigned port,
-                                StringRef value, StringRef indent) {
+                                StringRef value, StringRef indent, unsigned aggregateDepth) {
   unsigned defId = plan.definition.at(model.modules[definition].op);
-  out << indent << receiver << ".input_" << port;
+  out << indent << receiver << "."
+      << inputName(plan, plan.program.definitions[defId], port, aggregateDepth);
   if (plan.schedule.checked[defId][port])
     out << ".assign([&] { return " << value << "; });\n";
   else
@@ -301,7 +314,8 @@ void ScheduledModule::evaluate(const Evaluation &action) {
   if (action.child) {
     auto inst = cast<gfir::InstanceOp>(action.child);
     auto &child = module.instances[module.instanceByName.lookup(inst.getSymName())];
-    emitInput(child.definition, child.member, action.destination, fields[action.field], "    ");
+    emitInput(child.definition, child.member, action.destination,
+              transferValue(action.field, action.aggregateDepth), "    ", action.aggregateDepth);
     return;
   }
   auto value = def.wires[action.field].endpoint.value;

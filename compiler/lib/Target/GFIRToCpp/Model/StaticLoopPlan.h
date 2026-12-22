@@ -47,6 +47,7 @@ struct LaneOp {
   Kind kind;
   unsigned bank;
   unsigned port = 0, source = 0, output = 0;
+  unsigned aggregateDepth = 0;
   auto operator<=>(const LaneOp &) const = default;
 };
 struct LaneEvent {

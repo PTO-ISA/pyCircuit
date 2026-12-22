@@ -51,8 +51,9 @@ struct ScheduledModule {
   std::string assemble(mlir::Type type, llvm::ArrayRef<unsigned> ids) const;
   mlir::LogicalResult expression(mlir::OpResult result);
   void evaluate(const Evaluation &action);
+  const std::string &transferValue(unsigned field, unsigned aggregateDepth) const;
   void emitInput(unsigned definition, llvm::StringRef receiver, unsigned port,
-                 llvm::StringRef value, llvm::StringRef indent);
+                 llvm::StringRef value, llvm::StringRef indent, unsigned aggregateDepth);
   void invoke(unsigned definition, llvm::StringRef receiver, unsigned part,
               llvm::StringRef failureName, llvm::StringRef indent);
   void emitChildren();

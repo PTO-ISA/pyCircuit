@@ -10,12 +10,13 @@ namespace mlir { class Operation; }
 namespace acir::gfir { struct StructuredProgram; }
 
 namespace acir::gfir_to_cpp {
-// A step either produces a local result or transfers a single field to
-// a child's input. The latter runs in the parent, which owns both endpoints.
+// A step either produces a local result or transfers a field to a child.
+// Only after scheduling can a complete sequence become one Struct copy.
 struct Evaluation {
   unsigned field;
   mlir::Operation *child = nullptr;
   unsigned destination = 0;
+  unsigned aggregateDepth = 0; // Drop this leaf suffix at both endpoints.
   auto operator<=>(const Evaluation &) const = default;
 };
 

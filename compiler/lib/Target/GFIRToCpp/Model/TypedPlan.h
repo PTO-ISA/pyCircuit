@@ -6,6 +6,7 @@
 #include "Target/GFIRToCpp/Model/StaticLoopPlan.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace acir::gfir_to_cpp {
 
@@ -20,6 +21,9 @@ struct ValueType {
 // the borrowed members on each actual instance before the first Work.
 struct ModuleBindings {
   StaticLayout layout;
+  // Resolve Struct projections and creations once, without broadening
+  // the field-level dependencies of any consumer.
+  std::vector<unsigned> fieldSources;
   struct Reference {
     std::string member;
     unsigned definition;
@@ -44,6 +48,8 @@ struct TypedPlan {
   const gfir::StructuredProgram &program;
   const analysis::DeclarationIndex &declarations;
   SchedulePlan schedule;
+  // Fully live, unguarded Struct inputs and Queue payloads with typed storage.
+  llvm::DenseSet<mlir::Value> wholeStructs;
   std::vector<ModuleBindings> bindings; // CppModel module index.
   llvm::DenseMap<mlir::Operation *, unsigned> definition, writers;
   struct Credit { bool earlier = false, external = false; };
@@ -61,6 +67,8 @@ std::string identifier(llvm::StringRef name);
 gfir::VarOp stateForAccess(const gfir::StructuredDefinition &definition,
                            mlir::Operation *access);
 bool isTypeOrResource(mlir::Operation *operation);
+mlir::LogicalResult planAggregateTransfers(CppModel &model,
+                                          const ac::HardwareAnalysis &hardware);
 mlir::LogicalResult planTypedModel(CppModel &model,
                                    const ac::HardwareAnalysis &hardware);
 std::string typedSupport(const TypedPlan &plan);
