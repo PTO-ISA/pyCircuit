@@ -11,4 +11,4 @@ cpp="$out/behavioral"
 python3 "$root/tests/compiler/lit/CodeGen/Inputs/unpack_bundle.py" "$cpp.json" "$cpp"
 "${CXX:-c++}" -std=c++20 -pthread -I"$sdk/include" -I"$cpp" "$cpp/simulation_main.cpp" \
   @"$cpp/sources.rsp" "$sdk"/lib*/libpyc6_runtime.a -o "$cpp/run"
-"$cpp/run" --config "$cpp/config.json" --cycles 80
+"$cpp/run" --config "$cpp/config.json" --cycles 112

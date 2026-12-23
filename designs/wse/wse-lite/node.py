@@ -15,7 +15,7 @@ from wse.kernel import (
     WAIT,
     WAIT_ANY,
     WRITE_NOTIFY,
-    fetch,
+    Instruction,
 )
 
 
@@ -51,15 +51,29 @@ def reached(slot: Subscription, counts: ac.table[4, ac.u32]) -> ac.u1:
     return slot.active & (counts[slot.counter] >= slot.target)
 
 
-# ndf: implements=WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003
+@ac.struct
+class ProgramWord:
+    loading: ac.u1
+    address: ac.u5
+    instruction: Instruction
+
+
+@ac.struct
+class NodeState:
+    pc: ac.u5
+    halted: ac.u1
+    regs: ac.table[8, ac.bits[128]]
+    counts: ac.table[4, ac.u32]
+
+
+# ndf: implements=WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003,WSE-SPEC-006
 @ac.module
-def Node(
-    image: ac.u1, tx: Link, rx: Link
-) -> tuple[ac.u5, ac.table[8, ac.bits[128]], ac.table[4, ac.u32]]:
+def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
+    code: ac.table[32, Instruction] = 0
     pc: ac.u5 = 0
     regs: ac.table[8, ac.bits[128]] = 0
     elapsed: ac.u8 = 0
-    inst = fetch(image, pc)
+    inst = code[pc]
     value = regs[inst.reg]
 
     sram = ac.sync_mem[ac.u32](depth=131072)
@@ -67,6 +81,10 @@ def Node(
     tile: Tile = Tile()
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
+
+    @ac.rule(guard=lambda: program.loading)
+    def load_program() -> None:
+        code[program.address] = program.instruction
 
     @ac.method
     def WriteNotify(dst: ac.u19, y: ac.bits[128], length: ac.u5, notify: ac.u2) -> None:
@@ -83,7 +101,7 @@ def Node(
         tx.send(sends.pop())
 
     # Core stores take the single write port. Otherwise SHA drains one word.
-    @ac.rule
+    @ac.rule(guard=lambda: ~program.loading)
     def writeback() -> None:
         if inst.op == STORE:
             sram.write(inst.addr[2:19], value[0:32])
@@ -135,7 +153,7 @@ def Node(
         slots[winner] = Subscription()
         return winner
 
-    @ac.rule(guard=lambda: inst.op != HALT)
+    @ac.rule(guard=lambda: ~program.loading & (inst.op != HALT))
     def execute() -> None:
         op = inst.op
         next_pc = pc + 1
@@ -174,4 +192,15 @@ def Node(
             next_pc = inst.target
         pc = next_pc
 
-    return pc, regs, counts
+    return NodeState(
+        pc=pc, halted=~program.loading & (inst.op == HALT), regs=regs, counts=counts
+    )
+
+
+@ac.module
+def Pair(a: ProgramWord, b: ProgramWord) -> tuple[NodeState, NodeState]:
+    forward = Link()
+    reverse = Link()
+    sender = Node(a, forward, reverse)
+    receiver = Node(b, reverse, forward)
+    return sender, receiver
