@@ -1,4 +1,4 @@
-"""Load a 2×2 mesh or a legacy two-core program into one WSE-Lite simulator."""
+"""Load a 3×3 mesh or a smaller program into one WSE-Lite simulator."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# One JSON object per kernel.py Instruction.
+# One JSON object per model/isa.py Instruction.
 OPS = {
     "HALT": (0, ()),
     "MOV": (1, ("reg", "imm")),
@@ -22,18 +22,19 @@ OPS = {
     "BNE": (10, ("reg", "imm", "target")),
     "JMP": (11, ("target",)),
 }
-WIDTHS = {
-    "reg": 3,
-    "imm": 128,
-    "x": 1,
-    "y": 1,
-    "addr": 19,
-    "length": 5,
-    "counter": 2,
-    "spr": 2,
-    "mask": 4,
-    "target": 5,
-    "latency": 8,
+# Exclusive limits for the operands accepted by the JSON loader.
+LIMITS = {
+    "reg": 8,
+    "imm": 1 << 128,
+    "x": 3,
+    "y": 3,
+    "addr": 512 * 1024,
+    "length": 17,
+    "counter": 4,
+    "spr": 4,
+    "mask": 16,
+    "target": 32,
+    "latency": 256,
 }
 
 
@@ -48,12 +49,12 @@ def word(inst, size):
     if inst.keys() != {"op", *fields}:
         raise ValueError(f"{op} expects {', '.join(fields) or 'no operands'}")
     args = {}
-    for name, bits in WIDTHS.items():
+    for name, limit in LIMITS.items():
         value = inst.get(name, 0)
         if name == "imm" and isinstance(value, str):
             value = int(value, 0)
-        if type(value) is not int or not 0 <= value < 1 << bits:
-            raise ValueError(f"{name} must fit u{bits}")
+        if type(value) is not int or not 0 <= value < limit:
+            raise ValueError(f"{name} must be in 0..{limit - 1}")
         args[name] = value
     if args["target"] >= size:
         raise ValueError("branch target outside this core's program")
@@ -61,9 +62,9 @@ def word(inst, size):
         raise ValueError("latency must be positive")
     if inst.get("mask") == 0:
         raise ValueError("WAIT_ANY needs a nonempty mask")
-    if args["addr"] % 4 or args["addr"] + args["length"] > 512 * 1024:
+    if args["addr"] % 4 or args["addr"] + args["length"] > LIMITS["addr"]:
         raise ValueError("expected an aligned address within SRAM")
-    if op == "WRITE_NOTIFY" and not 1 <= args["length"] <= 16:
+    if op == "WRITE_NOTIFY" and args["length"] == 0:
         raise ValueError("WRITE_NOTIFY length must be 1..16 bytes")
 
     # Match host.cpp readWord, splitting the 128-bit immediate low word first.
@@ -84,7 +85,7 @@ def program(core, instructions, pair):
         try:
             if pair and isinstance(inst, dict) and inst.get("op") == "WRITE_NOTIFY":
                 if "x" in inst or "y" in inst:
-                    raise ValueError("use four cores for explicit destinations")
+                    raise ValueError("use a mesh program for explicit destinations")
                 inst = {**inst, "x": 1 - core, "y": 0}
             yield word(inst, len(instructions))
         except ValueError as exc:
@@ -109,18 +110,21 @@ def run(path, sim, limit):
     if not isinstance(doc, dict) or doc.keys() != {"cores"}:
         raise ValueError("expected a cores object")
     cores = doc["cores"]
-    if not isinstance(cores, dict) or cores.keys() not in (
-        {"0", "1"},
-        {"0", "1", "2", "3"},
+    # Older 2×2 programs occupy the upper-left square, preserving coordinates.
+    if (
+        not isinstance(cores, dict)
+        or len(cores) not in (2, 4, 9)
+        or set(cores) != {str(i) for i in range(len(cores))}
     ):
-        raise ValueError("supply cores 0..3 or a legacy pair 0..1")
+        raise ValueError("supply cores 0..8, 0..3 or 0..1")
+    nodes = (0, 1, 3, 4) if len(cores) == 4 else range(len(cores))
     if not 1 <= limit < 1 << 32:
         raise ValueError("invalid cycle limit")
-    streams = [
-        program(i, cores.get(str(i), [{"op": "HALT"}]), len(cores) == 2)
-        for i in range(4)
-    ]
-    rows = list(zip_longest(*streams, fillvalue=word({"op": "HALT"}, 1)))
+    halt = word({"op": "HALT"}, 1)
+    streams = [()] * 9
+    for core, node in enumerate(nodes):
+        streams[node] = program(core, cores[str(core)], len(cores) == 2)
+    rows = list(zip_longest(*streams, fillvalue=halt))
     data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
     result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
     if result.returncode:
@@ -129,7 +133,7 @@ def run(path, sim, limit):
     return {
         "load_cycles": len(rows),
         "execution_cycles": int(cycles),
-        "cores": {key: state(states[int(key)]) for key in cores},
+        "cores": {str(i): state(states[n]) for i, n in enumerate(nodes)},
     }
 
 
@@ -137,7 +141,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     parser.add_argument(
-        "--sim", type=Path, default=ROOT / ".pycircuit_out/driver/wse-mesh"
+        "--sim", type=Path, default=ROOT / ".pycircuit_out/mesh/wse-mesh"
     )
     parser.add_argument("--max-cycles", type=int, default=10000)
     options = parser.parse_args()

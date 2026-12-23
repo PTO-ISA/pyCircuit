@@ -2,7 +2,7 @@
 
 # ruff: noqa: F823, N802 -- captured state and WSE instruction names.
 import pycircuit as ac
-from wse.kernel import (
+from wse.model.isa import (
     ADD,
     BNE,
     HALT,
@@ -17,7 +17,7 @@ from wse.kernel import (
     WRITE_NOTIFY,
     Instruction,
 )
-from wse.router import Link, Router, Tile
+from wse.model.router import Link, Router, Tile
 
 
 @ac.struct
@@ -50,16 +50,34 @@ class NodeState:
 @ac.module
 def Node(
     program: ProgramWord,
-    x: ac.u1,
-    y: ac.u1,
-    x_in: Link,
-    x_out: Link,
-    y_in: Link,
-    y_out: Link,
+    x: ac.u2,
+    y: ac.u2,
+    north_in: Link,
+    north_out: Link,
+    south_in: Link,
+    south_out: Link,
+    east_in: Link,
+    east_out: Link,
+    west_in: Link,
+    west_out: Link,
 ) -> NodeState:
     tx = Link()
     rx = Link()
-    Router(program.loading, x, y, tx, rx, x_in, x_out, y_in, y_out)
+    Router(
+        program.loading,
+        x,
+        y,
+        tx,
+        rx,
+        north_in,
+        north_out,
+        south_in,
+        south_out,
+        east_in,
+        east_out,
+        west_in,
+        west_out,
+    )
 
     code: ac.table[32, Instruction] = 0
     pc: ac.u5 = 0
