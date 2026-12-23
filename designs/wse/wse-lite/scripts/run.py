@@ -28,8 +28,9 @@ LIMITS = {
     "imm": 1 << 128,
     "x": 3,
     "y": 3,
-    "addr": 512 * 1024,
-    "length": 17,
+    "addr": 1 << 27,
+    "length": 1025,
+    "src": 1 << 27,
     "counter": 4,
     "spr": 4,
     "mask": 16,
@@ -46,6 +47,8 @@ def word(inst, size):
     if op in ("ADD", "MUL"):
         inst = {"latency": 1, **inst}
         fields = (*fields, "latency")
+    if op == "WRITE_NOTIFY" and "src" in inst:
+        fields = ("src", *fields[1:])
     if inst.keys() != {"op", *fields}:
         raise ValueError(f"{op} expects {', '.join(fields) or 'no operands'}")
     args = {}
@@ -62,16 +65,20 @@ def word(inst, size):
         raise ValueError("latency must be positive")
     if inst.get("mask") == 0:
         raise ValueError("WAIT_ANY needs a nonempty mask")
-    if args["addr"] % 4 or args["addr"] + args["length"] > LIMITS["addr"]:
-        raise ValueError("expected an aligned address within SRAM")
-    if op == "WRITE_NOTIFY" and args["length"] == 0:
-        raise ValueError("WRITE_NOTIFY length must be 1..16 bytes")
+    if args["addr"] % 4 or args["src"] % 4:
+        raise ValueError("addr and src must be 4-byte aligned")
+    if op == "WRITE_NOTIFY":
+        if not args["length"]:
+            raise ValueError("WRITE_NOTIFY needs a nonempty Tile")
+        if "reg" in inst and args["length"] > 16:
+            raise ValueError("use src for Tiles larger than 16 bytes")
 
     # Match host.cpp readWord, splitting the 128-bit immediate low word first.
     hi, lo = divmod(args["imm"], 1 << 64)
     return (
         f"{code} {args['reg']} {lo} {hi} {args['x']} {args['y']} {args['addr']} {args['length']} "
         f"{args['counter']} {args['spr']} {args['mask']} {args['target']} {args['latency']}"
+        f" {int('src' in inst)} {args['src']}"
     )
 
 

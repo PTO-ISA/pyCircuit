@@ -2,6 +2,7 @@
 
 import pycircuit as ac
 from wse.model.isa import (
+    SRAM_BYTES,
     Instruction,
     add,
     bne,
@@ -39,7 +40,7 @@ def producer(pc: ac.u5) -> Instruction:
         case 8:
             inst = wait_any(5, 1)
         case 9:
-            inst = load(3, 524284)
+            inst = load(3, SRAM_BYTES - 4)
         case 10:
             inst = mul(3, 2, 2)
         case 11:
@@ -72,7 +73,7 @@ def consumer(pc: ac.u5) -> Instruction:
         case 6:
             inst = add(1, 100, 3)
         case 7:
-            inst = write_notify(0, 0, 1, 524284, 4, 2)
+            inst = write_notify(0, 0, 1, SRAM_BYTES - 4, 4, 2)
         case 8:
             inst = add(0, 2, 1)
         case 9:
