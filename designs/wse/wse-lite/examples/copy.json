@@ -1,0 +1,25 @@
+{
+  "cores": {
+    "0": [
+      {"op": "MOV", "reg": 0, "imm": "0x4080000040500000c02000003f800000"},
+      {"op": "WRITE_NOTIFY", "reg": 0, "addr": 64, "length": 16, "counter": 1},
+      {"op": "MOV", "reg": 0, "imm": "0xc100000040e0000040c0000040a00000"},
+      {"op": "WRITE_NOTIFY", "reg": 0, "addr": 80, "length": 16, "counter": 1},
+      {"op": "HALT"}
+    ],
+    "1": [
+      {"op": "MOV", "reg": 0, "imm": 2},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
+      {"op": "WAIT", "spr": 3},
+      {"op": "LOAD", "addr": 64, "reg": 0},
+      {"op": "LOAD", "addr": 68, "reg": 1},
+      {"op": "LOAD", "addr": 72, "reg": 2},
+      {"op": "LOAD", "addr": 76, "reg": 3},
+      {"op": "LOAD", "addr": 80, "reg": 4},
+      {"op": "LOAD", "addr": 84, "reg": 5},
+      {"op": "LOAD", "addr": 88, "reg": 6},
+      {"op": "LOAD", "addr": 92, "reg": 7},
+      {"op": "HALT"}
+    ]
+  }
+}

@@ -53,51 +53,47 @@ WriteNotify 将完整 Tile 快照放入两项发送队列后即可继续。独�
 核以回复作为复用缓冲区的许可。检查本地读回值 204、迟到订阅、WaitAny 掩码及低编号优先级，
 两个核都必须 (MUST) 到达 HALT。
 
-## PTO 程序输入 {#WSE-INTENT-002}
+## 每核程序输入 {#WSE-INTENT-002}
 <!-- ndf: kind=requirement modality=must refinement=L0 domain=behavior status=draft -->
 
-编译器生成的 PTOAS Linx 程序必须 (MUST) 能与物理部署分开提供，用同一份 IR 验证不同 PE 的指令流。
+使用者必须 (MUST) 能用一个文件完整指定两核行为，更换程序时复用同一份仿真器。
 
-## 导入与部署 {#WSE-REQ-002}
+## 程序与硬件分离 {#WSE-REQ-002}
 <!-- ndf: kind=requirement modality=must refinement=L1 domain=behavior status=draft refines=WSE-INTENT-002 -->
 
-输入必须 (MUST) 通过 PTOAS 的 Linx 校验。部署给出核、PE、调用顺序和视图地址。
-导入必须保留函数内的读写依赖、形状和布局。仅凭调用顺序不得推断跨核通信或同步。
-更换支持的拷贝 IR 或调度时，必须复用同一份双节点可执行文件。
+发送、订阅、等待、访存和控制流必须 (MUST) 由各核指令显式给出。驱动不得推断对端指令、重排或代替硬件执行。
 
-## PE 指令流 {#WSE-SPEC-004}
+## 指令输入 {#WSE-SPEC-004}
 <!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
 
-[导入器](../pto/import.cpp)读取静态 FP32 视图和局部 Tile。
-[驱动](../pto/driver.py)必须 (MUST) 在指定 PE 的调用位置按 IR 顺序展开操作。每次调用分配独立的逻辑 Tile 编号，
-每次写产生新版本，每次读引用此前最后一次写。地址和行距以字节为单位。无效输入不得产生新程序。
+[驱动](../driver/run.py)必须 (MUST) 按 JSON 的 `cores` 键 0、1 选择两个程序，数组下标对应本核 PC。
+每核 1 至 32 条指令，以显式 HALT 结束。指令字段见[输入格式](../README.md#输入格式)。
+未知指令、越界操作数和超出程序的跳转目标必须在装载前拒绝，不能截断。
 
-## 双节点拷贝 {#WSE-SPEC-005}
+## 结果采样 {#WSE-SPEC-005}
 <!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
 
-部署显式提供源数据及目的计数器和 SPR 时，[拷贝示例](../pto/copy.json)由节点 0 发送、
-节点 1 按累积阈值等待后从本地 SRAM 读回。每次传输 1 至 4 个连续 FP32 元素，目的区间互不重叠。
-源数据按位装入立即数。程序必须 (MUST) 容纳于各自的 5 位 PC 地址空间，超限或需要计算的程序不得截断或跳过指令。
-
-## PTO 输入验收 {#WSE-VER-002}
-<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-004,WSE-SPEC-005 -->
-
-[独立验收](../verification/pto.py)检查矩阵乘布局、地址和读写关系、Softmax 操作顺序以及错误形状的拒绝。
-向量加法在 40 个核的 PE 0 上各展开为两次加载、一次加法和一次存储。旧版 Mesh 兼容性测试逐条核对发射记录。
-双节点示例中的两个核必须 (MUST) 在 80 周期内停止，源端无通知、目的端 C1 为 2，地址 64 至 92 的 8 个字与独立 FP32 位模式一致。
+[主机驱动](../driver/host.cpp)必须 (MUST) 从两核 NodeState 采样停机状态、PC、四个计数和八个完整的 128 位寄存器。
+首次观测到双核均停机即结束，不能假定在途 Tile 已到达。程序须自行等待需要的数据。
+超过执行拍数上限不得报告成功。
 
 ## 运行时装载 {#WSE-SPEC-006}
 <!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
 
-[运行时驱动](../pto/replay.py)必须 (MUST) 从 `workload.json` 生成两份指令序列，
-通过 [C++ driver](../pto/host.cpp) 和 [Pair](../node.py) 的两个程序端口同时装载。
-每拍每核写一条指令，短程序用 HALT 补齐。装载期间 PC 保持为零，不能提前执行访存或通信。
-释放装载信号后两个核自主取指，运行期不得由主机替代 PC 推进。两个核均取到 HALT 时结束。
+[Pair](../node.py) 的两个程序端口必须 (MUST) 同步装载，每拍每核一条指令，短程序用 HALT 补齐。
+装载期间 PC 保持为零，不能提前执行访存或通信。释放装载信号后两个核自主取指。
 装载拍数包含最后的 HALT，执行拍数从释放装载到首次观测到双核停机，复位单独处理。
+
+## 双节点拷贝验收 {#WSE-VER-002}
+<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-004,WSE-SPEC-005 -->
+
+[双节点 Copy](../examples/copy.json) 中核 0 发送两个 16 字节 Tile，核 1 用 SPR3 等待 C1 达到 2。
+[运行时测试](../verification/programs.py)必须 (MUST) 核对地址 64 至 92 的 8 个读回字与独立 FP32 位模式一致，
+源端计数全零，目的端只有 C1 计数为 2。仅将等待阈值升至 3 时必须超时。
 
 ## 运行时装载验收 {#WSE-VER-003}
 <!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-006 -->
 
 [固定回归](../verification/bench.py)必须 (MUST) 核对装载期间的 PC 和执行后的停机状态。
-[运行时测试](../verification/pto.py)依次输入原始拷贝、重排后的部署和不同 IR，
-逐次核对接收顺序、地址、位模式和双方计数。三次执行前后的仿真器 SHA-256 和修改时间必须一致。
+[运行时测试](../verification/programs.py)使用同一可执行文件运行双向各一次拷贝和含分支的计算程序。
+改变加法延迟应相应改变执行拍数，计算结果不变。

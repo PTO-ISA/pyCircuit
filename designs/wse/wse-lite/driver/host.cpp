@@ -10,22 +10,35 @@ using gfsim::Bits;
 using wse::node::ProgramWord;
 
 ProgramWord readWord(unsigned pc) {
-  std::uint64_t op, reg, lo, hi, addr, size, counter, spr;
-  if (!(std::cin >> op >> reg >> lo >> hi >> addr >> size >> counter >> spr))
+  std::uint64_t op, reg, lo, hi, addr, size, counter, spr, mask, target,
+      latency;
+  if (!(std::cin >> op >> reg >> lo >> hi >> addr >> size >> counter >> spr >>
+        mask >> target >> latency))
     throw std::runtime_error("incomplete program word");
   return {Bits<1>(1),
           Bits<5>(pc),
           {Bits<4>(op), Bits<3>(reg), Bits<128>{lo, hi}, Bits<19>(addr),
-           Bits<5>(size), Bits<2>(counter), Bits<2>(spr)}};
+           Bits<5>(size), Bits<2>(counter), Bits<2>(spr), Bits<4>(mask),
+           Bits<5>(target), Bits<8>(latency)}};
+}
+
+void report(const wse::node::NodeState &node) {
+  std::cout << node.pc.value() << ' ' << node.halted.value();
+  for (const auto &count : node.counts.elements)
+    std::cout << ' ' << count.value();
+  for (const auto &reg : node.regs.elements)
+    std::cout << ' ' << reg.word(0) << ' ' << reg.word(1);
+  std::cout << '\n';
 }
 
 auto level(bool high) { return gfsim::wire<Bits<1>>::known(Bits<1>(high)); }
 } // namespace
 
+// ndf: implements=WSE-SPEC-006
 int main() try {
-  unsigned rows;
-  if (!(std::cin >> rows) || rows == 0 || rows > 32)
-    throw std::runtime_error("program does not fit the instruction tables");
+  unsigned rows, limit;
+  if (!(std::cin >> rows >> limit) || rows == 0 || rows > 32 || limit == 0)
+    throw std::runtime_error("invalid program length or cycle limit");
   pyc_dut dut;
   pyc_dut::Inputs pins{};
   dut.system().Build();
@@ -52,25 +65,24 @@ int main() try {
     tick(a, b);
   }
 
-  // Successful Work samples expose state at the beginning of each cycle.
-  for (unsigned cycle = 0; cycle < 256; ++cycle) {
+  // Work observes committed state at the beginning of this cycle.
+  for (unsigned cycle = 0; cycle < limit; ++cycle) {
     auto out = tick({}, {});
     if (!out.result_0.isFullyKnown() || !out.result_1.isFullyKnown())
       throw std::runtime_error("unknown node state");
     const auto &a = out.result_0.value();
     const auto &b = out.result_1.value();
-    std::cout << a.pc.value() << ' ' << b.pc.value();
-    for (auto count : a.counts.elements)
-      std::cout << ' ' << count.value();
-    for (auto count : b.counts.elements)
-      std::cout << ' ' << count.value();
-    for (unsigned r = 1; r <= 4; ++r)
-      std::cout << ' ' << b.regs[r].value();
-    std::cout << '\n';
-    if (a.halted.toBool() && b.halted.toBool())
+    if (a.halted.toBool() && b.halted.toBool()) {
+      std::cout << cycle + 1 << '\n';
+      report(a);
+      report(b);
       return 0;
+    }
+    if (cycle + 1 == limit)
+      std::cerr << "timeout after " << limit << " cycles at PCs "
+                << a.pc.value() << ", " << b.pc.value() << '\n';
   }
-  throw std::runtime_error("nodes did not reach both halt addresses");
+  return 1;
 } catch (const std::exception &error) {
   std::cerr << error.what() << '\n';
   return 1;
