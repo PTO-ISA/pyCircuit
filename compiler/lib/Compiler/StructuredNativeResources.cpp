@@ -37,7 +37,7 @@ ac::BitsType bitsType(MLIRContext *context, uint64_t width) {
       context, ac::MathIntAttr::get(context, llvm::APSInt::getUnsigned(width)));
 }
 
-FailureOr<StringRef> fifoInterface(ac::SourceCallOp call) {
+FailureOr<StringRef> fifoInterface(ac::SourceCallOp call, bool preserve) {
   auto interface = call.getInterfaceAttr();
   if (!interface)
     return call.emitOpError("queue access requires an interface");
@@ -54,7 +54,8 @@ FailureOr<StringRef> fifoInterface(ac::SourceCallOp call) {
                  call->getParentOfType<ac::SourceMethodOp>();
   if (name == "status" && ordered)
     return call.emitOpError("Queue status in an ordered body requires an admitted graph capture");
-  if (name != "status" && !call->getParentOfType<ac::SourceRuleOp>())
+  if (name != "status" && !call->getParentOfType<ac::SourceRuleOp>() &&
+      !(preserve && call->getParentOfType<ac::SourceMethodOp>()))
     return call.emitOpError() << "Queue " << name << " requires a Rule body";
   return native;
 }
@@ -227,7 +228,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
   auto memory = dyn_cast<ac::SourceMemoryOp>(resource);
   if (!queue && !memory)
     return call.emitOpError("expected a statically resolved Queue or Memory receiver");
-  auto interface = queue ? fifoInterface(call) : memoryInterface(call, memory);
+  auto interface = queue ? fifoInterface(call, package->hasAttr("gfir.hierarchy"))
+                         : memoryInterface(call, memory);
   if (failed(interface))
     return failure();
   auto name = queue ? queue.getSymNameAttr() : memory.getSymNameAttr();

@@ -1,0 +1,87 @@
+#ifndef PYCIRCUIT_ANALYSIS_GFIR_TRANSACTIONS_H
+#define PYCIRCUIT_ANALYSIS_GFIR_TRANSACTIONS_H
+
+#include "pycircuit/Analysis/Common/Condition.h"
+#include "mlir/IR/Value.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/raw_ostream.h"
+#include <vector>
+
+namespace acir::gfir {
+struct StructuredProgram;
+
+struct StateKey {
+  unsigned ownerOccurrence;
+  mlir::Operation *variable;
+  bool operator==(const StateKey &) const = default;
+};
+
+struct ResourceKey {
+  unsigned ownerOccurrence;
+  mlir::Operation *declaration;
+};
+
+/// A summary is shared by all occurrences and callers. The operations
+/// retain their own regions, operands, results, source sites and types.
+struct CallableSummary {
+  mlir::Operation *callable;
+  std::vector<mlir::Operation *> ordered;
+};
+
+/// State reaching an access in one outer transaction. A join may have a
+/// preceding write on some paths without any single defining write.
+struct ReachingWrite {
+  enum Kind { Initial, Single, Merged };
+  Kind kind = Initial;
+  unsigned step = 0; // Valid only for Single.
+};
+
+struct BoundEffect {
+  enum Kind { Call, Read, Write, Guard, Queue, Memory, Observe, Return, Branch, Loop };
+  Kind kind;
+  mlir::Operation *site;
+  unsigned ownerOccurrence;
+  unsigned frame;
+  analysis::Conditions::Id path;
+  mlir::Operation *target = nullptr;
+  ReachingWrite previousWrite;
+  std::optional<unsigned> caller;
+  std::optional<analysis::Literal> predicate;
+};
+
+struct BoundTransaction {
+  unsigned originOccurrence;
+  mlir::Operation *rule;
+  std::vector<StateKey> writes;
+  std::vector<BoundEffect> effects;
+  /// Necessary guard terms common to every successful path.
+  analysis::Conditions::Id required = analysis::Conditions::always;
+};
+
+struct WriteSite {
+  unsigned transaction;
+  unsigned effect;
+  analysis::Conditions::Id condition;
+};
+
+struct StateAccesses {
+  std::vector<unsigned> writers;
+  std::vector<WriteSite> writes;
+};
+
+struct TransactionAnalysis {
+  std::vector<CallableSummary> summaries;
+  std::vector<BoundTransaction> transactions;
+  std::vector<ResourceKey> resources;
+  using IndexKey = std::pair<unsigned, mlir::Operation *>;
+  llvm::DenseMap<IndexKey, StateAccesses> states;
+  analysis::Conditions conditions;
+  llvm::DenseMap<unsigned, std::pair<unsigned, mlir::Value>> sources;
+  uint64_t bindings = 0;
+  uint64_t accesses = 0;
+  uint64_t comparisons = 0;
+  void print(const StructuredProgram &program, llvm::raw_ostream &out) const;
+};
+
+} // namespace acir::gfir
+#endif

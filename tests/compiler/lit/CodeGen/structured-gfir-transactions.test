@@ -1,0 +1,11 @@
+// Read the committed and reprinted hierarchy in fresh processes, check ordered
+// calls and actual state owners, then vary only one write-site condition.
+// RUN: %python %inputs/structured_gfir_transactions.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: CASE sibling_aliases definitions=4 transactions=2
+// CHECK: CASE sibling_atomic definitions=5 transactions=3
+// CHECK: CASE queue_rule_pipeline definitions=3 transactions=6
+// CHECK: ACCEPT complementary writes with two unconditional counters
+// CHECK: REJECT overlapping writes --gfir-verify
+// CHECK: REJECT overlapping writes --gfir-print-transactions

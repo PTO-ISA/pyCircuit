@@ -26,6 +26,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
     ACIRDialect
     ACIRAnalysis
     HWIRValidation
+    GFIRStructured
     GFIRToHWIR
     MLIRArithDialect
     MLIRFuncDialect

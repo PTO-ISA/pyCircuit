@@ -557,6 +557,13 @@ namespace detail {
 FailureOr<OwningOpRef<mlir::ModuleOp>>
 materializeStructuredHardware(mlir::ModuleOp package,
                               ac::detail::SourceCheckBudget *linkBudget) {
+  // This lowering reads per-definition hardware plans, which do not
+  // describe reference calls. Lowering such a package would ignore the
+  // references instead of reporting them.
+  if (package->hasAttr("gfir.hierarchy"))
+    return package.emitOpError(
+        "hierarchy GFIR keeps module references that hardware lowering does not "
+        "read; link again without --preserve-hierarchy");
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();

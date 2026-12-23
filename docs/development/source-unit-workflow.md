@@ -95,7 +95,7 @@ Public `gfir` and `final` targets select GFIR and HWIR respectively.
 
 For a saved GFIR package, use `pycircuit link --from-gfir` as shown above to
 produce the final HWIR file. Pass that file to `pycircuit emit` for either
-target. The native emitter accepts final HWIR only. The independent
+target. The public driver accepts final HWIR only. The independent
 `gfir-compact-history-state` and `gfir-project-fields` passes remain available
 for inspecting GFIR transformations.
 
@@ -191,6 +191,57 @@ use that operation's checked region and field-sensitive emission. TableMatch
 retains its scalar predicate boundary until equivalent target support is
 implemented and independently verified. Backend failures must not become a
 fallback implementation or a second semantic path.
+
+### Experimental: link that keeps module references
+
+`pycircuit-link --preserve-hierarchy` links the same Source ACIR units into a
+package that keeps every selected definition, the Method bodies and the order
+of the calls in them. A module then borrows an instance through a reference
+formal (`ref_formals`: a name and the one definition it accepts) instead of
+receiving a handle; the formal is not part of the function type. Each
+`gfir.instance` binds the formals of its callee in `ref_actuals`, either to an
+instance the same module declares (`local_instance`) or to a formal of that
+module (`forwarded_formal`). A Rule body calls a borrowed instance with
+`gfir.call ref(@formal)["method"]`. The references are bound from the root
+down through the instances it owns, so two formals that an occurrence binds
+to one instance name that instance. A cycle of references is refused by the
+path of the instances it runs through.
+
+The package carries `gfir.hierarchy = 1 : i64`. The link re-reads it from its
+own text before publishing it. Both `--verify-only --design` and `--gfir-verify`
+run the same binding check on the file. The option cannot be
+combined with `--verify-only` or `--target final`. Hardware lowering refuses a
+package with the flag. Link again without the option to use it. The front-end
+refuses a reference stored as state. The link refuses a reference selected at
+run time or passed as data, a Method reached through a reference that captures
+data of its own module graph, and a reference whose target takes integer
+parameters. An empty
+`ref_formals` or `ref_actuals` list binds nothing, as an absent one does.
+The hierarchy link checks writes on instances reachable from the selected
+root. An unrelated module in the same input units is still subject to source
+and declaration checks, but its writers do not take part in this design.
+Selecting that module as the root checks its writes in GFIR. The default
+hardware link retains its additional write checks for unselected modules.
+
+Use `pycircuit-opt design.gfir.mlir --gfir-print-transactions -o /dev/null`
+to inspect a verified hierarchy package. The report on standard error groups
+ordered accesses by the outer Rule and resolves Method calls through both
+owned and borrowed instances.
+
+The hierarchy analysis binds ordinary arguments in declaration order,
+skipping writable formals supplied by bindings. Trailing index operands
+belong to those bindings. Each branch starts with the same incoming state
+versions. A read with a single preceding write names its step as
+`candidate=N`. A read after paths with different versions meet reports
+`candidate=merged`. This marks an unresolved dependency, not a chosen
+writer. A captured state predicate identifies its owning instance and state.
+
+Two writes through aliases in one Rule share one transaction. Different
+Rules may write the same scalar if their write conditions are provably
+exclusive. The hierarchy verifier recognizes opposite polarities of a
+shared pre-state bit, including conditions on individual writes. It
+conservatively rejects unresolved overlaps. Declaration order gives no
+priority. A later guard can disqualify all effects of a transaction.
 
 ## Historical routed compiler notes
 

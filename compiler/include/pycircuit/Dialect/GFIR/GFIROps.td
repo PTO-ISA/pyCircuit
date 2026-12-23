@@ -21,10 +21,16 @@ def GFIR_ModuleOp : GFIR_Op<"module", [
     retain identity independently of their calls. Graph order is not an
     execution schedule; closed-package verification proves executable types,
     call bindings, value-operation admission and acyclic dependencies.
+
+    A module of a package with gfir.hierarchy may also take module references.
+    Each ref_formals row names one reference formal and the definition it
+    accepts. References are bound per instance by gfir.instance ref_actuals;
+    they carry identity only and never appear in the function type.
   }];
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type, DictionaryAttr:$source_owner,
-      StrArrayAttr:$input_names, StrArrayAttr:$output_names);
+      StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<ArrayAttr>:$ref_formals);
   let regions = (region AnyRegion:$body);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
@@ -33,7 +39,13 @@ def GFIR_ModuleOp : GFIR_Op<"module", [
 
 def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
   let summary = "Declare a static child module instance";
-  let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee);
+  let description = [{
+    ref_actuals binds each reference formal of the callee, in the callee's
+    order, to a local instance of this module or to a reference formal of this
+    module that is forwarded. A forwarded formal creates no instance.
+  }];
+  let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee,
+      OptionalAttr<ArrayAttr>:$ref_actuals);
   let assemblyFormat = "$sym_name `of` $callee attr-dict";
   let hasVerifier = 1;
 }
@@ -106,7 +118,15 @@ def GFIR_ClockSourceOp : GFIR_Op<"clock_source"> {
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";
+  let description = [{
+    Exactly one of three receivers selects the callee: a local instance path
+    (receiver), the owning module (self) or a reference formal of the owning
+    module (ref_receiver, printed as ref(@formal)). A reference call is an
+    ordered Method call; the formal resolves to an actual instance through the
+    ref_actuals of the enclosing instances.
+  }];
   let arguments = (ins OptionalAttr<SymbolRefAttr>:$receiver,
+      OptionalAttr<FlatSymbolRefAttr>:$ref_receiver,
       OptionalAttr<StrAttr>:$interface, Variadic<AnyType>:$inputs,
       OptionalAttr<ArrayAttr>:$bindings,
       OptionalAttr<TypeAttrOf<FunctionType>>:$binding_type);

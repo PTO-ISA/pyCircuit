@@ -15,6 +15,7 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
+#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/AttrTypeSubElements.h"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -289,12 +291,21 @@ bool isStructuredHandle(Type type) {
 
 // Source ACIR captures resource identities as SSA handles. The upstream GFIR schema
 // refers to those same declarations by symbol, including in isolated Rules.
+// A module reference reaches a call or an instance actual through a static
+// position: a declared operation (state, instance or resource) or a
+// reference formal of the module being cloned.
+struct ReferenceTarget {
+  Operation *operation = nullptr;
+  std::optional<unsigned> formal;
+};
+
 class StructuredCloner {
 public:
   StructuredCloner(ModuleOp package, IRMapping &mapping,
-                   const llvm::StringMap<Operation *> &modules)
+                   const llvm::StringMap<Operation *> &modules,
+                   HierarchyMode hierarchy = HierarchyMode::Default)
       : package(package), context(package.getContext()), mapping(mapping),
-        modules(modules) {
+        modules(modules), hierarchy(hierarchy) {
     captureBudget.setPhase("structured Method data captures");
   }
 
@@ -335,22 +346,37 @@ public:
       attrs.erase("execution_model");
       attrs.erase("system_samples");
       attrs.erase("ac.declaration_role");
+      // Reference formals leave the data signature before anything reads them.
+      if (hierarchy == HierarchyMode::Preserve &&
+          (failed(referenceFormals(module, attrs)) ||
+           failed(verifyStaticReferences(module))))
+        return failure();
     }
     if (isa<ac::SourceStateOp>(source)) {
       attrs.erase("source_kind");
       results.clear();
     }
     if (auto instance = dyn_cast<ac::SourceInstanceOp>(source)) {
-      if (!instance.getParams().empty() || instance->hasAttr("integer_actuals"))
+      if (instance->hasAttr("integer_actuals") ||
+          (hierarchy != HierarchyMode::Preserve && !instance.getParams().empty()))
         return instance.emitOpError("symbolic GFIR requires a statically specialized instance");
       results.clear();
+      if (hierarchy == HierarchyMode::Preserve) {
+        // Reference actuals become names; the handle operands do not survive.
+        auto actuals = referenceActuals(instance);
+        if (failed(actuals))
+          return failure();
+        operands.clear();
+        if (!actuals->empty())
+          attrs.set("ref_actuals", *actuals);
+      }
     }
     if (auto load = dyn_cast<ac::SourceLoadOp>(source)) {
       auto owner = resolveHandle(load.getState());
       if (failed(owner))
         return load.emitOpError("state handle must resolve to a local declaration");
       attrs.clear();
-      attrs.set("state", reference(*owner));
+      attrs.set("state", reference(owner->operation));
       results = {load.getState().getType().getPayload()};
       operands.clear();
     }
@@ -360,16 +386,18 @@ public:
         return store.emitOpError("state handle must resolve to a local declaration");
       if (store.getIndices().size() > 1)
         return store.emitOpError("symbolic GFIR state updates require a rank-one index");
-      attrs.set("state", reference(*owner));
+      attrs.set("state", reference(owner->operation));
       operands.erase(operands.begin());
     }
     if (auto call = dyn_cast<ac::SourceCallOp>(source)) {
       Operation *receiver = nullptr;
+      std::optional<unsigned> formal;
       if (Value handle = call.getReceiver()) {
         auto owner = resolveHandle(handle);
         if (failed(owner))
           return call.emitOpError("call receiver has no static GFIR symbol");
-        receiver = *owner;
+        receiver = owner->operation;
+        formal = owner->formal;
       }
       if (isa_and_nonnull<ac::SourceQueueOp, ac::SourceMemoryOp>(receiver)) {
         auto operations =
@@ -383,8 +411,14 @@ public:
         return insertPrefixes(*operations, destination, copy);
       }
       attrs.clear();
-      if (receiver)
+      if (formal) {
+        // A borrowed instance is scheduled by its owner, never by the borrower.
+        if (!call.getInterfaceAttr())
+          return call.emitOpError("a module reference cannot be evaluated as a graph");
+        attrs.set("ref_receiver", FlatSymbolRefAttr::get(formals[*formal].name));
+      } else if (receiver) {
         attrs.set("receiver", reference(receiver));
+      }
       if (auto interface = call.getInterfaceAttr())
         attrs.set("interface", interface);
       operands.assign(call.getInputs().begin(), call.getInputs().end());
@@ -444,9 +478,33 @@ private:
       return SmallVector<Value>{};
     }
     auto owner = resolveHandle(call.getReceiver());
-    if (failed(owner))
+    if (failed(owner) && hierarchy != HierarchyMode::Preserve)
       return failure();
-    auto instance = dyn_cast<ac::SourceInstanceOp>(*owner);
+    if (failed(owner) || owner->formal) {
+      // Capture discovery also visits Methods declared by other modules.
+      // Their formal ordinals belong to the callee, not the current cloner.
+      // The nominal type identifies the target for this query; cloning the
+      // defining module still requires a statically bound receiver.
+      auto reference = dyn_cast<ac::ModuleRefType>(call.getReceiver().getType());
+      if (!reference)
+        return call.emitOpError("call receiver has no static GFIR symbol");
+      // A borrowed instance is scheduled by its owner. Its graph values do
+      // not reach the borrowing module.
+      auto module = dyn_cast_if_present<ac::SourceModuleOp>(
+          modules.lookup(reference.getModule().getValue()));
+      auto method = module ? ac::findSourceMethod(module, interface)
+                           : ac::SourceMethodOp{};
+      if (!method)
+        return SmallVector<Value>{};
+      auto borrowed = dataCaptures(*method);
+      if (failed(borrowed))
+        return failure();
+      if (!borrowed->empty())
+        return call.emitOpError("a Method reached through a module reference "
+                                "cannot capture data of its own module graph");
+      return SmallVector<Value>{};
+    }
+    auto instance = dyn_cast<ac::SourceInstanceOp>(owner->operation);
     if (!instance)
       return SmallVector<Value>{};
     auto module = dyn_cast_or_null<ac::SourceModuleOp>(modules.lookup(instance.getCallee()));
@@ -573,7 +631,7 @@ private:
     return success();
   }
 
-  FailureOr<Operation *> resolveHandle(Value handle) {
+  FailureOr<ReferenceTarget> resolveHandle(Value handle) {
     while (auto argument = dyn_cast<BlockArgument>(handle)) {
       Operation *owner = argument.getOwner()->getParentOp();
       unsigned ordinal = argument.getArgNumber();
@@ -586,14 +644,141 @@ private:
         if (ordinal < arguments || ordinal - arguments >= method.getCaptures().size())
           return failure();
         handle = method.getCaptures()[ordinal - arguments];
-      } else {
+      } else if (hierarchy != HierarchyMode::Preserve ||
+                 !formalOrdinals.contains(handle)) {
         return failure();
+      } else {
+        break; // An entry argument of the cloned module: a reference formal.
       }
     }
+    if (auto formal = formalOrdinals.find(handle); formal != formalOrdinals.end())
+      return ReferenceTarget{nullptr, formal->second};
     Operation *definition = handle.getDefiningOp();
     if (!definition || !SymbolTable::getSymbolName(definition))
       return failure();
-    return definition;
+    return ReferenceTarget{definition, std::nullopt};
+  }
+
+  // A hierarchy link keeps reference formals out of the data signature.
+  LogicalResult referenceFormals(ac::SourceModuleOp module, NamedAttrList &attrs) {
+    formals.clear();
+    formalOrdinals.clear();
+    Builder builder(context);
+    auto names = module.getInputNamesAttr();
+    SmallVector<Type> inputs;
+    SmallVector<Attribute> inputNames, rows;
+    for (BlockArgument argument : module.getBody().front().getArguments()) {
+      auto reference = dyn_cast<ac::ModuleRefType>(argument.getType());
+      if (argument.getArgNumber() >= names.size())
+        return module.emitOpError("module input has no port name");
+      auto name = cast<StringAttr>(names[argument.getArgNumber()]);
+      if (!reference) {
+        inputs.push_back(argument.getType());
+        inputNames.push_back(name);
+        continue;
+      }
+      // Integer specialization is decided per instance; a formal's type
+      // cannot name one specialization.
+      auto definition = dyn_cast_if_present<ac::SourceModuleOp>(
+          modules.lookup(reference.getModule().getValue()));
+      auto parameters = definition ? definition.getParametersAttr() : ArrayAttr();
+      if (parameters && !parameters.empty())
+        return module.emitOpError("module reference formal ")
+               << name.getValue() << " accepts a module with integer parameters, "
+                  "which a reference cannot bind";
+      formalOrdinals[argument] = unsigned(rows.size());
+      formals.push_back({name, reference.getModule()});
+      rows.push_back(builder.getDictionaryAttr({
+          builder.getNamedAttr("name", name),
+          builder.getNamedAttr("target", reference.getModule())}));
+    }
+    attrs.set("function_type", TypeAttr::get(builder.getFunctionType(
+        inputs, module.getFunctionType().getResults())));
+    attrs.set("input_names", builder.getArrayAttr(inputNames));
+    if (!rows.empty())
+      attrs.set("ref_formals", builder.getArrayAttr(rows));
+    return success();
+  }
+
+  // A reference is a static name. Anything that computes, stores or forwards
+  // one as data has no hierarchy representation.
+  LogicalResult verifyStaticReferences(ac::SourceModuleOp module) {
+    auto refuse = [&](Operation *op) {
+      op->emitOpError("a module reference must stay a static formal or "
+                      "instance: it cannot be computed, stored or passed as data");
+      return WalkResult::interrupt();
+    };
+    auto isReference = [](Value value) {
+      return isa<ac::ModuleRefType>(value.getType());
+    };
+    return module->walk([&](Operation *op) -> WalkResult {
+      // An instance yields its own handle and takes references as actuals.
+      if (op == module.getOperation() || isa<ac::SourceInstanceOp>(op))
+        return WalkResult::advance();
+      for (auto [index, operand] : llvm::enumerate(op->getOpOperands()))
+        if (isReference(operand.get()) &&
+            !(isa<ac::SourceRuleOp, ac::SourceMethodOp>(op) ||
+              (isa<ac::SourceCallOp>(op) && index == 0 &&
+               cast<ac::SourceCallOp>(op).getReceiver())))
+          return refuse(op);
+      for (Value result : op->getResults())
+        if (isReference(result))
+          return refuse(op);
+      // Only the capture arguments of an ordered body may carry a reference.
+      for (Region &region : op->getRegions())
+        for (Block &block : region)
+          for (BlockArgument argument : block.getArguments())
+            if (isReference(argument) && !isa<ac::SourceRuleOp, ac::SourceMethodOp>(op))
+              return refuse(op);
+      return WalkResult::advance();
+    }).wasInterrupted()
+               ? failure()
+               : success();
+  }
+
+  // An instance takes one actual per reference formal of its callee: a
+  // formal of this module that is forwarded, or a declared instance.
+  FailureOr<ArrayAttr> referenceActuals(ac::SourceInstanceOp instance) {
+    struct CalleeFormal { Value argument; StringAttr name; FlatSymbolRefAttr target; };
+    SmallVector<CalleeFormal> accepted;
+    auto definition = dyn_cast_if_present<ac::SourceModuleOp>(
+        modules.lookup(instance.getCallee()));
+    if (definition) {
+      auto names = definition.getInputNamesAttr();
+      for (BlockArgument argument : definition.getBody().front().getArguments())
+        if (auto reference = dyn_cast<ac::ModuleRefType>(argument.getType()))
+          accepted.push_back({argument, cast<StringAttr>(names[argument.getArgNumber()]),
+                              reference.getModule()});
+    }
+    auto params = instance.getParams();
+    if (params.size() != accepted.size())
+      return instance.emitOpError(
+          "instance reference actuals must match the callee's reference formals");
+    Builder builder(context);
+    SmallVector<Attribute> rows;
+    for (auto [actual, formal] : llvm::zip(params, accepted)) {
+      if (cast<ac::ModuleRefType>(actual.getType()).getModule() != formal.target)
+        return instance.emitOpError(
+            "instance reference actual does not accept the callee formal's module type");
+      DictionaryAttr row;
+      if (auto ordinal = formalOrdinals.find(actual); ordinal != formalOrdinals.end()) {
+        row = builder.getDictionaryAttr({
+            builder.getNamedAttr("formal", formal.name),
+            builder.getNamedAttr("kind", builder.getStringAttr("forwarded_formal")),
+            builder.getNamedAttr("symbol",
+                                 FlatSymbolRefAttr::get(formals[ordinal->second].name))});
+      } else if (auto local = actual.getDefiningOp<ac::SourceInstanceOp>()) {
+        row = builder.getDictionaryAttr({
+            builder.getNamedAttr("formal", formal.name),
+            builder.getNamedAttr("kind", builder.getStringAttr("local_instance")),
+            builder.getNamedAttr("symbol", reference(local))});
+      } else {
+        return instance.emitOpError("instance reference actual must be a reference "
+                                    "formal or a declared instance of this module");
+      }
+      rows.push_back(row);
+    }
+    return builder.getArrayAttr(rows);
   }
 
   FlatSymbolRefAttr reference(Operation *op) {
@@ -663,7 +848,10 @@ private:
     unsigned explicitArguments = method ? method.getFunctionType().getNumInputs()
                                         : rule ? 0 : source.getNumArguments();
     for (BlockArgument argument : source.getArguments().take_front(explicitArguments))
-      mapping.map(argument, block->addArgument(argument.getType(), argument.getLoc()));
+      // A reference formal is a name, not a graph value.
+      if (hierarchy != HierarchyMode::Preserve ||
+          !isa<ac::ModuleRefType>(argument.getType()))
+        mapping.map(argument, block->addArgument(argument.getType(), argument.getLoc()));
     if (method || rule) {
       auto &arguments = captureArguments[owner];
       for (Value capture : capturedValues.find(owner)->second) {
@@ -736,6 +924,11 @@ private:
   MLIRContext *context;
   IRMapping &mapping;
   const llvm::StringMap<Operation *> &modules;
+  HierarchyMode hierarchy;
+  // Reference formals of the module being cloned, by ordinal.
+  struct ReferenceFormal { StringAttr name; FlatSymbolRefAttr target; };
+  SmallVector<ReferenceFormal> formals;
+  DenseMap<Value, unsigned> formalOrdinals;
   ac::detail::SourceCheckBudget captureBudget{ac::HardwareSourceCheckLimits{}};
   DenseSet<Operation *> activeCaptures;
   DenseMap<Operation *, SmallVector<Value>> capturedValues;
@@ -744,8 +937,9 @@ private:
 
 class Linker {
 public:
-  Linker(ArrayRef<StructuredLinkUnit> units, ac::detail::EmitError emitError)
-      : units(units), emitError(emitError),
+  Linker(ArrayRef<StructuredLinkUnit> units, ac::detail::EmitError emitError,
+         HierarchyMode hierarchy = HierarchyMode::Default)
+      : units(units), emitError(emitError), hierarchy(hierarchy),
         context(units.front().body->getContext()), builder(context) {}
 
   LogicalResult verifyOnly() { return admit(/*requireOwningDefinitions=*/false); }
@@ -771,31 +965,41 @@ public:
     if (root == modules_.end())
       return emitError() << "no supplied Source ACIR unit provides @" << rootName;
     auto entry = cast<ac::SourceModuleOp>(root->second);
+    // A hierarchy link proves writes on the selected instances in GFIR.
+    // Unreachable definitions have no transactions in this design.
+    if (hierarchy == HierarchyMode::Preserve)
+      return buildSelection(entry, resetSemantics, parameterOverrides, execution);
+
+    // Hardware links also validate potential writers outside the selection.
+    // Preserve their original declarations before specializing the root.
     auto supplied = modules_;
     auto result = buildSelection(entry, resetSemantics, parameterOverrides, execution);
     if (failed(result))
       return failure();
-    if (!execution.empty()) {
-      auto model = (**result)->getAttrOfType<DictionaryAttr>("gfir.execution_model");
-      auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
-      if (!profile || (profile.getValue() != "clocked_fixedpoint_v1" &&
-                       profile.getValue() != "request_response_v1"))
-        return emitError() << "structured execution selection requires a checked model";
-      // Private hardware validation must see the same strategy as the
-      // published package. Functional projection has a distinct root ABI.
-      (**result)->setAttr("gfir.execution_selection", builder.getStringAttr(execution));
-    }
     if (failed(validateUnselectedWrites(supplied, resetSemantics, **result)))
       return failure();
     return result;
   }
 
 private:
+  LogicalResult selectExecution(ModuleOp package, StringRef execution) {
+    if (execution.empty())
+      return success();
+    auto model = package->getAttrOfType<DictionaryAttr>("gfir.execution_model");
+    auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
+    if (!profile || (profile.getValue() != "clocked_fixedpoint_v1" &&
+                     profile.getValue() != "request_response_v1"))
+      return emitError() << "structured execution selection requires a checked model";
+    package->setAttr("gfir.execution_selection", builder.getStringAttr(execution));
+    return success();
+  }
+
   // A validation root shares the already admitted source declarations. Its
   // specialization, closure and GFIR are private to that root.
   Linker(const Linker &admitted,
          const llvm::StringMap<Operation *> &supplied)
       : units(admitted.units), emitError(admitted.emitError),
+        hierarchy(admitted.hierarchy),
         context(admitted.context), builder(context), modules_(supplied),
         functions_(admitted.functions_), declarations_(admitted.declarations_),
         storageImports_(admitted.storageImports_),
@@ -830,7 +1034,8 @@ private:
         return failure();
     if (failed(validateClosure()))
       return failure();
-    if (failed(buildPackage(resetSemantics)))
+    if (failed(buildPackage(resetSemantics)) ||
+        failed(selectExecution(*package_, execution)))
       return failure();
     return std::move(package_);
   }
@@ -1297,6 +1502,23 @@ private:
             if (failed(requestModule(reference.getModule().getValue(),
                                      *call.getOperation())))
               status = failure();
+      // A reference formal only names its target. The hierarchy re-read
+      // binds calls on that target, so its definition must be selected too.
+      if (hierarchy == HierarchyMode::Preserve) {
+        auto requestReference = [&](Type type) {
+          if (auto reference = dyn_cast<ac::ModuleRefType>(type))
+            if (failed(requestModule(reference.getModule().getValue(), op)))
+              status = failure();
+        };
+        for (Type type : op.getOperandTypes())
+          requestReference(type);
+        for (Type type : op.getResultTypes())
+          requestReference(type);
+        for (Region &region : op.getRegions())
+          for (Block &block : region)
+            for (Type type : block.getArgumentTypes())
+              requestReference(type);
+      }
     };
     walkTypes(*definition);
     definition->walk([&](Operation *op) {
@@ -1373,7 +1595,7 @@ private:
         [&](ac::EnumType type) { dependency(type.getName().getValue()); });
     if (emissionFailed_) return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_);
+    StructuredCloner cloner(*package_, mapping, modules_, hierarchy);
     auto copy = cloner.clone(*declaration);
     if (failed(copy)) return failure();
     package_->getBody()->push_back(*copy);
@@ -1404,7 +1626,7 @@ private:
           failed(emitDefinition(dependency)))
         return failure();
     IRMapping mapping;
-    StructuredCloner cloner(*package_, mapping, modules_);
+    StructuredCloner cloner(*package_, mapping, modules_, hierarchy);
     OwningOpRef<ac::SourceModuleOp> queueStatus;
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
       auto captured = captureStructuredQueueStatus(module);
@@ -1550,6 +1772,10 @@ private:
     package_ = OwningOpRef<ModuleOp>(ModuleOp::create(root_.getLoc()));
     (*package_)->setAttr("gfir.contract", builder.getI64IntegerAttr(1));
     (*package_)->setAttr("gfir.profile", builder.getStringAttr("pycircuit-v1"));
+    // The flag selects the experimental representation; the re-read decides
+    // from it alone how to bind the package.
+    if (hierarchy == HierarchyMode::Preserve)
+      (*package_)->setAttr("gfir.hierarchy", builder.getI64IntegerAttr(1));
     // Preserve ownership for all admitted source units, including facades and
     // empty units. Only selected definitions are emitted into the package.
     SmallVector<Attribute> owners(admittedOwners_.begin(), admittedOwners_.end());
@@ -1562,7 +1788,11 @@ private:
           failed(emitDeclaration(definition)))
         return failure();
     emissionState_.clear();
-    bool closeTransactions = needsStructuredTransactionClosure(worklist_, modules_);
+    // A hierarchy link keeps every selected definition. An unsupported
+    // expression is diagnosed, never closed.
+    bool closeTransactions =
+        hierarchy == HierarchyMode::Default &&
+        needsStructuredTransactionClosure(worklist_, modules_);
     for (Operation *definition : worklist_) {
       if ((isa<func::FuncOp>(definition) ||
            (!closeTransactions && isa<ac::SourceModuleOp>(definition))) &&
@@ -1585,6 +1815,10 @@ private:
     if (failed(attachSourceSites(owners)))
       return failure();
     if (failed(verify(*package_)))
+      return failure();
+    // A hierarchy package is published only once it binds on its own.
+    if (hierarchy == HierarchyMode::Preserve &&
+        failed(gfir::analyzeStructured(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
       if (op->hasTrait<ac::SourceOnlyOpTrait>()) {
@@ -1687,6 +1921,7 @@ private:
 
   ArrayRef<StructuredLinkUnit> units;
   ac::detail::EmitError emitError;
+  HierarchyMode hierarchy;
   MLIRContext *context;
   Builder builder;
   SmallVector<OwningOpRef<ModuleOp>> normalizedBodies_;
@@ -1720,10 +1955,11 @@ private:
 FailureOr<OwningOpRef<ModuleOp>>
 linkStructuredUnits(ArrayRef<StructuredLinkUnit> units, StringRef top,
                     ac::detail::EmitError emitError, StringRef resetSemantics,
-                    DictionaryAttr parameterOverrides, StringRef execution) {
+                    DictionaryAttr parameterOverrides, StringRef execution,
+                    HierarchyMode hierarchy) {
   if (units.empty())
     return emitError() << "structured link requires at least one Source ACIR unit";
-  Linker linker(units, emitError);
+  Linker linker(units, emitError, hierarchy);
   return linker.run(top, resetSemantics, parameterOverrides, execution);
 }
 
@@ -1745,6 +1981,13 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
       profile.getValue() != "pycircuit-v1")
     return package.emitOpError()
            << "structured package requires gfir.contract=1 and pycircuit-v1";
+  if (auto hierarchy = package->getAttr("gfir.hierarchy");
+      hierarchy &&
+      (!isa<IntegerAttr>(hierarchy) ||
+       !cast<IntegerAttr>(hierarchy).getType().isSignlessInteger(64) ||
+       cast<IntegerAttr>(hierarchy).getInt() != 1))
+    return package.emitOpError(
+        "unsupported GFIR hierarchy version; expected gfir.hierarchy = 1 : i64");
   if (failed(verify(package.getOperation())))
     return failure();
 
@@ -1788,6 +2031,8 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   if (llvm::any_of(rootModule.getFunctionType().getInputs(),
                    [](Type type) { return isa<ac::ModuleRefType>(type); }))
     return rootModule.emitOpError("structured root has unbound instance parameters");
+  if (auto formals = rootModule.getRefFormalsAttr(); formals && !formals.empty())
+    return rootModule.emitOpError("structured root has unbound module reference formals");
 
   LogicalResult status = success();
   SymbolTable symbols(package);

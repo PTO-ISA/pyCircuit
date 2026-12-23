@@ -27,6 +27,12 @@ bool isValueOwner(Operation *op) {
   return isa<ModuleOp>(op) || isOrderedOwner(op);
 }
 
+// Reference formals, their actuals and reference calls belong to the
+// experimental hierarchy representation, which a package must select.
+bool carriesHierarchy(Operation *op) {
+  return op->getParentOfType<mlir::ModuleOp>()->hasAttr("gfir.hierarchy");
+}
+
 ParseResult parseOrderedCallable(OpAsmParser &parser, OperationState &result,
                                  bool bindsCaptures = false) {
   StringAttr name;
@@ -165,6 +171,23 @@ LogicalResult ModuleOp::verify() {
       if (name.empty() || name.contains('\0') || !names.insert(name).second)
         return emitOpError("port names must be nonempty and unique");
     }
+  if (auto formals = getRefFormalsAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_formals requires the gfir.hierarchy package flag");
+    for (Attribute raw : formals) {
+      auto formal = dyn_cast<DictionaryAttr>(raw);
+      auto name = formal ? formal.getAs<StringAttr>("name") : StringAttr();
+      auto target = formal ? formal.getAs<SymbolRefAttr>("target") : SymbolRefAttr();
+      if (!formal || formal.size() != 2 || !name || name.getValue().empty() ||
+          !target || !target.getNestedReferences().empty())
+        return emitOpError(
+            "ref_formals rows require a nonempty name and a definition symbol");
+      // A formal is named beside the ports that forward its data.
+      if (!names.insert(name.getValue()).second)
+        return emitOpError(
+            "reference formal names must differ from each other and from every port name");
+    }
+  }
   if (!getBody().hasOneBlock())
     return emitOpError("requires one body block");
   if (!llvm::equal(getBody().front().getArgumentTypes(), signature.getInputs()))
@@ -182,6 +205,25 @@ LogicalResult ModuleOp::verifyRegions() {
 LogicalResult InstanceOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct gfir.module placement");
+  if (auto actuals = getRefActualsAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_actuals requires the gfir.hierarchy package flag");
+    llvm::StringSet<> bound;
+    for (Attribute raw : actuals) {
+      auto actual = dyn_cast<DictionaryAttr>(raw);
+      auto formal = actual ? actual.getAs<StringAttr>("formal") : StringAttr();
+      auto kind = actual ? actual.getAs<StringAttr>("kind") : StringAttr();
+      auto symbol = actual ? actual.getAs<SymbolRefAttr>("symbol") : SymbolRefAttr();
+      if (!actual || actual.size() != 3 || !formal || !kind || !symbol ||
+          formal.getValue().empty() || !symbol.getNestedReferences().empty() ||
+          (kind.getValue() != "local_instance" &&
+           kind.getValue() != "forwarded_formal"))
+        return emitOpError("ref_actuals rows require a formal, kind local_instance or "
+                           "forwarded_formal, and a symbol");
+      if (!bound.insert(formal.getValue()).second)
+        return emitOpError("each reference formal takes exactly one actual");
+    }
+  }
   return success();
 }
 
@@ -272,6 +314,14 @@ LogicalResult ClockSourceOp::verify() {
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
+  if (auto reference = getRefReceiverAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_receiver requires the gfir.hierarchy package flag");
+    if (getReceiverAttr() || !getInterfaceAttr() ||
+        !isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("a module reference call is an ordered Method call "
+                         "without a local receiver");
+  }
   if (!getReceiverAttr() && !getInterfaceAttr())
     return emitOpError("self call requires a named interface");
   if (auto receiver = getReceiverAttr(); receiver && !receiver.getNestedReferences().empty() &&
@@ -348,7 +398,13 @@ LogicalResult YieldOp::verify() {
 }
 
 ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
-  if (failed(parser.parseOptionalKeyword("self"))) {
+  if (succeeded(parser.parseOptionalKeyword("ref"))) {
+    FlatSymbolRefAttr formal;
+    if (parser.parseLParen() ||
+        parser.parseAttribute(formal, "ref_receiver", result.attributes) ||
+        parser.parseRParen())
+      return failure();
+  } else if (failed(parser.parseOptionalKeyword("self"))) {
     SymbolRefAttr receiver;
     if (parser.parseAttribute(receiver, "receiver", result.attributes))
       return failure();
@@ -428,7 +484,11 @@ ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
 
 void CallOp::print(OpAsmPrinter &printer) {
   printer << ' ';
-  if (auto receiver = getReceiverAttr())
+  if (auto reference = getRefReceiverAttr()) {
+    printer << "ref(";
+    printer.printAttributeWithoutType(reference);
+    printer << ')';
+  } else if (auto receiver = getReceiverAttr())
     printer.printAttributeWithoutType(receiver);
   else
     printer << "self";
@@ -463,7 +523,8 @@ void CallOp::print(OpAsmPrinter &printer) {
     printer << ')';
   }
   printer.printOptionalAttrDict((*this)->getAttrs(),
-                                {"receiver", "interface", "bindings", "binding_type"});
+                                {"ref_receiver", "receiver", "interface", "bindings",
+                                 "binding_type"});
   printer << " : ";
   if (signature)
     printer << signature.getValue();

@@ -11,6 +11,17 @@ struct StructuredLinkUnit {
   mlir::ModuleOp header;
 };
 
+// What a structured link does with module references and cross-instance
+// Method calls.
+enum class HierarchyMode {
+  // Close designs that need a transaction root, as before.
+  Default,
+  // Keep every selected definition, its Method bodies and reference
+  // bindings. The package is flagged gfir.hierarchy and is re-read on its own
+  // before it is returned. Nothing falls back to a closure.
+  Preserve,
+};
+
 // Link the selected definition closure without running routed-ACIR lowering.
 // The returned package owns all cloned operations; the input units remain
 // unchanged. No output files are published by this routine.
@@ -19,7 +30,8 @@ linkStructuredUnits(llvm::ArrayRef<StructuredLinkUnit> units,
                     llvm::StringRef top, ac::detail::EmitError emitError,
                     llvm::StringRef resetSemantics = "strict",
                     mlir::DictionaryAttr parameterOverrides = {},
-                    llvm::StringRef execution = {});
+                    llvm::StringRef execution = {},
+                    HierarchyMode hierarchy = HierarchyMode::Default);
 
 // Read-only admission of one already published Source ACIR body/interface pair.
 mlir::LogicalResult

@@ -3,12 +3,15 @@
 #include "Dialect/ACIR/HardwareValueAvailability.h"
 #include "Dialect/ACIR/HardwareValueProofs.h"
 #include "Dialect/GFIR/StructuredClocked.h"
+#include "Dialect/GFIR/StructuredVerification.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/StringSet.h"
 #include <algorithm>
 #include <iterator>
@@ -414,9 +417,20 @@ getOrder(ArrayRef<SmallVector<unsigned>> dependents,
   return order;
 }
 
+// The ordinal of one reference formal of a module.
+std::optional<unsigned> referenceOrdinal(ModuleOp module, StringRef name) {
+  if (auto rows = module.getRefFormalsAttr())
+    for (auto [ordinal, raw] : llvm::enumerate(rows))
+      if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name").getValue() == name)
+        return ordinal;
+  return std::nullopt;
+}
+
 class Analyzer {
 public:
-  explicit Analyzer(mlir::ModuleOp package) : package(package), hardware(package) {}
+  Analyzer(mlir::ModuleOp package, ac::HardwareAnalysis &hardware,
+           ac::detail::SourceCheckBudget &budget)
+      : package(package), hardware(hardware), budget(budget) {}
   FailureOr<StructuredProgram> run();
 
 private:
@@ -426,10 +440,18 @@ private:
   FailureOr<StructuredDefinition> analyzeDefinition(ModuleOp module);
   LogicalResult bindOrderedMethods(StructuredDefinition &definition,
                                    StructuredClocked &local);
+  FailureOr<const StructuredMethodEffects *>
+  bindOrderedCall(StructuredDefinition &definition, StructuredClocked &local,
+                  CallOp call, std::optional<unsigned> rule);
   FailureOr<InstancePath> resolveInstancePath(ModuleOp owner, ArrayRef<StringAttr> names,
                                                CallOp call);
+  // A formal index roots the route at that reference formal's target. The
+  // target may be the calling definition itself: it has no entry in the
+  // order yet, so its Rule writers are compared once it is complete.
   FailureOr<unsigned> bindStateRoute(StructuredDefinition &caller, const InstancePath &path,
-                                     unsigned state, bool writes, unsigned rule, CallOp call);
+                                     unsigned state, bool writes, unsigned rule, CallOp call,
+                                     std::optional<unsigned> formal = std::nullopt,
+                                     bool itself = false);
   LogicalResult bindMethodFormals(StructuredDefinition &caller, StructuredChildMethod &binding,
                                  MethodOp method, const StructuredMethodEffects &effect,
                                  unsigned rule, CallOp call);
@@ -460,10 +482,9 @@ private:
                                         SmallVectorImpl<unsigned> &dependencies);
 
   mlir::ModuleOp package;
-  ac::HardwareAnalysis hardware;
-  ac::detail::SourceCheckBudget budget{{}};
+  ac::HardwareAnalysis &hardware;
+  ac::detail::SourceCheckBudget &budget;
   llvm::DenseMap<Operation *, unsigned> done;
-  llvm::DenseMap<Operation *, InstanceOp> receivers;
   llvm::DenseMap<Operation *, SmallVector<ac::OutputDependency>> explicitMemoryDependencies;
   llvm::DenseMap<Operation *, llvm::BitVector> usedResultPorts;
   llvm::DenseSet<Operation *> clockedModules;
@@ -476,7 +497,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
                                        "input_names", "output_names", "domains",
-                                       "ac.port_domains", "reset_kind"})))
+                                       "ref_formals", "ac.port_domains",
+                                       "reset_kind"})))
     return failure();
   if (Attribute raw = module->getAttr("reset_kind")) {
     auto kind = dyn_cast<StringAttr>(raw);
@@ -535,7 +557,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   llvm::SmallDenseSet<Operation *> bound;
   for (auto instance : body->getOps<InstanceOp>()) {
     if (failed(verifyAttributes(instance, {"sym_name", "callee", "domains",
-                                          "ac.payload_constraint"})))
+                                          "ref_actuals", "ac.payload_constraint"})))
       return failure();
     auto *callee = hardware.lookupDefinition(instance.getCalleeAttr().getValue());
     if (result.root.getKind() == "system" &&
@@ -547,6 +569,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (explicitRoot && native)
       return instance.emitOpError("explicit domain wrapper cannot own native resources");
     if (native) {
+      if (instance.getRefActualsAttr())
+        return instance.emitOpError("native resources take no module references");
       bound.insert(instance);
     } else if (!isa_and_nonnull<ModuleOp>(callee)) {
       return instance.emitOpError("callee must be a defined Module or native primitive");
@@ -574,6 +598,54 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
         return instance.emitOpError("unsupported structured instance domain binding");
     }
     instances.try_emplace(instance.getSymName(), instance);
+  }
+  // Every reference actual of an instance binds one callee formal, in the
+  // callee's order, to a sibling instance or to a formal of this module.
+  // It is settled before any call is read: an instance may name a sibling
+  // declared later in the same module.
+  ArrayAttr noFormals = ArrayAttr::get(module.getContext(), {});
+  auto ownFormals = module.getRefFormalsAttr();
+  for (auto instance : body->getOps<InstanceOp>()) {
+    auto callee = dyn_cast_or_null<ModuleOp>(
+        hardware.lookupDefinition(instance.getCalleeAttr().getValue()));
+    auto formals = callee ? callee.getRefFormalsAttr() : ArrayAttr();
+    auto actuals = instance.getRefActualsAttr();
+    // An absent attribute binds no formal, which is right only for a callee
+    // that takes none. Another tool may spell an empty list out: it binds
+    // the same nothing, so both lists are read as arrays from here on.
+    if (!formals && !actuals)
+      continue;
+    formals = formals ? formals : noFormals;
+    actuals = actuals ? actuals : noFormals;
+    if (actuals.size() != formals.size())
+      return instance.emitOpError(
+          "reference actuals must cover exactly the callee's reference formals");
+    for (auto [position, raw] : llvm::enumerate(actuals)) {
+      auto actual = cast<DictionaryAttr>(raw);
+      auto formal = cast<DictionaryAttr>(formals[position]);
+      if (actual.getAs<StringAttr>("formal") != formal.getAs<StringAttr>("name"))
+        return instance.emitOpError("reference actuals must follow the callee's formal order");
+      auto target = actual.getAs<SymbolRefAttr>("symbol");
+      auto accepts = formal.getAs<FlatSymbolRefAttr>("target");
+      StructuredReferenceActual binding;
+      binding.target = accepts;
+      if (actual.getAs<StringAttr>("kind").getValue() == "local_instance") {
+        auto local = instances.lookup(target.getRootReference().getValue());
+        if (local == instance)
+          return instance.emitOpError("an instance cannot be its own module reference");
+        if (local && local.getCalleeAttr() == accepts)
+          binding.local = local;
+      } else if (auto index = referenceOrdinal(
+                     module, target.getRootReference().getValue())) {
+        auto row = cast<DictionaryAttr>(ownFormals[*index]);
+        if (row.getAs<SymbolRefAttr>("target") == accepts)
+          binding.formal = *index;
+      }
+      if (!binding.local && !binding.formal)
+        return instance.emitOpError("reference actual must name an instance or formal "
+                                    "that accepts the callee formal's definition");
+      result.referenceActuals[instance].push_back(binding);
+    }
   }
   llvm::StringSet<> registers;
   auto matchesDomainInputs = [&](StringRef domain, Value clock, Value reset = {}) {
@@ -726,7 +798,7 @@ LogicalResult Analyzer::bindCall(CallOp call,
                                  InstanceOp receiver, ModuleOp callee) {
   if (!detail::matchesSignature(call, callee.getFunctionType()))
     return call.emitOpError("instance call type does not match callee signature");
-  receivers.try_emplace(call, receiver);
+  result.graphReceivers.try_emplace(call, receiver);
   if (failed(budget.debit(call.getNumResults(), call)))
     return failure();
   auto &used = usedResultPorts.try_emplace(callee, call.getNumResults()).first->second;
@@ -760,9 +832,11 @@ Analyzer::resolveInstancePath(ModuleOp owner, ArrayRef<StringAttr> names, CallOp
 FailureOr<unsigned> Analyzer::bindStateRoute(StructuredDefinition &caller,
                                               const InstancePath &path,
                                               unsigned state, bool writes,
-                                              unsigned rule, CallOp call) {
+                                              unsigned rule, CallOp call,
+                                              std::optional<unsigned> formal,
+                                              bool itself) {
   unsigned leaf = path.definitions.back();
-  StructuredStateRoute route{path.instances, leaf, state};
+  StructuredStateRoute route{path.instances, leaf, state, formal};
   if (failed(budget.debit(caller.childStates.size() + path.instances.size(), call)))
     return failure();
   auto existing = llvm::find_if(caller.childStates, [&](const auto &entry) {
@@ -773,19 +847,28 @@ FailureOr<unsigned> Analyzer::bindStateRoute(StructuredDefinition &caller,
     existing = std::prev(caller.childStates.end());
   }
   if (writes) {
-    if (existing->writer && *existing->writer != rule)
+    // The hierarchy path checks the actual instance and per-write
+    // predicates after reference binding, not a definition-relative route.
+    if (!package->hasAttr("gfir.hierarchy") && existing->writer && *existing->writer != rule)
       return call.emitOpError("child state write overlaps another Rule");
-    const auto &rules = result.definitions[leaf].clocked->rules;
-    if (llvm::any_of(rules, [&](const StructuredRule &entry) {
-          return llvm::is_contained(entry.writes, state);
-        }))
+    // A callee that is the calling definition itself is not in the order
+    // yet; analyzeDefinition compares its Rule writers afterwards.
+    if (!package->hasAttr("gfir.hierarchy") && !itself &&
+        llvm::any_of(result.definitions[leaf].clocked->rules,
+                                [&](const StructuredRule &entry) {
+                                  return llvm::is_contained(entry.writes, state);
+                                }))
       return call.emitOpError("child Method state overlaps a local Rule writer");
     existing->writer = rule;
   }
+  // A reference formal has no owner chain inside the calling definition.
+  if (formal)
+    return existing - caller.childStates.begin();
   for (unsigned ordinal : path.definitions) {
     auto &owner = result.definitions[ordinal];
     route.path.erase(route.path.begin());
-    if (writes && llvm::any_of(owner.childStates, [&](const auto &entry) {
+    if (!package->hasAttr("gfir.hierarchy") && writes &&
+        llvm::any_of(owner.childStates, [&](const auto &entry) {
           return entry.route == route && entry.writer;
         }))
       return call.emitOpError("child Method state overlaps a descendant Rule writer");
@@ -892,6 +975,117 @@ LogicalResult Analyzer::bindMethodFormals(StructuredDefinition &caller,
   return success();
 }
 
+// Resolve a nonlocal ordered call without treating a nested invocation as a
+// Rule. Native resources and ordinary self calls use the clocked verifier.
+FailureOr<const StructuredMethodEffects *>
+Analyzer::bindOrderedCall(StructuredDefinition &definition, StructuredClocked &local,
+                          CallOp call, std::optional<unsigned> rule) {
+  auto &calls = local.childMethodCalls;
+  auto module = definition.module;
+  auto receiver = call.getReceiverAttr();
+  auto reference = call.getRefReceiverAttr();
+  if (!receiver && !reference && !call.getBindingsAttr())
+    return nullptr;
+  SmallVector<StringAttr> receiverNames;
+  if (receiver) {
+    auto first = dyn_cast_or_null<InstanceOp>(
+        SymbolTable::lookupSymbolIn(module, receiver.getRootReference()));
+    if (!first) {
+      if (!rule)
+        return call.emitOpError("call receiver must name an instance of this module");
+      return nullptr; // The Rule verifier diagnoses an unknown resource.
+    }
+    auto *firstDefinition = hardware.lookupDefinition(first.getCalleeAttr().getValue());
+    if (receiver.getNestedReferences().empty() &&
+        isa_and_nonnull<PrimitiveOp>(firstDefinition))
+      return nullptr;
+    receiverNames = symbolComponents(receiver);
+  }
+  if (!call.getInterfaceAttr())
+    return call.emitOpError("ordered instance call requires a Method name");
+  // The linker writes no bindings for a borrowed call. A writable formal
+  // would name an owner that only the reference can reach.
+  if (reference && call.getBindingsAttr())
+    return call.emitOpError(
+        "writable formals are not supported on a Method reached through a "
+        "module reference");
+  auto path = resolveInstancePath(module, receiverNames, call);
+  if (failed(path))
+    return failure();
+  // A reference call reaches the target of a reference formal of this
+  // definition. Its route is relative to that target.
+  std::optional<unsigned> formal;
+  bool itself = false;
+  unsigned calleeIndex = result.definitions.size();
+  if (reference) {
+    formal = referenceOrdinal(module, reference.getValue());
+    if (!formal)
+      return call.emitOpError(
+          "module reference call must name a reference formal of this module");
+    auto row = cast<DictionaryAttr>(module.getRefFormalsAttr()[*formal]);
+    auto target = hardware.lookupDefinition(row.getAs<FlatSymbolRefAttr>("target").getValue());
+    // A formal that accepts this definition itself reaches the Methods of
+    // the plan being built; it takes the index this definition will have.
+    itself = target == module.getOperation();
+    if (itself && !rule)
+      return call.emitOpError("a nested Method cannot use a self-typed reference formal");
+    auto found = done.find(target);
+    if (itself)
+      calleeIndex = result.definitions.size();
+    else if (found == done.end() || !result.definitions[found->second].clocked)
+      return call.emitOpError("module reference formal must accept a defined clocked module");
+    else
+      calleeIndex = found->second;
+    path->definitions.push_back(calleeIndex);
+  } else if (receiver) {
+    calleeIndex = path->definitions.back();
+  }
+  const auto &callee = (receiver || (formal && !itself))
+                           ? *result.definitions[calleeIndex].clocked
+                           : local;
+  if (failed(budget.debit(callee.methods.size(), call)))
+    return failure();
+  auto found = llvm::find_if(callee.methods, [&](MethodOp method) {
+    return method.getSymName() == call.getInterfaceAttr().getValue();
+  });
+  if (found == callee.methods.end())
+    return call.emitOpError("interface must resolve to a Method on the actual receiver");
+  MethodOp method = *found;
+  if (!detail::matchesSignature(call, method.getFunctionType()))
+    return call.emitOpError("child Method operands and results must match its signature");
+  unsigned methodIndex = found - callee.methods.begin();
+  auto effects = callee.directMethodEffects.find(methodIndex);
+  if (effects == callee.directMethodEffects.end())
+    return call.emitOpError("bound Method requires a bounded chain of state, value and ordered control operations");
+  const auto &effect = effects->second;
+  if (failed(budget.debit(effect.expandedWork, call)))
+    return failure();
+  StructuredChildMethod binding{path->instances, calleeIndex, methodIndex,
+                                effect.requiresSampling, {}, {}};
+  binding.formal = formal;
+  if (!rule) {
+    // A Method has no Rule ordinal. Its state and resource accesses are
+    // bound per actual call from an outer Rule by transaction analysis.
+    if (call.getBindingsAttr() || (method.getWritableAttr() && !method.getWritableAttr().empty()))
+      return call.emitOpError("nested cross-instance calls cannot bind writable formals");
+    calls.try_emplace(call, std::move(binding));
+    return &effect;
+  }
+  if (receiver || formal)
+    for (unsigned state : effect.states) {
+      const bool writes = llvm::is_contained(effect.writes, state);
+      auto slot = bindStateRoute(definition, *path, state, writes, *rule, call, formal,
+                                 itself);
+      if (failed(slot))
+        return failure();
+      binding.states.emplace_back(state, *slot);
+    }
+  if (failed(bindMethodFormals(definition, binding, method, effect, *rule, call)))
+    return failure();
+  calls.try_emplace(call, std::move(binding));
+  return &effect;
+}
+
 LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
                                             StructuredClocked &local) {
   auto &calls = local.childMethodCalls;
@@ -906,64 +1100,24 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
     });
     bool usesChild = false;
     for (auto call : orderedCalls) {
-      auto receiver = call.getReceiverAttr();
-      if (!receiver && !call.getBindingsAttr())
-        continue;
-      SmallVector<StringAttr> receiverNames;
-      if (receiver) {
-        auto first = dyn_cast_or_null<InstanceOp>(
-            SymbolTable::lookupSymbolIn(module, receiver.getRootReference()));
-        if (!first)
-          continue;
-        auto *firstDefinition = hardware.lookupDefinition(first.getCalleeAttr().getValue());
-        if (receiver.getNestedReferences().empty() &&
-            isa_and_nonnull<PrimitiveOp>(firstDefinition))
-          continue;
-        receiverNames = symbolComponents(receiver);
-      }
-      if (!call.getInterfaceAttr())
-        return call.emitOpError("ordered instance call requires a Method name");
-      auto path = resolveInstancePath(module, receiverNames, call);
-      if (failed(path))
+      auto effects = bindOrderedCall(definition, local, call, unsigned(index));
+      if (failed(effects))
         return failure();
-      unsigned calleeIndex = receiver ? path->definitions.back() : result.definitions.size();
-      const auto &callee = receiver ? *result.definitions[calleeIndex].clocked : local;
-      if (failed(budget.debit(callee.methods.size(), call)))
-        return failure();
-      auto found = llvm::find_if(callee.methods, [&](MethodOp method) {
-        return method.getSymName() == call.getInterfaceAttr().getValue();
-      });
-      if (found == callee.methods.end())
-        return call.emitOpError("interface must resolve to a Method on the actual receiver");
-      MethodOp method = *found;
-      if (!detail::matchesSignature(call, method.getFunctionType()))
-        return call.emitOpError("child Method operands and results must match its signature");
-      unsigned methodIndex = found - callee.methods.begin();
-      auto effects = callee.directMethodEffects.find(methodIndex);
-      if (effects == callee.directMethodEffects.end())
-        return call.emitOpError("bound Method requires a bounded chain of state, value and ordered control operations");
-      const auto &effect = effects->second;
-      if (failed(budget.debit(effect.expandedWork, call)))
-        return failure();
-      StructuredChildMethod binding{path->instances, calleeIndex, methodIndex,
-                                    effect.requiresSampling, {}, {}};
-      if (receiver)
-        for (unsigned state : effect.states) {
-          const bool writes = llvm::is_contained(effect.writes, state);
-          auto slot = bindStateRoute(definition, *path, state, writes, index, call);
-          if (failed(slot))
-            return failure();
-          binding.states.emplace_back(state, *slot);
-        }
-      if (failed(bindMethodFormals(definition, binding, method, effect, index, call)))
-        return failure();
-      calls.try_emplace(call, std::move(binding));
-      usesChild = true;
+      usesChild |= *effects != nullptr;
     }
     if (usesChild)
-      for (auto call : orderedCalls)
-        if (call.getReceiverAttr() && !calls.contains(call))
-          return call.emitOpError("bound Methods cannot share a Rule with native resource calls");
+      for (auto call : orderedCalls) {
+        auto receiver = call.getReceiverAttr();
+        if (!receiver || calls.contains(call))
+          continue;
+        if (package->hasAttr("gfir.hierarchy") &&
+            receiver.getNestedReferences().empty() &&
+            llvm::any_of(local.fifos, [&](StructuredFifo &fifo) {
+              return fifo.instance.getSymNameAttr() == receiver.getRootReference();
+            }))
+          continue; // FIFO signatures and directions are checked in verifyBody.
+        return call.emitOpError("bound Methods cannot share a Rule with native resource calls");
+      }
   }
   return success();
 }
@@ -985,6 +1139,24 @@ Analyzer::orderDefinitions(ArrayRef<ModuleOp> modules) {
       dependents[dependency].push_back(index);
       ++remaining[index];
     }
+    // A reference call reads the analysis of its formal's target definition.
+    module.walk([&](CallOp call) {
+      auto reference = call.getRefReceiverAttr();
+      if (!reference)
+        return;
+      auto ordinal = referenceOrdinal(module, reference.getValue());
+      if (!ordinal)
+        return;
+      auto row = cast<DictionaryAttr>(module.getRefFormalsAttr()[*ordinal]);
+      auto target = indices.find(hardware.lookupDefinition(
+          row.getAs<FlatSymbolRefAttr>("target").getValue()));
+      // A formal that accepts this definition itself reads no other
+      // definition's analysis.
+      if (target == indices.end() || target->second == index)
+        return;
+      dependents[target->second].push_back(index);
+      ++remaining[index];
+    });
   }
   return getOrder(dependents, std::move(remaining), package,
                   "recursive GFIR hierarchy");
@@ -1621,7 +1793,7 @@ LogicalResult Analyzer::analyzeAvailability(
     return rule.sampled && !rule.resultUses.empty();
   });
   auto childFor = [&](CallOp call) -> const StructuredDefinition * {
-    auto receiver = receivers.lookup(call);
+    auto receiver = result.graphReceivers.lookup(call);
     if (!receiver || call.getInterfaceAttr())
       return nullptr;
     auto found = done.find(hardware.lookupDefinition(receiver.getCalleeAttr().getValue()));
@@ -1796,7 +1968,7 @@ LogicalResult Analyzer::analyzeAvailability(
         return failure();
       continue;
     }
-    auto receiver = receivers.lookup(call);
+    auto receiver = result.graphReceivers.lookup(call);
     auto callee = receiver ? dyn_cast_or_null<ModuleOp>(hardware.lookupDefinition(
                                  receiver.getCalleeAttr().getValue())) : ModuleOp();
     for (auto [port, actual] : llvm::enumerate(call.getInputs())) {
@@ -1889,6 +2061,9 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   SmallVector<llvm::SmallDenseSet<Operation *, 2>> committedReads;
   if (clockedModules.contains(module)) {
     auto plan = detail::analyzeClocked(module, hardware, budget,
+        [&](StructuredClocked &analysis, CallOp call) {
+          return bindOrderedCall(definition, analysis, call, std::nullopt);
+        },
         [&](StructuredClocked &analysis) -> FailureOr<ArrayRef<StructuredChildState>> {
           if (failed(bindOrderedMethods(definition, analysis)))
             return failure();
@@ -1897,6 +2072,19 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     if (failed(plan))
       return failure();
     definition.clocked = std::move(*plan);
+    // A reference call can reach this definition itself, through a formal
+    // that accepts it. The Rule writers of that callee are this definition's
+    // own Rules; they were not complete when the call was bound.
+    for (auto &[call, binding] : definition.clocked->childMethodCalls) {
+      if (!binding.formal || binding.definition != result.definitions.size())
+        continue;
+      for (auto [state, slot] : binding.states)
+        if (definition.childStates[slot].writer &&
+            llvm::any_of(definition.clocked->rules, [&](const StructuredRule &rule) {
+              return llvm::is_contained(rule.writes, state);
+            }))
+          return call->emitOpError("child Method state overlaps a local Rule writer");
+    }
     committedReads.resize(definition.clocked->rules.size());
     for (auto [index, rule] : llvm::enumerate(definition.clocked->rules))
       rules.try_emplace(rule.operation.getSymName(), index);
@@ -1966,7 +2154,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
   for (auto call : body.getOps<CallOp>()) {
     if (call.getInterfaceAttr())
       continue;
-    auto receiver = receivers.lookup(call);
+    auto receiver = result.graphReceivers.lookup(call);
     unsigned target = childDefinition(receiver);
     const auto &child = result.definitions[target];
     if (!child.outputAvailability.empty() && child.clocked && !definition.clocked)
@@ -2017,7 +2205,8 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       prepare.dependencies.push_back(*parent);
     }
     for (const auto &state : definition.childStates)
-      if (state.route.path.front() == receiver && state.writer)
+      if (!state.route.path.empty() && state.route.path.front() == receiver &&
+          state.writer)
         prepare.dependencies.push_back(definition.wires.size() + *state.writer);
   }
   size_t count = definition.firstClockedCallNode() + definition.clockedCalls.size();
@@ -2039,7 +2228,7 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
           return failure();
         }
       } else {
-        auto receiver = receivers.lookup(call);
+        auto receiver = result.graphReceivers.lookup(call);
         unsigned target = childDefinition(receiver);
         const auto &child = result.definitions[target];
         unsigned port = cast<OpResult>(endpoint.value).getResultNumber();
@@ -2237,9 +2426,18 @@ FailureOr<StructuredProgram> Analyzer::run() {
     return failure();
   if (failed(mlir::verify(package)) ||
       failed(verifyAttributes(package, {"gfir.contract", "gfir.profile",
+                                        "gfir.hierarchy",
                                         "gfir.execution_model", "gfir.execution_selection",
                                         "ac.source_units", "ac.source_sites"})))
     return failure();
+  const bool hierarchy = package->hasAttr("gfir.hierarchy");
+  if (hierarchy) {
+    auto version = package->getAttrOfType<IntegerAttr>("gfir.hierarchy");
+    if (!version || !version.getType().isSignlessInteger(64) ||
+        version.getInt() != 1)
+      return package.emitOpError(
+          "unsupported GFIR hierarchy version; expected gfir.hierarchy = 1 : i64");
+  }
   if (Attribute sites = package->getAttr("ac.source_sites");
       sites && !isa<ArrayAttr>(sites))
     return package.emitOpError("ac.source_sites must be an array");
@@ -2275,6 +2473,8 @@ FailureOr<StructuredProgram> Analyzer::run() {
       hardware.lookupDefinition(result.root.getCalleeAttr().getValue()));
   if (!top)
     return result.root.emitOpError("root must select a defined structured module");
+  if (auto formals = top.getRefFormalsAttr(); formals && !formals.empty())
+    return top.emitOpError("structured root has unbound module reference formals");
   auto rootType = top.getFunctionType();
   bool generatedDomain = detail::hasGeneratedDomain(result.root);
   if (result.root.getKind() == "system" &&
@@ -2387,6 +2587,22 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  return std::move(result);
+}
+
+} // namespace
+
+FailureOr<StructuredProgram>
+detail::analyzeDefinitions(mlir::ModuleOp package, ac::HardwareAnalysis &hardware,
+                           ac::detail::SourceCheckBudget &budget) {
+  return Analyzer(package, hardware, budget).run();
+}
+
+LogicalResult detail::verifyExecutionContract(mlir::ModuleOp package,
+                                              StructuredProgram &result,
+                                              ac::HardwareAnalysis &hardware,
+                                              ac::detail::SourceCheckBudget &budget) {
+  auto top = result.definitions[result.rootIndex].module;
   auto selection = package->getAttrOfType<StringAttr>("gfir.execution_selection");
   if (package->hasAttr("gfir.execution_selection") &&
       (!selection || (selection.getValue() != "timing" && selection.getValue() != "functional")))
@@ -2450,8 +2666,29 @@ FailureOr<StructuredProgram> Analyzer::run() {
       return credit->instance->emitOpError(
           "ordered local FIFO credit requires a selected root without parent instances");
   }
-  return std::move(result);
+  return success();
 }
+
+namespace {
+
+class PrintTransactionsPass
+    : public PassWrapper<PrintTransactionsPass, OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PrintTransactionsPass)
+  StringRef getArgument() const final { return "gfir-print-transactions"; }
+  StringRef getDescription() const final { return "Print bound Rule transactions in a hierarchy GFIR package"; }
+  void runOnOperation() final {
+    auto &program = getAnalysis<ProgramAnalysis>().result;
+    if (failed(program))
+      return signalPassFailure();
+    if (!program->transactions) {
+      getOperation().emitOpError("transaction listing requires a --preserve-hierarchy package");
+      return signalPassFailure();
+    }
+    program->transactions->print(*program, llvm::errs());
+    markAllAnalysesPreserved();
+  }
+};
 
 class VerifyStructuredPass
     : public PassWrapper<VerifyStructuredPass, OperationPass<mlir::ModuleOp>> {
@@ -2460,12 +2697,18 @@ public:
   StringRef getArgument() const final { return "gfir-verify"; }
   StringRef getDescription() const final { return "Verify a closed GFIR package"; }
   void runOnOperation() final {
-    if (failed(analyzeStructured(getOperation())))
+    if (failed(getAnalysis<ProgramAnalysis>().result))
       signalPassFailure();
     else
       markAllAnalysesPreserved();
   }
 };
+
+LogicalResult verifyAfterRewrite(mlir::ModuleOp package) {
+  if (failed(mlir::verify(package)) || failed(analyzeProgram(package)))
+    return failure();
+  return success();
+}
 
 class RecoverStructuredRowWritePass
     : public PassWrapper<RecoverStructuredRowWritePass, OperationPass<mlir::ModuleOp>> {
@@ -2477,7 +2720,7 @@ public:
   }
   void runOnOperation() final {
     auto package = getOperation();
-    auto program = analyzeStructured(package);
+    auto &program = getAnalysis<ProgramAnalysis>().result;
     if (failed(program)) {
       signalPassFailure();
       return;
@@ -2486,7 +2729,7 @@ public:
       markAllAnalysesPreserved();
       return;
     }
-    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+    if (failed(verifyAfterRewrite(package)))
       signalPassFailure();
   }
 };
@@ -2501,7 +2744,7 @@ public:
   }
   void runOnOperation() final {
     auto package = getOperation();
-    auto program = analyzeStructured(package);
+    auto &program = getAnalysis<ProgramAnalysis>().result;
     if (failed(program)) {
       signalPassFailure();
       return;
@@ -2510,7 +2753,7 @@ public:
       markAllAnalysesPreserved();
       return;
     }
-    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+    if (failed(verifyAfterRewrite(package)))
       signalPassFailure();
   }
 };
@@ -2525,7 +2768,7 @@ public:
   }
   void runOnOperation() final {
     auto package = getOperation();
-    auto program = analyzeStructured(package);
+    auto &program = getAnalysis<ProgramAnalysis>().result;
     if (failed(program)) {
       signalPassFailure();
       return;
@@ -2534,18 +2777,60 @@ public:
       markAllAnalysesPreserved();
       return;
     }
-    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+    if (failed(verifyAfterRewrite(package)))
       signalPassFailure();
   }
 };
 
 } // namespace
 
+FailureOr<StructuredMethodBinding>
+StructuredProgram::methodBinding(const StructuredClocked &caller,
+                                 CallOp call) const {
+  StructuredMethodBinding binding;
+  const auto *callee = &caller;
+  if (auto child = caller.childMethodCalls.find(call);
+      child != caller.childMethodCalls.end()) {
+    binding.receiver = &child->second;
+    binding.method = child->second.method;
+    callee = &*definitions[child->second.definition].clocked;
+  } else if (auto self = caller.methodCalls.find(call);
+             self != caller.methodCalls.end()) {
+    binding.method = self->second;
+    auto forwarded = caller.forwardedFormals.find(call);
+    if (forwarded != caller.forwardedFormals.end())
+      binding.forwarded = forwarded->second;
+  } else {
+    return call.emitOpError("missing ordered Method binding");
+  }
+  binding.target = callee->methods[binding.method];
+  auto args = binding.target.getBody().front().getArguments();
+  // The verifier checked distinct formal ordinals and a suffix of index
+  // operands. Bindings need not occur in parameter order.
+  llvm::SmallBitVector writable(args.size());
+  unsigned indices = 0;
+  if (binding.receiver)
+    for (const auto &formal : binding.receiver->formals) {
+      writable.set(formal.formal);
+      indices += formal.indexOperand.has_value();
+    }
+  for (auto bindingPair : binding.forwarded)
+    writable.set(bindingPair.first);
+  auto inputs = call.getInputs();
+  if (inputs.size() != args.size() - writable.count() + indices)
+    return call.emitOpError("ordinary operands do not match bound Method formals");
+  for (BlockArgument arg : args)
+    if (!writable.test(arg.getArgNumber()))
+      binding.inputs.emplace_back(arg, inputs[binding.inputs.size()]);
+  return binding;
+}
+
 FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
-  return Analyzer(package).run();
+  return analyzeProgram(package);
 }
 
 void registerStructuredGFIRPasses() {
+  PassRegistration<PrintTransactionsPass>();
   PassRegistration<VerifyStructuredPass>();
   PassRegistration<RecoverStructuredRowWritePass>();
   PassRegistration<CompactStructuredHistoryStatePass>();

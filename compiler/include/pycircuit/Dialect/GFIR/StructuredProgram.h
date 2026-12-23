@@ -1,6 +1,7 @@
 #ifndef PYCIRCUIT_DIALECT_GFIR_STRUCTUREDPROGRAM_H
 #define PYCIRCUIT_DIALECT_GFIR_STRUCTUREDPROGRAM_H
 
+#include "pycircuit/Analysis/GFIR/Transactions.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseSet.h"
@@ -15,8 +16,8 @@ struct StructuredCall {
   unsigned output;
 };
 
-enum class StructuredFifoQuery { Ready, Valid, Data };
 enum class StructuredFifoAccess { RawIn, RawOut, Status, In, Out, View };
+enum class StructuredFifoQuery { Ready, Valid, Data };
 
 struct StructuredFifoUse {
   unsigned fifo;
@@ -82,11 +83,14 @@ struct StructuredWritePath {
 };
 
 /// One actual state declaration, relative to the Module that owns the plan.
-/// An empty path refers to that Module's own state.
+/// An empty path refers to that Module's own state. A formal index roots the
+/// path at that reference formal's target instead; the path is then relative
+/// to the target definition.
 struct StructuredStateRoute {
   llvm::SmallVector<InstanceOp, 2> path;
   unsigned definition;
   unsigned state;
+  std::optional<unsigned> formal;
 
   bool operator==(const StructuredStateRoute &) const = default;
 };
@@ -121,6 +125,9 @@ struct StructuredChildMethod {
   /// Callee state ordinal and transaction slot in the calling definition.
   llvm::SmallVector<std::pair<unsigned, unsigned>> states;
   llvm::SmallVector<StructuredFormalBinding> formals;
+  /// Set when the receiver is a reference formal of the calling definition.
+  /// The path is then relative to the formal's target definition.
+  std::optional<unsigned> formal;
 };
 
 struct StructuredObservation {
@@ -138,6 +145,21 @@ struct StructuredMethodEffects {
   llvm::SmallVector<unsigned> states;
   llvm::SmallVector<unsigned> writes;
   llvm::SmallVector<unsigned> formalWrites;
+  /// A guard can reject this invocation, including through a nested call.
+  /// This does not include future resource admission requirements.
+  bool hasGuard = false;
+};
+
+/// Definition-relative view of a verified ordered Method call. Only ordinary
+/// data operands are paired with block arguments. Writable projections and
+/// their index operands remain on the owning binding, never in inputs.
+/// The view borrows its caller's plan and the unchanged IR.
+struct StructuredMethodBinding {
+  MethodOp target;
+  unsigned method;
+  const StructuredChildMethod *receiver = nullptr;
+  llvm::ArrayRef<std::pair<unsigned, unsigned>> forwarded;
+  llvm::SmallVector<std::pair<mlir::BlockArgument, mlir::Value>, 4> inputs;
 };
 
 struct StructuredAvailabilitySource {
@@ -335,6 +357,39 @@ struct StructuredAtomicStep {
   std::optional<unsigned> stop;
 };
 
+/// One actual instance of a definition, reached from the root along
+/// ownership edges only. Native resources stay declared in their owner.
+struct StructuredOccurrence {
+  unsigned definition;
+  /// The gfir.instance in the parent; invalid for the root.
+  InstanceOp declaration;
+  /// Invalid for the root.
+  std::optional<unsigned> parent;
+  llvm::SmallVector<unsigned, 0> children;
+  /// Actual instances bound to the reference formals, by formal ordinal.
+  llvm::SmallVector<unsigned, 0> references;
+};
+
+/// The actual instances of a hierarchy package, numbered in a breadth-first
+/// walk from the root, and the actual receiver of every bound child Method
+/// call in each of them.
+struct StructuredHierarchy {
+  llvm::SmallVector<StructuredOccurrence, 0> occurrences;
+  llvm::DenseMap<std::pair<unsigned, mlir::Operation *>, unsigned> receivers;
+
+  /// "root.writer.counter": the root is named root.
+  std::string describe(mlir::StringRef root, unsigned occurrence) const;
+};
+
+/// A checked argument to a child's reference formal, relative to its parent
+/// definition. A null local means the parent forwards its own formal by index.
+/// Keep this route even when two formals alias in one particular occurrence.
+struct StructuredReferenceActual {
+  InstanceOp local;
+  std::optional<unsigned> formal;
+  mlir::FlatSymbolRefAttr target;
+};
+
 /// Verified facts reference the original, unmodified structured package.
 /// Definitions are in callee-before-caller order. Wire dependencies and output
 /// input summaries index leaf values in their enclosing definition.
@@ -345,10 +400,33 @@ struct StructuredProgram {
   unsigned rootIndex;
   bool namedClockDomains = false;
   std::optional<StructuredAtomicStep> atomicStep;
+  /// Present for a package with gfir.hierarchy. Its per-definition hardware
+  /// plan does not describe reference calls; consumers check for it first.
+  std::optional<StructuredHierarchy> hierarchy;
+  std::optional<TransactionAnalysis> transactions;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
+  /// Module graph CallOp -> owned ordinary instance, including zero outputs.
+  llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;
+  /// InstanceOp -> arguments in the referenced definition's formal order.
+  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredReferenceActual, 0>>
+      referenceActuals;
+
+  mlir::FailureOr<StructuredMethodBinding>
+  methodBinding(const StructuredClocked &caller, CallOp call) const;
 };
 
+/// Compatibility entry point. New consumers use analyzeProgram from
+/// pycircuit/Analysis/GFIR/ProgramAnalysis.h.
 mlir::FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package);
+
+/// Build the actual instances of a hierarchy package from its root and
+/// resolve every bound child Method call to an actual receiver. A cycle of
+/// reference bindings is refused by the path of the instances it runs
+/// through. Definitions are in callee-before-caller order; rootIndex selects
+/// the root.
+mlir::FailureOr<StructuredHierarchy>
+bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program);
+
 /// Recover a proven local row write in an already verified package.
 /// On change the old analysis no longer applies. Reverify before emission.
 bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &program);

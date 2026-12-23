@@ -48,6 +48,7 @@ struct Options {
   std::optional<std::string> unitOwnerOutput;
   bool verifyOnly = false;
   bool requireFinal = false;
+  bool preserveHierarchy = false;
 };
 
 // Minimal strict JSON string escaping for the private report channels. The
@@ -99,9 +100,17 @@ bool parseOptions(int argc, char **argv, Options &options) {
         arg != "--target" && arg != "--output" &&
         arg != "--entry-owner-out" && arg != "--unit-owner-out" &&
         arg != "--verify-only" &&
-        arg != "--require-final") {
+        arg != "--require-final" && arg != "--preserve-hierarchy") {
       llvm::errs() << "error: unknown option '" << arg << "'\n";
       return false;
+    }
+    if (arg == "--preserve-hierarchy") {
+      if (options.preserveHierarchy) {
+        llvm::errs() << "error: duplicate --preserve-hierarchy\n";
+        return false;
+      }
+      options.preserveHierarchy = true;
+      continue;
     }
     if (arg == "--verify-only") {
       if (options.verifyOnly) {
@@ -158,6 +167,16 @@ bool parseOptions(int argc, char **argv, Options &options) {
 
   if (options.requireFinal && (!options.verifyOnly || !options.design)) {
     llvm::errs() << "error: --require-final requires --verify-only with --design\n";
+    return false;
+  }
+
+  // The experimental hierarchy representation is produced by a link only.
+  // Verification reads the flag from the package; final hardware is lowered
+  // from the default representation.
+  if (options.preserveHierarchy &&
+      (options.verifyOnly || (options.target && *options.target == "final"))) {
+    llvm::errs() << "error: --preserve-hierarchy cannot be combined with "
+                    "--verify-only or --target final\n";
     return false;
   }
 
@@ -498,7 +517,9 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   }
   auto program = acir::compiler::linkStructuredUnits(
       units, *options.top, emitError, options.resetSemantics.value_or("strict"),
-      overrides.getDictionary(&context), options.execution.value_or(""));
+      overrides.getDictionary(&context), options.execution.value_or(""),
+      options.preserveHierarchy ? acir::compiler::HierarchyMode::Preserve
+                                : acir::compiler::HierarchyMode::Default);
   if (mlir::failed(program))
     return mlir::failure();
   llvm::raw_string_ostream output(result);
@@ -678,8 +699,11 @@ mlir::LogicalResult runVerify(const Options &options,
         if (*owners != manifest->owners)
           return emitError() << "structured source owners do not match gfir.json";
       }
+      // An execution model and the hierarchy representation both need the
+      // complete binding check; other packages keep the envelope check.
       if (((*input)->hasAttr("gfir.execution_model") ||
-           (*input)->hasAttr("gfir.execution_selection")) &&
+           (*input)->hasAttr("gfir.execution_selection") ||
+           (*input)->hasAttr("gfir.hierarchy")) &&
           mlir::failed(acir::gfir::analyzeStructured(*input)))
         return mlir::failure();
       if (options.entryOwnerOutput &&
