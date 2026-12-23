@@ -35,11 +35,7 @@ FailureOr<StructuredHierarchy>
 bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program) {
   const auto &definitions = program.definitions;
   StructuredHierarchy hierarchy;
-  llvm::DenseMap<Operation *, unsigned> byModule;
-  for (auto [index, definition] : llvm::enumerate(definitions)) {
-    ModuleOp module = definition.module;
-    byModule.try_emplace(module.getOperation(), index);
-  }
+  const auto &byModule = program.definitionIds;
   hierarchy.occurrences.push_back({program.rootIndex, InstanceOp(), std::nullopt, {}, {}});
   // Children are appended while the walk proceeds: breadth-first order.
   for (unsigned index = 0; index < hierarchy.occurrences.size(); ++index) {

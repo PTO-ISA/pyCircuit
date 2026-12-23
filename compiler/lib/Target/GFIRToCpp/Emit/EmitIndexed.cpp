@@ -60,7 +60,7 @@ std::string ScheduledModule::indexedValue(ac::StaticGetOp read) const {
   std::string expr;
   for (auto [i, v] : llvm::enumerate(read.getDrivers())) {
     auto &demand = def.valueWires.at(read.getResult());
-    auto &live = plan.schedule.live[plan.definition.at(module.op)];
+    auto &live = plan.schedule.live[defIndex];
     bool whole = llvm::all_of(demand, [&](unsigned i) { return live[i]; });
     auto value = whole ? get(v) : assemble(v.getType(), def.valueWires.at(v), demand);
     if (def.construction->domain(v.getDefiningOp())) {

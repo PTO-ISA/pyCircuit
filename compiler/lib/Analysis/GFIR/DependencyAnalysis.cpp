@@ -3,6 +3,8 @@
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include <map>
 #include <queue>
@@ -30,7 +32,6 @@ class Builder {
   llvm::DenseSet<Point> packed;
   llvm::DenseMap<Key, unsigned> rules, children;
   llvm::DenseMap<Point, unsigned> fields;
-  std::vector<CallOp> incoming;
 
   StructuredDefinition &definition(unsigned owner) {
     return program.definitions[hierarchy.occurrences[owner].definition];
@@ -51,11 +52,12 @@ class Builder {
     graph.nodes[to].inputs.push_back(rule);
     graph.sources.push_back({rule, to, reason});
   }
-  LogicalResult captureInputs(StructuredDefinition &def, RuleOp rule,
+  LogicalResult captureInputs(StructuredDefinition &def, Operation *callable,
                               SmallVectorImpl<unsigned> &inputs);
   LogicalResult roots();
   LogicalResult expand(unsigned id);
   LogicalResult indexConstruction(const ConstructionPlan &construction);
+  LogicalResult verifyUnusedFeedback();
   LogicalResult sort();
   LogicalResult cycle(ArrayRef<unsigned> pending);
 
@@ -63,8 +65,7 @@ public:
   Builder(StructuredProgram &p, Budget &b, TableDemand mode)
       : program(p), budget(b), hierarchy(*p.hierarchy),
         txs(p.transactions->transactions),
-        queues(p.queueAnalysis ? &*p.queueAnalysis : nullptr), demand(mode),
-        incoming(hierarchy.occurrences.size()) {}
+        queues(p.queueAnalysis ? &*p.queueAnalysis : nullptr), demand(mode) {}
 
   LogicalResult run() {
     budget.setPhase("binding same-cycle dependencies");
@@ -75,18 +76,18 @@ public:
     for (unsigned i = txs.size(); i < graph.nodes.size(); ++i)
       if (failed(expand(i)))
         return failure();
-    if (failed(sort()))
+    if (failed(sort()) || failed(verifyUnusedFeedback()))
       return failure();
     program.dependencies = std::move(graph);
     return success();
   }
 };
 
-// A Rule can capture a record but observe only one of its members. Follow
+// A Rule or Method can capture a record but observe only one member. Follow
 // direct StructGet chains through nested regions. Any other use (including
 // passing a value to a Method) consumes that entire subtree conservatively.
 // These facts are relative to a definition and shared by all its instances.
-LogicalResult Builder::captureInputs(StructuredDefinition &def, RuleOp rule,
+LogicalResult Builder::captureInputs(StructuredDefinition &def, Operation *callable,
                                      SmallVectorImpl<unsigned> &inputs) {
   struct Projection {
     Value value;
@@ -94,10 +95,12 @@ LogicalResult Builder::captureInputs(StructuredDefinition &def, RuleOp rule,
     SmallVector<unsigned, 2> leaves;
   };
   SmallVector<Projection, 4> pending;
-  for (auto [arg, captured] : llvm::zip_equal(
-           rule.getBody().front().getArguments(), rule.getCaptures())) {
+  auto args = callable->getRegion(0).front().getArguments();
+  if (auto method = dyn_cast<MethodOp>(callable))
+    args = method.getCaptureArguments();
+  for (auto [arg, captured] : llvm::zip_equal(args, callable->getOperands())) {
     auto &ids = def.valueWires.at(captured);
-    if (failed(budget.debit(ids.size(), rule)))
+    if (failed(budget.debit(ids.size(), callable)))
       return failure();
     pending.push_back({arg, 0, {ids.begin(), ids.end()}});
   }
@@ -137,9 +140,6 @@ LogicalResult Builder::captureInputs(StructuredDefinition &def, RuleOp rule,
 
 LogicalResult Builder::roots() {
   llvm::DenseMap<Operation *, SmallVector<unsigned, 4>> captures;
-  llvm::DenseMap<Operation *, CallOp> calls;
-  for (auto &[operation, receiver] : program.graphReceivers)
-    calls.try_emplace(receiver, cast<CallOp>(operation));
   for (auto [id, tx] : llvm::enumerate(txs)) {
     rules.try_emplace({tx.originOccurrence, tx.rule}, id);
     graph.nodes.push_back({tx.originOccurrence, std::nullopt, {}});
@@ -152,29 +152,44 @@ LogicalResult Builder::roots() {
     for (unsigned child : occurrence.children) {
       auto instance = hierarchy.occurrences[child].declaration;
       children.try_emplace({owner, instance}, child);
-      incoming[child] = calls.lookup(instance);
     }
+    // External observations and raw handshakes are roots even without a Rule.
     if (!occurrence.parent)
       for (auto &output : def.outputs)
-        graph.sinks.push_back(field(owner, output.wire));
+        field(owner, output.wire);
     if (!def.clocked)
       continue;
     for (auto &rule : def.clocked->rules) {
       auto id = rules.at({owner, rule.operation});
-      auto [it, fresh] = captures.try_emplace(rule.operation);
-      if (fresh && failed(captureInputs(def, rule.operation, it->second)))
+      // Call effects include nested Methods and identify their actual
+      // receivers. All captured fields feed the outer Rule's Work.
+      llvm::SmallDenseSet<Point, 4> seen;
+      auto bind = [&](unsigned receiver, Operation *callable) -> LogicalResult {
+        if (!callable->getNumOperands())
+          return success();
+        auto [it, fresh] = captures.try_emplace(callable);
+        if (fresh && failed(captureInputs(definition(receiver), callable, it->second)))
+          return failure();
+        if (failed(budget.debit(it->second.size(), callable)))
+          return failure();
+        for (unsigned wire : it->second)
+          if (seen.insert({receiver, wire}).second)
+            input(id, receiver, wire);
+        return success();
+      };
+      if (failed(bind(owner, rule.operation)))
         return failure();
-      if (failed(budget.debit(it->second.size(), rule.operation)))
-        return failure();
-      for (unsigned wire : it->second)
-        input(id, owner, wire);
+      for (const auto &effect : txs[id].effects)
+        if (effect.kind == BoundEffect::Call &&
+            failed(bind(effect.ownerOccurrence, effect.target)))
+          return failure();
     }
     for (auto &fifo : def.clocked->fifos)
       for (CallOp raw : {fifo.rawInput, fifo.rawOutput})
         if (raw)
           for (Value value : raw.getInputs())
             for (unsigned wire : def.valueWires.at(value))
-              graph.sinks.push_back(field(owner, wire));
+              field(owner, wire);
   }
   if (queues)
     for (auto [index, access] : llvm::enumerate(queues->accesses)) {
@@ -223,7 +238,7 @@ LogicalResult Builder::expand(unsigned id) {
   if (auto arg = dyn_cast<BlockArgument>(wire.endpoint.value)) {
     if (!occurrence.parent)
       return success();
-    auto call = incoming[owner];
+    auto call = program.instanceCalls.lookup(occurrence.declaration);
     if (!call || arg.getArgNumber() >= call.getInputs().size())
       return def.module.emitOpError("unbound graph input in ")
              << hierarchy.describe("root", owner);
@@ -320,6 +335,59 @@ static bool linearize(const ProgramDependencies &graph, ArrayRef<unsigned> group
         enqueue(user);
   }
   return order.size() == count;
+}
+
+// A pure cycle must contain a forward reference in its outermost
+// definition. Check those cones once per definition: all Rule and Queue
+// dependencies have already been rooted in the actual instance graph.
+// Keep verifier-only fields out of both Work and indexed loop schedules.
+LogicalResult Builder::verifyUnusedFeedback() {
+  const unsigned live = graph.nodes.size();
+  const auto sources = graph.sources.size();
+  llvm::BitVector seen(program.definitions.size());
+  for (auto [owner, instance] : llvm::enumerate(hierarchy.occurrences)) {
+    if (seen.test(instance.definition))
+      continue;
+    seen.set(instance.definition);
+    auto &def = definition(owner);
+    for (auto [id, wire] : llvm::enumerate(def.wires)) {
+      if (wire.call) {
+        auto call = wire.endpoint.value.getDefiningOp<CallOp>();
+        if (id != def.valueWires.at(call.getOutputs().front()).front())
+          continue;
+        for (Value v : call.getInputs()) {
+          auto &actual = def.valueWires.at(v);
+          if (actual.front() >= id)
+            for (unsigned leaf : actual)
+              field(owner, leaf);
+        }
+      } else if (llvm::any_of(wire.dependencies, [id](unsigned dep) { return dep >= id; }))
+        field(owner, id);
+    }
+  }
+  if (graph.nodes.size() == live)
+    return success();
+
+  ProgramDependencies unused;
+  for (unsigned id = live; id < graph.nodes.size(); ++id) {
+    auto owner = graph.nodes[id].owner;
+    auto index = *graph.nodes[id].field;
+    auto v = definition(owner).wires[index].endpoint.value;
+    auto get = v.getDefiningOp<ac::StaticGetOp>();
+    // Shifted edges have a coordinate domain, not a scalar direction.
+    if ((!get || get.getKind() != "select") && failed(expand(id)))
+      return failure();
+    auto &node = unused.nodes.emplace_back(owner, index);
+    for (unsigned dep : graph.nodes[id].inputs)
+      if (dep >= live)
+        node.inputs.push_back(dep - live);
+  }
+  graph.nodes.resize(live);
+  graph.sources.resize(sources);
+  std::vector<unsigned> pending;
+  if (!linearize(unused, {}, {}, unused.order, pending))
+    return program.root.emitOpError("unused combinational dependency cycle");
+  return success();
 }
 
 static LogicalResult scheduleSites(RootOp root, const IndexedGraph &indexed,
@@ -538,6 +606,40 @@ orderMaterializations(const StructuredProgram &program, ArrayRef<unsigned> group
 // The legacy schedule report exposes a transitive Rule-only projection.
 // Construct it only on request: one shared reduction does not need an
 // all-producers x all-consumers edge set during normal compilation.
+llvm::BitVector fieldsRequiringStatus(const StructuredProgram &program,
+                                      ArrayRef<unsigned> group) {
+  auto &nodes = program.dependencies->nodes;
+  auto &instances = program.hierarchy->occurrences;
+  auto rep = [&](unsigned id) { return group.empty() ? id : group[id]; };
+  std::vector<SmallVector<unsigned, 2>> users(nodes.size());
+  llvm::BitVector checked(nodes.size());
+  SmallVector<unsigned> pending;
+  auto mark = [&](unsigned id) {
+    if (!checked.test(id)) {
+      checked.set(id);
+      pending.push_back(id);
+    }
+  };
+  for (auto [id, node] : llvm::enumerate(nodes)) {
+    if (!node.field)
+      continue;
+    auto &def = program.definitions[instances[node.owner].definition];
+    Value v = def.wires[*node.field].endpoint.value;
+    auto *op = v.getDefiningOp();
+    if (isa_and_nonnull<ResultOp, ac::TableReadOp, ac::TableMapOp>(op) ||
+        (isa_and_nonnull<ac::TableGetOp>(op) && !cast<OpResult>(v).getResultNumber()))
+      mark(rep(id));
+    for (unsigned input : node.inputs)
+      users[rep(input)].push_back(rep(id));
+  }
+  // A loop-carried input may come from a later site in template order.
+  // Propagate until stable, visiting each representative at most once.
+  while (!pending.empty())
+    for (unsigned user : users[pending.pop_back_val()])
+      mark(user);
+  return checked;
+}
+
 FailureOr<std::vector<QueueDependency>>
 projectRuleEdges(const StructuredProgram &program) {
   auto &graph = *program.dependencies;

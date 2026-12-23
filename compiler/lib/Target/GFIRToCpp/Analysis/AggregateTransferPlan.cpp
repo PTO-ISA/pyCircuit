@@ -38,7 +38,6 @@ LogicalResult resolveSources(const gfir::StructuredDefinition &def,
 }
 
 struct TransferPlanner {
-  const CppModel &model;
   const TypedPlan &plan;
   const ac::HardwareAnalysis &hardware;
   const Module &module;
@@ -63,8 +62,7 @@ struct TransferPlanner {
 
     auto name = cast<gfir::InstanceOp>(copy.child).getSymName();
     const auto &child = module.instances[module.instanceByName.at(name)];
-    auto index = plan.definition.at(model.modules[child.definition].op);
-    const auto &dest = plan.program.definitions[index];
+    const auto &dest = plan.program.definitions[child.definition];
     const auto &input = dest.wires[copy.destination].endpoint;
     unsigned depth = wire.endpoint.path.size();
     if (!plan.wholeStructs.contains(input.value) || input.path.size() < depth || !depth)
@@ -137,12 +135,10 @@ LogicalResult planAggregateTransfers(CppModel &model,
     }
   }
   for (auto [i, def] : llvm::enumerate(plan.program.definitions)) {
-    gfir::ModuleOp op = def.module;
-    auto index = model.bySymbol.at(op.getSymName());
-    auto &sources = plan.bindings[index].fieldSources;
+    auto &sources = plan.bindings[i].fieldSources;
     if (failed(resolveSources(def, plan.schedule.live[i], sources)))
       return failure();
-    TransferPlanner planner{model, plan, hardware, model.modules[index], def, sources};
+    TransferPlanner planner{plan, hardware, model.modules[i], def, sources};
     for (auto &segment : plan.schedule.segments[i])
       if (failed(planner.coalesce(segment.compute)))
         return failure();

@@ -27,41 +27,48 @@ bool isValueOwner(Operation *op) {
   return isa<ModuleOp>(op) || isOrderedOwner(op);
 }
 
-// Reference formals, their actuals and reference calls belong to the
-// experimental hierarchy representation, which a package must select.
+// Module references and receiver-local Method captures require a hierarchy
+// package so consumers can bind them to actual instances.
 bool carriesHierarchy(Operation *op) {
   return op->getParentOfType<mlir::ModuleOp>()->hasAttr("gfir.hierarchy");
 }
 
 ParseResult parseOrderedCallable(OpAsmParser &parser, OperationState &result,
-                                 bool bindsCaptures = false) {
+                                 bool isRule) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments;
   SmallVector<Type> resultTypes;
   if (parser.parseSymbolName(name, "sym_name", result.attributes))
     return failure();
-  if (bindsCaptures) {
-    if (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Paren, [&]() -> ParseResult {
-          OpAsmParser::Argument argument;
-          OpAsmParser::UnresolvedOperand capture;
-          if (parser.parseArgument(argument) || parser.parseEqual() ||
-              parser.parseOperand(capture) || parser.parseColonType(argument.type) ||
-              parser.resolveOperand(capture, argument.type, result.operands))
-            return failure();
-          arguments.push_back(argument);
-          return success();
-        }))
+  auto parseCapture = [&]() -> ParseResult {
+    OpAsmParser::Argument argument;
+    OpAsmParser::UnresolvedOperand capture;
+    if (parser.parseArgument(argument) || parser.parseEqual() ||
+        parser.parseOperand(capture) || parser.parseColonType(argument.type) ||
+        parser.resolveOperand(capture, argument.type, result.operands))
+      return failure();
+    arguments.push_back(argument);
+    return success();
+  };
+  if (isRule) {
+    if (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Paren, parseCapture))
       return failure();
   } else if (parser.parseArgumentList(arguments, OpAsmParser::Delimiter::Paren,
-                                       /*allowType=*/true)) {
+                                      /*allowType=*/true)) {
     return failure();
   }
-  if (parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
-    return failure();
+  // A Rule's inputs are its captures. Method captures occupy a separate
+  // suffix of the body arguments, outside the call signature.
   SmallVector<Type> inputs;
   for (const auto &argument : arguments)
     inputs.push_back(argument.type);
+  if (!isRule && succeeded(parser.parseOptionalLSquare()) &&
+      (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::None, parseCapture) ||
+       parser.parseRSquare()))
+    return failure();
+  if (parser.parseArrowTypeList(resultTypes) ||
+      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+    return failure();
   result.addAttribute("function_type", TypeAttr::get(
       parser.getBuilder().getFunctionType(inputs, resultTypes)));
   return parser.parseRegion(*result.addRegion(), arguments,
@@ -69,23 +76,34 @@ ParseResult parseOrderedCallable(OpAsmParser &parser, OperationState &result,
 }
 
 void printOrderedCallable(OpAsmPrinter &printer, Operation *op,
-                          StringRef name, FunctionType type, Region &body,
-                          ValueRange captures = {}) {
+                          StringRef name, FunctionType type, Region &body) {
   printer << ' ';
   printer.printSymbolName(name);
   printer << '(';
-  llvm::interleaveComma(body.front().getArguments(), printer,
-                        [&](BlockArgument argument) {
-                          if (argument.getArgNumber() < captures.size()) {
-                            printer.printOperand(argument);
+  auto printCaptures = [&](auto arguments) {
+    llvm::interleaveComma(llvm::zip_equal(arguments, op->getOperands()), printer,
+                          [&](auto pair) {
+                            auto [arg, value] = pair;
+                            printer.printOperand(arg);
                             printer << " = ";
-                            printer.printOperand(captures[argument.getArgNumber()]);
-                            printer << " : " << argument.getType();
-                          } else {
-                            printer.printRegionArgument(argument);
-                          }
-                        });
-  printer << ") -> (";
+                            printer.printOperand(value);
+                            printer << " : " << arg.getType();
+                          });
+  };
+  if (auto method = dyn_cast<MethodOp>(op)) {
+    llvm::interleaveComma(method.getExplicitArguments(), printer,
+                          [&](BlockArgument arg) { printer.printRegionArgument(arg); });
+    printer << ')';
+    if (!method.getCaptures().empty()) {
+      printer << '[';
+      printCaptures(method.getCaptureArguments());
+      printer << ']';
+    }
+  } else {
+    printCaptures(body.front().getArguments());
+    printer << ')';
+  }
+  printer << " -> (";
   llvm::interleaveComma(type.getResults(), printer,
                         [&](Type result) { printer.printType(result); });
   printer << ')';
@@ -102,8 +120,24 @@ LogicalResult verifyOrderedCallable(Operation *op, FunctionType type,
     return op->emitOpError("requires direct gfir.module placement");
   if (!body.hasOneBlock())
     return op->emitOpError("requires one ordered body block");
-  if (!llvm::equal(body.front().getArgumentTypes(), type.getInputs()))
+  auto args = body.front().getArguments();
+  if (auto method = dyn_cast<MethodOp>(op)) {
+    if (!method.getCaptures().empty() && !carriesHierarchy(op))
+      return op->emitOpError("Method captures require the gfir.hierarchy package flag");
+    if (args.size() != type.getNumInputs() + method.getCaptures().size() ||
+        !llvm::equal(llvm::map_range(method.getCaptureArguments(),
+                                     [](BlockArgument arg) { return arg.getType(); }),
+                     method.getCaptures().getTypes()))
+      return op->emitOpError("Method body must bind its captures after explicit arguments");
+    args = method.getExplicitArguments();
+  }
+  if (!llvm::equal(llvm::map_range(args, [](BlockArgument arg) { return arg.getType(); }),
+                   type.getInputs()))
     return op->emitOpError("body arguments must match the function inputs");
+  if (llvm::any_of(op->getOperands(), [&](Value capture) {
+        return capture.getParentBlock() != op->getBlock();
+      }))
+    return op->emitOpError("captures must be values in the owning Module graph");
   return success();
 }
 
@@ -679,21 +713,16 @@ void WriteOp::getEffects(
 }
 
 ParseResult RuleOp::parse(OpAsmParser &parser, OperationState &result) {
-  return parseOrderedCallable(parser, result, /*bindsCaptures=*/true);
+  return parseOrderedCallable(parser, result, /*isRule=*/true);
 }
 
 void RuleOp::print(OpAsmPrinter &printer) {
-  printOrderedCallable(printer, *this, getSymName(), getFunctionType(), getBody(),
-                       getCaptures());
+  printOrderedCallable(printer, *this, getSymName(), getFunctionType(), getBody());
 }
 
 LogicalResult RuleOp::verify() {
   if (!llvm::equal(getCaptures().getTypes(), getFunctionType().getInputs()))
     return emitOpError("capture types must match the Rule inputs");
-  if (llvm::any_of(getCaptures(), [&](Value capture) {
-        return capture.getParentBlock() != (*this)->getBlock();
-      }))
-    return emitOpError("captures must be values in the owning Module graph");
   return verifyOrderedCallable(*this, getFunctionType(), getBody());
 }
 
@@ -718,7 +747,7 @@ LogicalResult ResultOp::verify() {
 }
 
 ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
-  return parseOrderedCallable(parser, result);
+  return parseOrderedCallable(parser, result, /*isRule=*/false);
 }
 
 void MethodOp::print(OpAsmPrinter &printer) {

@@ -2,6 +2,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "mlir/IR/SymbolTable.h"
 
 using namespace mlir;
@@ -49,6 +50,7 @@ public:
   LogicalResult run();
 
 private:
+  llvm::DenseMap<std::pair<unsigned, ArrayAttr>, llvm::SmallDenseSet<StringAttr, 2>> reports;
   StructuredProgram &program;
   const StructuredHierarchy &hierarchy;
   Budget &budget;
@@ -109,11 +111,15 @@ static Literal inverted(Literal value) { return {value.atom, !value.positive}; }
 // the identity of the parent's operand even for a forwarded data input.
 Literal AnalysisSession::graphValue(unsigned owner, Value value) {
   bool negate = false;
+  llvm::SmallPtrSet<Operation *, 4> seen;
   for (;;) {
     auto found = graphValues.find({owner, value});
     if (found != graphValues.end())
       return negate ? inverted(found->second) : found->second;
     if (auto op = value.getDefiningOp<ac::BitsUnaryOp>()) {
+      // Forward references are legal in graphs. Dependency analysis diagnoses cycles.
+      if (!seen.insert(op).second)
+        break;
       value = op->getOperand(0);
       negate = !negate;
       continue;
@@ -129,15 +135,11 @@ Literal AnalysisSession::graphValue(unsigned owner, Value value) {
     auto &instance = hierarchy.occurrences[owner];
     if (!arg || !instance.parent)
       break;
-    auto &parent = definition(*instance.parent);
-    auto foundCall = llvm::find_if(parent.clockedCalls, [&](const auto &bound) {
-      return bound.receiver == instance.declaration;
-    });
-    if (foundCall == parent.clockedCalls.end() ||
-        arg.getArgNumber() >= foundCall->operation->getNumOperands())
+    auto call = program.instanceCalls.lookup(instance.declaration);
+    if (!call || arg.getArgNumber() >= call.getInputs().size())
       break;
     owner = *instance.parent;
-    value = foundCall->operation->getOperand(arg.getArgNumber());
+    value = call.getInputs()[arg.getArgNumber()];
   }
   auto id = fresh();
   graphValues.try_emplace({owner, value}, id);
@@ -269,6 +271,13 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
   auto &body = method.getBody().front();
   for (auto [arg, actual] : resolved->inputs)
     next.values.try_emplace(arg, literal(frame, actual));
+  // A capture observes the receiver's graph, even when the caller has
+  // already proposed a write to a state used by that graph.
+  if (failed(budget.debit(method.getCaptures().size(), op)))
+    return failure();
+  for (auto [arg, value] : llvm::zip_equal(method.getCaptureArguments(),
+                                           method.getCaptures()))
+    next.values.try_emplace(arg, graphValue(next.owner, value));
   auto &effect = record(Kind::Call, op, frame, path, method);
   effect.ownerOccurrence = next.owner;
   next.caller = transaction().effects.size() - 1;
@@ -345,7 +354,16 @@ LogicalResult AnalysisSession::visit(Frame &frame, ArrayRef<Operation *> ops,
       if (count && failed(visit(frame, ordered(loop.getBody().front()), path, depth,
                                 inLoop || count > 1)))
         return failure();
-    } else if (isa<EffectOp>(op)) {
+    } else if (auto effect = dyn_cast<EffectOp>(op)) {
+      if (effect.getKind() == "report") {
+        auto name = effect.getSpecAttr().getAs<StringAttr>("name");
+        auto &names = reports[{frame.owner, effect.getLogicalOwnerAttr()}];
+        if (inLoop || !names.insert(name).second)
+          return effect.emitOpError("report name must be unique within logical owner: ")
+                 << name.getValue();
+      }
+      if (effect.getKind() == "assert" && program.namedClockDomains)
+        return effect.emitOpError("assertions require a generated-default-domain root");
       record(Kind::Observe, op, frame, path);
     } else if (isa<YieldOp>(op) && isa<MethodOp, RuleOp>(op->getParentOp())) {
       record(Kind::Return, op, frame, path);

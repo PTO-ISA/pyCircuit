@@ -50,8 +50,8 @@ struct TypedPlan {
   SchedulePlan schedule;
   // Fully live, unguarded Struct inputs and Queue payloads with typed storage.
   llvm::DenseSet<mlir::Value> wholeStructs;
-  std::vector<ModuleBindings> bindings; // CppModel module index.
-  llvm::DenseMap<mlir::Operation *, unsigned> definition, writers;
+  std::vector<ModuleBindings> bindings; // GFIR definition index.
+  llvm::DenseMap<mlir::Operation *, unsigned> writers;
   struct Credit { bool earlier = false, external = false; };
   llvm::DenseMap<mlir::Operation *, Credit> pushCredit;
   llvm::DenseMap<mlir::Type, TypeId> ids;

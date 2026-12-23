@@ -6,7 +6,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -703,7 +703,7 @@ mlir::LogicalResult runVerify(const Options &options,
       if ((*input)->hasAttr("gfir.execution_model") ||
           (*input)->hasAttr("gfir.execution_selection") ||
           (*input)->hasAttr("gfir.hierarchy")) {
-        if (mlir::failed(acir::gfir::analyzeStructured(*input)))
+        if (mlir::failed(acir::gfir::analyzeProgram(*input)))
           return mlir::failure();
       } else if (mlir::failed(acir::gfir::verifyTableAnnotations(*input))) {
         return mlir::failure();

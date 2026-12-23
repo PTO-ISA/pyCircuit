@@ -4,6 +4,7 @@
 
 #include "pycircuit/Analysis/GFIR/IndexedSchedule.h"
 #include "pycircuit/Analysis/GFIR/Queues.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
 #include <vector>
@@ -32,8 +33,6 @@ struct ProgramDependencies {
   /// Rule-local projections of captured Structs, indexed by result. Empty
   /// means this intermediate is only projected further and need not exist.
   llvm::DenseMap<mlir::Value, llvm::SmallVector<unsigned, 2>> projections;
-  /// External observations and raw handshakes are sinks even without a Rule.
-  std::vector<unsigned> sinks;
   /// For a construction, each node represents one operation in a domain.
   /// order is then a projection of the schedule bodies (not an execution
   /// order over fully expanded instances). Recurrences require the axes.
@@ -49,6 +48,11 @@ orderMaterializations(const StructuredProgram &program, llvm::ArrayRef<unsigned>
                       llvm::ArrayRef<unsigned> owner,
                       IndexedGraph *indexedGraph = nullptr,
                       IndexedSchedule *indexedSchedule = nullptr);
+
+/// Fields that can carry an absent Rule result or a failed lookup. With
+/// the same grouping as orderMaterializations only representatives are set.
+llvm::BitVector fieldsRequiringStatus(const StructuredProgram &program,
+                                      llvm::ArrayRef<unsigned> group = {});
 
 /// Optional transitive projection for the human-readable schedule report.
 mlir::FailureOr<std::vector<QueueDependency>>

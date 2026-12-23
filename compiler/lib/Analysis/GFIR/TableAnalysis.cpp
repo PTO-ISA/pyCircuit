@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "pycircuit/Analysis/GFIR/TableAnalysis.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -251,7 +251,7 @@ public:
   void runOnOperation() final {
     auto package = getOperation();
     clearTableAnnotations(package);
-    auto program = analyzeStructured(package);
+    auto program = analyzeProgram(package);
     if (failed(program))
       return signalPassFailure();
     program->tables.annotate();

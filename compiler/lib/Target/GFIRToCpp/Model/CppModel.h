@@ -76,6 +76,7 @@ struct Module {
   llvm::SmallVector<std::string, 4> namespaces;
   std::string headerPath, sourcePath;
   llvm::SmallVector<Rule, 0> rules;
+  llvm::SmallVector<mlir::Operation *, 0> methods;
   llvm::SmallVector<Instance, 0> instances;
   llvm::StringMap<unsigned> instanceByName;
   // Observations follow construction order, independently of the array
@@ -129,15 +130,12 @@ struct CppModel {
   // An external driver may have no business pins. Driver choice is independent
   // of the representation selected for the model body.
   std::optional<PortModel> ports;
-  mlir::Operation *root = nullptr;
   unsigned rootModule = 0;
   std::string resetSemantics = "strict";
   // The package's provenance table, where observations resolve their sites.
   mlir::ArrayAttr sourceSites;
+  // Same indices and callee-before-caller order as StructuredProgram::definitions.
   llvm::SmallVector<Module, 0> modules;
-  llvm::StringMap<unsigned> bySymbol;
-  // Module indexes: every definition after the ones it instantiates.
-  llvm::SmallVector<unsigned, 0> outputOrder;
   // The Runtime's observation table, in instance order.
   llvm::SmallVector<Slot, 0> slots;
 };

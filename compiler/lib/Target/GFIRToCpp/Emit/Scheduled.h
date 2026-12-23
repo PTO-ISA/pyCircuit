@@ -23,6 +23,7 @@ inline mlir::FunctionType signature(mlir::Operation *op) {
 // decisions are made while spelling the functions.
 struct ScheduledModule {
   const CppModel &model;
+  unsigned defIndex;
   const Module &module;
   const TypedPlan &plan;
   const ModuleBindings &bindings;

@@ -52,7 +52,7 @@
 // A cycle of reference bindings names the instances it runs through.
 // REPORT: NEG reference-cycle: {{.*}}'gfir.instance' op reference bindings form a cycle: root.shared -> root.Relay -> root.shared
 // REPORT: NEG accepting-cycle: {{.*}}'gfir.instance' op reference bindings form a cycle: root.shared -> root.independent -> root.shared
-// REPORT: NEG accepting-writer: {{.*}}'gfir.call' op child Method state overlaps a local Rule writer
+// REPORT: NEG borrowed-writer: {{.*}}'gfir.write' op conflicting writes to root.shared.count
 // Check the receiver and interface even in a Method that is never called.
 // REPORT: NEG method-unknown-formal: {{.*}}'gfir.call' op module reference call must name a reference formal of this module
 // REPORT: NEG method-unknown-interface: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver

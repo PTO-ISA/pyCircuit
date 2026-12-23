@@ -213,15 +213,24 @@ and the emitter run the same binding check on the file. The option cannot be
 combined with `--verify-only` or `--target final`. Hardware lowering refuses a
 package with the flag. Link again without the option to use it. The front-end
 refuses a reference stored as state. The link refuses a reference selected at
-run time or passed as data, a Method reached through a reference that captures
-data of its own module graph, and a reference whose target takes integer
-parameters. An empty
-`ref_formals` or `ref_actuals` list binds nothing, as an absent one does.
+run time or passed as data, and a reference whose target takes integer
+parameters. An empty `ref_formals` or `ref_actuals` list binds nothing,
+as an absent one does.
 The hierarchy link checks writes on instances reachable from the selected
 root. An unrelated module in the same input units is still subject to source
 and declaration checks, but its writers do not take part in this design.
 Selecting that module as the root checks its writes in GFIR. The default
 hardware link retains its additional write checks for unselected modules.
+
+A Method can capture graph values of its own Module in both its guard and
+body. In `gfir.method @send(%data: !byte)[%b = %busy : !bit] -> ()`, only
+`%data` is a call argument. The link preserves the binding from the local
+argument `%b` to the receiver's `%busy`. A call through a module reference
+uses the actual instance bound to that reference. The scheduler orders the
+captured computation before the calling Rule, including for nested calls.
+Captures read the scheduled graph value. Ordered state reads in the same
+Method still observe earlier writes in the transaction. A guard applies
+only when control reaches the call.
 
 Use `pycircuit-opt design.gfir.mlir --gfir-print-transactions -o /dev/null`
 to inspect a verified hierarchy package. The report on standard error groups

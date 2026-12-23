@@ -2,6 +2,7 @@
 #include "Target/GFIRToCpp/Support/CppSupport.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include <limits>
 #include "llvm/Support/raw_ostream.h"
@@ -242,20 +243,28 @@ LogicalResult planTypedModel(CppModel &model,
     return failure();
   plan.schedule = std::move(*schedule);
   plan.bindings.resize(model.modules.size());
+  // The shared class needs the union of calls from all its occurrences.
+  // Bound effects already include nested calls and skip zero-trip bodies.
+  // An uncalled Method can capture graph values with no scheduled storage.
+  const auto &analysis = *program.transactions;
+  llvm::DenseSet<Operation *> liveCallables;
+  for (const auto &tx : analysis.transactions) {
+    liveCallables.insert(tx.rule);
+    for (const auto &effect : tx.effects)
+      if (effect.kind == gfir::BoundEffect::Call)
+        liveCallables.insert(effect.target);
+  }
   Registry registry{plan, hardware};
-  for (auto [id, def] : llvm::enumerate(program.definitions)) {
+  for (auto [index, def] : llvm::enumerate(program.definitions)) {
     gfir::ModuleOp op = def.module;
-    unsigned index = model.bySymbol.lookup(op.getSymName());
     auto &module = model.modules[index];
-    plan.definition.try_emplace(op, id);
-    model.outputOrder.push_back(index);
     if (auto refs = op.getRefFormalsAttr())
       for (Attribute raw : refs) {
         auto row = cast<DictionaryAttr>(raw);
         auto name = row.getAs<StringAttr>("name").getValue();
         auto target = row.getAs<FlatSymbolRefAttr>("target").getValue();
-        auto found = model.bySymbol.find(target);
-        if (found == model.bySymbol.end())
+        auto found = program.definitionIds.find(plan.declarations.lookup(target));
+        if (found == program.definitionIds.end())
           return op.emitOpError("unknown Module reference target ") << target;
         plan.bindings[index].references.push_back(
             {"ref_" + identifier(name), found->second});
@@ -270,15 +279,19 @@ LogicalResult planTypedModel(CppModel &model,
       // Construction integers do not participate in hardware type allocation.
       if (isa<gfir::StaticForOp>(item))
         return WalkResult::skip();
-      if (auto index = dyn_cast<ac::TableIndexOp>(item)) {
-        auto shape = hardware.getShapeInfo(index.getShape(), {}, item);
+      if (isa<gfir::RuleOp, gfir::MethodOp>(item) && !liveCallables.contains(item))
+        return WalkResult::skip();
+      if (auto tableIndex = dyn_cast<ac::TableIndexOp>(item)) {
+        auto shape = hardware.getShapeInfo(tableIndex.getShape(), {}, item);
         if (failed(shape))
           return WalkResult::interrupt();
-        plan.indexShapes.try_emplace(index.getShape(), *shape);
+        plan.indexShapes.try_emplace(tableIndex.getShape(), *shape);
       }
       for (Type type : item->getResultTypes())
         if (failed(registry.add(type, item)))
           return WalkResult::interrupt();
+      if (auto loop = dyn_cast<gfir::LoopOp>(item); loop && !loop.getTripCount())
+        return WalkResult::skip();
       for (auto &region : item->getRegions())
         for (auto &block : region)
           for (Type type : block.getArgumentTypes())
@@ -286,16 +299,12 @@ LogicalResult planTypedModel(CppModel &model,
               return WalkResult::interrupt();
       if (auto call = dyn_cast<gfir::CallOp>(item))
         calls.push_back(call);
-      // A definition emits every Method, even one without a reachable
-      // caller. Its body still needs storage for writes. Bound transactions
-      // below raise this minimum to the actual maximum across instances.
-      if (isa<gfir::WriteOp>(item))
-        if (auto state = stateForAccess(def, item))
-          plan.writers.try_emplace(state, 1u);
+      if (isa<gfir::MethodOp>(item))
+        module.methods.push_back(item);
       if (auto child = dyn_cast<gfir::InstanceOp>(item)) {
-        auto callee = item->getAttrOfType<FlatSymbolRefAttr>("callee");
-        auto found = model.bySymbol.find(callee.getValue());
-        if (found != model.bySymbol.end()) {
+        auto callee = child.getCalleeAttr().getValue();
+        auto found = program.definitionIds.find(plan.declarations.lookup(callee));
+        if (found != program.definitionIds.end()) {
           Instance instance;
           instance.symbol = child.getSymName().str();
           instance.member = "child_" + identifier(instance.symbol);
@@ -325,7 +334,6 @@ LogicalResult planTypedModel(CppModel &model,
   }
   if (failed(planAggregateTransfers(model, hardware)))
     return failure();
-  const auto &analysis = *program.transactions;
   for (auto &[key, state] : analysis.states) {
     auto &capacity = plan.writers[key.second];
     capacity = std::max(capacity, unsigned(state.writers.size()));

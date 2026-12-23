@@ -28,7 +28,7 @@ std::string ScheduledModule::historyRecord() const {
 }
 
 LogicalResult ScheduledModule::planHistory() {
-  if (!def.clocked || def.clocked->variables.size() != 1)
+  if (!def.clocked || module.rules.empty() || def.clocked->variables.size() != 1)
     return success();
   auto var = def.clocked->variables.front();
   const auto &facts = plan.program.tables.history;

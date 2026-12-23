@@ -186,6 +186,56 @@ def Bench():
 )
 
 
+# No local Rule consumes these graph values. A call must schedule them on
+# its actual receiver, including when it reaches that receiver via Relay.
+METHOD_CAPTURE = """import pycircuit as ac
+
+@ac.module
+def Meter(blocked: ac.u1):
+    count: ac.u8 = 0
+    ready = ~blocked
+    before = count + 1
+    unused = count + 7
+
+    @ac.method(guard=lambda amount: ready)
+    def add(amount: ac.u8) -> ac.u8:
+        count = count + amount
+        return before + count
+
+    @ac.method
+    def debug() -> ac.u8:
+        return unused
+
+@ac.module
+def Relay(target: Meter):
+    @ac.method
+    def send(amount: ac.u8) -> ac.u8:
+        return target.add(amount)
+
+@ac.system
+def Bench():
+    phase: ac.u1 = 0
+    a: ac.u8 = 0
+    b: ac.u8 = 0
+    left = Meter(phase)
+    right = Meter(~phase)
+    relay = Relay(left)
+
+    @ac.rule
+    def first() -> None:
+        a = relay.send(2)
+
+    @ac.rule
+    def second() -> None:
+        b = right.add(3)
+
+    @ac.rule
+    def tick() -> None:
+        phase = ~phase
+        ac.log("info", "state", a + b)
+"""
+
+
 # The first external writer targets x on the left and y on the right.
 # Only the left has a second writer. Both instances must share one Xfer.
 SHARED_DEFINITION = """import pycircuit as ac
@@ -395,6 +445,12 @@ def check_branches(args, run, out):
 
 
 def check_captures(args, run, out):
+    d = out / "method-capture"
+    link(args, run, d, METHOD_CAPTURE)
+    # The guard alternates receivers. Each add returns (old + 1) + new.
+    # Left publishes 3, 7 and right publishes 4, 10 on alternate ticks.
+    simulate(args, run, d, [0, 3, 7, 11, 17])
+
     for label, signal, values in (("off", "en", [0] * 5), ("on", "alt", range(5))):
         d = out / label
         report = link(args, run, d, CAPTURE.format(signal=signal))

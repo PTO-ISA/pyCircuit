@@ -7,7 +7,6 @@
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/JSON.h"
@@ -76,7 +75,6 @@ struct Builder {
   const gfir::StructuredProgram &program;
   const ac::HardwareAnalysis &hardware;
   CppModel model;
-  llvm::SmallPtrSet<Operation *, 8> clocked;
 
   LogicalResult run();
   LogicalResult planModules();
@@ -89,35 +87,14 @@ struct Builder {
 LogicalResult Builder::run() {
   model.sourceSites = package->getAttrOfType<ArrayAttr>("ac.source_sites");
   model.hierarchy = std::make_shared<TypedPlan>(program, hardware.getDeclarations());
-  for (const auto &definition : program.definitions)
-    if (definition.clocked)
-      clocked.insert(definition.module);
   // Check package-level declarations before planning the definitions.
   for (Operation &item : package->getRegion(0).front())
     if (!isa<gfir::ModuleOp, gfir::RootOp>(item) &&
         !isTypeOrResource(&item))
       return unsupported(&item, "an unsupported package-level operation");
-  for (Operation &item : package->getRegion(0).front()) {
-    if (!isa<gfir::ModuleOp>(item))
-      continue;
-    auto symbol = item.getAttrOfType<StringAttr>("sym_name");
-    if (!symbol)
-      return item.emitOpError("has no symbol");
-    if (model.bySymbol.contains(symbol.getValue()))
-      return item.emitOpError("duplicates a module symbol");
-    model.bySymbol.try_emplace(symbol.getValue(),
-                               static_cast<unsigned>(model.modules.size()));
-    Module module;
-    module.op = &item;
-    module.symbol = symbol.getValue().str();
-    model.modules.push_back(std::move(module));
-  }
-  if (model.modules.empty())
-    return package.emitOpError("structured C++ emission requires a module");
   if (failed(analyzeRoot()))
     return failure();
-  // Pass one registers every definition, so that an instance can name one
-  // that the package lists later.
+  model.modules.resize(program.definitions.size());
   for (unsigned index = 0; index < model.modules.size(); ++index)
     if (failed(declareModule(index)))
       return failure();
@@ -174,27 +151,14 @@ LogicalResult Builder::resolveScopes() {
 }
 
 LogicalResult Builder::analyzeRoot() {
-  llvm::SmallVector<Operation *, 1> roots;
-  for (Operation &item : package->getRegion(0).front())
-    if (isa<gfir::RootOp>(item))
-      roots.push_back(&item);
-  if (roots.size() != 1)
-    return package.emitOpError(
-        "structured C++ emission requires exactly one gfir.root");
-  model.root = roots.front();
-  Operation *op = model.root;
+  model.rootModule = program.rootIndex;
+  gfir::RootOp op = program.root;
   auto reject = [&](llvm::StringRef detail) {
     (void)unsupported(op, detail);
     return failure();
   };
   if (failed(admitAttributes(op)))
     return failure();
-  auto callee = op->getAttrOfType<FlatSymbolRefAttr>("callee");
-  const auto found = callee ? model.bySymbol.find(callee.getValue())
-                            : model.bySymbol.end();
-  if (found == model.bySymbol.end())
-    return reject("a root that is not a module definition");
-  model.rootModule = found->second;
   auto kind = op->getAttrOfType<StringAttr>("kind");
   if (!kind || (kind.getValue() != "system" && kind.getValue() != "module"))
     return reject("expected a System or Module root");
@@ -233,7 +197,10 @@ LogicalResult Builder::analyzeRoot() {
 
 LogicalResult Builder::declareModule(unsigned index) {
   Module &module = model.modules[index];
-  Operation *op = module.op;
+  const auto &definition = program.definitions[index];
+  gfir::ModuleOp op = definition.module;
+  module.op = op;
+  module.symbol = op.getSymName().str();
   auto error = [&] { return op->emitOpError(); };
   auto reject = [&](llvm::StringRef detail) {
     (void)unsupported(op, detail);
@@ -243,7 +210,7 @@ LogicalResult Builder::declareModule(unsigned index) {
     return failure();
   auto domains = op->getAttrOfType<ArrayAttr>("domains");
   if ((!domains || domains.size() != 1) &&
-      (clocked.contains(op) || (domains && !domains.empty())))
+      (definition.clocked || (domains && !domains.empty())))
     return reject("exactly one clock domain is required");
   auto owner = op->getAttrOfType<DictionaryAttr>("source_owner");
   auto components = acir::target::sourceOwnerComponents(owner, error);
@@ -368,8 +335,7 @@ LogicalResult Builder::planModules() {
         return failure();
     }
   }
-  for (unsigned id : model.outputOrder) {
-    Module &module = model.modules[id];
+  for (Module &module : model.modules) {
     module.subtreeSites = module.ownSites;
     for (auto &child : module.instances)
       module.subtreeSites += child.multiplicity() * model.modules[child.definition].subtreeSites;
@@ -382,7 +348,7 @@ LogicalResult Builder::planModules() {
 FailureOr<CppModel> buildCppModel(const ac::HardwareAnalysis &hardware,
                                   const gfir::StructuredProgram &program,
                                   bool staticLoopReuse) {
-  Builder builder{hardware.getPackage(), program, hardware, {}, {}};
+  Builder builder{hardware.getPackage(), program, hardware, {}};
   builder.model.staticLoopReuse = staticLoopReuse;
   if (failed(builder.run()))
     return failure();

@@ -543,7 +543,9 @@ def main():
         text = replace_once(text, shared, bound(shared, "relay", "Relay"))
         return replace_once(text, independent, bound(independent, "relay", "Relay"))
 
-    def accepting_cycle(text, extra=""):
+    counter_end = f"    gfir.yield\n  }}\n  gfir.module @{stepper}()"
+
+    def accepting_cycle(text):
         # Counter accepts itself, a new Rule of it calls through the formal,
         # and the two instances borrow each other.
         text = replace_once(
@@ -552,7 +554,6 @@ def main():
             counter_header
             + f'ref_formals = [{{name = "peer", target = @{alias_counter}}}], ',
         )
-        counter_end = f"    gfir.yield\n  }}\n  gfir.module @{stepper}()"
         exchange = (
             "    gfir.rule @exchange() -> () {\n"
             '      %0 = gfir.call ref(@peer)["increment"]() : () -> !ac.bits<8>\n'
@@ -560,7 +561,7 @@ def main():
             "      gfir.yield\n"
             "    }\n"
         )
-        text = replace_once(text, counter_end, exchange + extra + counter_end)
+        text = replace_once(text, counter_end, exchange + counter_end)
         text = replace_once(text, shared, bound(shared, "peer", "independent"))
         return replace_once(text, independent, bound(independent, "peer", "shared"))
 
@@ -704,9 +705,9 @@ def main():
             "reference bindings form a cycle: root.shared -> root.independent -> root.shared",
         ),
         (
-            "accepting-writer",
-            accepting_cycle(aliases, bump),
-            "child Method state overlaps a local Rule writer",
+            "borrowed-writer",
+            replace_once(aliases, counter_end, bump + counter_end),
+            "conflicting writes to root.shared.count",
         ),
         (
             "method-unknown-formal",

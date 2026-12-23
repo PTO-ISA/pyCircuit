@@ -4,10 +4,9 @@ using namespace mlir;
 namespace acir::gfir_to_cpp {
 
 ScheduledModule::ScheduledModule(const CppModel &model, unsigned index)
-    : model(model), module(model.modules[index]), plan(*model.hierarchy),
-      bindings(plan.bindings[index]),
-      def(plan.program.definitions[plan.definition.at(module.op)]),
-      segments(plan.schedule.segments[plan.definition.at(module.op)]),
+    : model(model), defIndex(index), module(model.modules[index]),
+      plan(*model.hierarchy), bindings(plan.bindings[index]),
+      def(plan.program.definitions[index]), segments(plan.schedule.segments[index]),
       root(index == model.rootModule), h(files.header), out(files.source) {}
 
 std::string ScheduledModule::resultType(Operation *op) const {
@@ -65,13 +64,12 @@ LogicalResult ScheduledModule::declarations() {
         commit += "    next_" + name + ".commit(state_" + name + ");\n";
       }
     }
-    if (auto rule = dyn_cast<gfir::RuleOp>(op)) {
-      auto name = nameOf(rule);
-      h << "    bool fire_" << name << " = false;\n";
-      clear += "    fire_" + name + " = false;\n";
-      for (auto [i, type] : llvm::enumerate(signature(rule).getResults()))
-        h << "    " << plan.type(type) << " result_" << name << "_" << i << "{};\n";
-    }
+  }
+  for (const auto &rule : module.rules) {
+    h << "    bool fire_" << rule.name << " = false;\n";
+    clear += "    fire_" + rule.name + " = false;\n";
+    for (auto [i, type] : llvm::enumerate(signature(rule.op).getResults()))
+      h << "    " << plan.type(type) << " result_" << rule.name << "_" << i << "{};\n";
   }
   return success();
 }
@@ -91,9 +89,8 @@ std::string ScheduledModule::rawReady(const gfir::StructuredFifo &q) const {
 
 void ScheduledModule::invoke(unsigned definition, StringRef receiver, unsigned part,
                              StringRef failureName, StringRef indent) {
-  auto defIndex = plan.definition.at(model.modules[definition].op);
   out << indent << receiver << ".Work";
-  if (plan.schedule.segments[defIndex].size() > 1)
+  if (plan.schedule.segments[definition].size() > 1)
     out << "_" << part;
   out << "(" << failureName << ");\n";
 }
@@ -233,10 +230,9 @@ LogicalResult ScheduledModule::run() {
   }
   if (failed(planHistory()) || failed(declarations()) || failed(graphValues()))
     return failure();
-  if (def.clocked)
-    for (auto method : def.clocked->methods)
-      if (failed(body(method, nullptr)))
-        return failure();
+  for (auto *method : module.methods)
+    if (failed(body(method, nullptr)))
+      return failure();
   for (auto &rule : module.rules)
     if (failed(body(rule.op, &rule)))
       return failure();

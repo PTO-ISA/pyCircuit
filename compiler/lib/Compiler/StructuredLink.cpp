@@ -18,7 +18,7 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Transforms/GFIR/ReuseReads.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/AsmParser/AsmParser.h"
@@ -438,7 +438,8 @@ public:
       if (auto interface = call.getInterfaceAttr())
         attrs.set("interface", interface);
       operands.assign(call.getInputs().begin(), call.getInputs().end());
-      if (failed(appendCallCaptures(call, operands)))
+      if (hierarchy == HierarchyMode::Default &&
+          failed(appendCallCaptures(call, operands)))
         return failure();
     }
     if (isa<ac::SourceRuleOp, ac::SourceMethodOp>(source)) {
@@ -482,6 +483,8 @@ public:
   }
 
 private:
+  // Default links transport Method captures as extra call arguments.
+  // Hierarchy links bind them on the Method's receiver instead.
   FailureOr<SmallVector<Value>> callCaptures(ac::SourceCallOp call) {
     auto interface = call.getInterfaceAttr();
     if (!interface)
@@ -494,32 +497,8 @@ private:
       return SmallVector<Value>{};
     }
     auto owner = resolveHandle(call.getReceiver());
-    if (failed(owner) && hierarchy != HierarchyMode::Preserve)
+    if (failed(owner))
       return failure();
-    if (failed(owner) || owner->formal) {
-      // Capture discovery also visits Methods declared by other modules.
-      // Their formal ordinals belong to the callee, not the current cloner.
-      // The nominal type identifies the target for this query; cloning the
-      // defining module still requires a statically bound receiver.
-      auto reference = dyn_cast<ac::ModuleRefType>(call.getReceiver().getType());
-      if (!reference)
-        return call.emitOpError("call receiver has no static GFIR symbol");
-      // A borrowed instance is scheduled by its owner. Its graph values do
-      // not reach the borrowing module.
-      auto module = dyn_cast_if_present<ac::SourceModuleOp>(
-          modules.lookup(reference.getModule().getValue()));
-      auto method = module ? ac::findSourceMethod(module, interface)
-                           : ac::SourceMethodOp{};
-      if (!method)
-        return SmallVector<Value>{};
-      auto borrowed = dataCaptures(*method);
-      if (failed(borrowed))
-        return failure();
-      if (!borrowed->empty())
-        return call.emitOpError("a Method reached through a module reference "
-                                "cannot capture data of its own module graph");
-      return SmallVector<Value>{};
-    }
     auto instance = dyn_cast<ac::SourceInstanceOp>(owner->operation);
     if (!instance)
       return SmallVector<Value>{};
@@ -583,7 +562,8 @@ private:
     for (Value value : direct)
       if (!isStructuredHandle(value.getType()))
         values.insert(value);
-    if (owner.walk([&](ac::SourceCallOp call) {
+    if (hierarchy == HierarchyMode::Default &&
+        owner.walk([&](ac::SourceCallOp call) {
           auto inherited = callCaptures(call);
           if (failed(inherited))
             return WalkResult::interrupt();
@@ -609,11 +589,15 @@ private:
         owner.getAttrOfType<TypeAttr>("function_type").getValue());
     SmallVector<Type> signatureInputs;
     if (isa<ac::SourceMethodOp>(owner)) {
-      llvm::append_range(signatureInputs, signature.getInputs());
       attrs.erase("argument_names");
       attrs.erase("argument_kinds");
       attrs.erase("sym_visibility");
       attrs.erase("result_kinds");
+      if (hierarchy == HierarchyMode::Preserve) {
+        operands.assign(captures->begin(), captures->end());
+        return success();
+      }
+      llvm::append_range(signatureInputs, signature.getInputs());
       operands.clear();
     } else {
       attrs.erase("template");
@@ -1834,7 +1818,7 @@ private:
       return failure();
     // A hierarchy package is published only once it binds on its own.
     if (hierarchy == HierarchyMode::Preserve) {
-      auto program = gfir::analyzeStructured(*package_);
+      auto program = gfir::analyzeProgram(*package_);
       if (failed(program))
         return failure();
       // Resolve Methods only after the existing instance binding. A rewrite
@@ -1842,7 +1826,7 @@ private:
       if (gfir::reuseBoundReads(*program)) {
         if (failed(verify(*package_)))
           return failure();
-        program = gfir::analyzeStructured(*package_);
+        program = gfir::analyzeProgram(*package_);
         if (failed(program))
           return failure();
       }

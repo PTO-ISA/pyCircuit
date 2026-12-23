@@ -408,14 +408,17 @@ LogicalResult ScheduledModule::body(Operation *op, const Rule *rule) {
   RegionWriter writer{*this, plan, rule, op, out, llvm::DenseMap<Value, std::string>()};
   writer.stop = ret == "void" ? "return;" : "return {};";
   std::string params = "[[maybe_unused]] pyc_model::Frame& tx";
+  auto captureArgs = block.getArguments();
   if (!rule) {
-    if (op->getAttr("writable") || block.getNumArguments() != signature(op).getNumInputs())
+    auto method = cast<gfir::MethodOp>(op);
+    if (method.getWritableAttr())
       return op->emitOpError("bound writable Method formals are unsupported");
-    for (auto [i, arg] : llvm::enumerate(block.getArguments())) {
+    for (auto [i, arg] : llvm::enumerate(method.getExplicitArguments())) {
       auto key = "arg" + std::to_string(i);
       params += ", [[maybe_unused]] const " + plan.type(arg.getType()) + "& " + key;
       writer.locals[arg] = key;
     }
+    captureArgs = method.getCaptureArguments();
   }
   h << "    " << ret << " " << name << "(" << params << ");\n";
   out << ret << " " << module.className << "::" << name << "(" << params << ") {\n";
@@ -424,11 +427,10 @@ LogicalResult ScheduledModule::body(Operation *op, const Rule *rule) {
     out << "}\n";
     return success();
   }
-  if (rule)
-    for (auto [i, arg] : llvm::enumerate(block.getArguments()))
-      // Demand a capture at its actual use. The unselected arm of an if
-      // cannot suppress this Rule merely by referencing an absent result.
-      writer.locals[arg] = get(op->getOperand(i));
+  // Both Rules and Methods read their own module's scheduled captures at
+  // the point of use. An unselected arm must not demand an absent result.
+  for (auto [arg, value] : llvm::zip_equal(captureArgs, op->getOperands()))
+    writer.locals[arg] = get(value);
   if (failed(writer.block(block)))
     return failure();
   std::vector<std::string> values;

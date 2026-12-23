@@ -243,12 +243,27 @@ def GFIR_ResultOp : GFIR_Op<"result"> {
 def GFIR_MethodOp : GFIR_Op<"method", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an ordered interface in its caller transaction";
+  let description = [{
+    In a hierarchy package a Method may capture graph values of its own
+    Module. The function type describes only explicit arguments and results.
+    Captures follow the explicit arguments in the body and bind at the
+    actual receiver, independently of the caller's data arguments.
+  }];
   let arguments = (ins SymbolNameAttr:$sym_name,
-      TypeAttrOf<FunctionType>:$function_type, OptionalAttr<DictionaryAttr>:$writable);
+      TypeAttrOf<FunctionType>:$function_type, OptionalAttr<DictionaryAttr>:$writable,
+      Variadic<AnyType>:$captures);
   let regions = (region AnyRegion:$body);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
   let hasRegionVerifier = 1;
+  let extraClassDeclaration = [{
+    auto getExplicitArguments() {
+      return getBody().front().getArguments().take_front(getFunctionType().getNumInputs());
+    }
+    auto getCaptureArguments() {
+      return getBody().front().getArguments().drop_front(getFunctionType().getNumInputs());
+    }
+  }];
 }
 
 def GFIR_IfOp : GFIR_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {

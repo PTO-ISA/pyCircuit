@@ -404,7 +404,8 @@ void applyHistory(mlir::ModuleOp package, const HistoryPlan &plan,
 bool compactStructuredHistoryState(mlir::ModuleOp package,
                                   const StructuredProgram &program) {
   auto selected = program.root;
-  if (selected.getKind() != "module")
+  // This rewrite relies on the closed hardware plan to prove eligibility.
+  if (program.hierarchy || selected.getKind() != "module")
     return false;
   ac::HardwareAnalysis hardware(package);
   SmallVector<HistoryPlan> plans;

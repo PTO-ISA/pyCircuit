@@ -85,14 +85,11 @@ struct StructuredWritePath {
 };
 
 /// One actual state declaration, relative to the Module that owns the plan.
-/// An empty path refers to that Module's own state. A formal index roots the
-/// path at that reference formal's target instead; the path is then relative
-/// to the target definition.
+/// Closed hardware routes use an empty path for the owner's local state.
 struct StructuredStateRoute {
   llvm::SmallVector<InstanceOp, 2> path;
   unsigned definition;
   unsigned state;
-  std::optional<unsigned> formal;
 
   bool operator==(const StructuredStateRoute &) const = default;
 };
@@ -147,9 +144,6 @@ struct StructuredMethodEffects {
   llvm::SmallVector<unsigned> states;
   llvm::SmallVector<unsigned> writes;
   llvm::SmallVector<unsigned> formalWrites;
-  /// A guard can reject this invocation, including through a nested call.
-  /// This does not include future resource admission requirements.
-  bool hasGuard = false;
 };
 
 /// Definition-relative view of a verified ordered Method call. Only ordinary
@@ -223,7 +217,6 @@ struct StructuredRule {
   llvm::SmallVector<StructuredGuardCapture> guardCaptures;
   llvm::SmallVector<EffectOp> assertions;
   llvm::SmallVector<StructuredObservation> observations;
-  bool readsByteMemory = false;
   bool sampled = false;
   llvm::SmallVector<unsigned> childStates;
   llvm::SmallVector<StructuredCheckSite> checks;
@@ -234,7 +227,6 @@ struct StructuredClocked {
   llvm::SmallVector<VarOp> variables;
   llvm::SmallVector<MethodOp> methods;
   llvm::SmallVector<unsigned> methodOrder;
-  llvm::DenseSet<unsigned> sampledMethods;
   llvm::DenseMap<unsigned, StructuredMethodEffects> directMethodEffects;
   llvm::SmallVector<StructuredFifo> fifos;
   llvm::SmallVector<StructuredMemory> memories;
@@ -315,10 +307,9 @@ struct ConstructionPlan;
 struct StructuredDefinition {
   std::shared_ptr<const ConstructionPlan> construction;
   bool explicitDomains = false;
-  bool fourStateAvailability = false;
   ModuleOp module;
   llvm::SmallVector<StructuredWire, 0> wires;
-  /// Wires, Rule evaluations, then clocked instance preparations.
+  /// Closed hardware only. A hierarchy uses ProgramDependencies instead.
   llvm::SmallVector<unsigned> order;
   llvm::SmallVector<StructuredOutput> outputs;
   llvm::SmallVector<StructuredOutputAvailability> outputAvailability;
@@ -348,18 +339,6 @@ struct StructuredDefinition {
       return clocked->rules[node - wires.size()].dependencies;
     return clockedCalls[node - firstClockedCallNode()].dependencies;
   }
-};
-
-/// The explicit feedback and row deltas of a pure root relation, by port ordinal.
-struct StructuredAtomicStep {
-  struct Input { unsigned width; uint64_t rows; };
-  struct State { unsigned input, next; };
-  struct TableWrite { unsigned input, enable, index, value; };
-  llvm::SmallVector<Input, 4> inputs;
-  llvm::SmallVector<unsigned, 4> outputWidths;
-  llvm::SmallVector<State, 2> states;
-  llvm::SmallVector<TableWrite, 2> tables;
-  std::optional<unsigned> stop;
 };
 
 /// One actual instance of a definition, reached from the root along
@@ -400,21 +379,23 @@ struct StructuredReferenceActual {
 /// input summaries index leaf values in their enclosing definition.
 struct StructuredProgram {
   RootOp root;
-  mlir::ArrayAttr samples;
   mlir::DictionaryAttr executionModel;
   unsigned rootIndex;
   bool namedClockDomains = false;
-  std::optional<StructuredAtomicStep> atomicStep;
-  /// Present for a package with gfir.hierarchy. Its per-definition hardware
-  /// plan does not describe reference calls; consumers check for it first.
+  /// Present for a package with gfir.hierarchy, which has no hardware plan.
   std::optional<StructuredHierarchy> hierarchy;
   std::optional<TransactionAnalysis> transactions;
   std::optional<QueueAnalysis> queueAnalysis;
   std::optional<ProgramDependencies> dependencies;
   TableAnalysis tables;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
+  /// Definition indices shared by hierarchy binding and downstream consumers.
+  /// Only GFIR modules have an entry. Native resources stay in their owner.
+  llvm::DenseMap<mlir::Operation *, unsigned> definitionIds;
   /// Module graph CallOp -> owned ordinary instance, including zero outputs.
   llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;
+  /// In a preserved hierarchy every child input binds via its instance call.
+  llvm::DenseMap<mlir::Operation *, CallOp> instanceCalls;
   /// InstanceOp -> arguments in the referenced definition's formal order.
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredReferenceActual, 0>>
       referenceActuals;
@@ -422,10 +403,6 @@ struct StructuredProgram {
   mlir::FailureOr<StructuredMethodBinding>
   methodBinding(const StructuredClocked &caller, CallOp call) const;
 };
-
-/// Compatibility entry point. New consumers use analyzeProgram from
-/// pycircuit/Analysis/GFIR/ProgramAnalysis.h.
-mlir::FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package);
 
 /// Build the actual instances of a hierarchy package from its root and
 /// resolve every bound child Method call to an actual receiver. A cycle of

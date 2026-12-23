@@ -27,8 +27,7 @@ ReadAnalysis::ReadAnalysis(const StructuredProgram &program) {
     for (unsigned index : plan.methodOrder) {
       auto method = plan.methods[index];
       MethodAccess access;
-      // sampledMethods counts entry into a nested Method even when it
-      // only reads state. Inspect the actual transitive effects instead.
+      // A nested call alone need not make a state read impure.
       if (!method.getWritableAttr() && summarize(plan, method, access))
         summaries.try_emplace(method, std::move(access));
     }

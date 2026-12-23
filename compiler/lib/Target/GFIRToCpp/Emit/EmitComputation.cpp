@@ -123,7 +123,7 @@ std::string ScheduledModule::assemble(Type type, ArrayRef<unsigned> ids,
       while (pos < ids.size() && def.wires[ids[pos]].low == def.wires[field].low)
         ++pos;
       if (!demand.empty()) {
-        auto &live = plan.schedule.live[plan.definition.at(module.op)];
+        auto &live = plan.schedule.live[defIndex];
         if (!llvm::any_of(demand.slice(start, pos - start), [&](unsigned i) { return live[i]; }))
           return layout.cpp + "{}";
       }
@@ -140,9 +140,8 @@ std::string ScheduledModule::assemble(Type type, ArrayRef<unsigned> ids,
 LogicalResult ScheduledModule::graphValues() {
   if (failed(initializers()))
     return failure();
-  auto index = plan.definition.at(module.op);
-  auto &live = plan.schedule.live[index];
-  auto &checked = plan.schedule.checked[index];
+  auto &live = plan.schedule.live[defIndex];
+  auto &checked = plan.schedule.checked[defIndex];
   auto declare = [&](unsigned id, Type type, const std::string &name) {
     std::string storage = plan.type(type);
     if (checked[id])
@@ -174,7 +173,7 @@ LogicalResult ScheduledModule::graphValues() {
           declare(i, v.getType(), "input_" + std::to_string(i));
         text = inputName(plan, def, i);
       } else {
-        unsigned input = plan.schedule.inputSlot[index][i];
+        unsigned input = plan.schedule.inputSlot[defIndex][i];
         auto name = "input_" + std::to_string(input);
         if (input == i)
           declare(input, wire.type, name);
@@ -311,7 +310,7 @@ LogicalResult ScheduledModule::expression(OpResult result) {
     expr = "pyc_rows";
   }
   unsigned first = def.valueWires.at(result).front();
-  if (plan.schedule.checked[plan.definition.at(module.op)][first])
+  if (plan.schedule.checked[defIndex][first])
     compute[result] = "    " + storageSlot(def, first) + ".assign([&] { " + check +
                       "return " + expr + "; });\n";
   else if (!check.empty())
@@ -327,10 +326,9 @@ const std::string &ScheduledModule::transferValue(unsigned field, unsigned aggre
 
 void ScheduledModule::emitInput(unsigned definition, StringRef receiver, unsigned port,
                                 StringRef value, StringRef indent, unsigned aggregateDepth) {
-  unsigned defId = plan.definition.at(model.modules[definition].op);
   out << indent << receiver << "."
-      << inputName(plan, plan.program.definitions[defId], port, aggregateDepth);
-  if (plan.schedule.checked[defId][port])
+      << inputName(plan, plan.program.definitions[definition], port, aggregateDepth);
+  if (plan.schedule.checked[definition][port])
     out << ".assign([&] { return " << value << "; });\n";
   else
     out << " = " << value << ";\n";

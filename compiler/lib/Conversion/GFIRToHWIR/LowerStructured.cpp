@@ -11,7 +11,7 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -570,7 +570,7 @@ materializeStructuredHardware(mlir::ModuleOp package,
     return failure();
   if (*constructed)
     package = **constructed;
-  auto program = gfir::analyzeStructured(package);
+  auto program = gfir::analyzeProgram(package);
   if (failed(program))
     return failure();
   bool requiresExpansion = false;
@@ -601,7 +601,7 @@ materializeStructuredHardware(mlir::ModuleOp package,
     if (failed(verify(*expanded)))
       return failure();
     package = *expanded;
-    program = gfir::analyzeStructured(package);
+    program = gfir::analyzeProgram(package);
     if (failed(program))
       return failure();
   }
@@ -611,7 +611,7 @@ materializeStructuredHardware(mlir::ModuleOp package,
     if (failed(verify(*reduced)))
       return failure();
     package = *reduced;
-    program = gfir::analyzeStructured(package);
+    program = gfir::analyzeProgram(package);
     if (failed(program))
       return failure();
   }

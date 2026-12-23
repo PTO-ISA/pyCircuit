@@ -36,7 +36,7 @@ FailureOr<EmitResult> emitBundle(const CppModel &model) {
   // Module files in output order: every definition after the ones it
   // instantiates. A build compiles the implementations in this order and the
   // system implementation last.
-  for (unsigned index : model.outputOrder) {
+  for (unsigned index = 0; index < model.modules.size(); ++index) {
     const Module &module = model.modules[index];
     auto files = emitScheduled(model, index);
     if (failed(files))

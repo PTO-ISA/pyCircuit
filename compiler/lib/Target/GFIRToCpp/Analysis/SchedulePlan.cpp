@@ -11,55 +11,6 @@
 using namespace mlir;
 namespace acir::gfir_to_cpp {
 
-namespace {
-// A pure value whose inputs are total needs just a C++ value. Only a
-// potentially absent Rule result or a checked lookup (and their users)
-// needs a status. A loop-carried input can come from a later site in
-// template order. Propagate to a fixed point over physical producers,
-// marking each at most once, then union their shared definition slots.
-void planStorage(const gfir::StructuredProgram &program, ArrayRef<unsigned> group,
-                 SchedulePlan &plan) {
-  auto &nodes = program.dependencies->nodes;
-  auto &instances = program.hierarchy->occurrences;
-  std::vector<SmallVector<unsigned, 2>> users(nodes.size());
-  std::vector<bool> checked(nodes.size());
-  SmallVector<unsigned> pending;
-  auto mark = [&](unsigned id) {
-    if (!checked[id]) {
-      checked[id] = true;
-      pending.push_back(id);
-    }
-  };
-  plan.checked.resize(program.definitions.size());
-  for (auto [i, def] : llvm::enumerate(program.definitions))
-    plan.checked[i].resize(def.wires.size());
-  for (auto [id, node] : llvm::enumerate(nodes)) {
-    if (!node.field)
-      continue;
-    auto &def = program.definitions[instances[node.owner].definition];
-    Value v = def.wires[*node.field].endpoint.value;
-    auto *op = v.getDefiningOp();
-    if (isa_and_nonnull<gfir::ResultOp, ac::TableReadOp, ac::TableMapOp>(op) ||
-        (isa_and_nonnull<ac::TableGetOp>(op) && !cast<OpResult>(v).getResultNumber()))
-      mark(group[id]);
-    for (unsigned input : node.inputs)
-      users[group[input]].push_back(group[id]);
-  }
-  while (!pending.empty()) {
-    unsigned id = pending.pop_back_val();
-    auto &node = nodes[id];
-    unsigned defId = instances[node.owner].definition;
-    auto &def = program.definitions[defId];
-    Value v = def.wires[*node.field].endpoint.value;
-    unsigned slot = v.getDefiningOp() ? def.valueWires.at(v).front()
-                                      : plan.inputSlot[defId][*node.field];
-    plan.checked[defId][slot] = true;
-    for (unsigned user : users[id])
-      mark(user);
-  }
-}
-} // namespace
-
 FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program,
                                           MergePolicy policy, bool fuseLoops) {
   if (!program.transactions || !program.hierarchy || !program.dependencies) {
@@ -72,6 +23,7 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   SchedulePlan plan;
   plan.segments.resize(program.definitions.size());
   plan.live.resize(program.definitions.size());
+  plan.checked.resize(program.definitions.size());
   plan.inputSlot.resize(program.definitions.size());
   for (auto [i, def] : llvm::enumerate(program.definitions)) {
     if (def.construction && i != program.rootIndex) {
@@ -80,6 +32,7 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
                                "only in the root module");
     }
     plan.live[i].resize(def.wires.size());
+    plan.checked[i].resize(def.wires.size());
     auto &slots = plan.inputSlot[i];
     for (auto [id, wire] : llvm::enumerate(def.wires)) {
       bool sameTable = wire.tableField && id &&
@@ -143,7 +96,17 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     plan.indexedSchedule = graph.indexedSchedule;
   }
 
-  planStorage(program, group, plan);
+  // Different occurrences of a definition share the same C++ slot layout.
+  auto checked = gfir::fieldsRequiringStatus(program, group);
+  for (unsigned id : checked.set_bits()) {
+    auto &node = graph.nodes[id];
+    unsigned defId = occurrences[node.owner].definition;
+    auto &def = program.definitions[defId];
+    Value v = def.wires[*node.field].endpoint.value;
+    unsigned slot = v.getDefiningOp() ? def.valueWires.at(v).front()
+                                      : plan.inputSlot[defId][*node.field];
+    plan.checked[defId][slot] = true;
+  }
 
   // Scalar actions retain the existing batching. Indexed actions may share
   // one Work segment only within the same traversal and branch mask.
