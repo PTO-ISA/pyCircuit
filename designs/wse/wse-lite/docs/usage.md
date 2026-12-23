@@ -96,7 +96,7 @@ python3 scripts/run.py workloads/copy.json
 - 全部核停机即结束采样。需要保证对端数据已可见时，在接收程序中写出订阅和等待。驱动不会等待在途数据排空。
 - 执行上限默认 10000 拍，可用 `--max-cycles 100` 修改。超时会报告九个 PC 并以非零状态退出。
 
-## 装载与固定回归
+## 运行时装载
 
 [运行时驱动](../scripts/run.py) 读取 JSON，逐条校验指令字段，通过标准输入传给
 [SDK 主机驱动](../scripts/host.cpp)。后者每拍通过 Mesh 的九个 `ProgramWord` 端口各写一条指令，
@@ -109,7 +109,4 @@ python3 scripts/run.py workloads/copy.json
 - 每条单向 Link 在发送时为 Tile 预留一个 FIFO 槽，按 `ceil(length / 64)` 拍独占链路。已完成的前一块仍可取走。
 - `writeback` 从接收 FIFO 取 Tile，每拍最多写一行 1024 B，最后一行提交时递增本地计数。
 
-[闭合 @ac.system](../scripts/bench.py) 通过相同端口装载 [workloads/persistent.py](../workloads/persistent.py) 的固定回归程序。
-运行 `bash scripts/test.sh`，从 GFIR 生成行为级 C++，装载 32 拍后执行 160 拍。
-核 0 和核 8 跨对角线运行两轮，其他核停机，沿途 Router 继续转发。成功时 `WSE-Lite complete` 记录 4 次数据通知、2 次结果通知和最终值 204。
-构建目录默认为仓库下的 `.pycircuit_out/wse-lite-behavioral`，可用 `WSE_BUILD_DIR` 指定其他绝对路径。
+运行 `bash scripts/test.sh` 会构建 Mesh、执行 JSON 负载回归，再独立检查[链路时序](../scripts/bench.py)。

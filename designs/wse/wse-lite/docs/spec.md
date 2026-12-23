@@ -60,14 +60,6 @@ Link 的两项 FIFO 包含在途 Tile，发送时预留一项。传输期间可�
 每个 Router 从执行首拍起按本地、北、南、东、西固定轮转，每拍最多转发一个完整 Tile。
 输入出队和输出入队原子提交，输入尚不可读、输出忙或已满时只推进轮转。核等待和停机均不阻止转发。
 
-## 验收 {#WSE-VER-001}
-<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-001,WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003 -->
-
-[对角线双向传输](../scripts/bench.py) 在行为级 C++ 仿真中先装载 32 周期，再执行 160 周期。
-两轮分别等待 C1 达到 2 和 4，检查最后一行提交时机、部分字覆盖、完整数据和反向回复。
-核 8 把回复写到核 0 的最后一个字（地址 104857596），核 0 读回结果后复用缓冲区。检查本地读回值 204、迟到订阅、WaitAny 掩码及低编号优先级，
-核 0 和核 8 必须 (MUST) 到达 HALT，核 1 至核 7 保持停机且所有计数为零。
-
 ## 每核程序输入 {#WSE-INTENT-002}
 <!-- ndf: kind=requirement modality=must refinement=L0 domain=behavior status=draft -->
 
@@ -103,7 +95,7 @@ WRITE_NOTIFY 必须指定目的坐标 x、y。数据源 `reg` 和 `src` 二选�
 装载拍数包含最后的 HALT，执行拍数从释放装载到首次观测到九核停机，复位单独处理。
 
 ## 双节点拷贝验收 {#WSE-VER-002}
-<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-004,WSE-SPEC-005 -->
+<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-001,WSE-REQ-002,WSE-SPEC-002,WSE-SPEC-004,WSE-SPEC-005 -->
 
 [双节点 Copy](../workloads/copy.json) 中核 0 发送两个 16 字节 Tile，核 1 用 SPR3 等待 C1 达到 2。
 [运行时测试](../scripts/verify.py)必须 (MUST) 核对地址 64 至 92 的 8 个读回字与独立 FP32 位模式一致，
@@ -112,8 +104,8 @@ WRITE_NOTIFY 必须指定目的坐标 x、y。数据源 `reg` 和 `src` 二选�
 ## 运行时装载验收 {#WSE-VER-003}
 <!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-006 -->
 
-[固定回归](../scripts/bench.py)必须 (MUST) 核对装载期间的 PC 和执行后的停机状态。
-[运行时测试](../scripts/verify.py)使用同一可执行文件运行双向各一次拷贝和含分支的计算程序。
+[运行时测试](../scripts/verify.py)必须 (MUST) 使用同一可执行文件运行正向、反向拷贝和含分支的计算程序。
+拷贝程序装载 12 拍，正向执行 34 拍，反向使用 WAIT_ANY 并执行 33 拍。核对停机时的 PC、寄存器和计数器。
 改变加法延迟应相应改变执行拍数，计算结果不变。
 
 ## 多跳与竞争验收 {#WSE-VER-004}
