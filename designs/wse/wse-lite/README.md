@@ -43,3 +43,8 @@ SDK 和构建目录默认为 `.pycircuit_out/install` 和 `.pycircuit_out/wse-li
 
 详见[双节点规格](spec/README.md)和[通信设计](spec/wse-lite-notification.md)。
 [旧版备份](../wse-lite-backup/README.md)保留 5×8 Mesh 和原有工作负载。
+
+## PTO IR 输入
+
+[输入说明和验证命令](pto/README.md)介绍如何导入 PTOAS Linx IR、用 JSON 指定 PE 和地址，
+以及如何用上面的双节点运行拷贝示例。原有双节点测试无需安装 PTOAS。

@@ -1,0 +1,18 @@
+{
+  "pes": [
+    {
+      "core_id": 39,
+      "pe_id": 0,
+      "instructions": [
+        {
+          "call": "matmul_m16",
+          "args": [
+            {"addr": 0},
+            {"addr": 512},
+            {"addr": 768, "stride": 64}
+          ]
+        }
+      ]
+    }
+  ]
+}
