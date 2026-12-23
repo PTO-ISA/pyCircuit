@@ -470,14 +470,14 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   case Access::RawIn:
     if (paths || !check(inputs, {false, true}) || !check(outputs, {false}))
       return call.emitOpError("raw_in requires graph signature (bit, element) -> bit");
-    if (fifo.rawInput || !fifo.producers.empty())
+    if (fifo.rawInput || (!hierarchy && !fifo.producers.empty()))
       return duplicate();
     fifo.rawInput = call;
     break;
   case Access::RawOut:
     if (paths || !check(inputs, {false}) || !check(outputs, {false, true}))
       return call.emitOpError("raw_out requires graph signature (bit) -> (bit, element)");
-    if (fifo.rawOutput || !fifo.consumers.empty())
+    if (fifo.rawOutput || (!hierarchy && !fifo.consumers.empty()))
       return duplicate();
     fifo.rawOutput = call;
     break;
@@ -488,7 +488,7 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   case Access::In:
     if (!paths || !check(inputs, {true}) || !outputs.empty())
       return call.emitOpError("in requires Rule signature (element) -> ()");
-    if (fifo.rawInput || !paths->pushes.insert(found->second).second)
+    if (!hierarchy && (fifo.rawInput || !paths->pushes.insert(found->second).second))
       return duplicate();
     if (!rule)
       break; // The calling Rule may live in a different module.
@@ -500,7 +500,7 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   case Access::Out:
     if (!paths || !inputs.empty() || !check(outputs, {true}))
       return call.emitOpError("out requires Rule signature () -> element");
-    if (fifo.rawOutput || !paths->pops.insert(found->second).second)
+    if (!hierarchy && (fifo.rawOutput || !paths->pops.insert(found->second).second))
       return duplicate();
     if (!rule)
       break;
@@ -541,8 +541,12 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
   for (Operation &op : block) {
     if (inLoop) {
       auto call = dyn_cast<CallOp>(op);
+      // In hierarchy mode a native Queue request inherits the enclosing
+      // iteration count. Check port multiplicity on the bound transaction.
+      bool queue = hierarchy && call && call.getReceiverAttr() &&
+                   fifos.contains(call.getReceiverAttr().getRootReference().getValue());
       if (isa<GuardOp>(op) ||
-          (call && (call.getReceiverAttr() || call.getRefReceiverAttr())))
+          (call && !queue && (call.getReceiverAttr() || call.getRefReceiverAttr())))
         return op.emitOpError("fixed-range body requires local Method calls");
     }
     if (isLoop && isa<YieldOp>(op))
@@ -1007,7 +1011,9 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
   for (auto [index, rule] : llvm::enumerate(plan.rules)) {
     if (!rule.sampled)
       continue;
-    if (rule.requirements.empty())
+    // The hierarchy analysis checks actual Method effects after binding.
+    // This restriction applies to the legacy local proposal wiring only.
+    if (hierarchy || rule.requirements.empty())
       continue;
     auto invalid = rule.operation.walk([&](Operation *op) {
       auto localMethod = plan.methodCalls.find(op);

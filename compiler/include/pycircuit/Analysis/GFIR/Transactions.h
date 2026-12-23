@@ -47,6 +47,7 @@ struct BoundEffect {
   ReachingWrite previousWrite;
   std::optional<unsigned> caller;
   std::optional<analysis::Literal> predicate;
+  bool mayRepeat = false; // Includes loops enclosing any caller.
 };
 
 struct BoundTransaction {

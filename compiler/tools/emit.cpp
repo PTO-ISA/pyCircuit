@@ -1,17 +1,21 @@
 // Emit source-owned modules from verified final HWIR. Publication is
 // transactional in the Python driver; this transport writes nothing before
-// complete success.
+// complete success. An experimental route hands structured GFIR to the
+// Target/GFIRToCpp backend, which reports the Work schedule.
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
 #include "Dialect/ACIR/HardwareSourceChecks.h"
+#include "Target/Common/EmitJson.h"
+#include "Target/GFIRToCpp/GFIRToCpp.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
+#include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -66,7 +70,7 @@ bool operationNeedsFourState(Operation *operation) {
 
 int main(int argc, char **argv) {
   DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect>();
+  dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect>();
   MLIRContext context(dialects);
   context.loadAllAvailableDialects();
   auto emitError = [&] { return mlir::emitError(UnknownLoc::get(&context)); };
@@ -84,7 +88,7 @@ int main(int argc, char **argv) {
         "{0}\n", llvm::json::Value(llvm::json::Object{{"path", path}}));
     return 0;
   }
-  StringRef target, format = "json", rtlMode = "managed";
+  StringRef target, format = "json", rtlMode = "managed", inputStage;
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
@@ -98,16 +102,34 @@ int main(int argc, char **argv) {
       format = argv[i + 1];
     else if (option == "--rtl-mode")
       rtlMode = argv[i + 1];
+    else if (option == "--input-stage" && inputStage.empty())
+      inputStage = argv[i + 1];
     else
       optionsValid = false;
   }
   if (!optionsValid || (target != "cpp" && target != "verilog") ||
-      (format != "json" && format != "source") ||
+      (format != "json" && format != "source" &&
+       !(format == "schedule" && inputStage == "gfir")) ||
       (rtlMode != "managed" && rtlMode != "physical") ||
-      (target != "verilog" && rtlMode != "managed")) {
+      (target != "verilog" && rtlMode != "managed") ||
+      (!inputStage.empty() && inputStage != "gfir") ||
+      (inputStage == "gfir" && (target != "cpp" || format != "schedule"))) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
-                    "[--format json|source] [--rtl-mode managed|physical]\n";
+                    "[--format json|source] [--rtl-mode managed|physical]\n"
+                    "       pycircuit-emit GFIR.mlir --input-stage gfir "
+                    "--target cpp --format schedule\n";
     return 2;
+  }
+  // Inspect a verified schedule without generating a simulation.
+  if (inputStage == "gfir") {
+    auto package = parseSourceFile<ModuleOp>(argv[1], &context);
+    if (!package || failed(mlir::verify(*package)))
+      return 1;
+    auto plan = acir::gfir_to_cpp::describeSchedule(*package);
+    if (failed(plan))
+      return 1;
+    llvm::outs() << *plan;
+    return 0;
   }
   bool physical = rtlMode == "physical";
   auto package = parseSourceFile<ModuleOp>(argv[1], &context);

@@ -7,5 +7,7 @@
 namespace acir::gfir {
 mlir::LogicalResult analyzeTransactions(StructuredProgram &program,
                                        ac::detail::SourceCheckBudget &budget);
+mlir::LogicalResult analyzeQueues(StructuredProgram &program,
+                                 ac::detail::SourceCheckBudget &budget);
 }
 #endif

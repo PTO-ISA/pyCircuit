@@ -1,7 +1,8 @@
 #ifndef PYCIRCUIT_DIALECT_GFIR_STRUCTUREDPROGRAM_H
 #define PYCIRCUIT_DIALECT_GFIR_STRUCTUREDPROGRAM_H
 
-#include "pycircuit/Analysis/GFIR/Transactions.h"
+#include "pycircuit/Analysis/GFIR/Dependencies.h"
+#include "pycircuit/Analysis/GFIR/Queues.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseSet.h"
@@ -16,7 +17,6 @@ struct StructuredCall {
   unsigned output;
 };
 
-enum class StructuredFifoAccess { RawIn, RawOut, Status, In, Out, View };
 enum class StructuredFifoQuery { Ready, Valid, Data };
 
 struct StructuredFifoUse {
@@ -404,6 +404,8 @@ struct StructuredProgram {
   /// plan does not describe reference calls; consumers check for it first.
   std::optional<StructuredHierarchy> hierarchy;
   std::optional<TransactionAnalysis> transactions;
+  std::optional<QueueAnalysis> queueAnalysis;
+  std::optional<ProgramDependencies> dependencies;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
   /// Module graph CallOp -> owned ordinary instance, including zero outputs.
   llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;

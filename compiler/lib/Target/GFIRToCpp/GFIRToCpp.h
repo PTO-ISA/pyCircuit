@@ -3,11 +3,14 @@
 
 #include "Target/Common/EmitResult.h"
 #include "llvm/Support/JSON.h"
-#include "mlir/Support/LogicalResult.h"
+#include "mlir/IR/BuiltinOps.h"
 
 #include <string>
 
 namespace acir::gfir_to_cpp {
+
+// A diagnostic projection of the same verified plan used for emission.
+mlir::FailureOr<std::string> describeSchedule(mlir::ModuleOp package);
 
 // The project in the JSON layout the Python reader unpacks: the fields every
 // output reports, then the behavioral ones (layout, root_cpp_name, the

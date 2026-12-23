@@ -1402,13 +1402,19 @@ LogicalResult Analyzer::appendReadyDependencies(
     std::optional<unsigned> rule, SmallVectorImpl<unsigned> &dependencies) {
   if (!fifo.downstreamPop)
     return success();
+  // For hierarchical Rules, actual pushes (including Method calls) are
+  // checked against the raw handshake or all bound consumers together.
+  if (rule && package->hasAttr("gfir.hierarchy"))
+    return success();
   if (fifo.rawOutput) {
     auto call = fifo.rawOutput;
     auto wire = findWire(definition, {call.getInputs().front(), {}}, call);
     if (failed(wire))
       return failure();
     dependencies.push_back(*wire);
-  } else {
+  } else if (!package->hasAttr("gfir.hierarchy")) {
+    // The definition's local consumers omit calls through Methods and
+    // references. Bind those edges once, on actual transactions, below.
     if (failed(budget.debit(fifo.consumers.size(), fifo.instance)))
       return failure();
     for (unsigned consumer : fifo.consumers)

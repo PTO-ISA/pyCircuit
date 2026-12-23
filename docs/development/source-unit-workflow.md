@@ -208,8 +208,8 @@ to one instance name that instance. A cycle of references is refused by the
 path of the instances it runs through.
 
 The package carries `gfir.hierarchy = 1 : i64`. The link re-reads it from its
-own text before publishing it. Both `--verify-only --design` and `--gfir-verify`
-run the same binding check on the file. The option cannot be
+own text before publishing it, and `--verify-only --design`, `--gfir-verify`
+and the emitter run the same binding check on the file. The option cannot be
 combined with `--verify-only` or `--target final`. Hardware lowering refuses a
 package with the flag. Link again without the option to use it. The front-end
 refuses a reference stored as state. The link refuses a reference selected at
@@ -226,7 +226,28 @@ hardware link retains its additional write checks for unselected modules.
 Use `pycircuit-opt design.gfir.mlir --gfir-print-transactions -o /dev/null`
 to inspect a verified hierarchy package. The report on standard error groups
 ordered accesses by the outer Rule and resolves Method calls through both
-owned and borrowed instances.
+owned and borrowed instances. Local Queue requests retain their actual owner
+and direction. The report does not evaluate a queue schedule.
+
+Use the native tool to inspect the serial Work plan of a hierarchy package.
+
+```sh
+pycircuit-emit design.gfir.mlir --input-stage gfir --target cpp --format schedule
+```
+
+The verifier binds each Queue access to an actual instance and the calling
+Rule. It requires a proof of exclusion for competing requests on the same
+physical port. A downstream-pop push can use an earlier pop in that Rule
+or a different Rule's accepted pop. The latter introduces an unconditional
+consumer-to-producer ordering edge, even on a conditional path. A cycle
+is diagnosed before emission. Local occupancy only uses space at cycle
+start. The report shows the potential requests and their conditions.
+Actual requests depend on the executed path and final Rule enable.
+
+The C++ backend groups linear chains within one instance. Every instance of
+the same definition uses the finest required segment boundaries. Each
+printed work group is executed once, in order, with collection of requests
+after the final group. Multiple reasons for an edge count as one neighbor.
 
 The hierarchy analysis binds ordinary arguments in declaration order,
 skipping writable formals supplied by bindings. Trailing index operands

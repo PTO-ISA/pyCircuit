@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 
+#include "Analysis/GFIR/DependencyAnalysis.h"
 #include "Analysis/GFIR/TransactionAnalysis.h"
 #include "Dialect/GFIR/StructuredVerification.h"
 #include <utility>
@@ -27,7 +28,10 @@ mlir::FailureOr<StructuredProgram> analyzeProgram(mlir::ModuleOp package) {
                                                   budget)))
     return mlir::failure();
 
-  if (program->hierarchy && mlir::failed(analyzeTransactions(*program, budget)))
+  if (program->hierarchy &&
+      (mlir::failed(analyzeTransactions(*program, budget)) ||
+       mlir::failed(analyzeQueues(*program, budget)) ||
+       mlir::failed(analyzeDependencies(*program, budget))))
     return mlir::failure();
   return program;
 }

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "Target/GFIRToCpp/Model/SchedulePlan.h"
+#include "Target/GFIRToCpp/GFIRToCpp.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
+#include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/STLExtras.h"
+#include <map>
+
+using namespace mlir;
+namespace acir::gfir_to_cpp {
+
+namespace {
+// A pure value whose inputs are total needs just a C++ value. Only a
+// potentially absent Rule result and its users need a status.
+// Propagate in the physical order, then take the union
+// over instances so the shared class has a single layout.
+void planStorage(const gfir::StructuredProgram &program, ArrayRef<unsigned> group,
+                 ArrayRef<unsigned> order, SchedulePlan &plan) {
+  auto &nodes = program.dependencies->nodes;
+  auto &instances = program.hierarchy->occurrences;
+  std::vector<unsigned> next(nodes.size(), nodes.size());
+  std::vector<bool> checked(nodes.size());
+  for (auto [i, rep] : llvm::enumerate(group))
+    if (rep != i) {
+      next[i] = next[rep];
+      next[rep] = i;
+    }
+  plan.checked.resize(program.definitions.size());
+  for (auto [i, def] : llvm::enumerate(program.definitions))
+    plan.checked[i].resize(def.wires.size());
+  for (unsigned id : order) {
+    auto &node = nodes[id];
+    if (!node.field)
+      continue;
+    unsigned defId = instances[node.owner].definition;
+    auto &def = program.definitions[defId];
+    Value v = def.wires[*node.field].endpoint.value;
+    auto *op = v.getDefiningOp();
+    bool needsCheck = isa_and_nonnull<gfir::ResultOp>(op);
+    for (unsigned i = id; i < nodes.size(); i = next[i])
+      for (unsigned input : nodes[i].inputs)
+        needsCheck |= checked[group[input]];
+    checked[id] = needsCheck;
+    if (needsCheck) {
+      unsigned slot = op ? def.valueWires.at(v).front() : *node.field;
+      plan.checked[defId][slot] = true;
+    }
+  }
+}
+} // namespace
+
+FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program,
+                                          MergePolicy policy) {
+  if (!program.transactions || !program.hierarchy || !program.dependencies) {
+    gfir::RootOp root = program.root;
+    return root.emitOpError("Work scheduling requires a bound dependency graph");
+  }
+  const auto &occurrences = program.hierarchy->occurrences;
+  const auto &txs = program.transactions->transactions;
+  const auto &graph = *program.dependencies;
+  SchedulePlan plan;
+  plan.segments.resize(program.definitions.size());
+  plan.live.resize(program.definitions.size());
+  for (auto [i, def] : llvm::enumerate(program.definitions))
+    plan.live[i].resize(def.wires.size());
+
+  // Some producers (e.g. Rule results returning records) create several
+  // logical fields in one operation. Union ALL their dependencies before
+  // scheduling; choosing the first field encountered can read stale data.
+  bool grouped = false;
+  std::vector<unsigned> group, owner;
+  llvm::DenseMap<std::pair<unsigned, Value>, unsigned> producer;
+  for (auto [id, node] : llvm::enumerate(graph.nodes)) {
+    group.push_back(id);
+    owner.push_back(node.owner);
+    if (!node.field)
+      continue;
+    auto &actual = occurrences[node.owner];
+    plan.live[actual.definition][*node.field] = true;
+    auto &wire = program.definitions[actual.definition].wires[*node.field];
+    Value v = wire.endpoint.value;
+    auto *op = v.getDefiningOp();
+    if (!op && actual.parent)
+      owner[id] = *actual.parent;
+    if (!op || wire.call || isa<gfir::ReadOp, ac::BitsConstantOp, ac::BitsConstant4Op,
+                                ac::ValueZeroOp, ac::StructCreateOp, ac::StructGetOp>(op))
+      continue;
+    group[id] = producer.try_emplace({node.owner, v}, id).first->second;
+    grouped |= group[id] != id;
+  }
+  ArrayRef<unsigned> materialized = graph.order;
+  std::vector<unsigned> reordered;
+  if (grouped) {
+    auto sorted = gfir::orderMaterializations(program, group, owner);
+    if (failed(sorted))
+      return failure();
+    reordered = std::move(*sorted);
+    materialized = reordered;
+  }
+
+  planStorage(program, group, materialized, plan);
+
+  using Action = std::pair<unsigned, Evaluation>;
+  std::vector<std::vector<Action>> buckets(txs.size() + 1);
+  std::vector<unsigned> order;
+  std::vector<unsigned> before(txs.size());
+  for (unsigned id : materialized) {
+    auto &node = graph.nodes[id];
+    if (!node.field) {
+      before[id] = order.size();
+      order.push_back(id);
+      continue;
+    }
+    auto &actual = occurrences[node.owner];
+    unsigned field = *node.field;
+    auto &wire = program.definitions[actual.definition].wires[field];
+    auto &steps = buckets[order.size()];
+    Value v = wire.endpoint.value;
+    if (isa<BlockArgument>(v) && actual.parent) {
+      auto &source = graph.nodes[node.inputs.front()];
+      steps.push_back({*actual.parent, {*source.field, actual.declaration, field}});
+    } else if (producer.contains({node.owner, v})) {
+      steps.push_back({node.owner, {field}});
+    }
+  }
+
+  // Only consecutive Rule chains without an intervening calculation can
+  // share a Work segment. Queue credit is a direct Rule -> Rule edge.
+  std::vector<WorkNode> nodes;
+  for (auto &tx : txs)
+    nodes.push_back({tx.originOccurrence, 0, {}});
+  llvm::DenseSet<std::pair<unsigned, unsigned>> direct;
+  for (auto &source : graph.sources) {
+    if (source.to >= txs.size() || !direct.insert({source.from, source.to}).second)
+      continue;
+    nodes[source.from].successors.push_back(source.to);
+    ++nodes[source.to].predecessors;
+  }
+  auto next = partitionWork(nodes, policy);
+  llvm::DenseMap<Operation *, Operation *> shared;
+  for (auto [i, tx] : llvm::enumerate(txs)) {
+    Operation *successor = nullptr;
+    if (next[i] && before[*next[i]] == before[i] + 1 && buckets[before[i] + 1].empty())
+      successor = txs[*next[i]].rule;
+    auto [entry, first] = shared.try_emplace(tx.rule, successor);
+    if (!first && entry->second != successor)
+      entry->second = nullptr;
+  }
+
+  // Intern runs by relative identity, never by physical instance path.
+  // A repeated module shares both its computation and its Rule functions.
+  std::vector<std::map<WorkSegment, unsigned>> entries(program.definitions.size());
+  auto intern = [&](unsigned owner, WorkSegment segment) {
+    auto def = occurrences[owner].definition;
+    auto &table = plan.segments[def];
+    auto [entry, first] = entries[def].try_emplace(segment, table.size());
+    if (first)
+      table.push_back(std::move(segment));
+    return entry->second;
+  };
+  auto publish = [&](unsigned owner, WorkSegment segment, std::vector<unsigned> ids) {
+    unsigned origin = owner;
+    unsigned local = intern(owner, std::move(segment));
+    unsigned entry = local;
+    while (auto parent = occurrences[owner].parent) {
+      auto child = occurrences[owner].declaration;
+      entry = intern(*parent, {{}, child, entry, {}});
+      owner = *parent;
+    }
+    plan.steps.push_back({origin, std::move(ids), local, entry});
+  };
+  unsigned pos = 0;
+  for (;;) {
+    auto &values = buckets[pos];
+    for (unsigned i = 0; i < values.size();) {
+      unsigned owner = values[i].first;
+      WorkSegment run;
+      do {
+        run.compute.push_back(values[i++].second);
+      } while (i < values.size() && values[i].first == owner);
+      publish(owner, std::move(run), {});
+    }
+    if (pos == order.size())
+      break;
+    unsigned owner = nodes[order[pos]].owner;
+    std::vector<unsigned> ids;
+    WorkSegment segment;
+    do {
+      unsigned id = order[pos++];
+      ids.push_back(id);
+      segment.rules.push_back(txs[id].rule);
+    } while (shared.lookup(segment.rules.back()));
+    publish(owner, std::move(segment), std::move(ids));
+  }
+  return plan;
+}
+
+FailureOr<std::string> describeSchedule(ModuleOp package) {
+  if (!package->hasAttr("gfir.hierarchy"))
+    return package.emitOpError(
+        "Work scheduling requires GFIR linked with --preserve-hierarchy");
+  auto program = gfir::analyzeProgram(package);
+  if (failed(program))
+    return failure();
+  auto plan = buildSchedulePlan(*program);
+  if (failed(plan))
+    return failure();
+  auto edges = gfir::projectRuleEdges(*program);
+  if (failed(edges))
+    return failure();
+  std::string text;
+  llvm::raw_string_ostream out(text);
+  const gfir::QueueAnalysis empty;
+  (program->queueAnalysis ? *program->queueAnalysis : empty).print(*program, *edges, out);
+  const auto &txs = program->transactions->transactions;
+  std::vector<unsigned> groups(txs.size());
+  const auto &hierarchy = *program->hierarchy;
+  out << "order";
+  for (const auto &step : plan->steps)
+    for (unsigned id : step.transactions)
+      out << " " << hierarchy.describe("root", step.owner) << "."
+          << SymbolTable::getSymbolName(txs[id].rule).getValue();
+  out << "\n";
+  // Print the same interleaving used by Work. Rule-only projections below
+  // retain the original edge reasons for existing diagnostic consumers.
+  for (auto [index, group] : llvm::enumerate(plan->steps)) {
+    if (group.transactions.empty()) {
+      unsigned defId = hierarchy.occurrences[group.owner].definition;
+      auto &def = program->definitions[defId];
+      auto &segment = plan->segments[defId][group.localSegment];
+      out << "compute " << index << " " << hierarchy.describe("root", group.owner)
+          << " segment=" << group.localSegment << " values=";
+      llvm::interleaveComma(segment.compute, out, [&](const Evaluation &action) {
+        auto &wire = def.wires[action.field];
+        out << action.field << ":";
+        if (action.child) {
+          out << SymbolTable::getSymbolName(action.child).getValue()
+              << ".input[" << action.destination << "]";
+        } else if (wire.fifoQuery) {
+          auto [fifo, query] = *wire.fifoQuery;
+          using Query = gfir::StructuredFifoQuery;
+          out << SymbolTable::getSymbolName(def.clocked->fifos[fifo].instance).getValue()
+              << (query == Query::Ready ? ".ready" : query == Query::Valid ? ".valid" : ".data");
+        } else {
+          out << wire.endpoint.value.getDefiningOp()->getName().getStringRef();
+        }
+      });
+      out << "\n";
+      continue;
+    }
+    out << "work " << index << " "
+        << program->hierarchy->describe("root", group.owner)
+        << " segment=" << group.localSegment << " rules=";
+    llvm::interleaveComma(group.transactions, out, [&](unsigned id) {
+      groups[id] = index;
+      out << SymbolTable::getSymbolName(txs[id].rule).getValue();
+    });
+    out << "\n";
+  }
+  std::map<std::pair<unsigned, unsigned>, unsigned> grouped;
+  for (auto &edge : *edges)
+    if (groups[edge.from] != groups[edge.to])
+      ++grouped[{groups[edge.from], groups[edge.to]}];
+  for (auto &[edge, count] : grouped)
+    out << "work-edge " << edge.first << " -> " << edge.second
+        << " sources=" << count << "\n";
+  out << "collect requests after all Work segments\n";
+  return text;
+}
+} // namespace acir::gfir_to_cpp

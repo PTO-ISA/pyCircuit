@@ -171,7 +171,8 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
   auto &def = definition(frame.owner);
   auto &plan = *def.clocked;
   if (auto fifo = plan.fifoCalls.find(op); fifo != plan.fifoCalls.end()) {
-    record(Kind::Queue, op, frame, path, plan.fifos[fifo->second.fifo].instance);
+    record(Kind::Queue, op, frame, path, plan.fifos[fifo->second.fifo].instance)
+        .mayRepeat = inLoop;
     return success();
   }
   if (auto mem = plan.transactionMemoryCalls.find(op); mem != plan.transactionMemoryCalls.end()) {
@@ -259,7 +260,9 @@ LogicalResult AnalysisSession::visit(Frame &frame, ArrayRef<Operation *> ops,
         return failure();
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
       auto predicate = literal(frame, guard.getPredicate());
-      record(Kind::Guard, op, frame, path).predicate = predicate;
+      auto &effect = record(Kind::Guard, op, frame, path);
+      effect.predicate = predicate;
+      effect.mayRepeat = inLoop;
       // A conditional guard cannot be required on an untaken path.
       if (path == analysis::Conditions::always && !inLoop) {
         auto &required = transaction().required;
@@ -292,10 +295,11 @@ LogicalResult AnalysisSession::visit(Frame &frame, ArrayRef<Operation *> ops,
         setVersion(change.first, {ReachingWrite::Merged});
     } else if (auto loop = dyn_cast<LoopOp>(op)) {
       record(Kind::Loop, op, frame, path);
-      // Keep a symbolic loop site. Never infer a grant from a guard or
-      // a state read in a single iteration.
-      if (loop.getTripCountAttr().getInt() && failed(visit(frame, ordered(loop.getBody().front()),
-                                             path, depth, true)))
+      // One visit represents all iterations. Only a single-trip loop
+      // preserves the identity of an iteration-local control predicate.
+      auto count = loop.getTripCountAttr().getValue().getZExtValue();
+      if (count && failed(visit(frame, ordered(loop.getBody().front()), path, depth,
+                                inLoop || count > 1)))
         return failure();
     } else if (isa<EffectOp>(op)) {
       record(Kind::Observe, op, frame, path);

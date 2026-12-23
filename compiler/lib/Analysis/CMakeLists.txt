@@ -3,6 +3,8 @@
 target_sources(GFIRStructured PRIVATE
   Common/Condition.cpp
   GFIR/ProgramAnalysis.cpp
+  GFIR/DependencyAnalysis.cpp
   GFIR/TransactionAnalysis.cpp
+  GFIR/QueueAnalysis.cpp
   GFIR/TransactionPrinter.cpp
 )
