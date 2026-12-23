@@ -18,7 +18,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json)、[两轮 persistent kernel](workloads/persistent.py) |
+| [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json) |
 | [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
 | [model/](model/) | [指令定义](model/isa.py)、[Node](model/node.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
 | [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
@@ -47,7 +47,7 @@ python3 scripts/run.py workloads/mesh.json
 # 检查运行时负载，需要先执行 scripts/build.sh
 python3 scripts/verify.py
 
-# 独立构建并运行两轮固定负载，预期结果为 4、2、204
+# 构建并运行 JSON 负载回归和独立 Link 时序检查
 bash scripts/test.sh
 ```
 
