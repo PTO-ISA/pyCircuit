@@ -3,6 +3,8 @@
 import pycircuit as ac
 
 
+SRAM_BYTES = 104_857_600  # 100 MiB
+
 HALT = 0
 MOV = 1
 ADD = 2
@@ -24,13 +26,15 @@ class Instruction:
     imm: ac.bits[128]
     x: ac.u2
     y: ac.u2
-    addr: ac.u19
-    length: ac.u5
+    addr: ac.u27
+    length: ac.u11
     counter: ac.u2
     spr: ac.u2
     mask: ac.u4
     target: ac.u5
     latency: ac.u8 = 1
+    from_sram: ac.u1
+    src: ac.u27
 
 
 def mov(reg: ac.u3, imm: ac.bits[128]) -> Instruction:
@@ -45,11 +49,11 @@ def mul(reg: ac.u3, imm: ac.bits[128], latency: ac.u8) -> Instruction:
     return Instruction(op=MUL, reg=reg, imm=imm, latency=latency)
 
 
-def load(reg: ac.u3, addr: ac.u19) -> Instruction:
+def load(reg: ac.u3, addr: ac.u27) -> Instruction:
     return Instruction(op=LOAD, reg=reg, addr=addr)
 
 
-def store(reg: ac.u3, addr: ac.u19) -> Instruction:
+def store(reg: ac.u3, addr: ac.u27) -> Instruction:
     return Instruction(op=STORE, reg=reg, addr=addr)
 
 
@@ -66,7 +70,7 @@ def wait_any(reg: ac.u3, mask: ac.u4) -> Instruction:
 
 
 def write_notify(
-    x: ac.u2, y: ac.u2, reg: ac.u3, addr: ac.u19, length: ac.u5, counter: ac.u2
+    x: ac.u2, y: ac.u2, reg: ac.u3, addr: ac.u27, length: ac.u11, counter: ac.u2
 ) -> Instruction:
     return Instruction(
         op=WRITE_NOTIFY, x=x, y=y, reg=reg, addr=addr, length=length, counter=counter

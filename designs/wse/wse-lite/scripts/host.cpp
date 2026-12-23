@@ -12,15 +12,16 @@ using wse::model::node::ProgramWord;
 
 ProgramWord readWord(unsigned pc) {
   std::uint64_t op, reg, lo, hi, x, y, addr, size, counter, spr, mask, target,
-      latency;
+      latency, fromSram, src;
   if (!(std::cin >> op >> reg >> lo >> hi >> x >> y >> addr >> size >>
-        counter >> spr >> mask >> target >> latency))
+        counter >> spr >> mask >> target >> latency >> fromSram >> src))
     throw std::runtime_error("incomplete program word");
   return {Bits<1>(1),
           Bits<5>(pc),
           {Bits<4>(op), Bits<3>(reg), Bits<128>{lo, hi}, Bits<2>(x), Bits<2>(y),
-           Bits<19>(addr), Bits<5>(size), Bits<2>(counter), Bits<2>(spr),
-           Bits<4>(mask), Bits<5>(target), Bits<8>(latency)}};
+           Bits<27>(addr), Bits<11>(size), Bits<2>(counter), Bits<2>(spr),
+           Bits<4>(mask), Bits<5>(target), Bits<8>(latency), Bits<1>(fromSram),
+           Bits<27>(src)}};
 }
 
 void report(const wse::model::node::NodeState &node) {

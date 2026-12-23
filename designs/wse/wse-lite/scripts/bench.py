@@ -5,14 +5,39 @@ import pycircuit as ac
 from wse.model.isa import halt
 from wse.model.mesh import Mesh
 from wse.model.node import ProgramWord
+from wse.model.router import Link, Tile
 from wse.workloads.persistent import consumer, producer
 
 
 # ndf: verifies=WSE-VER-001,WSE-VER-003
 @ac.system
 def Exercise():
-    # The first 32 cycles populate both instruction tables before execution.
     tick: ac.u8 = 0
+    # Exercise one Link every cycle, independently of Router input rotation.
+    link = Link()
+    sent: ac.u3 = 0
+    received: ac.u3 = 0
+
+    @ac.rule(guard=lambda: sent < 4)
+    def inject() -> None:
+        size: ac.u11 = 65 if sent == 1 else 1024 if sent == 2 else 64
+        link.send(Tile(x=0, y=0, dst=0, data=sent, length=size, counter=0))
+        expected: ac.u8 = 0 if sent == 0 else 1 if sent == 1 else 3 if sent == 2 else 19
+        assert tick == expected, "link busy"
+        sent = sent + 1
+
+    # Hold the first Tile until the second is already in flight.
+    @ac.rule(guard=lambda: tick >= 2)
+    def drain() -> None:
+        packet = link.receive()
+        assert packet.data[0:3] == received, "link order"
+        expected: ac.u8 = (
+            2 if received == 0 else 3 if received == 1 else 19 if received == 2 else 20
+        )
+        assert tick == expected, "link latency"
+        received = received + 1
+
+    # The first 32 cycles populate both instruction tables before execution.
     address = tick[0:5]
     a = ProgramWord(loading=tick < 32, address=address, instruction=producer(address))
     b = ProgramWord(loading=tick < 32, address=address, instruction=consumer(address))
@@ -31,16 +56,18 @@ def Exercise():
     @ac.rule
     def observe() -> None:
         cycle = tick - 32
+        if tick == 21:
+            assert (sent == 4) & (received == 4), "link stalled"
         if tick < 32:
             pcs = pa | pb | n1.pc | n2.pc | n3.pc | n4.pc | n5.pc | n6.pc | n7.pc
             assert pcs == 0, "executed during program load"
         # C1 takes slots 10 → 14 → 19 → 21 → 26. Its second Tile follows
-        # five cycles later and writes words 32..35. Round two follows at +70.
-        if (cycle == 35) | (cycle == 105):
+        # five cycles later and writes one SRAM row at 32. Round two follows at +65.
+        if (cycle == 32) | (cycle == 97):
             assert (pa == 8) & (pb == 2), "early wakeup"
-            assert cb[1] == (1 if cycle == 35 else 3), "partial Tile counted"
-        if (cycle == 36) | (cycle == 106):
-            assert cb[1] == (2 if cycle == 36 else 4), "final word did not notify"
+            assert cb[1] == (1 if cycle == 32 else 3), "partial Tile counted"
+        if (cycle == 33) | (cycle == 98):
+            assert cb[1] == (2 if cycle == 33 else 4), "final row did not notify"
         if pb == 6:
             assert cb[1] == rb[0][0:32], "consumer missed its target"
             assert rb[1] == (1 if rb[0] == 2 else 2), "round data"

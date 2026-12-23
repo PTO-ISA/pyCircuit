@@ -2,26 +2,51 @@
   "cores": {
     "0": [
       {"op": "MOV", "reg": 0, "imm": 42},
-      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "addr": 64, "reg": 0, "length": 4, "counter": 1},
+      {"op": "STORE", "reg": 0, "addr": 1020},
+      {"op": "MOV", "reg": 0, "imm": 22},
+      {"op": "STORE", "reg": 0, "addr": 1024},
+      {"op": "MOV", "reg": 0, "imm": "0x11223344"},
+      {"op": "STORE", "reg": 0, "addr": 1084},
+      {"op": "MOV", "reg": 0, "imm": 33},
+      {"op": "STORE", "reg": 0, "addr": 2040},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "src": 1020, "addr": 0, "length": 1024, "counter": 1},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "src": 1020, "addr": 2044, "length": 65, "counter": 1},
+      {"op": "STORE", "reg": 0, "addr": 1020},
       {"op": "HALT"}
     ],
     "1": [{"op": "HALT"}],
     "2": [{"op": "HALT"}],
-    "3": [{"op": "HALT"}],
+    "3": [
+      {"op": "MOV", "reg": 0, "imm": 7},
+      {"op": "STORE", "reg": 0, "addr": 0},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "src": 0, "addr": 3072, "length": 1024, "counter": 1},
+      {"op": "ADD", "reg": 0, "imm": 1},
+      {"op": "STORE", "reg": 0, "addr": 0},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "src": 0, "addr": 4096, "length": 1024, "counter": 1},
+      {"op": "HALT"}
+    ],
     "4": [{"op": "HALT"}],
     "5": [{"op": "HALT"}],
     "6": [
       {"op": "MOV", "reg": 0, "imm": 99},
-      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "addr": 68, "reg": 0, "length": 4, "counter": 1},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "addr": 1024, "reg": 0, "length": 4, "counter": 1},
       {"op": "HALT"}
     ],
     "7": [{"op": "HALT"}],
     "8": [
-      {"op": "MOV", "reg": 0, "imm": 2},
+      {"op": "MOV", "reg": 0, "imm": "0xaabbccdd"},
+      {"op": "STORE", "reg": 0, "addr": 2108},
+      {"op": "MOV", "reg": 0, "imm": 5},
       {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
       {"op": "WAIT", "spr": 3},
-      {"op": "LOAD", "addr": 64, "reg": 1},
-      {"op": "LOAD", "addr": 68, "reg": 2},
+      {"op": "LOAD", "reg": 1, "addr": 0},
+      {"op": "LOAD", "reg": 2, "addr": 1024},
+      {"op": "LOAD", "reg": 3, "addr": 1020},
+      {"op": "LOAD", "reg": 4, "addr": 2044},
+      {"op": "LOAD", "reg": 5, "addr": 2048},
+      {"op": "LOAD", "reg": 6, "addr": 3072},
+      {"op": "LOAD", "reg": 7, "addr": 4096},
+      {"op": "LOAD", "reg": 0, "addr": 2108},
       {"op": "HALT"}
     ]
   }

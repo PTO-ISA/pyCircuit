@@ -18,7 +18,7 @@ def run(program, *, timeout=False):
             path = Path(directory) / "program.json"
             path.write_text(json.dumps(program), encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, "scripts/run.py", str(path), "--max-cycles", "96"],
+            [sys.executable, "scripts/run.py", str(path), "--max-cycles", "160"],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -47,7 +47,7 @@ def check_copy(result, values, sender=0):
     # Inject at 5 and 10. West input runs at 9 and 14, east one cycle earlier.
     assert (result["load_cycles"], result["execution_cycles"]) == (
         12,
-        37 - sender,
+        34 - sender,
     ), result
 
 
@@ -75,14 +75,23 @@ def receive_tiles(count, counter):
 
 # ndf: verifies=WSE-VER-004
 def verify_mesh():
-    result = run(ROOT / "workloads/mesh.json")
-    check_core(result, 0, 2, [42] + [0] * 7, [0] * 4)
-    check_core(result, 6, 2, [99] + [0] * 7, [0] * 4)
-    check_core(result, 8, 5, [2, 42, 99] + [0] * 5, [0, 2, 0, 0])
-    for idle in (1, 2, 3, 4, 5, 7):
-        check_core(result, idle, 0, [0] * 8, [0] * 4)
-    # 0 → 1 → 2 → 5 → 8 uses slots 5, 9, 14, 16, 21. WAIT commits at 23.
-    assert result["execution_cycles"] == 29
+    program = json.loads((ROOT / "workloads/mesh.json").read_text())
+    # The final 65 bytes arrive at node 8 on cycle 106. Crossing the row
+    # boundary requires two writes at 107 and 108. WAIT follows at 109.
+    for shift, cycles in ((0, 127), (4, 126)):
+        # Move the 65-byte destination and its STORE/LOADs together.
+        for core in ("0", "8"):
+            for inst in program["cores"][core]:
+                if 2044 <= inst.get("addr", 0) <= 2108:
+                    inst["addr"] += shift
+        result = run(program)
+        check_core(result, 0, 11, [33] + [0] * 7, [0] * 4)
+        check_core(result, 3, 6, [8] + [0] * 7, [0] * 4)
+        check_core(result, 6, 2, [99] + [0] * 7, [0] * 4)
+        check_core(result, 8, 13, [0xAABBCC44, 42, 99, 33, 42, 22, 7, 8], [0, 5, 0, 0])
+        for idle in (1, 2, 4, 5, 7):
+            check_core(result, idle, 0, [0] * 8, [0] * 4)
+        assert (result["load_cycles"], result["execution_cycles"]) == (14, cycles)
 
     # All four neighbors inject at once. Each input of the center must progress.
     cores = {str(i): [{"op": "HALT"}] for i in range(9)}
@@ -150,7 +159,7 @@ def verify_programs():
     run(unreachable, timeout=True)
     verify_mesh()
     print(
-        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, center contention and shared link"
+        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, center contention, shared link and variable-length SRAM transfers"
     )
 
 

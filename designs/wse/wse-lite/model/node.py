@@ -10,6 +10,7 @@ from wse.model.isa import (
     LOAD,
     MOV,
     MUL,
+    SRAM_BYTES,
     STORE,
     SUBSCRIBE,
     WAIT,
@@ -17,7 +18,7 @@ from wse.model.isa import (
     WRITE_NOTIFY,
     Instruction,
 )
-from wse.model.router import Link, Router, Tile
+from wse.model.router import Link, LocalFIFO, Router, Tile
 
 
 @ac.struct
@@ -46,6 +47,17 @@ class NodeState:
     counts: ac.table[4, ac.u32]
 
 
+def bit_offset(offset: ac.u11) -> ac.u14:
+    wide: ac.u14 = offset
+    return wide << 3
+
+
+def row_space(offset: ac.u10) -> ac.u11:
+    size: ac.u11 = 1024
+    used: ac.u11 = offset
+    return size - used
+
+
 # ndf: implements=WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003,WSE-SPEC-006
 @ac.module
 def Node(
@@ -61,8 +73,8 @@ def Node(
     west_in: Link,
     west_out: Link,
 ) -> NodeState:
-    tx = Link()
-    rx = Link()
+    tx = LocalFIFO()
+    rx = LocalFIFO()
     Router(
         program.loading,
         x,
@@ -86,7 +98,9 @@ def Node(
     inst = code[pc]
     value = regs[inst.reg]
 
-    sram = ac.sync_mem[ac.u32](depth=131072)
+    # One 1024-byte row per access, 100 MiB per node.
+    sram = ac.sync_mem[ac.bits[8192]](depth=SRAM_BYTES >> 10)
+    payload: ac.bits[8192] = 0
     tile: Tile = Tile(x=0, y=0, dst=0, data=0, length=0, counter=0)
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
@@ -96,37 +110,71 @@ def Node(
         code[program.address] = program.instruction
 
     @ac.method
-    def WriteNotify(packet: Tile) -> None:
-        dst = packet.dst
-        length = packet.length
-        assert dst[0:2] == 0, "unaligned Tile"
-        assert (length > 0) & (length <= 16), "invalid Tile length"
-        end: ac.u20 = dst
-        size: ac.u20 = length
-        end = end + size
-        assert end <= 524288, "Tile exceeds SRAM"
-        tx.send(packet)
+    def WriteNotify() -> ac.u1:
+        src = inst.src
+        dst = inst.addr
+        length = inst.length
+        assert (length > 0) & (length <= 1024), "invalid Tile length"
+        assert dst[0:2] == 0, "unaligned Tile destination"
+        # Save sync read responses before attempting a potentially blocked send.
+        space = row_space(src[0:10])
+        done: ac.u1 = 0
+        if inst.from_sram & (elapsed == 0):
+            assert src[0:2] == 0, "unaligned Tile source"
+            sram.request(src[10:27])
+            elapsed = 1
+        elif inst.from_sram & (elapsed == 1):
+            payload = sram.result() >> bit_offset(src[0:10])
+            elapsed = 3
+            if length > space:
+                sram.request(src[10:27] + 1)
+                elapsed = 2
+        elif inst.from_sram & (elapsed == 2):
+            payload = payload | (sram.result() << bit_offset(space))
+            elapsed = 3
+        else:
+            data: ac.bits[8192] = value
+            if inst.from_sram:
+                data = payload
+            else:
+                assert length <= 16, "Tile exceeds register"
+            tx.send(
+                Tile(
+                    x=inst.x,
+                    y=inst.y,
+                    dst=dst,
+                    data=data,
+                    length=length,
+                    counter=inst.counter,
+                )
+            )
+            elapsed = 0
+            done = 1
+        return done
 
-    # Core stores take the single write port. Otherwise SHA drains one word.
+    # A STORE takes priority. SHA retains only the part crossing a row boundary.
     @ac.rule(guard=lambda: ~program.loading)
     def writeback() -> None:
         if inst.op == STORE:
-            sram.write(inst.addr[2:19], value[0:32])
+            word: ac.bits[8192] = value[0:32]
+            lanes: ac.bits[1024] = 15
+            offset = inst.addr[0:10]
+            sram.write(
+                inst.addr[10:27], word << bit_offset(offset), mask=lanes << offset
+            )
         else:
             if tile.length == 0:
                 tile = rx.receive()
-            mask: ac.u4 = 15
-            if tile.length == 1:
-                mask = 1
-            elif tile.length == 2:
-                mask = 3
-            elif tile.length == 3:
-                mask = 7
-            sram.write(tile.dst[2:19], tile.data[0:32], mask=mask)
-            if tile.length > 4:
-                tile.dst = tile.dst + 4
-                tile.data = tile.data >> 32
-                tile.length = tile.length - 4
+            start = tile.dst[0:10]
+            space = row_space(start)
+            one: ac.bits[1024] = 1
+            mask = ((one << tile.length) - 1) << start
+            sram.write(tile.dst[10:27], tile.data << bit_offset(start), mask=mask)
+            if tile.length > space:
+                advance: ac.u27 = space
+                tile.dst = tile.dst + advance
+                tile.data = tile.data >> bit_offset(space)
+                tile.length = tile.length - space
             else:
                 c = tile.counter
                 assert counts[c] != 0xFFFFFFFF, "counter overflow"
@@ -177,11 +225,12 @@ def Node(
         elif op == LOAD:
             assert inst.addr[0:2] == 0
             if elapsed == 0:
-                sram.request(inst.addr[2:19])
+                sram.request(inst.addr[10:27])
                 elapsed = 1
                 next_pc = pc
             else:
-                loaded: ac.bits[128] = sram.result()
+                row = sram.result() >> bit_offset(inst.addr[0:10])
+                loaded: ac.bits[128] = row[0:32]
                 regs[inst.reg] = loaded
                 elapsed = 0
         elif op == STORE:
@@ -194,16 +243,9 @@ def Node(
             winner: ac.bits[128] = WaitAny(inst.mask)
             regs[inst.reg] = winner
         elif op == WRITE_NOTIFY:
-            WriteNotify(
-                Tile(
-                    x=inst.x,
-                    y=inst.y,
-                    dst=inst.addr,
-                    data=value,
-                    length=inst.length,
-                    counter=inst.counter,
-                )
-            )
+            done = WriteNotify()
+            if ~done:
+                next_pc = pc
         elif (op == JMP) | ((op == BNE) & (value != inst.imm)):
             next_pc = inst.target
         pc = next_pc
