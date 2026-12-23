@@ -8,7 +8,7 @@ one global eight-entry/four-resource dependency scheduler, round-robin merge,
 
 The approved semantic choice is the recovered native/specification contract.
 The original source and both full-root strong test files remain exact inert
-assets under `tests/compiler/lit/Source/Inputs/history-routed/baseline/`, bound
+assets under `tests/system/fixtures/history_routed/baseline/`, bound
 to revisions and SHA-256 hashes. Those tests establish historical deterministic
 topology/artifact and build checks; they contain no full-root executable input
 sequence. This packet therefore claims **no historical full-root runtime pass**

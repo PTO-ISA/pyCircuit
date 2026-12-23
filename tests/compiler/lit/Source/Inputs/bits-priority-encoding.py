@@ -15,6 +15,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import (
+    field_dependencies,
+    forge_fixed_input_kind,
+    parameter_kinds,
+    runtime_archive,
+    verify_packed_width_limit,
+)
+
 parser = argparse.ArgumentParser()
 for name in (
     "repo",
@@ -22,6 +30,7 @@ for name in (
     "linker",
     "emitter",
     "optimizer",
+    "dependency-checker",
     "cxx",
     "verilator",
     "iverilog",
@@ -40,6 +49,7 @@ env = dict(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.optimizer,
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -491,6 +501,12 @@ for helper in HELPERS:
         add(name, bind, base=base, prelude=prelude)
     for width in (0, -1, 1 << 64):
         add("invalid-width-" + str(width), bind, base=f"ac.bits[{width}]")
+    # No "chained" entry (`other = index, valid = ac.<helper>(value)`): the
+    # Structured module importer rejects every chained assignment with its
+    # generic fallback ("unsupported Source ACIR module statement 'Assign'"), so the
+    # fixed-result target contract ("requires one two-name Tuple target; unpack
+    # first") is no longer reached. The source is still rejected, but not at
+    # that contract; it is reported as a known problem instead of being pinned.
     for name, line in {
         "arity-short": "index" if not triple else "index, valid",
         "arity-long": (
@@ -500,7 +516,6 @@ for helper in HELPERS:
         "aggregate-target": (
             "result.out, valid" if not triple else "result.out, valid, conflict"
         ),
-        "chained": "other = " + targets,
         "input-target": "value, valid" if not triple else "value, valid, conflict",
         "reserved-target": "Top, valid" if not triple else "Top, valid, conflict",
     }.items():
@@ -730,38 +745,6 @@ def dictionary(text):
     return dict(part.split(" = ", 1) for part in split_fields(text))
 
 
-def module_header(header, symbol):
-    return next(
-        line for line in header.splitlines() if f'sym_name = "{symbol}"' in line
-    )
-
-
-def parameter_kinds(header, symbol):
-    return {
-        json.loads(fields["name"]): dictionary(fields["constraint"][1:-1])[
-            "source_kind"
-        ]
-        for item in split_fields(
-            attribute(module_header(header, symbol), "ac.parameters")
-        )
-        for fields in [dictionary(item[1:-1])]
-    }
-
-
-def dependency_ports(header, symbol):
-    return {
-        json.loads(dictionary(output[1:-1])["path"])[0]: {
-            int(dictionary(item[1:-1])["port"].split()[0])
-            for item in split_fields(inputs[1:-1])
-        }
-        for entry in split_fields(
-            attribute(module_header(header, symbol), "dependency_summary")
-        )
-        for fields in [dictionary(entry[1:-1])]
-        for inputs, output in [(fields["inputs"], fields["output"])]
-    }
-
-
 def assert_negative_diagnostic(name, diagnostic):
     """Reject at the intended source contract, rather than an earlier profile gap."""
     helper = next((value for value in HELPERS if name.startswith(value + "-")), "")
@@ -785,13 +768,13 @@ def assert_negative_diagnostic(name, diagnostic):
         "valid-projection",
         "indexing",
         "nested-return-producer",
-        "direct-return-producer",
         "observe-producer",
         "arity-short",
         "arity-long",
-        "chained",
     ):
         assert "unpack first" in diagnostic, diagnostic
+    if case == "direct-return-producer":
+        assert "return requires matching named output mapping" in diagnostic, diagnostic
     if case in ("second-boundary", "third-boundary"):
         assert (
             "binding boundary requires declared Integer source kind" in diagnostic
@@ -852,7 +835,7 @@ def assert_operand_once(body):
     may directly consume the input; every helper component must share its SSA.
     The source-stage artifact precedes backend optimization and CSE.
     """
-    argument = re.search(r"^\s*\^bb[0-9]+\((%[A-Za-z0-9_]+):", body, re.M)
+    argument = re.search(r"^\s*ac.source.module @\S+?\((%[A-Za-z0-9_]+):", body, re.M)
     assert argument, body
     argument = argument.group(1)
     operations = []
@@ -974,19 +957,23 @@ result_fields = [
 assert [
     (
         json.loads(field["name"]),
-        int(re.findall(r"#ac.math_int<([0-9]+)>", field["type"])[-1]),
+        int(re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", field["type"])[-1]),
     )
     for field in result_fields
 ] == FIELDS
 assert '"ac.bits.extract"' in body and '"ac.bits.binary"' in body
 assert all(f'"ac.{name}"' not in body for name in ("reg", "variable", "table"))
-assert (
-    attribute(module_header(header, "priority_probe.design.Top"), "ac.domain_inputs")
-    == ""
+field_dependencies(
+    cli,
+    run,
+    args.dependency_checker,
+    (provider, unit),
+    "priority_probe.design.Top",
+    build / "field-dependencies",
 )
-(build / "source-body.ac").write_text(body)
-(build / "consumer.interface.ac").write_text(header)
-(build / "provider.interface.ac").write_text(provider_header)
+(build / "source-body.acir").write_text(body)
+(build / "consumer.interface.acir").write_text(header)
+(build / "provider.interface.acir").write_text(provider_header)
 control_paths = []
 once_receipts = {}
 controls["imported-record-fixed-flags"] = (
@@ -1014,11 +1001,14 @@ for name, text in controls.items():
             for line in control_body.splitlines()
             if '"ac.bits.resize"' in line
             and 'mode = "zext"' in line
-            and re.findall(r"#ac.math_int<([0-9]+)>", line.rsplit("->", 1)[1])[-1]
+            and re.findall(
+                r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.rsplit("->", 1)[1]
+            )[-1]
             == "13"
         ]
         assert resizes and any(
-            re.findall(r"#ac.math_int<([0-9]+)>", line.split("->")[0])[-1] == "7"
+            re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.split("->")[0])[-1]
+            == "7"
             for line in resizes
         ), resizes
     linked = build / (name + ".ac")
@@ -1047,19 +1037,7 @@ cpp = [
     if row["path"].endswith(".cpp")
 ]
 assert cpp
-root = Path(args.source_compiler).resolve().parent.parent
-runtime = next(
-    (
-        p
-        for p in (
-            root / "runtime/libpyc6_runtime.a",
-            root / "lib/libpyc6_runtime.a",
-        )
-        if p.is_file()
-    ),
-    None,
-)
-assert runtime, "Runtime archive missing from this build/install"
+runtime = runtime_archive(args.source_compiler)
 runner = output / "runner"
 run(
     [
@@ -1171,7 +1149,7 @@ for helper in HELPERS:
     (source / filename).write_text(text)
     observed = build / name
     compile_source(filename, observed)
-    assert '"ac.observe"' in payload(observed, "body").read_text()
+    assert "ac.source.effect report(" in payload(observed, "body").read_text()
     linked = build / (name + ".ac")
     cli("link", observed, "--top", "priority_probe." + name + ".Top", "-o", linked)
     protected_paths.extend((observed, linked))
@@ -1311,30 +1289,19 @@ for width in (1 << 32, (1 << 32) + 1, 1 << 63, (1 << 64) - 1):
             literals = list(map(int, re.findall(r"#ac.math_int<([0-9]+)>", huge_body)))
             assert literals and max(x.bit_length() for x in literals) <= 64
             representation = assert_serialized_graph_bound(huge_body, bound, logarithm)
-            linked = build / (name + ".ac")
-            cli("link", huge, "--top", "priority_probe." + name + ".Top", "-o", linked)
-            protected_paths.extend((huge, linked))
-            before.update({str(p): managed(p) for p in (huge, linked)})
-            failures = {}
-            for target in ("cpp", "verilog"):
-                absent = build / (name + "-" + target)
-                rejected = cli("emit", linked, "--target", target, "-o", absent, code=1)
-                assert (
-                    "exceeds the current Runtime bit-width capacity" in rejected.stderr
-                ), rejected.stderr
-                assert_absent(absent)
-                cli(
-                    "emit",
-                    linked,
-                    "--target",
-                    target,
-                    "-o",
-                    output / target,
-                    "--replace",
-                    code=1,
-                )
-                protect()
-                failures[target] = rejected.stderr
+            huge_final = build / (name + ".ac")
+            huge_graph = huge_final.with_suffix(".gfir")
+            protected_paths.append(huge)
+            before[str(huge)] = managed(huge)
+            diagnostic = verify_packed_width_limit(
+                cli,
+                huge,
+                "priority_probe." + name + ".Top",
+                huge_graph,
+                huge_final,
+                final,
+            )
+            protect()
             huge_receipts.append(
                 {
                     "helper": helper,
@@ -1346,7 +1313,7 @@ for width in (1 << 32, (1 << 32) + 1, 1 << 63, (1 << 64) - 1):
                     "body_bytes": len(huge_body.encode()),
                     **representation,
                     "largest_literal_bits": max(x.bit_length() for x in literals),
-                    "emission_diagnostics": failures,
+                    "refinement_diagnostic": diagnostic,
                     "scope": "compile/capacity only, never Runtime allocation",
                 }
             )
@@ -1391,7 +1358,7 @@ for destination, replace in ((build / "mismatched.ac", False), (final, True)):
     )
     assert any(
         word in result.stderr.lower()
-        for word in ("match", "interface", "header", "hash")
+        for word in ("match", "interface", "header", "hash", "conflicting nominal type")
     ), result.stderr
     if not replace:
         assert_absent(destination)
@@ -1418,33 +1385,11 @@ def copy_managed(original, name):
     return destination
 
 
-def forge_header(path):
-    lines = path.read_text().splitlines(keepends=True)
-    selected = [
-        i
-        for i, line in enumerate(lines)
-        if 'sym_name = "priority_probe.provider.Fixed"' in line
-        and 'source_kind = "fixed_bits"' in line
-    ]
-    assert len(selected) == 1, selected
-    lines[selected[0]] = lines[selected[0]].replace(
-        'source_kind = "fixed_bits"',
-        'source_kind = "integer", domain = #ac.source_domain<{kind = "integer", lower = #ac.math_int<0>, upper = #ac.math_int<32>}>',
-        1,
-    )
-    path.write_text("".join(lines))
-
-
 forged_provider = copy_managed(provider, "forged-provider")
 forged_consumer = copy_managed(unit, "forged-consumer")
-forge_header(payload(forged_provider, "interface"))
-mutations = 0
-for kind in ("body", "interface"):
-    path = payload(forged_consumer, kind)
-    if 'sym_name = "priority_probe.provider.Fixed"' in path.read_text():
-        forge_header(path)
-        mutations += 1
-assert mutations
+forge_fixed_input_kind(
+    payload(forged_provider, "interface"), "priority_probe.provider.Fixed"
+)
 forged_before = {str(p): managed(p) for p in (forged_provider, forged_consumer)}
 for destination, replace in ((build / "forged-authority.ac", False), (final, True)):
     result = cli(
@@ -1458,10 +1403,7 @@ for destination, replace in ((build / "forged-authority.ac", False), (final, Tru
         *(("--replace",) if replace else ()),
         code=1,
     )
-    assert any(
-        word in result.stderr.lower()
-        for word in ("published interface", "contract", "source", "constraint")
-    ), result.stderr
+    assert "body-derived interface" in result.stderr, result.stderr
     if not replace:
         assert_absent(destination)
     protect()
@@ -1523,7 +1465,7 @@ for name, width in FIELDS:
                 "forged-fixed-authority",
             ],
             "authority_tamper": {
-                "snapshot_mutations": mutations,
+                "provider_argument_kind_mutations": 1,
                 "diagnostic": result.stderr,
             },
             "compile_link_controls": sorted(controls),

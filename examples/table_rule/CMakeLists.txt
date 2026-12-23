@@ -21,6 +21,7 @@ add_test(NAME table_rule_four_state
     --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --build "${CMAKE_CURRENT_BINARY_DIR}"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}"
+    --runtime "$<TARGET_FILE:pycircuit::pyc6_runtime>"
     --scratch "${CMAKE_CURRENT_BINARY_DIR}/four-state"
     --iverilog "${IVERILOG_EXECUTABLE}"
     --vvp "${VVP_EXECUTABLE}")

@@ -1,0 +1,245 @@
+{
+  "loads": [
+    {
+      "first_round": 1,
+      "schedules": [
+        {
+          "opcode": 1,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 97,
+          "windows": [
+            {
+              "node": 0,
+              "start": 10,
+              "duration": 79,
+              "source": 1,
+              "ports": 4
+            },
+            {
+              "node": 1,
+              "start": 9,
+              "duration": 79,
+              "source": 1,
+              "ports": 1
+            },
+            {
+              "node": 2,
+              "start": 10,
+              "duration": 79,
+              "source": 3,
+              "ports": 4
+            },
+            {
+              "node": 3,
+              "start": 9,
+              "duration": 79,
+              "source": 3,
+              "ports": 1
+            },
+            {
+              "node": 4,
+              "start": 10,
+              "duration": 79,
+              "source": 5,
+              "ports": 4
+            },
+            {
+              "node": 5,
+              "start": 9,
+              "duration": 79,
+              "source": 5,
+              "ports": 1
+            },
+            {
+              "node": 6,
+              "start": 10,
+              "duration": 79,
+              "source": 7,
+              "ports": 4
+            },
+            {
+              "node": 7,
+              "start": 9,
+              "duration": 79,
+              "source": 7,
+              "ports": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "first_round": 6,
+      "schedules": [
+        {
+          "opcode": 1,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 98,
+          "windows": [
+            {
+              "node": 0,
+              "start": 11,
+              "duration": 79,
+              "source": 2,
+              "ports": 4
+            },
+            {
+              "node": 1,
+              "start": 10,
+              "duration": 79,
+              "source": 2,
+              "ports": 4
+            },
+            {
+              "node": 2,
+              "start": 9,
+              "duration": 79,
+              "source": 2,
+              "ports": 1
+            },
+            {
+              "node": 4,
+              "start": 11,
+              "duration": 79,
+              "source": 6,
+              "ports": 4
+            },
+            {
+              "node": 5,
+              "start": 10,
+              "duration": 79,
+              "source": 6,
+              "ports": 4
+            },
+            {
+              "node": 6,
+              "start": 9,
+              "duration": 79,
+              "source": 6,
+              "ports": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "first_round": 11,
+      "schedules": [
+        {
+          "opcode": 1,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 100,
+          "windows": [
+            {
+              "node": 0,
+              "start": 13,
+              "duration": 79,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 1,
+              "start": 12,
+              "duration": 79,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 2,
+              "start": 11,
+              "duration": 79,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 3,
+              "start": 10,
+              "duration": 79,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 4,
+              "start": 9,
+              "duration": 79,
+              "source": 4,
+              "ports": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "first_round": 16,
+      "schedules": [
+        {
+          "opcode": 5,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 340,
+          "windows": [
+            {
+              "node": 0,
+              "start": 9,
+              "duration": 316,
+              "source": 0,
+              "ports": 1
+            },
+            {
+              "node": 1,
+              "start": 10,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 2,
+              "start": 11,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 3,
+              "start": 12,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 4,
+              "start": 13,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 5,
+              "start": 14,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 6,
+              "start": 15,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 7,
+              "start": 16,
+              "duration": 316,
+              "source": 0,
+              "ports": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

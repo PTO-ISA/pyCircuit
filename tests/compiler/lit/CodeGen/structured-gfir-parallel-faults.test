@@ -1,0 +1,13 @@
+# Cross-coupled committed values produce two independent preparations.
+# Evaluate failures follow preparation order. Guard checks follow registration order.
+# Repeated Work replaces snapshots and proposals. A failed Step discards both roots.
+# The probe makes the cost decision reproducible and reverses two callbacks.
+# RUN: %pycircuit_opt %inputs/structured-gfir-parallel-faults.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %python %inputs/structured-gfir-parallel-probe.py %t.cpp
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -DPYC_TEST_PARALLEL_DISPATCH -I%include -I%t.cpp %inputs/structured-gfir-parallel-faults.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: %t.exe 1 > %t.serial
+# RUN: %t.exe 2 > %t.pool
+# RUN: diff %t.serial %t.pool

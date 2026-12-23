@@ -29,6 +29,18 @@ LogicalResult verifyChild(Attribute value, detail::EmitError error,
   return verifyTree(expression.getTree(), error, verification);
 }
 
+FailureOr<size_t> verifyAndCountPayloadFields(DictionaryAttr fields,
+                                             detail::EmitError error) {
+  auto origin = fields.get("origin");
+  auto location = fields.get("location");
+  if ((origin && failed(detail::verifyOccurrence(
+                     dyn_cast<DictionaryAttr>(origin), error))) ||
+      (location && failed(detail::verifySourceSpan(
+                       dyn_cast<DictionaryAttr>(location), error))))
+    return failure();
+  return fields.size() - (origin ? 1 : 0) - (location ? 1 : 0);
+}
+
 LogicalResult verifyLexicalUse(ArrayAttr name, DictionaryAttr site,
                                DictionaryAttr location,
                                detail::EmitError error) {
@@ -37,8 +49,9 @@ LogicalResult verifyLexicalUse(ArrayAttr name, DictionaryAttr site,
     return failure();
   // The expression's captured location supplies a known declaring source file.
   // A callee/member span may be narrower, so only the source path must agree.
-  if (!location || site.getAs<DictionaryAttr>("location").get("path") !=
-                       location.get("path"))
+  auto siteLocation = site.getAs<DictionaryAttr>("location");
+  if (location && siteLocation &&
+      siteLocation.get("path") != location.get("path"))
     return error() << "lexical syntax site path must match enclosing "
                       "StaticExpr location";
   return success();
@@ -83,17 +96,15 @@ LogicalResult verifyIterable(DictionaryAttr iterable, detail::EmitError error,
   if (!iterable)
     return error() << "StaticIterable must be a DictionaryAttr";
   auto kind = iterable.getAs<StringAttr>("kind");
-  auto origin = iterable.getAs<DictionaryAttr>("origin");
-  auto location = iterable.getAs<DictionaryAttr>("location");
-  if (!kind || failed(detail::verifyOccurrence(origin, error)) ||
-      failed(detail::verifySourceSpan(location, error)))
+  auto fields = verifyAndCountPayloadFields(iterable, error);
+  if (!kind || failed(fields))
     return failure();
   if (kind.getValue() == "sequence") {
-    if (iterable.size() != 4)
+    if (*fields != 2)
       return error() << "sequence StaticIterable has incorrect fields";
     return verifyChild(iterable.get("value"), error, verification);
   }
-  if (kind.getValue() != "range" || iterable.size() != 6)
+  if (kind.getValue() != "range" || *fields != 4)
     return error() << "StaticIterable kind or fields are invalid";
   for (StringRef field : {"start", "stop", "step"})
     if (failed(verifyChild(iterable.get(field), error, verification)))
@@ -131,46 +142,45 @@ LogicalResult verifyTreeContents(DictionaryAttr tree, detail::EmitError error,
   if (!tree)
     return error() << "StaticExpr tree must be a DictionaryAttr";
   auto kind = tree.getAs<StringAttr>("kind");
-  auto origin = tree.getAs<DictionaryAttr>("origin");
-  auto location = tree.getAs<DictionaryAttr>("location");
-  if (!kind || failed(detail::verifyOccurrence(origin, error)) ||
-      failed(detail::verifySourceSpan(location, error)))
+  auto fields = verifyAndCountPayloadFields(tree, error);
+  if (!kind || failed(fields))
     return failure();
+  auto location = tree.getAs<DictionaryAttr>("location");
   StringRef tag = kind.getValue();
   if (tag == "type_width") {
     auto type = tree.getAs<TypeAttr>("type");
-    if (tree.size() != 4 || !type ||
+    if (*fields != 2 || !type ||
         !isa<BitsType, StructType, TypeParamType, TableType>(type.getValue()))
       return error() << "type_width requires one hardware type";
     return success();
   }
   if (tag == "literal") {
-    if (tree.size() != 4)
+    if (*fields != 2)
       return error() << "literal StaticExpr has incorrect fields";
     return detail::verifyStaticValueStructure(
         tree.getAs<DictionaryAttr>("value"), error);
   }
   if (tag == "reference") {
-    if (tree.size() != 4)
+    if (*fields != 2)
       return error() << "reference StaticExpr has incorrect fields";
     return verifyReference(tree.getAs<DictionaryAttr>("ref"), location, error);
   }
   if (tag == "unary") {
     auto op = tree.getAs<StringAttr>("operator");
-    if (tree.size() != 5 || !op || !isUnary(op.getValue()))
+    if (*fields != 3 || !op || !isUnary(op.getValue()))
       return error() << "unary StaticExpr operator or fields are invalid";
     return verifyChild(tree.get("operand"), error, verification);
   }
   if (tag == "binary") {
     auto op = tree.getAs<StringAttr>("operator");
-    if (tree.size() != 6 || !op || !isBinary(op.getValue()))
+    if (*fields != 4 || !op || !isBinary(op.getValue()))
       return error() << "binary StaticExpr operator or fields are invalid";
     if (failed(verifyChild(tree.get("lhs"), error, verification)))
       return failure();
     return verifyChild(tree.get("rhs"), error, verification);
   }
   if (tag == "select") {
-    if (tree.size() != 6)
+    if (*fields != 4)
       return error() << "select StaticExpr has incorrect fields";
     for (StringRef field : {"condition", "yes", "no"})
       if (failed(verifyChild(tree.get(field), error, verification)))
@@ -179,7 +189,7 @@ LogicalResult verifyTreeContents(DictionaryAttr tree, detail::EmitError error,
   }
   if (tag == "list") {
     auto elements = tree.getAs<ArrayAttr>("elements");
-    if (tree.size() != 4 || !elements)
+    if (*fields != 2 || !elements)
       return error() << "list StaticExpr has incorrect fields";
     for (Attribute raw : elements)
       if (failed(verifyChild(raw, error, verification)))
@@ -192,14 +202,14 @@ LogicalResult verifyTreeContents(DictionaryAttr tree, detail::EmitError error,
       return error() << "call StaticExpr requires arguments";
     Attribute callee = tree.get("callee");
     if (auto lexical = dyn_cast_or_null<ArrayAttr>(callee)) {
-      if (tree.size() != 6 ||
+      if (*fields != 4 ||
           failed(verifyLexicalUse(lexical,
                                   tree.getAs<DictionaryAttr>("callee_site"),
                                   location, error)))
         return error()
                << "lexical call requires callee_site and exact call fields";
     } else if (isa_and_nonnull<FlatSymbolRefAttr>(callee)) {
-      if (tree.size() != 5 || tree.get("callee_site"))
+      if (*fields != 3 || tree.get("callee_site"))
         return error() << "canonical call forbids callee_site and requires "
                           "exact call fields";
     } else {
@@ -213,7 +223,7 @@ LogicalResult verifyTreeContents(DictionaryAttr tree, detail::EmitError error,
     return success();
   }
   if (tag == "field" || tag == "element" || tag == "length") {
-    if (tree.size() != (tag == "length" ? 4u : 5u) ||
+    if (*fields != (tag == "length" ? 2u : 3u) ||
         failed(verifyChild(tree.get("base"), error, verification)))
       return error() << tag << " StaticExpr has incorrect fields";
     if (tag == "field") {
@@ -226,7 +236,7 @@ LogicalResult verifyTreeContents(DictionaryAttr tree, detail::EmitError error,
     return success();
   }
   if (tag == "comprehension") {
-    if (tree.size() != 6 ||
+    if (*fields != 4 ||
         failed(detail::verifyOccurrence(tree.getAs<DictionaryAttr>("binder"),
                                         error)) ||
         failed(verifyIterable(tree.getAs<DictionaryAttr>("iterable"), error,

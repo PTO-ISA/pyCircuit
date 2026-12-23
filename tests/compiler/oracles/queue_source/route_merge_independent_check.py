@@ -50,7 +50,7 @@ FIFO_RTL = re.compile(
     r"\s*\.pyc_managed\(1'b([01])\)\s*\)"
 )
 FIFO_CPP = re.compile(
-    r"pyc_queue_pyc_[0-9a-f]+_state\(std::make_shared<"
+    r"(pyc_queue_\w+)_state\(std::make_shared<"
     r"gfsim::collection_storage<gfsim::fifo_kernel<gfsim::Bits<(\d+)>,\s*(\d+),\s*"
     r"gfsim::QueueReadyPolicy::(\w+),\s*(\d+)ULL>{2,3}"
 )
@@ -101,11 +101,14 @@ def check_text(design_ac, rtl_dir, cpp_dir):
     )
 
     cpp = []
+    queue_owners = []
     for path in sorted(cpp_dir.rglob("*.hpp")):
         for match in FIFO_CPP.finditer(path.read_text()):
-            cpp.append(match.groups())
+            queue_owners.append(match.group(1))
+            cpp.append(match.groups()[1:])
     if len(cpp) != EXPECTED_QUEUE_COUNT:
         raise AssertionError(f"cpp state count {len(cpp)} != {EXPECTED_QUEUE_COUNT}")
+    assert len(set(queue_owners)) == EXPECTED_QUEUE_COUNT, queue_owners
     cpp_depths = tuple(int(row[1]) for row in cpp)
     if cpp_depths != EXPECTED_DEPTHS:
         raise AssertionError(f"cpp depth order {cpp_depths} != {EXPECTED_DEPTHS}")
@@ -130,7 +133,7 @@ def check_text(design_ac, rtl_dir, cpp_dir):
     slices = {}
     pattern = re.compile(
         r"(pyc_value_\d+)\.element\([^\n]*?\.assignSlice\(([^,]+), "
-        r"this->pyc_queue_pyc_([0-9a-f]+)_(ready|valid|data)\.element"
+        r"this->(pyc_queue_\w+)_(ready|valid|data)\.element"
     )
     for aggregate, offset, owner, role in pattern.findall(blob):
         slices.setdefault(aggregate, {})[role] = (owner, " ".join(offset.split()))
@@ -152,11 +155,11 @@ def check_text(design_ac, rtl_dir, cpp_dir):
         raise AssertionError(f"data/valid slice packing changed: {fields}")
     if "Bits<1>" not in ready_offset or "Bits<64>" not in ready_offset:
         raise AssertionError(f"ready slice packing changed: {fields}")
-    # hex ...5f30 == "__pyc_queue_0" (the source-side input queue) and
-    # hex ...5f35 == "__pyc_queue_5" (the last queue, i.e. `merged`).
-    if not ready_owner.endswith("5f30"):
+    # Match actual FIFO owners in the independently checked allocation order;
+    # identifier escaping is not a property of the queue connection contract.
+    if ready_owner != queue_owners[0]:
         raise AssertionError(f"`ready` is not the input queue ready: {ready_owner}")
-    if not (valid_owner.endswith("5f35") and data_owner.endswith("5f35")):
+    if valid_owner != queue_owners[-1] or data_owner != queue_owners[-1]:
         raise AssertionError(
             f"`available`/`head` are not the merged queue outputs: "
             f"{valid_owner}, {data_owner}"

@@ -13,18 +13,17 @@ using namespace mlir;
 namespace acir::ac {
 namespace {
 
-std::optional<llvm::APSInt> literalInteger(StaticExprAttr expression) {
-  if (!expression)
-    return std::nullopt;
-  DictionaryAttr tree = expression.getTree();
-  auto kind = tree ? tree.getAs<StringAttr>("kind") : StringAttr();
-  auto value = tree ? tree.getAs<DictionaryAttr>("value") : DictionaryAttr();
-  auto valueKind = value ? value.getAs<StringAttr>("kind") : StringAttr();
-  auto integer = value ? value.getAs<MathIntAttr>("value") : MathIntAttr();
-  if (!kind || kind.getValue() != "literal" || !valueKind ||
-      valueKind.getValue() != "integer" || !integer)
+std::optional<llvm::APSInt> literalInteger(Attribute value) {
+  auto integer = directBitsConstantInteger(value);
+  if (!integer)
     return std::nullopt;
   return llvm::APSInt(integer.getCanonicalValue());
+}
+std::optional<llvm::APSInt> literalWidth(BitsType type) {
+  auto width = type.getLiteralWidth();
+  if (!width)
+    return std::nullopt;
+  return llvm::APSInt(width.getCanonicalValue());
 }
 bool isPositive(const llvm::APSInt &value) {
   return !value.isNegative() && !value.isZero();
@@ -34,7 +33,7 @@ bool isClosed(StringRef value, ArrayRef<StringRef> choices) {
 }
 LogicalResult requireOneBit(BitsType type, Operation *operation,
                             StringRef description) {
-  auto width = literalInteger(type.getWidth());
+  auto width = literalWidth(type);
   if (!width || *width != 1)
     return operation->emitOpError()
            << description << " requires canonical literal width one";
@@ -47,12 +46,30 @@ LogicalResult requireOneBit(BitsType type, Operation *operation,
 // Verify bodies below this point come from the pre-split ACIRBitsOps.cpp
 // (recreated in full, calling the local helpers above).
 
+MathIntAttr directBitsConstantInteger(Attribute value) {
+  if (auto integer = dyn_cast_or_null<MathIntAttr>(value))
+    return integer;
+  auto expression = dyn_cast_or_null<StaticExprAttr>(value);
+  if (!expression)
+    return {};
+  auto tree = expression.getTree();
+  auto kind = tree.getAs<StringAttr>("kind");
+  if (!kind || kind.getValue() != "literal")
+    return {};
+  auto literal = tree.getAs<DictionaryAttr>("value");
+  auto literalKind = literal ? literal.getAs<StringAttr>("kind") : StringAttr();
+  return literalKind && literalKind.getValue() == "integer"
+             ? literal.getAs<MathIntAttr>("value")
+             : MathIntAttr();
+}
+
 LogicalResult BitsConstantOp::verify() {
-  if (failed(StaticExprAttr::verify([&] { return emitOpError(); },
-                                    getValue().getTree())))
-    return failure();
+  if (auto expression = dyn_cast<StaticExprAttr>(getValue()))
+    if (failed(StaticExprAttr::verify([&] { return emitOpError(); },
+                                     expression.getTree())))
+      return failure();
   auto value = literalInteger(getValue());
-  auto width = literalInteger(getResult().getType().getWidth());
+  auto width = literalWidth(getResult().getType());
   if (value && value->isNegative())
     return emitOpError() << "bits constant must be nonnegative";
   if (value && width && width->getActiveBits() <= 64 &&
@@ -68,7 +85,7 @@ LogicalResult BitsConstant4Op::verify() {
       }))
     return emitOpError()
            << "pattern requires nonempty canonical lowercase 0/1/x/z";
-  auto width = literalInteger(getResult().getType().getWidth());
+  auto width = literalWidth(getResult().getType());
   if (!width || width->isNegative() || width->getActiveBits() > 64 ||
       width->getZExtValue() != pattern.size())
     return emitOpError()
@@ -107,11 +124,13 @@ LogicalResult ClockSourceOp::verify() {
   auto profile = package
                      ? package->getAttrOfType<IntegerAttr>("ac.routed_contract")
                      : IntegerAttr();
-  if (!isa<ModuleOp>((*this)->getParentOp()) || !stage ||
-      (stage.getValue() != "routed" && stage.getValue() != "final") ||
-      !profile || profile.getInt() != 7)
+  bool legacy = stage && profile && profile.getInt() == 7 &&
+                stage.getValue() == "final";
+  bool structured = stage && stage.getValue() == "final" &&
+                    !package->hasAttr("ac.routed_contract");
+  if (!isa<ModuleOp>((*this)->getParentOp()) || (!legacy && !structured))
     return emitOpError()
-           << "requires an immediate contract-7 routed/final Module";
+           << "requires an immediate Module in a final clock graph";
   if (getContract() != 1 || getDomain().empty() || getSourceDomain().empty() ||
       getDomain() == getSourceDomain())
     return emitOpError()
@@ -155,7 +174,7 @@ LogicalResult BitsConcatOp::verify() {
   uint64_t total = 0;
   bool allLiteral = true;
   for (Value input : getInputs()) {
-    auto width = literalInteger(cast<BitsType>(input.getType()).getWidth());
+    auto width = literalWidth(cast<BitsType>(input.getType()));
     if (!width || width->isNegative() || width->getActiveBits() > 64 ||
         total > std::numeric_limits<uint64_t>::max() - width->getZExtValue()) {
       allLiteral = false;
@@ -163,7 +182,7 @@ LogicalResult BitsConcatOp::verify() {
     }
     total += width->getZExtValue();
   }
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto resultWidth = literalWidth(getResult().getType());
   if (allLiteral && resultWidth &&
       (resultWidth->isNegative() || resultWidth->getActiveBits() > 64 ||
        resultWidth->getZExtValue() != total))
@@ -176,8 +195,8 @@ LogicalResult BitsExtractOp::verify() {
                                     getLow().getTree())))
     return failure();
   auto low = literalInteger(getLow());
-  auto inputWidth = literalInteger(getInput().getType().getWidth());
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto inputWidth = literalWidth(getInput().getType());
+  auto resultWidth = literalWidth(getResult().getType());
   if (low && low->isNegative())
     return emitOpError() << "extract low bound must be nonnegative";
   if (low && inputWidth && resultWidth && low->getActiveBits() <= 64 &&
@@ -193,8 +212,8 @@ LogicalResult BitsExtractOp::verify() {
 LogicalResult BitsResizeOp::verify() {
   if (!isClosed(getMode(), {"trunc", "zext", "sext"}))
     return emitOpError() << "resize mode must be trunc, zext, or sext";
-  auto inputWidth = literalInteger(getInput().getType().getWidth());
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto inputWidth = literalWidth(getInput().getType());
+  auto resultWidth = literalWidth(getResult().getType());
   if (!inputWidth || !resultWidth)
     return success();
   if ((getMode() == "trunc" && *resultWidth >= *inputWidth) ||

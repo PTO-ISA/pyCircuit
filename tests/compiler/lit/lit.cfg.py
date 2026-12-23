@@ -35,6 +35,7 @@ config.environment["PATH"] = (
     os.path.dirname(config.filecheck) + os.pathsep + os.environ.get("PATH", "")
 )
 config.environment["PYTHONDONTWRITEBYTECODE"] = "1"
+config.environment["PYCIRCUIT_OPT"] = config.pycircuit_opt
 for name in ("verilator", "iverilog", "vvp", "yosys"):
     path = shutil.which(name)
     if path:

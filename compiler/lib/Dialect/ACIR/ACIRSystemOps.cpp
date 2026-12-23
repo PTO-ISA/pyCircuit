@@ -21,80 +21,9 @@ mlir::FailureOr<HardwareResetSemantics> readResetSemantics(SystemOp system) {
   return reset.getValue() == "if_one" ? HardwareResetSemantics::IfOne
                                       : HardwareResetSemantics::Strict;
 }
-} // namespace
-
-mlir::FailureOr<HardwareResetSemantics>
-getHardwareResetSemantics(mlir::ModuleOp package) {
-  if (!package)
-    return mlir::failure();
-  auto systems = package.getOps<SystemOp>();
-  if (!llvm::hasSingleElement(systems))
-    return package.emitOpError()
-           << "reset policy requires exactly one root ac.system";
-  auto system = *systems.begin();
-  auto misplaced = package.walk([&](mlir::Operation *operation) {
-    if (!operation->hasAttr("ac.execution_policy"))
-      return mlir::WalkResult::advance();
-    auto stage = package->getAttrOfType<mlir::StringAttr>("ac.stage");
-    if (operation != system.getOperation() ||
-        (stage && stage.getValue() != "final" && stage.getValue() != "routed") ||
-        package->hasAttr("ac.unit_kind")) {
-      operation->emitOpError() << "ac.execution_policy belongs only to the "
-                                  "executable root ac.system";
-      return mlir::WalkResult::interrupt();
-    }
-    return mlir::WalkResult::advance();
-  });
-  if (misplaced.wasInterrupted())
-    return mlir::failure();
-  return readResetSemantics(system);
-}
-
-mlir::FailureOr<mlir::ArrayAttr>
-getSystemSamples(mlir::Operation *declaration) {
-  if (!declaration)
-    return mlir::failure();
-  auto raw = declaration->getAttr("ac.system_samples");
-  if (!raw)
-    return mlir::ArrayAttr::get(declaration->getContext(), {});
-  auto error = [&] { return declaration->emitOpError(); };
-  auto kind = declaration->getAttrOfType<mlir::StringAttr>("ac.root_kind");
-  auto metadata = mlir::dyn_cast<mlir::DictionaryAttr>(raw);
-  auto rows =
-      metadata ? metadata.getAs<mlir::ArrayAttr>("rows") : mlir::ArrayAttr();
-  if (!mlir::isa<ModuleOp, ModuleImportOp>(declaration) ||
-      !mlir::isa_and_nonnull<mlir::ModuleOp>(declaration->getParentOp()) ||
-      !kind || kind.getValue() != "system" || !metadata ||
-      (metadata.size() != 3 && metadata.size() != 4) || !rows || rows.empty() ||
-      rows.size() > HardwareSourceCheckLimits{}.maxWorkUnits)
-    return error() << "ac.system_samples requires a bounded nonempty rows, "
-                      "origin and location dictionary on a System declaration";
-  if (mlir::failed(detail::verifySourceEffectMetadata(
-          metadata.getAs<mlir::DictionaryAttr>("origin"),
-          metadata.getAs<mlir::DictionaryAttr>("location"), declaration,
-          error)))
-    return mlir::failure();
-  auto inputs = readSystemSampleInputs(declaration);
-  if (mlir::failed(inputs) || (metadata.size() == 4 && inputs->empty()))
-    return mlir::failure();
-  unsigned width = inputs->empty() ? 2 : inputs->size();
-  for (auto rawRow : rows) {
-    auto row = mlir::dyn_cast<mlir::StringAttr>(rawRow);
-    if (!row || row.getValue().size() != width ||
-        !llvm::all_of(row.getValue(), [](char bit) {
-          return bit == '0' || bit == '1' || bit == 'x' || bit == 'z';
-        }))
-      return error()
-             << "System sample rows require one canonical 0/1/x/z character "
-                "per sampled control";
-  }
-  return rows;
-}
 
 mlir::FailureOr<llvm::SmallVector<unsigned>>
-readSystemSampleInputs(mlir::Operation *declaration) {
-  auto metadata =
-      declaration->getAttrOfType<mlir::DictionaryAttr>("ac.system_samples");
+readSystemSampleInputs(mlir::Operation *declaration, mlir::DictionaryAttr metadata) {
   if (!metadata || !metadata.get("inputs"))
     return llvm::SmallVector<unsigned>{};
   auto ordinals = metadata.getAs<mlir::ArrayAttr>("inputs");
@@ -119,6 +48,90 @@ readSystemSampleInputs(mlir::Operation *declaration) {
     result.push_back(index);
   }
   return result;
+}
+} // namespace
+
+mlir::FailureOr<HardwareResetSemantics>
+getHardwareResetSemantics(mlir::ModuleOp package) {
+  if (!package)
+    return mlir::failure();
+  auto systems = package.getOps<SystemOp>();
+  if (!llvm::hasSingleElement(systems))
+    return package.emitOpError()
+           << "reset policy requires exactly one root ac.system";
+  auto system = *systems.begin();
+  auto misplaced = package.walk([&](mlir::Operation *operation) {
+    if (!operation->hasAttr("ac.execution_policy"))
+      return mlir::WalkResult::advance();
+    auto stage = package->getAttrOfType<mlir::StringAttr>("ac.stage");
+    if (operation != system.getOperation() ||
+        (stage && stage.getValue() != "final") ||
+        package->hasAttr("ac.unit_kind")) {
+      operation->emitOpError() << "ac.execution_policy belongs only to the "
+                                  "executable root ac.system";
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  if (misplaced.wasInterrupted())
+    return mlir::failure();
+  return readResetSemantics(system);
+}
+
+mlir::FailureOr<mlir::ArrayAttr>
+getSystemSamples(mlir::Operation *declaration) {
+  if (!declaration)
+    return mlir::failure();
+  auto raw = declaration->getAttr("ac.system_samples");
+  if (!raw)
+    return mlir::ArrayAttr::get(declaration->getContext(), {});
+  auto error = [&] { return declaration->emitOpError(); };
+  auto kind = declaration->getAttrOfType<mlir::StringAttr>("ac.root_kind");
+  if (!mlir::isa<ModuleOp, ModuleImportOp>(declaration) ||
+      !mlir::isa_and_nonnull<mlir::ModuleOp>(declaration->getParentOp()) ||
+      !kind || kind.getValue() != "system")
+    return error() << "ac.system_samples requires a System declaration";
+  return getSystemSampleRows(mlir::dyn_cast<mlir::DictionaryAttr>(raw), declaration);
+}
+
+mlir::FailureOr<mlir::ArrayAttr>
+getSystemSampleRows(mlir::DictionaryAttr metadata, mlir::Operation *declaration) {
+  auto error = [&] { return declaration->emitOpError(); };
+  auto rows =
+      metadata ? metadata.getAs<mlir::ArrayAttr>("rows") : mlir::ArrayAttr();
+  if (!metadata || (metadata.size() != 3 && metadata.size() != 4) ||
+      !rows || rows.empty() ||
+      rows.size() > HardwareSourceCheckLimits{}.maxWorkUnits)
+    return error() << "ac.system_samples requires a bounded nonempty rows, "
+                      "origin and location dictionary on a System declaration";
+  if (mlir::failed(detail::verifySourceEffectMetadata(
+          metadata.getAs<mlir::DictionaryAttr>("origin"),
+          metadata.getAs<mlir::DictionaryAttr>("location"), declaration,
+          error)))
+    return mlir::failure();
+  auto inputs = readSystemSampleInputs(declaration, metadata);
+  if (mlir::failed(inputs))
+    return mlir::failure();
+  if (metadata.size() == 4 && inputs->empty())
+    return error() << "explicit System samples require logical input ordinals";
+  unsigned width = inputs->empty() ? 2 : inputs->size();
+  for (auto rawRow : rows) {
+    auto row = mlir::dyn_cast<mlir::StringAttr>(rawRow);
+    if (!row || row.getValue().size() != width ||
+        !llvm::all_of(row.getValue(), [](char bit) {
+          return bit == '0' || bit == '1' || bit == 'x' || bit == 'z';
+        }))
+      return error()
+             << "System sample rows require one canonical 0/1/x/z character "
+                "per sampled control";
+  }
+  return rows;
+}
+
+mlir::FailureOr<llvm::SmallVector<unsigned>>
+readSystemSampleInputs(mlir::Operation *declaration) {
+  return readSystemSampleInputs(
+      declaration, declaration->getAttrOfType<mlir::DictionaryAttr>("ac.system_samples"));
 }
 
 mlir::LogicalResult SystemOp::verify() {

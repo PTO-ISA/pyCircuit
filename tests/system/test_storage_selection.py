@@ -59,12 +59,7 @@ def FreeCell() -> ac.u8:
     def advance() -> None:
         count = count + 1
 
-    @ac.rule
-    def value() -> ac.u8:
-        return count
-
-    advance()
-    return value()
+    return count
 
 
 @ac.module
@@ -76,12 +71,7 @@ def GatedCell(enable: ac.u1) -> ac.u8:
         if enable:
             count = count + 1
 
-    @ac.rule
-    def value() -> ac.u8:
-        return count
-
-    advance()
-    return value()
+    return count
 
 
 @ac.module
@@ -99,13 +89,7 @@ def TypedCell() -> tuple[bool, ac.bits[65], Nested]:
             tag=Tag.ONE if nested.tag == Tag.ZERO else Tag.ZERO,
         )
 
-    @ac.rule
-    def value() -> tuple[bool, ac.bits[65], Nested]:
-        return flag, wide, nested
-
-    advance()
-    result_flag, result_wide, result_nested = value()
-    return result_flag, result_wide, result_nested
+    return flag, wide, nested
 
 
 @ac.module
@@ -116,12 +100,7 @@ def GuardedCell(enable: ac.u1) -> ac.u8:
     def advance() -> None:
         count = count + 1
 
-    @ac.rule
-    def value() -> ac.u8:
-        return count
-
-    advance()
-    return value()
+    return count
 
 
 @ac.module
@@ -132,12 +111,7 @@ def WholeCell() -> Pair:
     def advance() -> None:
         pair = Pair(left=pair.left + 1, right=pair.right + 1)
 
-    @ac.rule
-    def value() -> Pair:
-        return pair
-
-    advance()
-    return value()
+    return pair
 
 
 @ac.module
@@ -150,12 +124,7 @@ def PartialCell(enable: ac.u1) -> Pair:
         if enable:
             pair.right = pair.right + 2
 
-    @ac.rule
-    def value() -> Pair:
-        return pair
-
-    advance()
-    return value()
+    return pair
 """
 
 
@@ -202,8 +171,6 @@ def ExerciseStorage():
     def tick() -> None:
         enable = ~enable
 
-    observe()
-    tick()
 """
 
 
@@ -341,33 +308,18 @@ def ExerciseOrderedStorageWriters():
     old_guarded_head = guarded_head
 
     @ac.rule
-    def unconditional_first() -> None:
+    def advance() -> None:
         count = count + 1
-
-    @ac.rule(after=(unconditional_first,))
-    def unconditional_second() -> None:
         count = count * 2
 
-    @ac.rule
-    def guarded_tail_first() -> None:
         guarded_tail = guarded_tail + 1
+        if guarded_tail < 10:
+            guarded_tail = guarded_tail * 2
 
-    @ac.rule(after=(guarded_tail_first,), guard=lambda: guarded_tail < 10)
-    def guarded_tail_second() -> None:
-        guarded_tail = guarded_tail * 2
-
-    @ac.rule(guard=lambda: guarded_head < 10)
-    def guarded_head_first() -> None:
-        guarded_head = guarded_head + 1
-
-    @ac.rule(after=(guarded_head_first,))
-    def guarded_head_second() -> None:
+        if guarded_head < 10:
+            guarded_head = guarded_head + 1
         guarded_head = guarded_head * 2
 
-    @ac.rule(
-        after=(unconditional_second, guarded_tail_second, guarded_head_second)
-    )
-    def observe() -> None:
         ac.log(
             "info",
             "ordered storage writers",
@@ -379,13 +331,6 @@ def ExerciseOrderedStorageWriters():
             guarded_head,
         )
 
-    unconditional_first()
-    unconditional_second()
-    guarded_tail_first()
-    guarded_tail_second()
-    guarded_head_first()
-    guarded_head_second()
-    observe()
 """
 
 
@@ -473,10 +418,6 @@ def ExerciseBooleanOrStorage():
             right_false,
         )
 
-    advance_right_true()
-    advance_left_true()
-    advance_right_false()
-    observe()
 """
 
 
@@ -543,8 +484,6 @@ def ExerciseDffProbe():
     def tick() -> None:
         fail = fail + 1
 
-    check()
-    tick()
 """
 
 

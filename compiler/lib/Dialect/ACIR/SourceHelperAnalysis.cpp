@@ -21,6 +21,15 @@ bool payload(Type type) {
   return isa<BitsType, StructType, EnumType, TableType>(type);
 }
 
+bool structuredPureOperation(Operation &operation) {
+  return isa<ac::SourceIfOp, ac::SourceLoopOp, ac::SourceStepOp, ac::SourceOrdinalOp,
+             ac::SourceStructSetOp, ac::SourceTableSetOp>(operation);
+}
+
+bool helperTerminator(Operation &operation) {
+  return isa<func::ReturnOp, YieldOp, ac::SourceYieldOp>(operation);
+}
+
 LogicalResult charge(Operation *site, uint64_t amount, uint64_t &work) {
   if (work > maxWork || amount > maxWork - work)
     return site->emitOpError() << "value helper verification budget exceeded";
@@ -66,12 +75,13 @@ LogicalResult preflightBody(func::FuncOp helper, SourceHelperLookup lookup,
           return operation.emitOpError() << "value helper reads outside its "
                                            "explicit inputs and captures";
       }
-      if (!isa<func::CallOp, func::ReturnOp, YieldOp>(operation) &&
-          !detail::isCombinationalHardwareOperation(&operation))
+      if (!isa<func::CallOp>(operation) && !helperTerminator(operation) &&
+          !detail::isCombinationalHardwareOperation(&operation) &&
+          !structuredPureOperation(operation))
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp>(operation))
+          !isa<TableMapOp, TableMatchOp, ac::SourceIfOp, ac::SourceLoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       if (isa<func::CallOp>(operation)) {
         auto callee = operation.getAttrOfType<FlatSymbolRefAttr>("callee");
@@ -108,10 +118,13 @@ LogicalResult verifySignature(func::FuncOp helper, uint64_t &work) {
       !captures || !form || helper->hasAttr("ac.check_templates") ||
       helper->hasAttr("ac.record") || helper->hasAttr("ac.evaluation_path") ||
       failed(detail::verifyDeclarationMetadata(helper, owner, origin, role)) ||
-      failed(detail::verifyOriginDefinition(origin, symbol, "value helper", error)))
+      (origin && failed(detail::verifyOriginDefinition(
+                     origin, symbol, "value helper", error))))
     return error() << "value helper requires the ordinary hardware contract";
   if (!detail::hasQualifiedDeclarationIdentityForOwner(helper, owner))
     return error() << "value helper symbol does not match its SourceOwner";
+  if (helper.isExternal() && role.getValue() == "definition")
+    return error() << "external value helper must be an import snapshot";
   if (parameters.size() > maxWork || captures.size() > maxWork)
     return error() << "value helper signature budget exceeded";
   FunctionType signature = helper.getFunctionType();
@@ -223,18 +236,20 @@ LogicalResult verifyBody(func::FuncOp helper, SourceHelperLookup lookup,
           return operation.emitOpError() << "value helper cannot return early";
         continue;
       }
-      if (isa<YieldOp>(operation)) {
+      if (isa<YieldOp, ac::SourceYieldOp>(operation)) {
         if (&region == &helper.getBody() ||
             &operation != &region.front().back())
           return operation.emitOpError() << "value helper region yield is invalid";
         continue;
       }
+      if (auto step = dyn_cast<ac::SourceStepOp>(operation); step && step.getBreakIf())
+        return step.emitOpError("pure value helper loop requires a fixed trip count");
       bool hardware = detail::isCombinationalHardwareOperation(&operation);
-      if (!hardware)
+      if (!hardware && !structuredPureOperation(operation))
         return operation.emitOpError() << "unsupported operation in pure value "
                                          "helper body";
       if (operation.getNumRegions() &&
-          !isa<TableMapOp, TableMatchOp>(operation))
+          !isa<TableMapOp, TableMatchOp, ac::SourceIfOp, ac::SourceLoopOp>(operation))
         return operation.emitOpError() << "unsupported value helper region";
       for (Type type : operation.getOperandTypes())
         if (failed(detail::verifyHardwareTypeScope(type, helper)))
@@ -278,12 +293,20 @@ LogicalResult verifySourceValueHelperClosure(ArrayRef<func::FuncOp> helpers,
     unsigned mark = marks.lookup(helper);
     if (mark == 1)
       return helper.emitOpError() << "recursive value helper call graph";
-    if (mark == 2)
-      return success();
-    if (failed(verifySignature(helper, work)) ||
-        failed(verifyBody(helper, lookup, work)))
-      return failure();
-    marks[helper] = 1;
+      if (mark == 2)
+        return success();
+      if (failed(verifySignature(helper, work)))
+        return failure();
+      // A bodyless import snapshot has only a signature to verify. Its owning
+      // definition is body-verified where it is published.
+      if (helper.isExternal()) {
+        marks[helper] = 2;
+        heights[helper] = 0;
+        return success();
+      }
+      if (failed(verifyBody(helper, lookup, work)))
+        return failure();
+      marks[helper] = 1;
     unsigned height = 0;
     auto result = helper.walk([&](func::CallOp call) {
       auto target = lookup(call.getCalleeAttr());

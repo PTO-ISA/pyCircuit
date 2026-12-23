@@ -112,6 +112,14 @@ jobs:
       - name: Check installed toolchain retirement inventory
         run: python tools/check_frontend_retirement.py --install-root "$PWD/.pycircuit_out/toolchain/install"
 
+      - name: Verify Structured artifacts from the installed wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=("$PWD"/dist/pycircuit_hisi-*.whl)
+          test "${#wheel[@]}" -eq 1
+          PYCIRCUIT_SOURCE_COMPILER_WHEEL="${wheel[0]}" python -m pytest -q tests/system/test_wheel_install.py
+
       - name: Upload wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

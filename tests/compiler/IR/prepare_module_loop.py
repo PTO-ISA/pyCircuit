@@ -7,13 +7,14 @@ import sys
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
-for name in ("repo", "source-compiler", "linker", "output"):
+for name in ("repo", "source-compiler", "linker", "opt", "output"):
     parser.add_argument("--" + name, required=True)
 args = parser.parse_args()
 repo = Path(args.repo).resolve()
 output = Path(args.output).resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
-units = output.parent / "module-loop-units"
+work = output.parent / "module-loop-structured"
+units = work / "units"
 units.mkdir(parents=True, exist_ok=True)
 source = repo / "tests/fixtures/historical_examples/module_loop"
 env = os.environ.copy()
@@ -22,6 +23,7 @@ env.update(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.opt,
 )
 
 

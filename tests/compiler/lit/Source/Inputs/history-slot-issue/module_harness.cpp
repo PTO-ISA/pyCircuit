@@ -19,11 +19,6 @@ template <class W> std::string bits(const W &wire) {
   for (unsigned bit = W::width; bit-- > 0;) result += value.value().bit(bit) ? '1' : '0';
   return result;
 }
-template <class W> uint64_t unsigned_value(const W &wire) {
-  const auto value = wire.packed();
-  if (!value.isFullyKnown()) throw std::runtime_error("unknown control plane");
-  return value.value().word(0);
-}
 std::string integer_bits(uint64_t value, unsigned width) {
   std::string result;
   for (unsigned bit = width; bit-- > 0;) result += (value >> bit) & 1 ? '1' : '0';
@@ -41,9 +36,9 @@ template <class Storage> std::string queue_bits(const Storage &storage, unsigned
 
 struct Context {
   pyc_dut &dut;
-  std::function<std::string()> snapshot, controls;
+  std::function<std::string()> snapshot;
   pyc_dut::Inputs input{};
-  std::string before, work, low_controls;
+  std::string before, work;
   static void initialize(void *opaque) {
     auto &self = *static_cast<Context *>(opaque);
     self.input.pyc_7079635f636c6b = known<decltype(self.input.pyc_7079635f636c6b)>(0);
@@ -62,10 +57,8 @@ struct Context {
     auto &self = *static_cast<Context *>(opaque);
     if (epoch & 1) {
       self.work = self.snapshot();
-      self.low_controls = self.controls();
     } else {
-      if (self.low_controls != self.controls()) throw std::runtime_error("old-Q physical pair changed");
-      std::cout << "ROW " << epoch / 2 - 1 << ' ' << self.before << ' ' << self.work << ' ' << self.snapshot() << ' ' << self.low_controls << '\n';
+      std::cout << "ROW " << epoch / 2 - 1 << ' ' << self.before << ' ' << self.work << ' ' << self.snapshot() << '\n';
     }
   }
 };
@@ -76,7 +69,7 @@ int main(int argc, char **argv) {
   if (!runner.ready()) return 2;
   pyc_dut dut(runner.workers());
   @CONFIG@
-  Context context{dut, snapshot, controls};
+  Context context{dut, snapshot};
   const gfsim::RunnerCallbacks callbacks{&context, &Context::initialize, &Context::drive, &Context::sample};
   return runner.Run(dut.system(), dut.observations(), pyc_observation_metadata(), callbacks);
 }

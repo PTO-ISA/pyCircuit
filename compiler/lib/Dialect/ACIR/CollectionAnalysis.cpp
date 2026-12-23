@@ -400,7 +400,11 @@ LogicalResult HardwareAnalysis::normalizeMergeOperands(
 LogicalResult
 HardwareAnalysis::verifyCollectionOperation(Operation *op,
                                             const HardwareBindings &bindings,
-                                            bool requireResolved) const {
+                                            bool requireResolved,
+                                            llvm::function_ref<Value(BlockArgument)>
+                                                additionalCapture,
+                                            llvm::function_ref<std::optional<uint64_t>(Value)>
+                                                ordinalLimit) const {
   auto error = [&] { return op->emitOpError(); };
   auto type = [&](Type t) { return resolveType(t, bindings, op); };
   auto equal = [&](Type a, Type b) -> LogicalResult {
@@ -432,7 +436,7 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
     return error() << "table shapes must match";
   };
   auto width = [&](BitsType t, uint64_t expected) -> LogicalResult {
-    if (!requireResolved && !isStaticEvaluable(t.getWidth(), bindings))
+    if (!requireResolved && !isStaticEvaluable(t.getWidthSpec(), bindings))
       return success();
     auto w = getPackedWidth(t, bindings, op);
     if (failed(w))
@@ -591,8 +595,9 @@ HardwareAnalysis::verifyCollectionOperation(Operation *op,
       return failure();
     if (requireResolved ||
         (isStaticEvaluable(input.getShape(), bindings) &&
-         isStaticEvaluable(read.getIndex().getType().getWidth(), bindings)))
-      return verifySourceIndex(read.getIndex(), input, bindings, op);
+         isStaticEvaluable(read.getIndex().getType().getWidthSpec(), bindings)))
+      return verifySourceIndex(read.getIndex(), input, bindings, op,
+                               additionalCapture, ordinalLimit);
   } else if (auto get = dyn_cast<TableGetOp>(op)) {
     if (failed(equal(get.getInput().getType().getElementType(),
                      get.getValue().getType())) ||

@@ -88,9 +88,17 @@ FailureOr<bool> equivalentWidths(Operation *site, BitsType lhs, BitsType rhs) {
   ScopedDiagnosticHandler quiet(site->getContext(), [&](Diagnostic &) {
     return success(std::this_thread::get_id() == checkingThread);
   });
-  auto left = hardware.evaluateStatic(lhs.getWidth(), {}, site);
+  auto evaluateWidth = [&](BitsType bits) -> FailureOr<Attribute> {
+    if (auto integer = bits.getLiteralWidth())
+      return Attribute(integer);
+    auto expression = dyn_cast_or_null<StaticExprAttr>(bits.getWidthSpec());
+    if (!expression)
+      return failure();
+    return hardware.evaluateStatic(expression, {}, site);
+  };
+  auto left = evaluateWidth(lhs);
   if (failed(left)) return false;
-  auto right = hardware.evaluateStatic(rhs.getWidth(), {}, site);
+  auto right = evaluateWidth(rhs);
   if (failed(right)) return false;
   auto leftInteger = dyn_cast<MathIntAttr>(*left);
   auto rightInteger = dyn_cast<MathIntAttr>(*right);

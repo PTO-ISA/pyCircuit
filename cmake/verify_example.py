@@ -17,6 +17,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def unit_inputs(build):
+    return [
+        path
+        for path in sorted((build / "units").rglob("*"))
+        if path.is_file() and path.suffix in {".ac", ".acir", ".json", ".d"}
+    ]
+
+
+def gfir_inputs(build):
+    package = build / "gfir"
+    return [package / "gfir.json", package / "design.gfir.mlir"]
+
+
+def require_gfir_inputs(build):
+    units = set(unit_inputs(build))
+    has_pair = any(
+        path.suffix == ".acir" and path.with_suffix(".interface.acir") in units
+        for path in units
+    )
+    if not has_pair or not all(path.is_file() for path in gfir_inputs(build)):
+        raise ValueError("verification requires ACIR units and a GFIR package")
+
+
 def bound_inputs(source, build, runner, include):
     """Bind the real source, generated payloads, runner and RTL primitives."""
     inputs = {}
@@ -41,8 +64,8 @@ def bound_inputs(source, build, runner, include):
             )
     for path in sorted(build.glob("*.ac")):
         inputs["build/" + path.name] = digest(path)
-    for path in sorted((build / "units").rglob("*")):
-        if path.is_file() and path.suffix in {".ac", ".json", ".d"}:
+    for path in (*unit_inputs(build), *gfir_inputs(build)):
+        if path.is_file():
             inputs["build/" + path.relative_to(build).as_posix()] = digest(path)
     for path in sorted((include / "verilog").glob("*.v")):
         inputs["runtime-rtl/" + path.name] = digest(path)
@@ -73,6 +96,7 @@ def epoch_number(value):
 
 def verify(source, build, runner, include, verilator, timeout=180):
     (build / "verification.json").unlink(missing_ok=True)
+    require_gfir_inputs(build)
     timeout = positive_timeout(timeout)
     commands = []
 
@@ -176,6 +200,7 @@ def verify(source, build, runner, include, verilator, timeout=180):
         json.dumps(
             {
                 "schema": "pycircuit-example-verification-v1",
+                "ir": "gfir",
                 "inputs": inputs_before,
                 "runtime_include": str(include),
                 "execution_sha256": digest(build / "execution.json"),
@@ -380,12 +405,15 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
                 bound["source/" + path.relative_to(source).as_posix()] = digest(path)
         for path in sorted((include / "verilog").glob("*.v")):
             bound["runtime-rtl/" + path.name] = digest(path)
-        for name in (
+        helpers = [
             "pycircuit",
             "pycircuit-source-unit",
             "pycircuit-link",
             "pycircuit-emit",
-        ):
+        ]
+        executable_suffix = ".exe" if sys.platform == "win32" else ""
+        helpers.append("pycircuit-opt" + executable_suffix)
+        for name in helpers:
             bound["toolchain/" + name] = digest(toolchain / "bin" / name)
         for directory in ("share/pycircuit/python", "share/pycircuit/cmake"):
             for path in sorted((toolchain / directory).rglob("*")):
@@ -467,6 +495,9 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
         ):
             raise ValueError("system inputs changed during verification")
         target_build = build / target
+        require_gfir_inputs(target_build)
+        for path in gfir_inputs(target_build):
+            bind_artifact(path)
         bundle = target_build / target
         receipt = json.loads((bundle / "generated.json").read_text())
         metadata = json.loads((bundle / "simulation_verification.json").read_text())
@@ -563,9 +594,8 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
             execution_inputs[name] = expected
         commands[-1]["execution_inputs"] = executed["inputs"]
         (build / "execution.json").write_text(json.dumps(commands, indent=2) + "\n")
-        for path in sorted((target_build / "units").rglob("*")):
-            if path.is_file() and path.suffix in {".ac", ".json", ".d"}:
-                bind_artifact(path)
+        for path in unit_inputs(target_build):
+            bind_artifact(path)
         for path in sorted(target_build.glob("*.ac")):
             bind_artifact(path)
         final_ir.append(
@@ -660,6 +690,7 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
         json.dumps(
             {
                 "schema": "pycircuit-system-example-verification-v1",
+                "ir": "gfir",
                 "cycles": (
                     None
                     if system_metadata[0].get("system_samples")

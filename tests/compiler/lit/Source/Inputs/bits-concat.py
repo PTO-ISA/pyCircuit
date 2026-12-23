@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from structured_fields import field_dependencies, parameter_kinds, runtime_archive
+
 parser = argparse.ArgumentParser()
 for name in (
     "repo",
@@ -18,6 +20,7 @@ for name in (
     "linker",
     "emitter",
     "optimizer",
+    "dependency-checker",
     "cxx",
     "verilator",
     "iverilog",
@@ -36,6 +39,7 @@ env = dict(
     PYTHONDONTWRITEBYTECODE="1",
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
+    PYCIRCUIT_OPT=args.optimizer,
     PYCIRCUIT_EMITTER=args.emitter,
 )
 commands = []
@@ -266,7 +270,7 @@ cases = {
     ),
     "unresolved-width": (
         scalar("ac.concat(value)", base="ac.bits[MISSING]"),
-        "hardware static reference must name an integer formal",
+        "unresolved hardware static expression",
     ),
     "width-sum-overflow": (
         scalar("ac.concat(value, value)", base="ac.bits[1 << 63]"),
@@ -323,7 +327,9 @@ with tempfile.TemporaryDirectory(prefix="concat-", dir=scratch) as temporary:
     provider = build / "provider-unit"
     compile_source("provider.py", provider)
     provider_header = payload(provider, "interface").read_text()
-    assert 'source_kind = "fixed_bits"' in provider_header, provider_header
+    assert parameter_kinds(provider_header, "concat_probe.provider.Fixed") == {
+        "value": '"fixed_bits"'
+    }
     (source / "provider.py").unlink()
     (source / "design.py").write_text(DESIGN)
     unit = build / "unit"
@@ -359,24 +365,20 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
         control_paths.extend((control, control_final))
     body = payload(unit, "body").read_text()
     header = payload(unit, "interface").read_text()
-    (scratch / "consumer.interface.ac").write_text(header)
-    (scratch / "provider.interface.ac").write_text(provider_header)
+    (scratch / "consumer.interface.acir").write_text(header)
+    (scratch / "provider.interface.acir").write_text(provider_header)
     assert 'path = "provider.py"' in header and 'path = "design.py"' in header
-    top_header = next(
-        line
-        for line in header.splitlines()
-        if 'sym_name = "concat_probe.design.Top"' in line
+    dependencies = field_dependencies(
+        cli,
+        run,
+        args.dependency_checker,
+        (provider, unit),
+        "concat_probe.design.Top",
+        build / "field-dependencies",
     )
-    dependencies = {
-        name: set(map(int, re.findall(r"port = ([0-9]+) : i64", inputs)))
-        for inputs, name in re.findall(
-            r'inputs = \[(.*?)\], output = \{path = \["([^"]+)"\]', top_header
-        )
-    }
     assert dependencies["five"] == {0, 1, 2, 3}, dependencies
     assert dependencies["enum_bits"] == {0, 4}, dependencies
     assert dependencies["child_bits"] == {0, 1}, dependencies
-    assert "ac.domain_inputs = {}" in top_header, top_header
     assert '"ac.bits.concat"' in body and '"ac.bits.extract"' in body
     assert (
         '"ac.reg"' not in body
@@ -385,12 +387,12 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
     )
     # Natural six-bit concat exists independently of its thirteen-bit destination.
     concat_widths = [
-        re.findall(r"#ac.math_int<([0-9]+)>", line.rsplit("->", 1)[1])
+        re.findall(r"!ac.bits<(?:#ac.math_int<)?([0-9]+)", line.rsplit("->", 1)[1])
         for line in body.splitlines()
         if '"ac.bits.concat"' in line
     ]
     assert ["6"] in concat_widths, concat_widths
-    (scratch / "source-body.ac").write_text(body)
+    (scratch / "source-body.acir").write_text(body)
     output = build / "products"
     output.mkdir()
     final = output / "design.ac"
@@ -416,19 +418,7 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
         if row["path"].endswith(".cpp")
     ]
     assert cpp
-    toolroot = Path(args.source_compiler).resolve().parent.parent
-    runtime = next(
-        (
-            path
-            for path in (
-                toolroot / "runtime/libpyc6_runtime.a",
-                toolroot / "lib/libpyc6_runtime.a",
-            )
-            if path.is_file()
-        ),
-        None,
-    )
-    assert runtime is not None, "Runtime archive missing from this build/install"
+    runtime = runtime_archive(args.source_compiler)
     runner = output / "runner"
     run(
         [
@@ -525,7 +515,10 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
     observe_unit = build / "observe-unit"
     compile_source("observe.py", observe_unit)
     observed_body = payload(observe_unit, "body").read_text()
-    assert '"ac.bits.concat"' in observed_body and '"ac.observe"' in observed_body
+    assert (
+        '"ac.bits.concat"' in observed_body
+        and "ac.source.effect report(" in observed_body
+    )
     observe_final = build / "observe.ac"
     cli("link", observe_unit, "--top", "concat_probe.observe.Top", "-o", observe_final)
     protected_paths.extend((observe_unit, observe_final))
@@ -674,7 +667,7 @@ def Top(value: ac.u5) -> {"out": ac.u7}:
     assert not mismatch_final.exists()
     assert any(
         word in rejected.stderr.lower()
-        for word in ("match", "interface", "header", "hash")
+        for word in ("match", "interface", "header", "hash", "conflicting nominal type")
     ), rejected.stderr
     cli(
         "link",

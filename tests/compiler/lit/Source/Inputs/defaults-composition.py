@@ -114,31 +114,38 @@ with tempfile.TemporaryDirectory(
 
     compile_source(design, unit)
     unit_receipt = json.loads((unit / "unit.json").read_text())
-    unit_text = (unit / unit_receipt["files"]["body"]).read_text()
-    contracts = [
-        line
-        for line in unit_text.splitlines()
-        if line.startswith("  })")
-        and 'ac.declaration_role = "definition"' in line
-        and 'ac.return_form = "single"' in line
-    ]
-    assert contracts, "typed-result modules must publish source-call contracts"
-    for contract in contracts:
-        assert all(
-            name in contract
-            for name in (
-                "ac.domain_inputs =",
-                "ac.parameters =",
-                "ac.result_constraints =",
-                'ac.return_form = "single"',
-            )
-        )
-        parameters = contract.split("ac.parameters = [", 1)[1].split(
-            "], ac.result_constraints", 1
-        )[0]
-        assert "present = true" not in parameters
-        if parameters:
-            assert "default = {present = false}" in parameters
+    unit_files = unit_receipt["files"]
+    header = unit / unit_files["interface"]
+    run(
+        [
+            args.linker,
+            "--verify-only",
+            "--body",
+            unit / unit_files["body"],
+            "--header",
+            header,
+        ]
+    )
+    contracts = re.findall(
+        r"(?m)^\s*ac\.source\.module\.import @defaults_probe\.design\.(\w+)"
+        r'\([^\n]*\) -> \(!ac\.struct<"defaults_probe\.design\.(\w+)">\)'
+        r" attributes \{([^\n]+)\}$",
+        header.read_text(),
+    )
+    assert {name: result for name, result, _ in contracts} == {
+        "Add": "Number",
+        "Cell": "ChildResult",
+        "Collision": "Number",
+        "Middle": "ChildResult",
+        "SameInputs": "Pair",
+        "ScalarExpression": "Number",
+        "ScalarLiteral": "Number",
+        "TableProbe": "TableSnapshot",
+        "Top": "Result",
+    }, contracts
+    for name, _, attributes in contracts:
+        assert 'ac.declaration_role = "definition"' in attributes, (name, attributes)
+        assert "parameters =" not in attributes, (name, attributes)
     final = build / "defaults.ac"
     cli("link", unit, "--top", "defaults_probe.design.Top", "-o", final)
     # Each syntactic call remains an instance; the shared local value is fanout.
@@ -167,34 +174,51 @@ with tempfile.TemporaryDirectory(
     assert twin_calls == ["Cell", "Cell"], twin_calls
     for target in ("cpp", "verilog"):
         cli("emit", final, "--target", target, "-o", build / target)
-    receipt = json.loads((build / "cpp/generated.json").read_text())
-    cpp = [
-        build / "cpp" / row["path"]
-        for row in receipt["files"]
-        if row["path"].endswith(".cpp")
-    ]
-    assert cpp, "Generated source-owned C++ translation unit missing"
-    runner = build / "runner"
-    run(
-        [
-            args.cxx,
-            "-std=c++20",
-            "-pthread",
-            "-I" + str(repo / "include"),
-            "-I" + str(build / "cpp"),
-            fixtures / "defaults-composition.cpp",
-            *cpp,
-            runtime,
-            "-o",
-            runner,
+
+    def build_runner(generated, runner, definitions=()):
+        receipt = json.loads((generated / "generated.json").read_text())
+        cpp = [
+            generated / row["path"]
+            for row in receipt["files"]
+            if row["path"].endswith(".cpp")
         ]
-    )
+        assert cpp, "Generated source-owned C++ translation unit missing"
+        run(
+            [
+                args.cxx,
+                "-std=c++20",
+                "-pthread",
+                "-I" + str(repo / "include"),
+                "-I" + str(generated),
+                *definitions,
+                fixtures / "defaults-composition.cpp",
+                *cpp,
+                runtime,
+                "-o",
+                runner,
+            ]
+        )
+
+    runner = build / "runner"
+    build_runner(build / "cpp", runner)
     traces = []
     for workers in (1, 2):
         trace = run([runner, str(workers)]).stdout
         (scratch / f"workers-{workers}.stdout").write_text(trace)
         traces.append([row for row in trace.splitlines() if row.startswith("WORK ")])
     assert len(traces[0]) == 72 and traces[0] == traces[1]
+    # Each scalar initializer is an independent root outside Top's closure.
+    for module in ("ScalarLiteral", "ScalarExpression"):
+        scalar_final = build / f"{module}.ac"
+        cli(
+            "link", unit, "--top", "defaults_probe.design." + module, "-o", scalar_final
+        )
+        generated = build / (module + "-cpp")
+        cli("emit", scalar_final, "--target", "cpp", "-o", generated)
+        scalar_runner = build / (module + "-runner")
+        build_runner(generated, scalar_runner, (f"-DDEFAULTS_SCALAR_IMAGE={module}",))
+        for workers in (1, 2):
+            run([scalar_runner, str(workers)])
     receipt = json.loads((build / "verilog/generated.json").read_text())
     rtl = [
         build / "verilog" / row["path"]
@@ -346,8 +370,11 @@ def Explicit(value: ac.u5) -> Record:
             text.replace("items: ac.table[3, Word]", "items: ac.table[3, Box]"),
             ("cycle", "recursive", "struct", "nominal"),
         ),
-        "table-partial-field-writer": (
-            text.replace("    local.flag = 0", "    local.items[0].value = value"),
+        "persistent-nested-table-writer": (
+            text.replace(
+                "    old_entry = boxes[index]",
+                "    boxes[index].items[0].value = value\n    old_entry = boxes[index]",
+            ),
             ("table", "index", "target", "field", "writ", "assign"),
         ),
         "tuple-without-context": (
@@ -662,9 +689,10 @@ def Caller(value: ac.u5) -> {"out": ac.u5}:
 
     invalid_table_final = build / "invalid-table-final.ac"
     table_final_text = table_final.read_text()
+    # Replace a type use. Source-site metadata may mention the same definition.
     invalid_text = table_final_text.replace(
-        "defaults_probe.table_provider.Cell",
-        "defaults_probe.table_provider.MissingCell",
+        '!ac.struct<"defaults_probe.table_provider.Cell">',
+        '!ac.struct<"defaults_probe.table_provider.MissingCell">',
         1,
     )
     assert invalid_text != table_final_text

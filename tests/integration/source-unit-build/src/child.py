@@ -1,13 +1,7 @@
-from pycircuit import module, rule
+import pycircuit as ac
+from demo.types import Word
 
-from .types import Word
 
-
-@module
-def Child(source: Word, sink: Word):
-    @rule
-    def forward():
-        nonlocal sink
-        sink = source
-
-    forward()
+@ac.module
+def Child(source: Word) -> Word:
+    return source

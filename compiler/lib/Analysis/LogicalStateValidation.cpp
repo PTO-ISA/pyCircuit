@@ -115,7 +115,7 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
     };
     for (NamedAttribute attr : operation->getAttrs())
       if (failed(checkAttribute(attr.getValue(), 0))) return failure();
-    auto nonnegative = [&](StaticExprAttr expression, StringRef description) -> LogicalResult {
+    auto nonnegative = [&](Attribute expression, StringRef description) -> LogicalResult {
       if (!analysis.isStaticEvaluable(expression, bindings)) return success();
       auto value = analysis.evaluateStatic(expression, bindings, operation);
       auto integer = succeeded(value) ? dyn_cast<MathIntAttr>(*value) : MathIntAttr();
@@ -233,11 +233,8 @@ verifySameBlockStateUpdatePairing(LogicalStateOpInterface state,
 
 namespace {
 
-// Shared declaration-bound sequence used by the routed interface binding and
-// the source declaration binding: width-one controls under resolved
-// bindings, initial/Q payload equivalence, and the raw payload-constraint
-// attribute check. The staged pairing and initializer closure are owned by
-// the stage-specific callers.
+// Check the declaration's bound controls and payload constraint before
+// validating the paired update and the initializer.
 LogicalResult declarationBoundChecks(Operation *operation, Value clock,
                                      Value reset, Value initial, Value q,
                                      ModuleOp owner,
@@ -306,22 +303,6 @@ LogicalResult verifyLogicalStateDeclarationBinding(
     return operation->emitOpError("reset value must be a closed initializer of the state payload type");
   return layout->initial ? detail::verifyClosedStateInitializer(analysis, layout->initial,
                                               bindings, operation, budget) : success();
-}
-
-LogicalResult verifyLogicalStateSourceBinding(SourceStateOp state) {
-  // The source ac.state declaration keeps its bound checks; its routed
-  // pairing branch is gone with the routed class (B1-boundary.md).
-  Operation *operation = state.getOperation();
-  auto owner = cast<ModuleOp>(operation->getParentOp());
-  HardwareAnalysis owned(operation->getParentOfType<mlir::ModuleOp>());
-  HardwareBindings ownedBindings = stateOwnerScope(operation);
-  if (failed(declarationBoundChecks(operation, state.getClk(), state.getRst(),
-                                    state.getInitial(), state.getQ(), owner,
-                                    owned, ownedBindings)))
-    return failure();
-  return detail::verifyClosedStateInitializer(owned, state.getInitial(),
-                                               ownedBindings, operation,
-                                               /*budget=*/nullptr);
 }
 
 LogicalResult verifyLogicalStateUpdateBinding(

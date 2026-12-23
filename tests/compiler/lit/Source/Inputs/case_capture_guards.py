@@ -152,7 +152,7 @@ def mutate(captured, target, field, replacement):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("repo", "source-compiler", "optimizer", "scratch"):
+    for name in ("repo", "source-compiler", "linker", "scratch"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     repo, root = Path(args.repo).resolve(), Path(args.scratch).resolve()
@@ -212,9 +212,9 @@ def main():
                 "--path",
                 "control.py",
                 "--body-out",
-                out / "control.ac",
+                out / "control.acir",
                 "--interface-out",
-                out / "control.interface.ac",
+                out / "control.interface.acir",
                 "--deps-out",
                 out / "consumed.json",
             ],
@@ -225,14 +225,15 @@ def main():
     preimage.write_text(_emit_source_transport(captured))
     compile_capture(preimage, root / "control-unit", 0)
     # Source-unit owns source lowering. Independently exercise its emitted body
-    # through the registered interface extraction verification entrance.
+    # through the native body-derived Source ACIR interface check.
     run(
         [
-            args.optimizer,
-            root / "control-unit/control.ac",
-            "--ac-extract-source-interface",
-            "-o",
-            root / "control.extracted.ac",
+            args.linker,
+            "--verify-only",
+            "--body",
+            root / "control-unit/control.acir",
+            "--header",
+            root / "control-unit/control.interface.acir",
         ],
         0,
     )
@@ -280,15 +281,15 @@ def main():
         "source_bytes_sha256": digest(path),
         "preimage_capture_sha256": digest(preimage),
         "base_compile_exit_status": 0,
-        "base_lowered_body_interface_extraction_exit_status": 0,
+        "base_sac_pair_verification_exit_status": 0,
         "compiler_sha256": digest(args.source_compiler),
-        "optimizer_sha256": digest(args.optimizer),
+        "linker_sha256": digest(args.linker),
         "cases": outcomes,
         "source_shape_diagnostic_scope": "capture operation; pattern arity diagnostics retain owning original source site",
     }
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(
-        f"PASS: valid native compile/lower + interface extraction controls; {len(outcomes)} malformed guards with fresh/replacement protection"
+        f"PASS: valid native compile/lower + Source ACIR pair verification; {len(outcomes)} malformed guards with fresh/replacement protection"
     )  # noqa: T201 - standalone gate summary
 
 

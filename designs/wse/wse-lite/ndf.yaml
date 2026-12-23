@@ -1,0 +1,11 @@
+format_version: "0.2"
+project: wse-lite
+roots:
+  - spec/README.md
+id_prefixes: [WSE]
+domains: [behavior, verification]
+policies: {}
+dependencies:
+  ndf:
+    path: .pycircuit_out/ndf
+    graph: false

@@ -4,6 +4,13 @@ add_library(pyc6_runtime STATIC
   system_runner.cpp
 )
 add_library(pycircuit::pyc6_runtime ALIAS pyc6_runtime)
+option(PYC_GFSIM_TWO_STATE "Build the experimental binary-only GFSIM profile" OFF)
+option(PYC_GFSIM_SINGLE_EDGE "Build the experimental rising-edge GFSIM profile" OFF)
+foreach(profile PYC_GFSIM_TWO_STATE PYC_GFSIM_SINGLE_EDGE)
+  if(${profile})
+    target_compile_definitions(pyc6_runtime PUBLIC "${profile}=1")
+  endif()
+endforeach()
 find_package(Threads REQUIRED)
 target_link_libraries(pyc6_runtime PUBLIC Threads::Threads)
 target_include_directories(pyc6_runtime PUBLIC

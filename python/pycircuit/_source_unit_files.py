@@ -80,8 +80,11 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
     value = _read_strict_json(path / "unit.json", purpose="receipt")
     if type(value) is not dict or set(value) != {"kind", "source", "files"}:
         raise _PublicationError("source-unit receipt fields are not closed")
-    if value["kind"] != "pycircuit-source-unit":
-        raise _PublicationError("source-unit receipt kind is invalid")
+    kind = value["kind"]
+    if kind != "pycircuit-acir-unit":
+        raise _PublicationError(
+            "source-unit receipt kind is invalid; recompile the source with pycircuit compile"
+        )
     source = value["source"]
     files = value["files"]
     if type(source) is not dict or set(source) != {"package", "path"}:
@@ -97,8 +100,8 @@ def _receipt(path: Path, owner: Mapping[str, object]) -> _SourceUnitReceipt:
     assert type(source_path) is str and type(package) is str
     stem = Path(source_path).stem
     expected_files = {
-        "body": f"{stem}.ac",
-        "interface": f"{stem}.interface.ac",
+        "body": f"{stem}.acir",
+        "interface": f"{stem}.interface.acir",
         "depfile": f"{stem}.d",
     }
     if files != expected_files:
@@ -311,8 +314,11 @@ def _receipt_owner(destination: str | Path) -> dict[str, object]:
     value = _read_strict_json(Path(destination) / "unit.json", purpose="receipt")
     if type(value) is not dict or set(value) != {"kind", "source", "files"}:
         raise _PublicationError("source-unit receipt fields are not closed")
-    if value["kind"] != "pycircuit-source-unit":
-        raise _PublicationError("source-unit receipt kind is invalid")
+    kind = value["kind"]
+    if kind != "pycircuit-acir-unit":
+        raise _PublicationError(
+            "source-unit receipt kind is invalid; recompile the source with pycircuit compile"
+        )
     source = value["source"]
     if type(source) is not dict or set(source) != {"package", "path"}:
         raise _PublicationError("source-unit receipt source fields are not closed")

@@ -1,0 +1,242 @@
+{
+  "pes": [
+    {
+      "core_id": 0,
+      "pe_id": 0,
+      "instructions": [
+        {
+          "op": "TLOAD",
+          "addr": 0,
+          "stride": 64,
+          "shape": [
+            16,
+            16
+          ],
+          "dtype": "fp32",
+          "outputs": [
+            {
+              "memory_space": "LocalTileReg",
+              "id": 0,
+              "role": "Left"
+            }
+          ]
+        },
+        {
+          "op": "TLOAD",
+          "addr": 1024,
+          "stride": 64,
+          "shape": [
+            16,
+            16
+          ],
+          "dtype": "fp32",
+          "pe_mask": 8,
+          "outputs": [
+            {
+              "memory_space": "SharedTileReg",
+              "id": 0,
+              "version": 1,
+              "role": "Right"
+            }
+          ]
+        },
+        {
+          "op": "TMATMUL",
+          "lhs": "L0",
+          "inputs": [
+            {
+              "memory_space": "SharedTileReg",
+              "id": 0,
+              "version": 1
+            }
+          ],
+          "dst": "L1",
+          "shape": [
+            16,
+            16,
+            16
+          ],
+          "dtype": "fp32"
+        },
+        {
+          "op": "TSTORE",
+          "src": "L1",
+          "addr": 2048,
+          "bytes": 1024
+        },
+        {
+          "op": "DMA_PUT",
+          "request_id": 4,
+          "dst_core": 8,
+          "src_offset": 2048,
+          "dst_offset": 4096,
+          "row_bytes": 1024,
+          "rows": 1,
+          "notify_offset": 4,
+          "notify_value": 1
+        },
+        {
+          "op": "WAIT_EVENT",
+          "request_id": 4
+        },
+        {
+          "op": "RELEASE_EVENT",
+          "request_id": 4
+        }
+      ]
+    },
+    {
+      "core_id": 0,
+      "pe_id": 1,
+      "instructions": [
+        {
+          "op": "TLOAD",
+          "dst": "L0",
+          "addr": 3072,
+          "bytes": 1024
+        },
+        {
+          "op": "TDUP",
+          "dst": "L1",
+          "scalar": 0,
+          "shape": [
+            16,
+            16
+          ],
+          "dtype": "fp32"
+        },
+        {
+          "op": "TMATMUL_ACC",
+          "acc": "L1",
+          "lhs": "L0",
+          "inputs": [
+            {
+              "memory_space": "SharedTileReg",
+              "id": 0,
+              "version": 1
+            }
+          ],
+          "dst": "L2",
+          "shape": [
+            16,
+            16,
+            16
+          ],
+          "dtype": "fp32"
+        },
+        {
+          "op": "TSTORE",
+          "src": "L2",
+          "addr": 4096,
+          "bytes": 1024
+        }
+      ]
+    },
+    {
+      "core_id": 0,
+      "pe_id": 2,
+      "instructions": [
+        {
+          "op": "TLOAD",
+          "dst": "L0",
+          "addr": 5120,
+          "bytes": 1024
+        },
+        {
+          "op": "TLOAD",
+          "dst": "L1",
+          "addr": 6144,
+          "bytes": 1024
+        },
+        {
+          "op": "TADD",
+          "dst": "L2",
+          "lhs": "L0",
+          "rhs": "L1"
+        },
+        {
+          "op": "TSUB",
+          "dst": "L3",
+          "lhs": "L0",
+          "rhs": "L1"
+        },
+        {
+          "op": "TMAX",
+          "dst": "L4",
+          "lhs": "L2",
+          "rhs": "L3"
+        },
+        {
+          "op": "TSTORE",
+          "src": "L4",
+          "addr": 7168,
+          "bytes": 1024
+        }
+      ]
+    },
+    {
+      "core_id": 0,
+      "pe_id": 3,
+      "instructions": [
+        {
+          "op": "TLOAD",
+          "dst": "L0",
+          "addr": 8192,
+          "bytes": 1024
+        },
+        {
+          "op": "TMOV",
+          "dst": "L1",
+          "src": "L0"
+        },
+        {
+          "op": "TADDS",
+          "dst": "L2",
+          "src": "L1",
+          "scalar": 1.5
+        },
+        {
+          "op": "TMUL",
+          "dst": "L3",
+          "lhs": "L2",
+          "rhs": "L0"
+        },
+        {
+          "op": "TSTORE",
+          "src": "L3",
+          "addr": 9216,
+          "bytes": 1024
+        }
+      ]
+    },
+    {
+      "core_id": 8,
+      "pe_id": 0,
+      "instructions": [
+        {
+          "op": "WAIT_FLAG",
+          "offset": 4,
+          "value": 1
+        },
+        {
+          "op": "TLOAD",
+          "dst": "L0",
+          "addr": 4096,
+          "bytes": 1024
+        },
+        {
+          "op": "TADDS",
+          "dst": "L1",
+          "src": "L0",
+          "scalar": -1.5
+        },
+        {
+          "op": "TSTORE",
+          "src": "L1",
+          "addr": 5120,
+          "bytes": 1024
+        }
+      ]
+    }
+  ]
+}

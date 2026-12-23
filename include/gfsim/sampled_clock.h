@@ -10,6 +10,19 @@ enum class RegisterEdge { Posedge, Negedge };
 enum class RegisterResetKind { None, Sync, Async };
 enum class RegisterResetPolarity { High, Low };
 
+// The experimental replay profile treats each asserted clock sample as one
+// rising edge. Normal sampled clocks still require a low-to-high transition.
+inline constexpr bool singleEdgeSamples =
+#if defined(PYC_GFSIM_SINGLE_EDGE)
+    true;
+#else
+    false;
+#endif
+
+inline constexpr bool sampledRisingEdge(bool previous, bool next) noexcept {
+  return next && (singleEdgeSamples || !previous);
+}
+
 // Root-owned interpretation shared by sampled checks and primitive inputs.
 // Checking knownness first makes hidden value bits under X/Z irrelevant.
 inline FourState<1>
@@ -49,7 +62,8 @@ inline SampledClockEvaluation evaluateSampledClock(
     return {previous, false, false, SampledClockFault::UnknownClock};
   const bool next = clock.value().toBool();
   const bool selectedEdge =
-      edge == RegisterEdge::Posedge ? (!previous && next) : (previous && !next);
+      edge == RegisterEdge::Posedge ? sampledRisingEdge(previous, next)
+                                    : previous && !next;
   if (resetKind == RegisterResetKind::None)
     return {next, selectedEdge, false, SampledClockFault::None};
   if (!selectedEdge && resetKind != RegisterResetKind::Async)

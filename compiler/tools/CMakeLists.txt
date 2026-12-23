@@ -15,9 +15,9 @@ target_link_libraries(pycircuit-link PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
-  GFIRValidation
   HWIRValidation
   GFIRDialect
+  GFIRStructured
   ACIRSourceCompiler
   MLIRArithDialect
   MLIRFuncDialect
@@ -45,13 +45,11 @@ target_link_libraries(pycircuit-opt PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
-  GFIRValidation
   HWIRValidation
   GFIRDialect
-  ACIRToGFIR
+  GFIRStructured
   GFIRToHWIR
   ACIRSourceCompiler
-  ACIRTransforms
   MLIRArithDialect
   MLIRFuncDialect
   MLIROptLib

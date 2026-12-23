@@ -6,6 +6,7 @@
 namespace acir::ac::detail {
 
 mlir::LogicalResult verifyLexicalPath(mlir::ArrayAttr path, EmitError error);
+// A compact namespace site retains the AST path and may omit its source span.
 mlir::LogicalResult
 verifyNamespaceSite(mlir::DictionaryAttr site, EmitError error,
                     mlir::DictionaryAttr expectedOwner = {});

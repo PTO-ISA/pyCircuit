@@ -166,7 +166,9 @@ protected:
     unsigned resultWidth = width(value, analysis);
     auto *op = value.getDefiningOp();
     if (auto c = mlir::dyn_cast_or_null<ac::BitsConstantOp>(op))
-      return constant(c.getValue()).zextOrTrunc(resultWidth);
+      return llvm::APSInt(ac::directBitsConstantInteger(c.getValue())
+                              .getCanonicalValue())
+          .zextOrTrunc(resultWidth);
     if (auto resize = mlir::dyn_cast_or_null<ac::BitsResizeOp>(op)) {
       EXPECT_EQ(resize.getMode(), "zext");
       return evaluate(resize.getInput(), inputValue, sample, analysis)

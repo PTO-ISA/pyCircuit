@@ -16,7 +16,6 @@ class StringRef;
 namespace acir::ac {
 
 class HardwareAnalysis;
-class SourceStateOp;
 struct HardwareBindings;
 
 namespace detail {
@@ -69,12 +68,6 @@ mlir::LogicalResult verifyLogicalStateDeclarationBinding(
     const HardwareAnalysis *analysis = nullptr,
     const HardwareBindings *bindings = nullptr,
     detail::SourceCheckBudget *budget = nullptr);
-
-/// Source-side bound verification of one source ac.state declaration:
-/// the shared declaration-bound sequence plus the closed static
-/// initializer. The routed pairing belongs to the GFIR declaration
-/// binding above (B1-boundary.md).
-mlir::LogicalResult verifyLogicalStateSourceBinding(SourceStateOp state);
 
 /// Full routed-bound verification of one update binding: structural
 /// contract, direct module-graph placement in a versioned routed package,

@@ -7,16 +7,16 @@ module routed_zero_commit;
   reg [7:0] count, progress, sibling;
   reg [2:0] histories;
   function automatic [2:0] history;
-    history = {`R.@PEER@.@COUNT@.managed.clock_current,
-               `R.@WORKER@.@PROGRESS@.managed.clock_current,
+    history = {`R.@COUNT@.managed.clock_current,
+               `R.@PROGRESS@.managed.clock_current,
                `R.@SIBLING@.managed.clock_current};
   endfunction
   // Epoch two starts after low and rising successful samples. The following
   // low Work fails its assertion and must preserve all three storage owners.
   initial begin
     wait (pycircuit_sim.pyc_epoch == 2);
-    count = `R.@PEER@.@COUNT@.q_current;
-    progress = `R.@WORKER@.@PROGRESS@.q_current;
+    count = `R.@COUNT@.q_current;
+    progress = `R.@PROGRESS@.q_current;
     sibling = `R.@SIBLING@.q_current;
     histories = history();
     if (count !== 8'd16 || progress !== 8'd1 || sibling !== 8'd34 || histories !== 3'b111)
@@ -41,8 +41,8 @@ module routed_zero_commit;
   end
   final begin
     if (captured !== 1 || attributed !== 1 || pycircuit_sim.pyc_epoch !== 2 ||
-        `R.@PEER@.@COUNT@.q_current !== count ||
-        `R.@WORKER@.@PROGRESS@.q_current !== progress ||
+        `R.@COUNT@.q_current !== count ||
+        `R.@PROGRESS@.q_current !== progress ||
         `R.@SIBLING@.q_current !== sibling || history() !== histories)
       $display("ROUTED_ZERO_COMMIT_FAIL");
     else begin

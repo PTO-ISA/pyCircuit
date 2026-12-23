@@ -43,6 +43,7 @@ def cmake_case(tmp_path: Path):
         "pycircuit-source-unit",
         "pycircuit-link",
         "pycircuit-emit",
+        "pycircuit-opt",
     ):
         (toolchain / "bin" / name).write_text("inert configure-time placeholder\n")
     for name in ("model.py", "bench.py", "driver.cpp"):
@@ -155,7 +156,9 @@ def test_generated_system_runner_has_no_authored_module_oracle(cmake_case):
     _, build, configure, tools = cmake_case
     result = configure(system_args="", authored_driver=False)
     assert result.returncode == 0, result.stderr
-    assert str(build / "cpp/simulation_main.cpp") in (build / "build.ninja").read_text()
+    rules = (build / "build.ninja").read_text()
+    assert f"-S {build / 'cpp'} -B {build / 'generated-runner'}" in rules
+    assert "--target pycircuit_sim" in rules
     result = subprocess.run(
         [tools["ctest"], "--test-dir", str(build), "--show-only=json-v1"],
         capture_output=True,

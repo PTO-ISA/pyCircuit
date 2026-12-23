@@ -17,6 +17,3 @@ def ExerciseModuleLoop():  # noqa: N802
     @ac.rule
     def tick() -> None:
         enable = not enable
-
-    observe()
-    tick()

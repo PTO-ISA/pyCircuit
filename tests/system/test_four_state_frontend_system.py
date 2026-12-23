@@ -62,13 +62,34 @@ def _link(
     reset: str | None = None,
     replace: bool = False,
 ):
-    arguments = ["link", *(str(unit) for unit in units), "--top", top]
+    graph = output.with_suffix(".gfir")
+    arguments = [
+        "link",
+        "--target",
+        "gfir",
+        *(str(unit) for unit in units),
+        "--top",
+        top,
+    ]
     if reset is not None:
         arguments += ["--reset-semantics", reset]
-    arguments += ["-o", str(output)]
+    arguments += ["-o", str(graph)]
     if replace:
         arguments.append("--replace")
-    return _cli(*arguments)
+    saved = _cli(*arguments)
+    if saved.returncode:
+        return saved
+    refine = ["link", "--from-gfir", str(graph), "--target", "final", "-o", str(output)]
+    if replace:
+        refine.append("--replace")
+    return _cli(*refine)
+
+
+def _assert_verification_only(unit: Path, top: str, final: Path) -> None:
+    rejected = _link((unit,), top, final)
+    assert rejected.returncode != 0
+    assert "verification-only" in rejected.stderr
+    assert not final.exists()
 
 
 @pytest.mark.parametrize("width", sorted(PATTERNS))
@@ -194,6 +215,7 @@ def Narrow() -> ac.u1: return ac.four_state('xz')[:1]
     )
     for name in ("Extend", "Narrow"):
         _ok(_link((unit,), "checks.widths." + name, tmp_path / (name + ".ac")))
+    assert 'pattern = "000xz"' in (tmp_path / "Extend.ac").read_text()
 
     root, path = _source(
         tmp_path,
@@ -222,7 +244,26 @@ def Top(value: ac.bits[4]) -> ac.bits[4]:
             ac.log('info', 'exact', same)
         assert known or not known
     return value
+
+@ac.system(samples=((1, 0),))
+def Scenario():
+    value = Top(ac.four_state('10xz'))
+    @ac.rule
+    def verify_output():
+        assert ac.case_eq(value, ac.four_state('10xz'))
 """
+
+
+def _assert_diagnostic_log(final: Path, tmp_path: Path, event: str) -> None:
+    logs = []
+    for target in ("cpp", "verilog"):
+        runner = _generated_system(final, tmp_path, target)
+        rows = _records(_ok(_run([str(runner)])))
+        log = [row for row in rows if row["kind"] == "log"]
+        assert len(log) == 1 and log[0]["spec"]["event"] == event
+        assert log[0]["values"] == [{"kind": "bool", "value": True}]
+        logs.append(log)
+    assert logs[0] == logs[1]
 
 
 def test_case_eq_and_is_known_diagnostic_alias_helper_and_control_allowed(
@@ -230,7 +271,8 @@ def test_case_eq_and_is_known_diagnostic_alias_helper_and_control_allowed(
 ) -> None:
     unit = _published(tmp_path, "diagnostic", DIAGNOSTIC)
     final = tmp_path / "diagnostic.ac"
-    _ok(_link((unit,), "checks.diagnostic.Top", final))
+    _ok(_link((unit,), "checks.diagnostic.Scenario", final))
+    _assert_diagnostic_log(final, tmp_path, "exact")
 
 
 def test_verification_helper_struct_is_field_sensitive_and_assert_allows_write(
@@ -256,10 +298,18 @@ def Top(value: ac.bits[4]) -> ac.bits[4]:
         ac.log('info', 'known', result.observed)
         saved = result.payload
     return result.payload
+
+@ac.system(samples=((1, 0),))
+def Scenario():
+    payload = Top(ac.four_state('1011'))
+    @ac.rule
+    def verify_output():
+        assert ac.case_eq(payload, ac.four_state('1011'))
 """,
     )
     final = tmp_path / "field-sensitive.ac"
-    _ok(_link((unit,), "checks.field_sensitive.Top", final))
+    _ok(_link((unit,), "checks.field_sensitive.Scenario", final))
+    _assert_diagnostic_log(final, tmp_path, "known")
 
 
 def test_verification_helper_observer_field_cannot_escape_as_output(
@@ -280,9 +330,9 @@ def Top(value: ac.bits[4]) -> ac.u1:
     return inspect(value).observed
 """,
     )
-    result = _compile(root, path.name, tmp_path / "unit")
-    assert result.returncode != 0
-    assert "verification" in result.stderr or "diagnostic" in result.stderr
+    unit = tmp_path / "unit"
+    _ok(_compile(root, path.name, unit))
+    _assert_verification_only(unit, "checks.field_escape.Top", tmp_path / "escape.ac")
 
 
 FUNCTIONAL_ESCAPES = {
@@ -330,9 +380,9 @@ def Top(value: ac.bits[4]) -> {result}:
 {setup}    {body}
 """
     root, path = _source(tmp_path, "escape", source)
-    outcome = _compile(root, path.name, tmp_path / "unit")
-    assert outcome.returncode != 0
-    assert "verification" in outcome.stderr or "diagnostic" in outcome.stderr
+    unit = tmp_path / "unit"
+    _ok(_compile(root, path.name, unit))
+    _assert_verification_only(unit, "checks.escape.Top", tmp_path / "escape.ac")
 
 
 def test_knownness_does_not_become_integer_static_proof(tmp_path: Path) -> None:

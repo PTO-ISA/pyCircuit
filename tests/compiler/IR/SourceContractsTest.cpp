@@ -1,13 +1,17 @@
+#include "Compiler/LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/ACIRAttributes.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 
 #include "mlir/AsmParser/AsmParser.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/SmallVector.h"
@@ -389,6 +393,62 @@ TEST(SiteContractTest, NonDictionaryPathElementEmitsADiagnostic) {
   EXPECT_TRUE(mlir::failed(detail::verifySite(invalid, emitError)));
   EXPECT_NE(diagnostic.find("Site"), std::string::npos) << diagnostic;
   EXPECT_NE(diagnostic.find("DictionaryAttr"), std::string::npos) << diagnostic;
+}
+
+TEST(SourceLiteralPayloadTest, FailedPlanGrowthPreservesConstructorOperands) {
+  mlir::MLIRContext context;
+  context.loadDialect<ACIRDialect, mlir::func::FuncDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(
+      R"ir(
+!word = !ac.bits<8>
+!packet = !ac.struct<"Packet">
+module {
+  ac.struct "Packet" fields [
+    {name = "first", type = !word}, {name = "second", type = !word},
+    {name = "third", type = !word}
+  ]
+  func.func @pack() -> !packet {
+    %a = "ac.bits.constant"() <{value = #ac.math_int<7>}> : () -> !word
+    %b = "ac.bits.constant"() <{value = #ac.math_int<7>}> : () -> !word
+    %c = "ac.bits.constant"() <{value = #ac.math_int<7>}> : () -> !word
+    %result = ac.struct.create(%a, %b, %c) : (!word, !word, !word) -> !packet
+    return %result : !packet
+  }
+}
+)ir",
+      &context);
+  ASSERT_TRUE(module);
+  auto function = *module->getOps<mlir::func::FuncOp>().begin();
+  auto &block = function.getBody().front();
+  auto print = [&] {
+    std::string assembly;
+    llvm::raw_string_ostream stream(assembly);
+    module->print(stream);
+    return assembly;
+  };
+  const std::string before = print();
+  auto control = compiler::detail::planLiteralPayloadConstants(
+      block, [](uint64_t, uint64_t) { return mlir::success(); });
+  ASSERT_TRUE(mlir::succeeded(control));
+  ASSERT_EQ(control->size(), 2u);
+
+  constexpr uint64_t elementBytes =
+      sizeof(compiler::detail::LiteralPayloadPlan::value_type);
+  uint64_t available = 2 * elementBytes + 1;
+  unsigned growthPayments = 0;
+  auto rejected = compiler::detail::planLiteralPayloadConstants(
+      block, [&](uint64_t, uint64_t bytes) {
+        if (bytes != elementBytes && bytes != 2 * elementBytes)
+          return mlir::success();
+        ++growthPayments;
+        if (bytes > available)
+          return mlir::failure();
+        available -= bytes;
+        return mlir::success();
+      });
+  EXPECT_TRUE(mlir::failed(rejected));
+  EXPECT_EQ(growthPayments, 2u);
+  EXPECT_EQ(print(), before);
 }
 
 } // namespace

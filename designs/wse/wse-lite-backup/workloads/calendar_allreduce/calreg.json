@@ -1,0 +1,214 @@
+{
+  "loads": [
+    {
+      "first_round": 1,
+      "schedules": [
+        {
+          "opcode": 2,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 44,
+          "windows": [
+            {
+              "node": 0,
+              "start": 10,
+              "duration": 5,
+              "source": 1,
+              "ports": 4
+            },
+            {
+              "node": 0,
+              "start": 17,
+              "duration": 5,
+              "source": 2,
+              "ports": 4
+            },
+            {
+              "node": 0,
+              "start": 26,
+              "duration": 5,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 1,
+              "start": 9,
+              "duration": 5,
+              "source": 1,
+              "ports": 1
+            },
+            {
+              "node": 1,
+              "start": 16,
+              "duration": 5,
+              "source": 2,
+              "ports": 4
+            },
+            {
+              "node": 1,
+              "start": 25,
+              "duration": 5,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 2,
+              "start": 10,
+              "duration": 5,
+              "source": 3,
+              "ports": 4
+            },
+            {
+              "node": 2,
+              "start": 15,
+              "duration": 5,
+              "source": 2,
+              "ports": 1
+            },
+            {
+              "node": 2,
+              "start": 24,
+              "duration": 5,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 3,
+              "start": 9,
+              "duration": 5,
+              "source": 3,
+              "ports": 1
+            },
+            {
+              "node": 3,
+              "start": 23,
+              "duration": 5,
+              "source": 4,
+              "ports": 4
+            },
+            {
+              "node": 4,
+              "start": 10,
+              "duration": 5,
+              "source": 5,
+              "ports": 4
+            },
+            {
+              "node": 4,
+              "start": 17,
+              "duration": 5,
+              "source": 6,
+              "ports": 4
+            },
+            {
+              "node": 4,
+              "start": 22,
+              "duration": 5,
+              "source": 4,
+              "ports": 1
+            },
+            {
+              "node": 5,
+              "start": 9,
+              "duration": 5,
+              "source": 5,
+              "ports": 1
+            },
+            {
+              "node": 5,
+              "start": 16,
+              "duration": 5,
+              "source": 6,
+              "ports": 4
+            },
+            {
+              "node": 6,
+              "start": 10,
+              "duration": 5,
+              "source": 7,
+              "ports": 4
+            },
+            {
+              "node": 6,
+              "start": 15,
+              "duration": 5,
+              "source": 6,
+              "ports": 1
+            },
+            {
+              "node": 7,
+              "start": 9,
+              "duration": 5,
+              "source": 7,
+              "ports": 1
+            }
+          ]
+        },
+        {
+          "opcode": 1,
+          "members": "0xff",
+          "arm": 8,
+          "deadline": 29,
+          "windows": [
+            {
+              "node": 0,
+              "start": 9,
+              "duration": 5,
+              "source": 0,
+              "ports": 1
+            },
+            {
+              "node": 1,
+              "start": 10,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 2,
+              "start": 11,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 3,
+              "start": 12,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 4,
+              "start": 13,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 5,
+              "start": 14,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 6,
+              "start": 15,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 7,
+              "start": 16,
+              "duration": 5,
+              "source": 0,
+              "ports": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,9 @@
 # Selected Module entry boundaries
 
+This page records the legacy routed entry-wrapper format. The current
+[Structured compiler](compiler-pipeline.md) specializes the selected root and
+exports its logical name and ports from final HWIR.
+
 A Module whose hierarchy contains parameterized state can serve both as the
 selected public top and as a child of another retained closed Module. Those
 occurrences may use different actual parameters. A declaration-local callback

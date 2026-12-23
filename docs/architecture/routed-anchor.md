@@ -1,5 +1,8 @@
 # Routed ACIR anchor
 
+This page records the retired Source ACIR and Routed GFIR compiler. For the
+current SDK, see the [Structured compiler pipeline](compiler-pipeline.md).
+
 The native compiler has a verified boundary between source transactions and
 physical storage refinement. Both stages use ACIR and the existing module graph.
 Public link produces hardware final by default, and both current emitters consume

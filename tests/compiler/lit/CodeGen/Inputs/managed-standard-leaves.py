@@ -109,8 +109,8 @@ def main():
         cases.append({"case": name, "engine": "Icarus", "four_state": True})
         if width == 13 and not structured:
             for argument, diagnostic in (
-                ("BAD_AUTONOMOUS_RESET", "reset must be known"),
-                ("BAD_AUTONOMOUS_ENABLE", "enable must be known"),
+                ("BAD_AUTONOMOUS_RESET", "unknown control at register event"),
+                ("BAD_AUTONOMOUS_ENABLE", "unknown control at register event"),
             ):
                 run(
                     [args.vvp, executable, "+" + argument],

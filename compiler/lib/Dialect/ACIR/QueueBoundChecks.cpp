@@ -1,8 +1,4 @@
-// Staged queue configuration and instance checks (B2 step-2 design r3
-// ACIRQueueOps row): the definitions moved from the operations TU so the
-// archive below the analysis layer carries only the retired-op rejections
-// and grammar. Reached from InstanceOp payload contracts (until the r9 §5
-// instance reroute), the resolved dispatch and the staged plan walks.
+// Configuration and bound payload checks for canonical FIFO instances.
 #include "ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Interfaces/LogicalStateInterfaces.h"
@@ -56,7 +52,7 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
   std::function<LogicalResult(Type)> syntax;
   syntax = [&](Type type) -> LogicalResult {
     if (auto bits = dyn_cast<BitsType>(type))
-      return BitsType::verify(error, bits.getWidth());
+      return BitsType::verify(error, bits.getWidthSpec());
     if (auto table = dyn_cast<TableType>(type)) {
       if (failed(TableType::verify(error, table.getShape(),
                                    table.getElementType())))
@@ -172,10 +168,10 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
       return (requireResolved || shapeClosed) && *elementClosed;
     }
     if (auto bits = dyn_cast<BitsType>(*resolved)) {
-      if (failed(StaticExprAttr::verify(error, bits.getWidth().getTree())))
+      if (failed(BitsType::verify(error, bits.getWidthSpec())))
         return failure();
       if (!requireResolved &&
-          !analysis.isStaticEvaluable(bits.getWidth(), bindings))
+          !analysis.isStaticEvaluable(bits.getWidthSpec(), bindings))
         return false;
     }
     if (failed(analysis.getPackedWidth(*resolved, bindings, queue)))
@@ -291,7 +287,7 @@ FailureOr<ResolvedQueueConfig> checkQueue(const HardwareAnalysis &analysis,
     return error() << "queue requires a nonempty instance_name";
   for (Operation &other : owner.getBody().front())
     if (&other != queue.getOperation() &&
-        (isa<SourceStateOp, InstanceOp, CollectionOp, QueueOp>(other) ||
+        (isa<InstanceOp, CollectionOp>(other) ||
          isa<acir::LogicalStateOpInterface>(other)) &&
         other.getAttrOfType<StringAttr>("instance_name") == instanceName)
       return error() << "instance_name must be unique within parent";

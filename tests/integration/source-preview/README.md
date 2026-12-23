@@ -1,20 +1,21 @@
-# source preview from-source preview fixture
+# Source preview fixture
 
-`src/design_top.py` is the reusable hardware design. `counter.py` is compiled
-as its own source unit and instantiated twice; `types.py` is a separate
-declaration unit. The normal design has no `@system`, self receiver, stimulus,
-checker, clock loop, or hand-written model runner.
+`design_top.py` defines a closed System that instances the reusable Counter
+module twice. The three Python files publish separate Structured Source Units,
+including the declaration-only `types.py` owner. CMake saves and verifies a
+GFIR package, reloads it to publish final HWIR, then emits C++ and
+Verilog from the same final snapshot. Each runner uses the installed Runtime
+package.
 
-The `hold_top.py`, `zero_rule_top.py`, and `failure_top.py` roots are focused
-runner contract cases. They exercise registered hold, zero-rule quiescence,
-and a source invariant failure after one committed step. `configs/` contains
-finite canonical configurations. `oracle.py` is independent of the runner and owns
-the expected values, epoch/status checks, and strict JSONL completion checks.
-
-This is a source-tree preview fixture. It does not claim a released C ABI,
-installed SDK, or production-compatible generated C++ class ABI.
+`hold_top.py`, `zero_rule_top.py`, and `failure_top.py` exercise registered
+hold, an empty System on a finite clock schedule, and a source assertion
+failure following a successful state update. The independent `oracle.py`
+checks the observation values, epoch sequence, and JSONL completion.
 
 ## Reproduce the workflow
 
-See the [complete build, run and validation recipe](../../../docs/development/source-unit-workflow.md).
-It builds this checked-in project without pytest generating any model or runner.
+Configure and build this checked-in CMake project with
+`PYCIRCUIT_RUNTIME_PREFIX` pointing to a pyCircuit installation. Run the
+generated executables in `model-cpp/bin` and `model-verilog/bin` with
+`--cycles 3` and `+cycles=3`, respectively. Save the JSONL events from each
+runner and pass both filenames to `oracle.py`.

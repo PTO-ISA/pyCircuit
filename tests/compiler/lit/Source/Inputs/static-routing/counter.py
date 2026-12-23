@@ -5,7 +5,7 @@ import pycircuit as ac
 
 
 @ac.module
-def Counter():
+def Counter() -> None:
     count: ac.u8 = 13
     payload: ac.u8 = ac.four_state("10xz0011")
 

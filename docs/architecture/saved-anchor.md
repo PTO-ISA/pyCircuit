@@ -1,5 +1,15 @@
 # Saved routed anchors
 
+## Legacy artifact migration
+
+This page records the retired Routed GFIR format. Current tools publish and
+read [GFIR](../development/source-unit-workflow.md#publishing-final-hwir-from-acir).
+When Python is available, compile the sources again to ACIR and link them with
+the current SDK. When only a routed anchor survives, use the SDK that created
+it in a separate environment to verify the saved directory and refine it to
+final HWIR. Current backends can read a final package if it passes their
+hardware verifier. The commands below apply to the legacy SDK.
+
 A saved anchor is a self-contained, configuration-bound routed graph. It can be
 verified or refined after the Python sources and original source units have been
 removed. Reload reads the saved definitions; it does not capture Python, resolve

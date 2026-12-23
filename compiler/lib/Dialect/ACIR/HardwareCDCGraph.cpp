@@ -30,29 +30,28 @@ class Equations {
   StaticExprAttr literal(uint64_t n) {
     if (failed(budget.debit(128, circuit.source)))
       valid = false;
-    auto provenance = bit.getWidth().getTree();
     auto number = MathIntAttr::get(b.getContext(),
                                    llvm::APSInt(llvm::APInt(64, n), true));
-    return StaticExprAttr::get(
-        b.getContext(),
-        b.getDictionaryAttr(
-            {b.getNamedAttr("kind", b.getStringAttr("literal")),
-             b.getNamedAttr(
-                 "value",
-                 b.getDictionaryAttr(
-                     {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                      b.getNamedAttr("value", number)})),
-             b.getNamedAttr("origin", circuit.source->getAttr("occurrence")),
-             b.getNamedAttr("location", provenance.get("location"))}));
+    NamedAttrList tree;
+    tree.set("kind", b.getStringAttr("literal"));
+    tree.set("value", b.getDictionaryAttr(
+                          {b.getNamedAttr("kind", b.getStringAttr("integer")),
+                           b.getNamedAttr("value", number)}));
+    return withProvenance(tree);
+  }
+  StaticExprAttr withProvenance(NamedAttrList &tree) {
+    tree.set("origin", circuit.source->getAttr("occurrence"));
+    if (auto width = dyn_cast<StaticExprAttr>(bit.getWidthSpec()))
+      if (auto location = width.getTree().get("location"))
+        tree.set("location", location);
+    return StaticExprAttr::get(b.getContext(), tree.getDictionary(b.getContext()));
   }
   StaticExprAttr expression(StringRef kind, ArrayRef<NamedAttribute> fields) {
     if (failed(budget.debit(128 + 32 * fields.size(), circuit.source)))
       valid = false;
     NamedAttrList tree(fields);
     tree.set("kind", b.getStringAttr(kind));
-    tree.set("origin", circuit.source->getAttr("occurrence"));
-    tree.set("location", bit.getWidth().getTree().get("location"));
-    return StaticExprAttr::get(b.getContext(), tree.getDictionary(b.getContext()));
+    return withProvenance(tree);
   }
   StaticExprAttr arithmetic(StringRef op, StaticExprAttr lhs, StaticExprAttr rhs) {
     return expression("binary", {b.getNamedAttr("operator", b.getStringAttr(op)),
@@ -440,7 +439,8 @@ Value resolve(Ref ref, const SmallVector<Operation *, 0> &nodes,
 }
 LogicalResult verifyNodes(ArrayRef<Node> equations,
     const SmallVector<Operation *, 0> &nodes, const IRMapping &mapping,
-    Operation *source, SourceCheckBudget &budget, Block *block) {
+    Operation *source, SourceCheckBudget &budget, Block *block,
+    bool compareLocations) {
   auto reject = [&]() { return source->emitOpError("CDC component equation/region correspondence differs"); };
   if (equations.size() != nodes.size()) return reject();
   for (auto [equation, actual] : llvm::zip(equations, nodes)) {
@@ -449,7 +449,7 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
     if (actual->getName().getStringRef() != equation.operation ||
         actual->getAttrDictionary() != equation.attributes.getDictionary(source->getContext()) ||
         !llvm::equal(actual->getResultTypes(), equation.types) ||
-        actual->getLoc() != source->getLoc() ||
+        (compareLocations && actual->getLoc() != source->getLoc()) ||
         actual->getNumOperands() != equation.inputs.size() ||
         actual->getNumRegions() != (equation.body.empty() ? 0u : 1u) ||
         actual->getNumSuccessors()) return reject();
@@ -459,7 +459,8 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
       auto &body = region.front();
       if (!llvm::equal(body.getArgumentTypes(), equation.arguments)) return reject();
       for (auto argument : body.getArguments())
-        if (argument.getLoc() != source->getLoc()) return reject();
+        if (compareLocations && argument.getLoc() != source->getLoc())
+          return reject();
     }
   }
   // Storage pins may refer forward. Establish every node's complete result
@@ -472,7 +473,8 @@ LogicalResult verifyNodes(ArrayRef<Node> equations,
       auto &body = actual->getRegion(0).front();
       SmallVector<Operation *, 0> children;
       for (auto &child : body) children.push_back(&child);
-      if (failed(verifyNodes(equation.body, children, mapping, source, budget, &body)))
+      if (failed(verifyNodes(equation.body, children, mapping, source, budget,
+                             &body, compareLocations)))
         return failure();
     }
   }
@@ -525,8 +527,11 @@ LogicalResult verifyFinalHardwareCDCComponent(Operation *witness) {
   for (auto operand : witness->getOperands())
     identity.map(operand, operand);
   llvm::DenseSet<Operation *> owned(nodes.begin(), nodes.end());
-  if (failed(detail::cdc::verifyNodes(equations->nodes, nodes, identity,
-                                      witness, budget)))
+  // Standard Structured assembly omits locations. Re-parsing gives each
+  // operation its own textual location while preserving the hardware graph.
+  bool compareLocations = package->hasAttr("ac.routed_contract");
+  if (failed(detail::cdc::verifyNodes(equations->nodes, nodes, identity, witness,
+                                     budget, nullptr, compareLocations)))
     return failure();
   llvm::DenseSet<Value> exposed;
   unsigned outputBase = reg ? 4 : (independent ? 7 : 6);

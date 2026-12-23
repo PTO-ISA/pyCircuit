@@ -11,6 +11,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/STLExtras.h"
+#include <optional>
 
 using namespace mlir;
 
@@ -45,8 +46,14 @@ bool areEquivalentHardwareTypes(Type lhs, Type rhs) {
                detail::semanticAttr(rt.getShape()) &&
            areEquivalentHardwareTypes(lt.getElementType(), rt.getElementType());
   auto l = dyn_cast<ac::BitsType>(lhs), r = dyn_cast<ac::BitsType>(rhs);
-  return l && r && detail::semanticAttr(l.getWidth()) ==
-                      detail::semanticAttr(r.getWidth());
+  if (!l || !r)
+    return false;
+  auto leftWidth = l.getLiteralWidth();
+  auto rightWidth = r.getLiteralWidth();
+  if (leftWidth || rightWidth)
+    return leftWidth == rightWidth;
+  return detail::semanticAttr(l.getWidthSpec()) ==
+         detail::semanticAttr(r.getWidthSpec());
 }
 } // namespace acir::ac
 
@@ -121,7 +128,7 @@ LogicalResult verifyHardwareTypeScope(Type type, Operation *owner) {
              << "wire type parameter must belong to its declaring module";
   }
   if (auto bits = dyn_cast<BitsType>(type))
-    return verifyHardwareAttributeScope(bits.getWidth(), owner);
+    return verifyHardwareAttributeScope(bits.getWidthSpec(), owner);
   return success();
 }
 
@@ -174,21 +181,32 @@ LogicalResult verifyRoutedLogicalStatePlacement(Operation *operation) {
   return success();
 }
 
+// The optional distinguishes symbolic widths from an invalid integer literal
+// with a missing payload in programmatically constructed legacy IR.
+static std::optional<ac::MathIntAttr> getIntegerWidth(ac::BitsType bits) {
+  if (auto width = bits.getLiteralWidth())
+    return width;
+  auto expression = dyn_cast_or_null<ac::StaticExprAttr>(bits.getWidthSpec());
+  if (!expression)
+    return std::nullopt;
+  auto tree = expression.getTree();
+  auto kind = tree.getAs<StringAttr>("kind");
+  if (!kind || kind.getValue() != "literal")
+    return std::nullopt;
+  auto literal = tree.getAs<DictionaryAttr>("value");
+  auto literalKind = literal ? literal.getAs<StringAttr>("kind") : StringAttr();
+  if (!literalKind || literalKind.getValue() != "integer")
+    return std::nullopt;
+  return ac::MathIntAttr();
+}
+
 LogicalResult verifyLiteralControlWidth(Operation *site, Value control,
                                         StringRef description) {
   auto bits = dyn_cast<ac::BitsType>(control.getType());
   if (!bits)
     return site->emitOpError() << description << " requires width-one Bits";
-  auto tree = bits.getWidth().getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  if (!kind || kind.getValue() != "literal")
-    return success();
-  auto literal = tree.getAs<DictionaryAttr>("value");
-  auto literalKind = literal ? literal.getAs<StringAttr>("kind") : StringAttr();
-  if (!literalKind || literalKind.getValue() != "integer")
-    return success();
-  auto width = literal.getAs<ac::MathIntAttr>("value");
-  if (!width || llvm::APSInt(width.getCanonicalValue()) != 1)
+  if (auto width = getIntegerWidth(bits);
+      width && (!*width || (*width).getCanonicalValue() != "1"))
     return site->emitOpError() << description << " requires width-one Bits";
   return success();
 }
@@ -197,19 +215,13 @@ LogicalResult verifyLiteralWidthResolves(Operation *site, Type payload) {
   auto bits = dyn_cast<ac::BitsType>(payload);
   if (!bits)
     return success();
-  auto tree = bits.getWidth().getTree();
-  auto kind = tree.getAs<StringAttr>("kind");
-  if (!kind || kind.getValue() != "literal")
-    return success();
-  auto literal = tree.getAs<DictionaryAttr>("value");
-  auto literalKind = literal ? literal.getAs<StringAttr>("kind") : StringAttr();
-  if (!literalKind || literalKind.getValue() != "integer")
-    return success();
-  auto width = literal.getAs<ac::MathIntAttr>("value");
+  auto width = getIntegerWidth(bits);
   if (!width)
+    return success();
+  if (!*width)
     return site->emitOpError()
            << "hardware static value must be a mathematical integer";
-  llvm::APSInt value(width.getCanonicalValue());
+  llvm::APSInt value((*width).getCanonicalValue());
   if (value.isNegative() || value.isZero() || value.getActiveBits() > 64)
     return site->emitOpError()
            << "hardware static value must be positive and fit u64";

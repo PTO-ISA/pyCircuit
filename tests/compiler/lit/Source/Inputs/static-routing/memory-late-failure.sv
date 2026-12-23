@@ -1,8 +1,7 @@
 // Observe real generated Memory arrays and storage through the failed sample.
 module routed_zero_commit;
   `define R pycircuit_sim.dut.dut
-  `define M `R.@REMOTE@.@STORE@.@MEMORY@
-  `define W `R.@BRANCH@.@WORKER@
+  `define M `R.@MEMORY@
   reg captured = 0;
   reg attributed = 0;
   reg [31:0] ram, other;
@@ -17,14 +16,14 @@ module routed_zero_commit;
   endfunction
   function automatic [3:0] history;
     history = {`M.managed.clock_current, `R.@OTHER_MEMORY@.managed.clock_current,
-               `W.@PROGRESS@.managed.clock_current, `W.@HELD@.managed.clock_current};
+               `R.@PROGRESS@.managed.clock_current, `R.@HELD@.managed.clock_current};
   endfunction
   initial begin
     wait (pycircuit_sim.pyc_epoch == 2);
     ram = memory_bytes();
     other = other_bytes();
-    progress = `W.@PROGRESS@.q_current;
-    held = `W.@HELD@.q_current;
+    progress = `R.@PROGRESS@.q_current;
+    held = `R.@HELD@.q_current;
     histories = history();
     if (ram !== 32'h00000300 || other !== 32'h00000005 || progress !== 8'd1 ||
         held !== 8'b10xz0011 || histories !== 4'b1111)
@@ -46,7 +45,7 @@ module routed_zero_commit;
   final begin
     if (captured !== 1 || attributed !== 1 || pycircuit_sim.pyc_epoch !== 2 ||
         memory_bytes() !== ram || other_bytes() !== other ||
-        `W.@PROGRESS@.q_current !== progress || `W.@HELD@.q_current !== held ||
+        `R.@PROGRESS@.q_current !== progress || `R.@HELD@.q_current !== held ||
         history() !== histories)
       $display("ROUTED_ZERO_COMMIT_FAIL");
     else begin

@@ -10,7 +10,7 @@ module tb;
 `ifdef Q4_OUTPUT_VALIDITY
   wire pyc_5f5f7079635f76616c69645f6f75745f30;
 `endif
-`ifdef Q4_CHECKS
+`ifdef Q4_MANAGED
   logic [2:0] pyc_phase = 0;
   logic pyc_root_commit_ok = 0;
   wire pyc_check_complete;
@@ -22,6 +22,14 @@ module tb;
     pyc_phase=4; #1;
     pyc_root_commit_ok=1; pyc_phase=2; #1;
     pyc_phase=0; pyc_root_commit_ok=0; failed=0; #1;
+  endtask
+
+  task automatic prepare_row;
+    pyc_phase=1; #1;
+    // Freeze permission from the complete prepared error channel before Xfer.
+    pyc_root_commit_ok=(pyc_check_complete === 1'b1 &&
+                        pyc_sampling_error === 1'b0 &&
+                        pyc_local_error === 1'b0);
   endtask
 
   task automatic checked_row(input integer index, input logic clk, rst, push, pop,
@@ -38,11 +46,7 @@ module tb;
       if (!expected_failure) $fatal(1,"unlabeled recovery row %0d",index);
       $display("FAILED %0d",index);
     end else begin
-      pyc_phase=1; #1;
-      // Freeze permission from the complete prepared error channel before Xfer.
-      pyc_root_commit_ok=(pyc_check_complete === 1'b1 &&
-                          pyc_sampling_error === 1'b0 &&
-                          pyc_local_error === 1'b0);
+      prepare_row();
       if (expected_failure) begin
         if (pyc_check_complete !== 1'b1 ||
             (pyc_sampling_error !== 1'b1 && pyc_local_error !== 1'b1) ||
@@ -65,6 +69,22 @@ module tb;
       pyc_phase=0; pyc_root_commit_ok=0; #1;
     end
   endtask
+
+`ifdef Q6_DEAD_FAILURE
+  task automatic age_queue(input logic clock, expect_error);
+    pyc_7079635f636c6b=clock; #1;
+    prepare_row();
+    if (pyc_check_complete !== 1'b1 || pyc_sampling_error !== 1'b0 ||
+        pyc_local_error !== expect_error || pyc_root_commit_ok !== !expect_error)
+      $fatal(1, "unexpected dead Queue sample status");
+    if (expect_error) begin
+      pyc_phase=3; #1;
+      $fatal(1, "DEAD queue rejected effective unknown pop");
+    end
+    pyc_phase=2; #1;
+    pyc_phase=0; pyc_root_commit_ok=0; #1;
+  endtask
+`endif
 `endif
 
 `ifdef Q4_MAPPING
@@ -77,30 +97,44 @@ module tb;
 
   initial begin
     #1;
-`ifdef Q4_CHECKS
-    pyc_7079635f727374=0;
+`ifdef Q4_MANAGED
+    pyc_7079635f727374=0; #1;
     host_reset();
 `else
-    pyc_7079635f636c6b = 1;
-    #1;
+    pyc_7079635f636c6b=1; #1;
+    pyc_7079635f636c6b=0;
+    pyc_7079635f727374=0; #1;
 `endif
-    pyc_7079635f636c6b = 0;
-    pyc_7079635f727374 = 0;
-    #1;
 `ifdef Q6_DEAD_FAILURE
+`ifdef Q4_MANAGED
+    age_queue(0, 0);
     valid = 1;
     data = 71;
-    pyc_7079635f636c6b = 1; #1; // E0 birth in the unobserved queue.
-    pyc_7079635f636c6b = 0; #1;
+    age_queue(1, 0); // E0 birth in the unobserved queue.
     valid = 1'bx;
     take = 1'bz;
-    pyc_7079635f636c6b = 1; #1; // E1 full waiting: masked unknown controls.
-    pyc_7079635f636c6b = 0; #1;
-    pyc_7079635f636c6b = 1; #1; // E2 maturity must occur despite dead outputs.
-    pyc_7079635f636c6b = 0; #1;
+    age_queue(0, 0);
+    age_queue(1, 0); // E1 full waiting: masked unknown controls.
+    age_queue(0, 0);
+    age_queue(1, 0); // E2 maturity must occur despite dead outputs.
+    age_queue(0, 0);
     $display("DEAD queue maturity completed");
-    pyc_7079635f636c6b = 1; #1; // E3 effective unknown pop must reject.
+    age_queue(1, 1); // E3 effective unknown pop must reject.
+`else
+    valid=1;
+    data=71;
+    pyc_7079635f636c6b=1; #1; // E0 birth in the unobserved queue.
+    pyc_7079635f636c6b=0; #1;
+    valid=1'bx;
+    take=1'bz;
+    pyc_7079635f636c6b=1; #1; // E1 full waiting: masked unknown controls.
+    pyc_7079635f636c6b=0; #1;
+    pyc_7079635f636c6b=1; #1; // E2 maturity must occur despite dead outputs.
+    pyc_7079635f636c6b=0; #1;
+    $display("DEAD queue maturity completed");
+    pyc_7079635f636c6b=1; #1; // E3 effective unknown pop must reject.
     $fatal(1, "dead queue failed to age");
+`endif
 `else
     `include "queue_source_rows.svh"
     $finish;

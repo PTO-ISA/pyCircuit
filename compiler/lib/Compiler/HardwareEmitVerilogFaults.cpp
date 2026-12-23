@@ -1,5 +1,6 @@
 #include "FinalCppNames.h"
 #include "HardwareEmitCommon.h"
+#include "Dialect/ACIR/SourceProvenance.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseSet.h"
@@ -12,11 +13,65 @@ namespace acir::compiler {
 namespace {
 // Lifetime is one emission of a verified snapshot. Only static JSON is cached.
 struct MetadataPool {
+  using SourceAnchor = std::pair<StringAttr, StringAttr>;
+  ArrayAttr sourceSites;
+  llvm::DenseMap<StringAttr, StringAttr> sourceAliases;
+  llvm::DenseMap<SourceAnchor, LocationAttr> allocations;
+  llvm::DenseMap<SourceAnchor, DictionaryAttr> authoredRules;
   llvm::DenseMap<Attribute, std::string> attributes;
   llvm::DenseMap<Operation *, std::string> rules;
   llvm::DenseMap<Attribute, std::string> locations;
   llvm::StringMap<unsigned> indices;
   SmallVector<std::string> fragments;
+
+  LogicalResult indexSourceSites(ModuleOp package) {
+    sourceSites = package->getAttrOfType<ArrayAttr>(ac::detail::sourceSitesAttr);
+    auto error = [&] { return package.emitOpError(); };
+    if (!sourceSites)
+      return success();
+    for (Attribute raw : sourceSites) {
+      auto record = dyn_cast<ArrayAttr>(raw);
+      if (!record || record.size() != 3)
+        return error() << "physical fault provenance requires a source table record";
+      auto owner = dyn_cast<DictionaryAttr>(record[0]);
+      auto groups = dyn_cast<ArrayAttr>(record[1]);
+      auto aliases = dyn_cast<DictionaryAttr>(record[2]);
+      if (!owner || !groups || !aliases)
+        return error() << "physical fault provenance has an invalid source table";
+      for (auto alias : aliases) {
+        auto authored = dyn_cast<FlatSymbolRefAttr>(alias.getValue());
+        if (!authored)
+          return error() << "physical fault provenance requires a definition alias";
+        sourceAliases.try_emplace(alias.getName(), authored.getRootReference());
+      }
+      auto remember = [&](ac::detail::AuthoredSite site) {
+        if (site.anchor) {
+          auto definition = site.occurrence.getAs<DictionaryAttr>("site")
+                                .getAs<FlatSymbolRefAttr>("definition").getRootReference();
+          if (site.operation.getValue() == "ac.instance")
+            allocations.try_emplace(SourceAnchor{definition, site.anchor}, site.location);
+          else if (site.operation.getValue() == "ac.rule")
+            authoredRules.try_emplace(SourceAnchor{definition, site.anchor}, site.occurrence);
+        }
+        return success();
+      };
+      if (failed(ac::detail::readAuthoredSites(owner, groups, remember, error)))
+        return failure();
+    }
+    return success();
+  }
+
+  ac::detail::AuthoredSiteReference controlSite(Operation *op) const {
+    return ac::detail::lookupAuthoredSite(
+        sourceSites, op->getAttrOfType<DenseI32ArrayAttr>("ac.control_site"), "ac.control");
+  }
+
+  StringAttr sourceDefinition(ac::ModuleOp module) const {
+    auto symbol = module.getSymNameAttr();
+    if (auto original = sourceAliases.lookup(symbol))
+      return original;
+    return symbol;
+  }
 
   std::string expression(StringRef json) {
     auto [entry, inserted] = indices.try_emplace(json, fragments.size());
@@ -32,15 +87,28 @@ struct MetadataPool {
 };
 // Metadata is escaped before adding format slots: authored '%' is literal.
 struct Record {
+  struct Fragment {
+    std::string format;
+    std::string arguments;
+  };
   MetadataPool &pool;
-  std::string format, arguments;
+  SmallVector<Fragment, 1> fragments{1};
   explicit Record(MetadataPool &pool) : pool(pool) {
     literal("{\"schema_version\":1,\"event\":\"physical_fault\"");
   }
-  void literal(StringRef text) { format += displayLiteral(text); }
+  void appendFormat(StringRef escaped) {
+    // Keep individual string tokens small on simulators with a lexer limit.
+    // Append whole escaped fragments, so neither an escape nor a format
+    // specifier is split between literals.
+    if (!fragments.back().format.empty() &&
+        fragments.back().format.size() + escaped.size() > 512)
+      fragments.emplace_back();
+    fragments.back().format += escaped.str();
+  }
+  void literal(StringRef text) { appendFormat(displayLiteral(text)); }
   void slot(StringRef spec, StringRef expression) {
-    format += spec.str();
-    arguments += ", " + expression.str();
+    appendFormat(spec);
+    fragments.back().arguments += ",\n        " + expression.str();
   }
   void key(StringRef name) { literal("," + jsonString(name) + ":"); }
   void json(StringRef value) {
@@ -63,12 +131,41 @@ struct Record {
   }
   void emit(raw_ostream &out) {
     literal("}");
-    out << "      $display(\"PYCIRCUIT_FAULT_DETAIL " << format << "\""
-        << arguments << ");\n      pyc_details = pyc_details + 1;\n";
+    auto emitFormat = [&](const Fragment &fragment, bool first) {
+      out << '"';
+      if (first)
+        out << "PYCIRCUIT_FAULT_DETAIL ";
+      out << fragment.format << '"' << fragment.arguments;
+    };
+    if (fragments.size() == 1) {
+      out << "      $display(";
+      emitFormat(fragments.front(), true);
+      out << ");\n";
+    } else {
+      // Keep a literal format per fragment and build one string. One display
+      // preserves the JSON line even when another process reports this edge.
+      out << "      begin\n        string pyc_fault_record;\n";
+      for (auto [index, fragment] : llvm::enumerate(fragments)) {
+        out << "        pyc_fault_record = ";
+        if (index)
+          out << "{pyc_fault_record, ";
+        out << "$sformatf(";
+        emitFormat(fragment, index == 0);
+        out << (index ? ")};\n" : ");\n");
+      }
+      out << "        $display(\"%s\", pyc_fault_record);\n      end\n";
+    }
+    out << "      pyc_details = pyc_details + 1;\n";
   }
 };
 std::string sourceJson(MetadataPool &pool, Operation *op) {
-  LocationAttr location = op->getLoc();
+  LocationAttr location = pool.controlSite(op).location;
+  if (!location)
+    if (auto name = op->getAttrOfType<StringAttr>("instance_name"))
+      if (auto module = op->getParentOfType<ac::ModuleOp>())
+        location = pool.allocations.lookup({pool.sourceDefinition(module), name});
+  if (!location)
+    location = op->getLoc();
   auto cached = pool.locations.find(location);
   if (cached != pool.locations.end())
     return cached->second;
@@ -103,13 +200,31 @@ FailureOr<std::string> ruleJson(MetadataPool &pool, ac::RuleOp rule) {
   auto found = pool.rules.find(rule);
   if (found != pool.rules.end())
     return found->second;
-  auto occurrence = metadata(pool, rule->getAttr("declaration"), rule);
+  Attribute authored;
+  if (auto module = rule->getParentOfType<ac::ModuleOp>())
+    authored = pool.authoredRules.lookup({pool.sourceDefinition(module), rule.getNameAttr()});
+  if (!authored)
+    authored = rule->getAttr("declaration");
+  if (!authored)
+    authored = rule->getAttr("occurrence");
+  auto occurrence = metadata(pool, authored, rule);
   if (failed(occurrence))
     return failure();
   auto json = "{\"name\":" + jsonString(rule.getName()) +
               ",\"occurrence\":" + *occurrence + "}";
   pool.rules.try_emplace(rule, json);
   return json;
+}
+FailureOr<std::string> controlRuleJson(MetadataPool &pool, Operation *op) {
+  auto control = pool.controlSite(op);
+  if (!control.location || !control.anchor)
+    return ruleJson(pool, op->getParentOfType<ac::RuleOp>());
+  auto occurrence = metadata(
+      pool, pool.authoredRules.lookup({control.definition.getRootReference(), control.anchor}), op);
+  if (failed(occurrence))
+    return failure();
+  return "{\"name\":" + jsonString(control.anchor.getValue()) +
+         ",\"occurrence\":" + *occurrence + "}";
 }
 struct Address {
   std::string rtl = "dut", logical = "root";
@@ -136,6 +251,9 @@ LogicalResult descend(HardwareEmitContext &context, Address &address,
     }
     address.rtl += ".pyc_instances_" + *name + "[" + std::to_string(lane) + "]";
   }
+  address.rtl += ".pyc_instance_" + *name;
+  if (ac::isQueueInstance(dyn_cast<ac::InstanceOp>(allocation)))
+    return success();
   auto child = isa<ac::InstanceOp>(allocation)
                    ? context.analysis.bindInstance(
                          cast<ac::InstanceOp>(allocation), address.bindings)
@@ -144,7 +262,6 @@ LogicalResult descend(HardwareEmitContext &context, Address &address,
   if (failed(child))
     return failure();
   address.bindings = std::move(*child);
-  address.rtl += ".pyc_instance_" + *name;
   return success();
 }
 using OwnerCache = SmallVector<std::optional<Address>>;
@@ -278,7 +395,7 @@ LogicalResult relatedControls(HardwareEmitContext &context,
     if (wire.empty())
       continue;
     auto *op = value.getDefiningOp();
-    auto rule = ruleJson(record.pool, op->getParentOfType<ac::RuleOp>());
+    auto rule = controlRuleJson(record.pool, op);
     if (failed(rule))
       return failure();
     if (!first)
@@ -334,6 +451,8 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
     return success();
   }
   MetadataPool pool;
+  if (failed(pool.indexSourceSites(context.package)))
+    return failure();
   OwnerCache owners(context.sourceChecks().owners.size());
   TraceCache traces;
   std::string body;
@@ -449,7 +568,7 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
   uint64_t remaining = ac::HardwareSourceCheckLimits{}.maxWorkUnits;
   for (const auto &endpoint : plan.commits) {
     auto kind = endpoint.primitiveKind.getValue();
-    if (kind != "dff" && kind != "dffe")
+    if (kind != "dff" && kind != "dffe" && kind != "fifo")
       continue;
     auto owner = ownerAddress(context, endpoint.ownerOccurrence, owners);
     if (failed(owner))
@@ -462,14 +581,15 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
                                endpoint.allocation);
     if (failed(occurrence))
       return failure();
-    for (unsigned role = 0; role < (kind == "dffe" ? 2u : 1u); ++role) {
+    for (unsigned role = 0; role < (kind == "dff" ? 1u : 2u); ++role) {
+      StringRef control =
+          !role ? "reset" : kind == "fifo" ? "transfer" : "enable";
       // Bit selection of a function call is not portable across simulators.
       out << "        if ((" << leaf.rtl
           << ".pyc_physical_control_errors() & 2'd" << (1u << role)
           << ") != 0) begin\n";
       Record record(pool);
-      common(record, "primitive_control",
-             role ? "enable_unknown" : "reset_unknown", leaf,
+      common(record, "primitive_control", (control + "_unknown").str(), leaf,
              sourceJson(pool, endpoint.allocation));
       record.text("primitive", kind);
       std::string coordinates = "[";
@@ -483,7 +603,7 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
       record.literal("{\"allocation\":");
       record.json(*occurrence);
       record.literal(",\"coordinates\":" + coordinates + ",\"role\":" +
-                     jsonString(role ? "enable" : "reset") + "}");
+                     jsonString(control) + "}");
       record.raw("rule", "null");
       record.key("values");
       record.literal("{\"reset\":{\"width\":1,\"bits\":\"");
@@ -491,10 +611,15 @@ LogicalResult emitPhysicalFaultReporter(HardwareEmitContext &context,
       record.literal("\"}");
       if (kind == "dffe")
         record.bits("enable", leaf.rtl + ".en");
+      if (kind == "fifo") {
+        record.bits("effective_push", leaf.rtl + ".do_push");
+        record.bits("effective_pop", leaf.rtl + ".do_pop");
+      }
       record.literal("}");
-      if (role && failed(relatedControls(context, *owner,
-                                         endpoint.allocation->getOperand(2),
-                                         remaining, record, traces)))
+      if (role && kind == "dffe" &&
+          failed(relatedControls(context, *owner,
+                                 endpoint.allocation->getOperand(2), remaining,
+                                 record, traces)))
         return failure();
       record.emit(out);
       out << "        end\n";

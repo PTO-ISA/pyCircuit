@@ -1,0 +1,2 @@
+# A call nested in an expression of a structured ordered body keeps the purity contract.
+# RUN: %python %S/Inputs/structured-nested-call-purity.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t

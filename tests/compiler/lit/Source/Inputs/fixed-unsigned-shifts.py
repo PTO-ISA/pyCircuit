@@ -270,7 +270,7 @@ unsupported = "source operator requires supported exact integer or width-preserv
 integer_input = (
     "mathematical arithmetic requires known Integer kind and finite interval"
 )
-cycle_guard = "'ac.module' op combinational cycle in hardware field dependencies"
+cycle_guard = "'gfir.module' op GFIR combinational cycle in field dependencies"
 cases = {}
 diagnostics = {}
 for label, operator in (("left", "<<"), ("right", ">>")):
@@ -781,10 +781,36 @@ with tempfile.TemporaryDirectory(prefix="fixed-shifts-", dir=scratch) as tempora
         design.write_text(text)
         (scratch / (name + ".py")).write_text(text)
         absent = build / ("invalid-" + name)
-        rejected = compile_source(absent, accepted=False)
+        if name.endswith("cycle"):
+            # Cycles are rejected when the compiled units become a linked graph.
+            cycle_unit = build / ("cycle-unit-" + name)
+            compile_source(cycle_unit)
+            rejected = cli(
+                "link",
+                cycle_unit,
+                "--top",
+                "unsigned_shifts.design.Top",
+                "-o",
+                absent,
+                accepted=False,
+            )
+        else:
+            rejected = compile_source(absent, accepted=False)
         assert diagnostics[name] in rejected.stderr, rejected.stderr
         assert not absent.exists()
-        replacement = compile_source(unit, accepted=False, replace=True)
+        if name.endswith("cycle"):
+            replacement = cli(
+                "link",
+                cycle_unit,
+                "--top",
+                "unsigned_shifts.design.Top",
+                "-o",
+                final,
+                "--replace",
+                accepted=False,
+            )
+        else:
+            replacement = compile_source(unit, accepted=False, replace=True)
         assert diagnostics[name] in replacement.stderr, replacement.stderr
         assert snapshot(unit) == before
         assert all(

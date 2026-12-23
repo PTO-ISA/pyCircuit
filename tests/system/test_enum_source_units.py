@@ -80,6 +80,8 @@ def _link(units, final, *, replace=False, expected=0):
         *(str(units / Path(name).stem) for name in sorted(OWNERS)),
         "--top",
         PACKAGE + ".main.Top",
+        "--target",
+        "final",
         "-o",
         str(final),
     ]
@@ -219,7 +221,7 @@ def _mutate_nominal(text, symbol, key, value):
 
 
 def _remove_spare_export(text):
-    start, end = _value_span(text, "ac.exports")
+    start, end = _value_span(text, "ac.source.exports")
     value = text[start:end]
     pattern = r'\{name = "Spare", site = \{.*?\}, target = @enum_source_units\.records\.Spare\}'
     matches = list(re.finditer(pattern, value))
@@ -241,10 +243,10 @@ def _assert_failure(result, guard):
 def test_real_units_close_only_actual_provider_interfaces(tmp_path):
     source, units, final = _prepare(tmp_path)
     for name in ("enums", "records", "empty", "facade"):
-        body = (units / name / f"{name}.ac").read_text()
-        assert 'ac.unit_kind = "declarations"' in body
-        assert '"ac.module"()' not in body
-    top = (units / "main" / "main.interface.ac").read_text()
+        body = (units / name / f"{name}.acir").read_text()
+        assert 'ac.source.unit_kind = "implementation"' in body
+        assert not re.search(r"(?m)^  ac\.source\.module\s", body)
+    top = (units / "main" / "main.interface.acir").read_text()
     assert '"unrelated.py"' not in top
     for name in ("enums.py", "records.py", "facade.py", "main.py"):
         assert f'"{name}"' in top
@@ -304,16 +306,12 @@ def test_raw_final_metadata_failure_preserves_public_outputs(tmp_path):
             "ac.source_units must be an ArrayAttr",
         ),
         "owner-type": (
-            _mutate_nominal(
-                canonical, PACKAGE + ".enums.State", "ac.source_owner", '"wrong"'
-            ),
-            "valid SourceOwner dictionary",
+            canonical.replace('path = "enums.py"', 'path = "../enums.py"'),
+            "SourceOwner",
         ),
         "origin-type": (
-            _mutate_nominal(
-                canonical, PACKAGE + ".enums.State", "ac.origin", '"wrong"'
-            ),
-            "final source map origin is not a valid Occurrence",
+            _replace_attribute(canonical, "ac.source_sites", '"wrong"'),
+            "final source provenance requires an array",
         ),
     }
     outputs = {}
@@ -337,9 +335,9 @@ def test_raw_final_metadata_failure_preserves_public_outputs(tmp_path):
 def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path):
     source, units, final = _prepare(tmp_path)
     original = final.read_bytes()
-    bodies = {name: (units / name / f"{name}.ac") for name in ("enums", "records")}
+    bodies = {name: (units / name / f"{name}.acir") for name in ("enums", "records")}
     headers = {
-        name: (units / name / f"{name}.interface.ac") for name in ("enums", "records")
+        name: (units / name / f"{name}.interface.acir") for name in ("enums", "records")
     }
     texts = {
         p: _generic(p, tmp_path / (p.parent.name + "-" + p.name + ".generic"))
@@ -362,7 +360,10 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
                 '{package = "enum_source_units", path = "facade.py"}',
             )
         )
-        run_bad("foreign-owner", "SourceOwner")
+        run_bad(
+            "foreign-owner",
+            "Source ACIR interface is stale or differs from the body-derived interface",
+        )
         bodies["enums"].write_text(texts[bodies["enums"]])
         for label, path in (
             ("body-code", bodies["enums"]),
@@ -373,7 +374,10 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
                     "code = #ac.math_int<3>", "code = #ac.math_int<4>", 1
                 )
             )
-            run_bad(label, "source body declaration differs from its owning header")
+            run_bad(
+                label,
+                "Source ACIR interface is stale or differs from the body-derived interface",
+            )
             path.write_text(texts[path])
         for path in (bodies["enums"], headers["enums"]):
             path.write_text(
@@ -381,17 +385,16 @@ def test_real_provider_mutations_preserve_fresh_and_replacement_finals(tmp_path)
                     "code = #ac.math_int<3>", "code = #ac.math_int<4>", 1
                 )
             )
-        run_bad("stale-consumers", "import snapshot differs")
+        run_bad("stale-consumers", "conflicting nominal type declaration")
         for path in (bodies["enums"], headers["enums"]):
             path.write_text(texts[path])
         body = _remove_spare_export(texts[bodies["records"]])
         lines, i = _nominal_line(body, PACKAGE + ".records.Spare")
         del lines[i]
         bodies["records"].write_text("".join(lines))
-        headers["records"].write_text(_remove_spare_export(texts[headers["records"]]))
         run_bad(
             "missing-definition",
-            "owning header nominal declaration has no matching body definition",
+            "Source ACIR interface is stale or differs from the body-derived interface",
         )
     finally:
         for path, text in texts.items():

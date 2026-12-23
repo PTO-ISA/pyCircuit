@@ -107,7 +107,8 @@ bool evaluableWidth(Type type, const HardwareBindings &bindings,
            evaluableWidth(found->second, bindings, active, resolver);
   }
   if (auto bits = dyn_cast<BitsType>(type))
-    return evaluable(substitute(bits.getWidth(), bindings), bindings, active,
+    return bits.getLiteralWidth() ||
+           evaluable(substitute(bits.getWidthSpec(), bindings), bindings, active,
                      resolver);
   if (auto table = dyn_cast<TableType>(type))
     return evaluable(substitute(table.getShape(), bindings), bindings, active,
@@ -221,10 +222,14 @@ LogicalResult visitPackedLayout(const PackedWidthResolver &resolver, Type type,
 
   uint64_t width;
   if (auto bits = dyn_cast<BitsType>(type)) {
-    auto value = resolver.evaluateStatic(bits.getWidth(), bindings, site);
-    if (failed(value))
-      return failure();
-    auto naturalWidth = naturalHardwareStatic(*value, site, true);
+    Attribute value = bits.getLiteralWidth();
+    if (!value) {
+      auto evaluated = resolver.evaluateStatic(bits.getWidth(), bindings, site);
+      if (failed(evaluated))
+        return failure();
+      value = *evaluated;
+    }
+    auto naturalWidth = naturalHardwareStatic(value, site, true);
     if (failed(naturalWidth))
       return failure();
     width = *naturalWidth;
@@ -401,18 +406,35 @@ resolveNominalEnum(EnumType type, Operation *site,
                                << type.getName().getValue() << "'";
   return validateEnumDeclaration(declaration, site);
 }
-// Reuse only the complete literal form produced by the reconstruction below.
-// Evaluation and positive-natural validation still run before this shortcut.
-static bool isCanonicalLiteral(StaticExprAttr expression, Attribute value) {
+// Resolution keeps whichever provenance fields the input carries.
+static StaticExprAttr resolvedLiteral(StaticExprAttr expression,
+                                      Attribute value) {
   auto tree = expression.getTree();
   auto kind = tree.getAs<StringAttr>("kind");
+  auto origin = tree.get("origin");
+  auto location = tree.get("location");
   auto container = tree.getAs<DictionaryAttr>("value");
   auto valueKind =
       container ? container.getAs<StringAttr>("kind") : StringAttr();
-  return tree.size() == 4 && kind && kind.getValue() == "literal" &&
-         tree.get("origin") && tree.get("location") && container &&
-         container.size() == 2 && valueKind &&
-         valueKind.getValue() == "integer" && container.get("value") == value;
+  size_t literalFields = 2 + (origin ? 1 : 0) + (location ? 1 : 0);
+  if (tree.size() == literalFields && kind && kind.getValue() == "literal" &&
+      container && container.size() == 2 && valueKind &&
+      valueKind.getValue() == "integer" && container.get("value") == value)
+    return expression;
+
+  Builder builder(expression.getContext());
+  NamedAttrList literal;
+  literal.append("kind", builder.getStringAttr("literal"));
+  if (origin)
+    literal.append("origin", origin);
+  if (location)
+    literal.append("location", location);
+  literal.append("value",
+                 builder.getDictionaryAttr({
+                     builder.getNamedAttr("kind", builder.getStringAttr("integer")),
+                     builder.getNamedAttr("value", value)}));
+  return StaticExprAttr::get(expression.getContext(),
+                             literal.getDictionary(expression.getContext()));
 }
 FailureOr<Type> resolveHardwareType(const PackedWidthResolver &resolver,
                                     Type type, const HardwareBindings &bindings,
@@ -429,19 +451,7 @@ FailureOr<Type> resolveHardwareType(const PackedWidthResolver &resolver,
         auto value = resolver.evaluateStatic(expr, bindings, site);
         if (failed(value) || failed(naturalHardwareStatic(*value, site, true)))
           return failure();
-        if (!isCanonicalLiteral(expr, *value)) {
-          NamedAttrList tree;
-          Builder b(type.getContext());
-          tree.append("kind", b.getStringAttr("literal"));
-          tree.append("origin", expr.getTree().get("origin"));
-          tree.append("location", expr.getTree().get("location"));
-          tree.append("value",
-                      b.getDictionaryAttr(
-                          {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                           b.getNamedAttr("value", *value)}));
-          expr = StaticExprAttr::get(type.getContext(),
-                                     tree.getDictionary(type.getContext()));
-        }
+        expr = resolvedLiteral(expr, *value);
       }
       unchanged &= expr == raw;
       shape.push_back(expr);
@@ -484,25 +494,17 @@ FailureOr<Type> resolveHardwareType(const PackedWidthResolver &resolver,
     return type;
   }
   if (auto bits = dyn_cast<BitsType>(type)) {
+    if (auto integer = bits.getLiteralWidth()) {
+      if (failed(naturalHardwareStatic(integer, site, true)))
+        return failure();
+      return type;
+    }
     auto width = cast<StaticExprAttr>(substitute(bits.getWidth(), bindings));
     if (hardwareStaticEvaluable(width, bindings, resolver)) {
       auto value = resolver.evaluateStatic(width, bindings, site);
       if (failed(value) || failed(naturalHardwareStatic(*value, site, true)))
         return failure();
-      if (!isCanonicalLiteral(width, *value)) {
-        NamedAttrList tree(width.getTree());
-        Builder b(type.getContext());
-        tree.clear();
-        tree.append("kind", b.getStringAttr("literal"));
-        tree.append("origin", width.getTree().get("origin"));
-        tree.append("location", width.getTree().get("location"));
-        tree.append("value",
-                    b.getDictionaryAttr(
-                        {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                         b.getNamedAttr("value", *value)}));
-        width = StaticExprAttr::get(type.getContext(),
-                                    tree.getDictionary(type.getContext()));
-      }
+      width = resolvedLiteral(width, *value);
     }
     if (width == bits.getWidth())
       return type;

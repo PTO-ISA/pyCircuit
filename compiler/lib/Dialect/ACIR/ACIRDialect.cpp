@@ -2,6 +2,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "EntryBoundary.h"
+#include "SourceProvenance.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/RegisterContracts.h"
 
@@ -10,12 +11,31 @@
 using namespace mlir;
 
 namespace acir::ac {
+namespace {
+InFlightDiagnostic rejectRetiredRoutedPackage(Operation *operation) {
+  return operation->emitOpError()
+         << "retired Routed GFIR cannot be loaded; recompile the source "
+            "to Source ACIR and link to GFIR or final HWIR";
+}
+} // namespace
 
 LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
                                                     NamedAttribute attribute) {
   StringRef name = attribute.getName().getValue();
   if (name == "ac.register_contract")
     return success(succeeded(getRegisterContract(operation)));
+  if (name == "ac.control_site") {
+    auto package = operation->getParentOfType<mlir::ModuleOp>();
+    auto site = package ? detail::lookupAuthoredSite(
+                              package->getAttrOfType<ArrayAttr>(detail::sourceSitesAttr),
+                              dyn_cast<DenseI32ArrayAttr>(attribute.getValue()), "ac.control")
+                        : detail::AuthoredSiteReference();
+    StringRef opName = operation->getName().getStringRef();
+    if ((!isa<BitsCompareOp, BitsUnaryOp, BitsBinaryOp, BitsSelectOp>(operation) &&
+         opName != "gfir.guard" && opName != "gfir.if") ||
+        !site.location || !site.anchor)
+      return operation->emitOpError("ac.control_site requires an authored Rule control");
+  }
   if (name == "ac.transactional") {
     auto package = dyn_cast<mlir::ModuleOp>(operation);
     if (!package) return operation->emitOpError("ac.transactional belongs only to a package");
@@ -23,6 +43,8 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
   }
   if (name == "ac.stage") {
     auto stage = dyn_cast<StringAttr>(attribute.getValue());
+    if (stage && stage.getValue() == "routed")
+      return rejectRetiredRoutedPackage(operation);
     if (stage && (stage.getValue() == "unlinked" || stage.getValue() == "linked") &&
         !operation->hasAttr("ac.transactional"))
       return operation->emitOpError("unlinked/linked stage requires transactional version 2");
@@ -60,17 +82,19 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
     auto stage = package ? package->getAttrOfType<StringAttr>("ac.stage")
                          : StringAttr();
     auto version = dyn_cast<IntegerAttr>(attribute.getValue());
+    if (stage && stage.getValue() == "routed")
+      return rejectRetiredRoutedPackage(operation);
     // Assembly parsing verifies while the parsed package still has a temporary
     // container. Root placement belongs to the independent package verifier's
     // closed walk, which rejects markers on every retained non-root operation.
     if (!package ||
         package->hasAttr("ac.unit_kind") || !stage ||
-        (stage.getValue() != "routed" && stage.getValue() != "final") ||
+        stage.getValue() != "final" ||
         !version || !version.getType().isSignlessInteger(64) ||
         (version.getValue() != 4 && version.getValue() != 5 && version.getValue() != 7))
       return operation->emitOpError()
              << "ac.routed_contract requires version 4, 5 or 7 : i64 on the top-level "
-                "routed or final package; regenerate unsupported artifacts";
+                "final HWIR package; regenerate unsupported artifacts";
     // Pair presence is a structural schema rule, including during ordinary
     // native verification. Do not bind entries or recurse into package
     // verification from this callback; bounded semantic admission remains at
@@ -121,24 +145,25 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
     auto stage =
         package ? package->getAttrOfType<StringAttr>("ac.stage") : StringAttr();
     if (!isa<SystemOp>(operation) || !package ||
-        (stage && stage.getValue() != "final" && stage.getValue() != "routed") ||
+        (stage && stage.getValue() != "final") ||
         package->hasAttr("ac.unit_kind"))
       return operation->emitOpError()
              << "ac.execution_policy is permitted only on the root ac.system "
                 "in an executable package";
     return success();
   }
-  if (name == "ac.registration_entry") {
-    auto package = operation->getParentOfType<mlir::ModuleOp>();
-    auto stage = package ? package->getAttrOfType<StringAttr>("ac.stage")
-                         : StringAttr();
-    if (!isa<SourceTransactionOp>(operation) ||
-        !isa<UnitAttr>(attribute.getValue()) ||
-        (stage && (stage.getValue() == "final" || stage.getValue() == "routed")))
+  if (name == "ac.managed_sampling") {
+    auto package = dyn_cast_or_null<mlir::ModuleOp>(operation->getParentOp());
+    auto stage =
+        package ? package->getAttrOfType<StringAttr>("ac.stage") : StringAttr();
+    if (!isa<SystemOp>(operation) || !isa<UnitAttr>(attribute.getValue()) ||
+        !stage || stage.getValue() != "final" || package->hasAttr("ac.unit_kind"))
       return operation->emitOpError()
-             << "ac.registration_entry is a source transaction unit marker";
+             << "ac.managed_sampling is a final HWIR root marker";
     return success();
   }
+  if (name == "ac.registration_entry")
+    return operation->emitOpError("ac.registration_entry is a retired Source ACIR marker");
   bool arrayLayout = name == "ac.input_validity" ||
                      name == "ac.output_validity" ||
                      name == "ac.routed_output_validity";
@@ -151,12 +176,11 @@ LogicalResult ACIRDialect::verifyOperationAttribute(Operation *operation,
   bool placement = name == "ac.sampled_admission" ? isa<RuleOp>(operation)
                                                   : isa<ModuleOp>(operation);
   if (!placement || !stage ||
-      (stage.getValue() != "routed" && stage.getValue() != "final") ||
-      package->hasAttr("ac.unit_kind"))
+      stage.getValue() != "final" || package->hasAttr("ac.unit_kind"))
     return operation->emitOpError()
            << name << " is permitted only on its owning "
            << (name == "ac.sampled_admission" ? "rule" : "module")
-           << " in a routed or final package";
+           << " in a final HWIR package";
   if (arrayLayout ? !isa<ArrayAttr>(attribute.getValue())
                   : !isa<DictionaryAttr>(attribute.getValue()))
     return operation->emitOpError()

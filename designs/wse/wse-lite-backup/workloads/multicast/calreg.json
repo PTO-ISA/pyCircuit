@@ -1,0 +1,80 @@
+{
+  "loads": [
+    {
+      "first_round": 1,
+      "schedules": [
+        {
+          "opcode": 1,
+          "members": "0xffffffffff",
+          "arm": 8,
+          "deadline": 31,
+          "windows": [
+            {
+              "node": 0,
+              "start": 9,
+              "duration": 9,
+              "source": 0,
+              "ports": 1
+            },
+            {
+              "node": 1,
+              "start": 10,
+              "duration": 9,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 2,
+              "start": 11,
+              "duration": 9,
+              "source": 0,
+              "ports": 16
+            },
+            {
+              "node": 8,
+              "start": 11,
+              "duration": 12,
+              "source": 17,
+              "ports": 8
+            },
+            {
+              "node": 9,
+              "start": 11,
+              "duration": 9,
+              "source": 0,
+              "ports": 2
+            },
+            {
+              "node": 10,
+              "start": 11,
+              "duration": 12,
+              "source": 17,
+              "ports": 8
+            },
+            {
+              "node": 16,
+              "start": 10,
+              "duration": 12,
+              "source": 17,
+              "ports": 4
+            },
+            {
+              "node": 17,
+              "start": 9,
+              "duration": 12,
+              "source": 17,
+              "ports": 1
+            },
+            {
+              "node": 18,
+              "start": 10,
+              "duration": 12,
+              "source": 17,
+              "ports": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

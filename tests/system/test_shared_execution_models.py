@@ -254,7 +254,16 @@ def toolchain():
     return Path(prefix)
 
 
-def run(toolchain, directory, profile, rows, strategy, target, workers=1, success=True):
+def run(
+    toolchain,
+    directory,
+    profile,
+    rows,
+    strategy,
+    target,
+    workers=1,
+    success=True,
+):
     directory.parent.mkdir(parents=True, exist_ok=True)
     vectors = directory.parent / (profile[0] + "-requests.json")
     vectors.write_text(json.dumps(rows) + "\n")
@@ -306,6 +315,9 @@ def test_one_source_generates_both_execution_strategies(tmp_path, toolchain, pro
         for target in ("cpp", "verilog"):
             directory = tmp_path / f"{strategy}-{target}"
             run(toolchain, directory, profile, rows, strategy, target)
+            assert (directory / "gfir/design.gfir.mlir").is_file()
+            manifest = json.loads((directory / "gfir/gfir.json").read_text())
+            assert manifest["kind"] == "pycircuit-gfir"
             results[strategy, target] = compare(directory, expected[strategy])
         assert (tmp_path / f"{strategy}-cpp/bench.ac").read_bytes() == (
             tmp_path / f"{strategy}-verilog/bench.ac"
@@ -411,7 +423,7 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         )
         with (tmp_path / "rejection.log").open("a") as log:
             log.write(result.stdout + result.stderr)
-        return result.returncode
+        return result
 
     compile_args = [
         "compile",
@@ -432,23 +444,26 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         "projection.model.TimedDigestPipeline",
         "--execution",
         "functional",
+        "--target",
+        "final",
         "-o",
         str(final),
         "--replace",
     ]
     source.write_text(original)
-    assert invoke(compile_args) == 0
-    assert invoke(link_args) == 0
+    assert invoke(compile_args).returncode == 0
+    assert invoke(link_args).returncode == 0
     good = final.read_bytes()
 
-    for mutation in (
-        "timer",
-        "duplicate_effect",
-        "trap",
-        "nested_publication",
-        "unproved_ii",
-        "invalid_interval",
-    ):
+    diagnostics = {
+        "timer": "extra wrapper work prevents request execution projection",
+        "duplicate_effect": "transfer must move one ingress result",
+        "trap": "resource-free worker with an unconditional process method",
+        "nested_publication": "transfer must move one ingress result",
+        "unproved_ii": "interval 2 requires exactly one stall cycle",
+        "invalid_interval": "II1 or II2 with matching private wait-state",
+    }
+    for mutation, diagnostic in diagnostics.items():
         tree = ast.parse(original)
         model = next(
             node
@@ -532,10 +547,12 @@ def test_unsafe_projection_does_not_replace_published_program(tmp_path, toolchai
         source.write_text(ast.unparse(ast.fix_missing_locations(tree)) + "\n")
         compiled = invoke(compile_args)
         if mutation == "invalid_interval":
-            assert compiled != 0
+            rejected = compiled
         else:
-            assert compiled == 0
-            assert invoke(link_args) != 0
+            assert compiled.returncode == 0, compiled.stderr
+            rejected = invoke(link_args)
+        assert rejected.returncode != 0
+        assert diagnostic in rejected.stderr, (mutation, rejected.stderr)
         assert final.read_bytes() == good
 
 

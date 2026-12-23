@@ -5,7 +5,7 @@ from static_routes.counter import Counter
 
 
 @ac.module
-def Worker(peer: Counter, distinct: Counter):
+def Worker(peer: Counter, distinct: Counter) -> None:
     same = peer
 
     @ac.rule

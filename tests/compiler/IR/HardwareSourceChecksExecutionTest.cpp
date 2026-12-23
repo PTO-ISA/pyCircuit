@@ -183,6 +183,8 @@ bool runPython(llvm::StringRef phase, const std::string &evidence) {
                                          PYCIRCUIT_TEST_SOURCE_COMPILER,
                                          "--linker",
                                          PYCIRCUIT_TEST_LINKER,
+                                         "--optimizer",
+                                         PYCIRCUIT_TEST_OPT,
                                          "--cxx",
                                          PYCIRCUIT_TEST_CXX,
                                          "--scratch",

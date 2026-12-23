@@ -553,7 +553,8 @@ for name, candidate in proof_rejects.items():
     options = ("link", absent, "--top", f"multi_rule.{path.stem}.{top}", "-o", final)
     rejected = cli(*options, success=False)
     assert re.search(
-        r"overlap|owner-enable|mutual|multiple outer writers require", rejected.stderr
+        r"overlap|owner-enable|mutual|multiple outer writers require|field/address collision",
+        rejected.stderr,
     ), rejected.stderr
     assert not final.exists()
     final.write_bytes(b"existing final artifact\n")
@@ -590,6 +591,27 @@ for name, (before, after, diagnostic) in field_rejections.items():
     path = source / (name.replace("-", "_") + ".py")
     path.write_text(text.replace(before, after, 1))
     absent = scratch / ("invalid-" + name)
+    if name == "field-range-outside":
+        # The selected owner gives the deferred Table index proof its extent.
+        compile_source(path, absent)
+        final = scratch / ("invalid-" + name + ".ac")
+        options = (
+            "link",
+            absent,
+            "--top",
+            f"multi_rule.{path.stem}.FieldRange",
+            "-o",
+            final,
+        )
+        rejected = cli(*options, success=False)
+        assert re.search(diagnostic, rejected.stderr, re.I), rejected.stderr
+        assert not final.exists(), "invalid field index published an output"
+        marker = b"existing final artifact\n"
+        final.write_bytes(marker)
+        cli(*options, "--replace", success=False)
+        assert final.read_bytes() == marker
+        assert snapshot(unit) == unit_before
+        continue
     rejected = compile_source(path, absent, success=False)
     assert re.search(diagnostic, rejected.stderr, re.I), rejected.stderr
     assert not absent.exists(), "invalid field source published an output"
@@ -623,7 +645,9 @@ conditional_options = (
     conditional_final,
 )
 rejected = cli(*conditional_options, success=False)
-assert "multiple outer writers require" in rejected.stderr, rejected.stderr
+assert re.search(
+    r"multiple outer writers require|field/address collision", rejected.stderr
+), rejected.stderr
 assert not conditional_final.exists()
 conditional_final.write_bytes(b"existing final artifact\n")
 cli(*conditional_options, "--replace", success=False)
@@ -721,14 +745,10 @@ for name, candidate, exhaustion in budget_cases:
     if exhaustion == "pending pair":
         assert "pending pair budget exhausted" in analyzed.stderr
     output = scratch / ("budget-" + name)
-    compile_rejection = exhaustion in {"recursion", "pending pair"}
+    compile_rejection = exhaustion == "pending pair"
     result = compile_source(path, output, success=not compile_rejection)
     if compile_rejection:
-        diagnostic = (
-            "transaction publication summary depth exceeded"
-            if name == "dag-depth-130"
-            else f"{exhaustion} budget exhausted"
-        )
+        diagnostic = "pending pair budget exhausted"
         assert diagnostic in result.stderr, result.stderr
         assert not output.exists()
         rejected = compile_source(path, unit, success=False, replace=True)
@@ -740,16 +760,19 @@ for name, candidate, exhaustion in budget_cases:
         options = ("link", output, "--top", f"multi_rule.{path.stem}.Top", "-o", final)
         result = cli(*options, success=exhaustion is None)
         if exhaustion:
-            diagnostic = (
-                "source-check plan exceeds analysis work budget"
-                if exhaustion == "work"
-                else f"{exhaustion} budget exhausted"
-            )
-            assert diagnostic in result.stderr, result.stderr
+            work_limit = "source-check plan exceeds analysis work budget"
+            diagnostic = f"{exhaustion} budget exhausted"
+            if exhaustion == "work":
+                diagnostic = work_limit
+            elif exhaustion == "query":
+                # The public pipeline may exhaust wiring analysis before the
+                # proof runs. The native proof test checks the query boundary.
+                diagnostic += "|" + work_limit
+            assert re.search(diagnostic, result.stderr), result.stderr
             assert not final.exists()
             final.write_bytes(b"existing final artifact\n")
             rejected = cli(*options, "--replace", success=False)
-            assert diagnostic in rejected.stderr, rejected.stderr
+            assert re.search(diagnostic, rejected.stderr), rejected.stderr
             assert final.read_bytes() == b"existing final artifact\n"
     assert snapshot(unit) == unit_before
 
@@ -899,7 +922,10 @@ for name, candidate in address_rejects.items():
             r"budget exhausted|summary depth exceeded|exceeds analysis work budget"
         )
     else:
-        diagnostic = r"overlap|separat|owner-enable|multiple outer writers require|index|width|bits"
+        diagnostic = (
+            r"overlap|separat|owner-enable|multiple outer writers require|"
+            r"field/address collision|index|width|bits"
+        )
 
     def check_rejection(rejected, *, dedicated=dedicated_budget, expected=diagnostic):
         body = error_diagnostics(rejected)

@@ -225,6 +225,28 @@ if not args.four_state:
     execute((mask, mask_top), "numeric.numeric_mask_top.MaskTop", "numeric_masks", 6)
     child = root / "child-unit"
     compile_unit("numeric_child.py", child)
+    # Imported interfaces preserve the declared Boolean/Integer source kinds.
+    imported = root / "accepted-import"
+    compile_unit("numeric_bad_import.py", imported, [child])
+    imported_final = root / "accepted-import.ac"
+    cli(
+        "link",
+        child,
+        imported,
+        "--top",
+        "numeric.numeric_bad_import.Bad",
+        "-o",
+        imported_final,
+    )
+    for target in ("cpp", "verilog"):
+        cli(
+            "emit",
+            imported_final,
+            "--target",
+            target,
+            "-o",
+            root / ("accepted-import-" + target),
+        )
     before = snapshot(numeric)
     final_before = final.read_bytes()
     emitted_before = {
@@ -239,7 +261,6 @@ if not args.four_state:
         ("overflow", ("range", "bound", "overflow")),
         ("negative", ("range", "bound", "negative")),
         ("symbolic", ("static", "symbolic", "width", "range", "interval")),
-        ("import", ("kind", "integer")),
         ("static_compare", ("mathematical", "arithmetic", "signed")),
         ("static_xor", ("mathematical", "arithmetic", "signed")),
         ("static_branch", ("mathematical", "arithmetic", "signed", "bound")),
@@ -269,7 +290,7 @@ sys.stdout.write(
     + (
         "2 high-bit X/Z C++/Icarus frames"
         if args.four_state
-        else "9 arithmetic + 9 captured-register + 6 mask C++/RTL frames and 36 protected rejections"
+        else "9 arithmetic + 9 captured-register + 6 mask C++/RTL frames and 34 protected rejections plus 1 imported-kind closure"
     )
     + "\n"
 )

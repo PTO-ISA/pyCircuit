@@ -1,0 +1,260 @@
+{
+  "pes": [
+    {"core_id": 0, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 8192, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 1, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 8384, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 2, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 8576, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x30003000300030", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 3, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 8768, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c0", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 4, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 8960, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x300030003000300", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 5, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 9152, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c00", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 6, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 9344, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003000", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 7, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff", "src_addr": 0, "dst_addr": 9536, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c000", "src_addr": 8192, "dst_addr": 32768, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 8, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 8192, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 9, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 8384, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 10, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 8576, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x30003000300030", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 11, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 8768, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c0", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 12, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 8960, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x300030003000300", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 13, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 9152, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c00", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 14, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 9344, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003000", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 15, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff0000", "src_addr": 0, "dst_addr": 9536, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c000", "src_addr": 8192, "dst_addr": 34304, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 16, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 8192, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 17, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 8384, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 18, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 8576, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x30003000300030", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 19, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 8768, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c0", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 20, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 8960, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x300030003000300", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 21, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 9152, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c00", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 22, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 9344, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003000", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 23, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff00000000", "src_addr": 0, "dst_addr": 9536, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c000", "src_addr": 8192, "dst_addr": 35840, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 24, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 8192, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 25, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 8384, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 26, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 8576, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x30003000300030", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 27, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 8768, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c0", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 28, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 8960, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x300030003000300", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 29, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 9152, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c00", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 30, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 9344, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0x3000300030003000", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]},
+    {"core_id": 31, "pe_id": 0, "instructions": [
+      {"op": "CALENDAR_POST_RECEIVE", "round": 1, "opcode": 1, "members": "0xffffffff", "routebits": "0xffff000000000000", "src_addr": 0, "dst_addr": 9536, "row_count": 8, "row_bytes": 192, "src_stride": 192, "dst_stride": 1536, "rx_base": 8192, "rx_capacity": 12288},
+      {"op": "CALENDAR_ALIGN", "round": 1},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 1},
+      {"op": "CALENDAR_POST_RECEIVE", "round": 2, "opcode": 1, "members": "0xffffffff", "routebits": "0xc000c000c000c000", "src_addr": 8192, "dst_addr": 37376, "row_count": 8, "row_bytes": 1536, "src_stride": 1536, "dst_stride": 6144, "rx_base": 32768, "rx_capacity": 49152},
+      {"op": "CALENDAR_ALIGN", "round": 2},
+      {"op": "CALENDAR_WAIT_ROUND", "round": 2}
+    ]}
+  ]
+}

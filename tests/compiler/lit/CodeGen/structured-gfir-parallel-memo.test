@@ -1,0 +1,14 @@
+# Run two isolated instances of the record-publication model. The cold
+# preview can be dispatched, while the next unchanged sample reuses it.
+# RUN: sed -e '/gfir.root @Top/r %inputs/structured-gfir-memo-siblings.mlir' -e '/gfir.root @Top/d' %S/structured-gfir-record-publication.mlir > %t.mlir
+# RUN: %pycircuit_opt %t.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %python %inputs/structured-gfir-parallel-probe.py %t.cpp observe
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-record-publication.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: %t.exe 1
+# RUN: %t.exe 2 2> %t.pool
+# RUN: %FileCheck --match-full-lines %s < %t.pool
+# CHECK: worker batch sample=1
+# CHECK-NOT: worker batch sample=2
+# CHECK: worker batch sample=3

@@ -35,7 +35,7 @@ HardwareAnalysis::verifyEnumValueOperation(Operation *operation,
     if (failed(resolved))
       return failure();
     bits = cast<BitsType>(*resolved);
-    if (!isStaticEvaluable(bits.getWidth(), bindings)) {
+    if (!isStaticEvaluable(bits.getWidthSpec(), bindings)) {
       if (requireResolved || !operation->getParentOfType<ModuleOp>())
         return operation->emitOpError()
                << description << " requires a resolved finite width";

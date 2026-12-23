@@ -39,12 +39,13 @@ pyc_set_public_helpers() {
   export PYCIRCUIT_SOURCE_COMPILER="${PYCIRCUIT_SOURCE_COMPILER:-${root}/bin/pycircuit-source-unit}"
   export PYCIRCUIT_LINKER="${PYCIRCUIT_LINKER:-${root}/bin/pycircuit-link}"
   export PYCIRCUIT_EMITTER="${PYCIRCUIT_EMITTER:-${root}/bin/pycircuit-emit}"
+  export PYCIRCUIT_OPT="${PYCIRCUIT_OPT:-${root}/bin/pycircuit-opt}"
   export PYCIRCUIT_NATIVE_BUILD="${PYCIRCUIT_NATIVE_BUILD:-${build}}"
   export PYCIRCUIT_COMPILER_INSTALL="${PYCIRCUIT_COMPILER_INSTALL:-${root}}"
   export PYCIRCUIT_TEST_PREFIX="${PYCIRCUIT_TEST_PREFIX:-${root}}"
   export PYCIRCUIT_TEST_OUTPUT="${PYCIRCUIT_TEST_OUTPUT:-$(pyc_out_root)/source-gate-consumers}"
   export PATH="${root}/bin:${build}/bin:${PATH}"
-  for helper in "${PYCIRCUIT_SOURCE_COMPILER}" "${PYCIRCUIT_LINKER}" "${PYCIRCUIT_EMITTER}"; do
+  for helper in "${PYCIRCUIT_SOURCE_COMPILER}" "${PYCIRCUIT_LINKER}" "${PYCIRCUIT_EMITTER}" "${PYCIRCUIT_OPT}"; do
     [[ -x "${helper}" ]] || pyc_die "required native helper is missing or not executable: ${helper}"
   done
 }

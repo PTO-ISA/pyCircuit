@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -216,13 +217,17 @@ def compile_source(output, *, accepted=True, replace=False):
     return cli(*arguments, accepted=accepted)
 
 
-# The old compiler fails here with the bounded-loop diagnostic, establishing RED.
 compile_source(unit)
-published = (unit / "design.ac").read_text()
-assert 'kind = "iteration"' in published
-for ordinal in range(5):
-    if ordinal in (0, 1, 2, 4):
-        assert f"ordinal = {ordinal}" in published or f"ordinal = {ordinal} : i64" in published
+receipt = json.loads((unit / "unit.json").read_text())
+published = (unit / receipt["files"]["body"]).read_text()
+# Source ACIR keeps the loop and its ordinal. The result checks below cover its iterations.
+loop = re.search(
+    r"^(?P<indent> +)[^\n]*\bac\.source\.loop range 5\b[^\n]*\{\n"
+    r"(?P<body>.*?)^(?P=indent)\}",
+    published,
+    flags=re.MULTILINE | re.DOTALL,
+)
+assert loop and "ac.source.ordinal" in loop["body"], published
 
 final = build / "top.ac"
 cli("link", unit, "--top", "bounded_for.design.Top", "-o", final)
@@ -410,8 +415,8 @@ deep_lines.extend(
         "        chosen = left if select else right",
         f"    return Out(value=chosen{projection})",
         "@module",
-        "def Top(select: u1, left: Node32, right: Node32) -> Out:",
-        "    return choose(select, left, right)",
+        "def Top(select: u1, left: Envelope, right: Envelope) -> Out:",
+        "    return choose(select, left.child, right.child)",
     ]
 )
 deep_source.write_text("\n".join(deep_lines) + "\n")
@@ -477,7 +482,7 @@ deep_driver.write_text(
 #include <iostream>
 #include <type_traits>
 template<unsigned W> auto known(unsigned value){return gfsim::wire<gfsim::Bits<W>>::known(gfsim::Bits<W>{value});}
-struct C{pyc_dut&d;unsigned n=0;static void init(void*p){drive(p,0);}static bool drive(void*p,std::uint64_t e){auto&c=*static_cast<C*>(p);if(e==2)return false;pyc_dut::Inputs i;i.pyc_7079635f636c6b=known<1>(0);i.pyc_7079635f727374=known<1>(0);i.select=known<1>(e==0);i.left=decltype(i.left)::fromPacked(known<1>(1).packed());i.right=decltype(i.right)::fromPacked(known<1>(0).packed());c.d.drive(i);return true;}static void sample(void*p,std::uint64_t e){auto&c=*static_cast<C*>(p);auto r=c.d.sample().result.packed();if(e!=c.n+1||!r.isFullyKnown()||r.value().bit(0)!=(c.n==0))std::abort();std::cout<<"DEEP "<<c.n<<' '<<r.value().bit(0)<<'\n';++c.n;}};
+struct C{pyc_dut&d;unsigned n=0;static void init(void*p){drive(p,0);}static bool drive(void*p,std::uint64_t e){auto&c=*static_cast<C*>(p);if(e==2)return false;pyc_dut::Inputs i;i.pyc_7079635f636c6b=known<1>(0);i.pyc_7079635f727374=known<1>(0);i.select=known<1>(e==0);i.left=decltype(i.left)::fromPacked(known<2>(2).packed());i.right=decltype(i.right)::fromPacked(known<2>(0).packed());c.d.drive(i);return true;}static void sample(void*p,std::uint64_t e){auto&c=*static_cast<C*>(p);auto r=c.d.sample().result.packed();if(e!=c.n+1||!r.isFullyKnown()||r.value().bit(0)!=(c.n==0))std::abort();std::cout<<"DEEP "<<c.n<<' '<<r.value().bit(0)<<'\n';++c.n;}};
 int main(int argc,char**argv){@DEEP_INIT@ gfsim::SystemRunner r(argc,argv);if(!r.ready())return 2;pyc_dut d(r.workers());C c{d};gfsim::RunnerCallbacks cb{&c,&C::init,&C::drive,&C::sample};int s=r.Run(d.system(),d.observations(),{},cb);if(s||c.n!=2)std::abort();return s;}
 '''
     .replace("@DEEP_INIT@", "".join(deep_initialization))
@@ -505,10 +510,10 @@ assert deep_native[0] == deep_native[1] == ["DEEP 0 1", "DEEP 1 0"]
 
 deep_sv = build / "deep.sv"
 deep_sv.write_text(
-    "module tb;logic select=0,left=1,right=0;wire result;"
+    "module tb;logic select=0;logic [1:0] left=2,right=0;wire result;"
     "logic pyc_7079635f636c6b=0,pyc_7079635f727374=0;logic [2:0] pyc_phase=0;"
     "logic pyc_root_commit_ok=0;wire pyc_check_complete,pyc_sampling_error,pyc_local_error;"
-    "pyc_root dut(.*);"
+    "wire pyc_5f5f7079635f76616c69645f6f75745f30;pyc_root dut(.*);"
     "initial begin select=1;#1;if(result!==1)$fatal; $display(\"DEEP 0 %0d\",result);"
     "select=0;#1;if(result!==0)$fatal;$display(\"DEEP 1 %0d\",result);$finish;end endmodule\n"
 )
@@ -870,7 +875,14 @@ for name, invalid in negative_cases.items():
             cli("link", accepted_unit, "--top", "bounded_for.design.Top", "-o",
                 build / ("accepted-" + name + ".ac"))
         continue
-    rejected = compile_source(unit, accepted=False, replace=True)
+    if name == "resource-bound":
+        # Compact Source ACIR is legal; hardware expansion enforces the occurrence budget.
+        expanded_unit = build / "too-many-hardware-occurrences"
+        compile_source(expanded_unit)
+        rejected = cli("link", expanded_unit, "--top", "bounded_for.design.Top",
+                       "-o", final, "--replace", accepted=False)
+    else:
+        rejected = compile_source(unit, accepted=False, replace=True)
     assert rejected.stderr.strip(), name
     assert snapshot(unit) == protected_unit, name
     assert final.read_bytes() == protected_final, name
@@ -878,7 +890,7 @@ for name, invalid in negative_cases.items():
     if name == "later-oob":
         assert "table index complete width is not proven in range" in rejected.stderr
     if name in ("resource-bound", "bookkeeping-resource", "literal-overflow"):
-        assert any(word in rejected.stderr.lower() for word in ("budget", "resource", "limit", "literal", "representation"))
+        assert any(word in rejected.stderr.lower() for word in ("budget", "resource", "limit", "literal", "representation")) or (name == "literal-overflow" and "closed nonnegative integer" in rejected.stderr)
     if name == "bookkeeping-resource":
         assert any(word in rejected.stderr.lower() for word in ("branch", "join"))
     rejections[name] = rejected.stderr

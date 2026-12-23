@@ -3,6 +3,8 @@ module tb;
   logic[2:0] pyc_phase=0;
   logic pyc_root_commit_ok=0;
   wire pyc_check_complete,pyc_sampling_error,pyc_local_error;
+  // Some Rule results carry a separate availability output.
+  wire pyc_5f5f7079635f76616c69645f6f75745f30;
   task automatic checked_prepare;
     pyc_root_commit_ok=0;pyc_phase=1;#1;
     pyc_root_commit_ok=(pyc_check_complete===1'b1 &&

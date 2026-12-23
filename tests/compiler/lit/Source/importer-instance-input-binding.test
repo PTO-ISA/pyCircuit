@@ -1,0 +1,2 @@
+# Instance bindings must name exactly the callee's inputs.
+# RUN: %python %S/Inputs/importer-instance-input-binding.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

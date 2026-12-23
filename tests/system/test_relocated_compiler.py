@@ -341,6 +341,8 @@ def test_compiler_sdk_compiles_links_emits_and_runs_after_prefix_move(
         "git": shutil.which("git"),
         "otool": shutil.which("otool"),
         "file": shutil.which("file"),
+        "iverilog": shutil.which("iverilog"),
+        "vvp": shutil.which("vvp"),
         "verilator": shutil.which("verilator"),
         "make": shutil.which("make"),
     }

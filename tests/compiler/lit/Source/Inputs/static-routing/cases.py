@@ -46,7 +46,7 @@ def source_cases():
         if crossbranch:
             composition = composition.replace(
                 "    caller = Worker(peer, distinct)\n",
-                "    branch = Branch(peer, distinct)\n\n\n@ac.module\ndef Branch(peer: Counter, distinct: Counter):\n    caller = Worker(peer, distinct)\n")
+                "    branch = Branch(peer, distinct)\n\n\n@ac.module\ndef Branch(peer: Counter, distinct: Counter) -> None:\n    caller = Worker(peer, distinct)\n")
         cases.append(("crossbranch" if crossbranch else "sibling", [
             ("counter.py", (FIXTURES / "counter.py").read_text()),
             ("worker.py", worker), ("composition.py", composition)], "composition.Top"))
@@ -64,16 +64,21 @@ def source_cases():
     declarations = {
         "unused-missing-topology": '    unused = ac.instance_ref(Peer, "..", "absent")\n',
         "unused-alias": '    unused = ac.instance_ref(Peer, "..", "absent")\n    alias = unused\n',
-        "used-descendant": '''    ref = ac.instance_ref(Peer, "peer")
-    @ac.rule
-    def check() -> None:
-        assert ref.read() == 7, "descendant"
-''',
     }
     for name, declaration in declarations.items():
         cases.append((name, [("design.py", IMPORT + PEER + TOP + declaration)], "design.Top"))
-    # Retained noncontextual definitions use declaration-local proof at link;
-    # they must never become fabricated selected-root occurrences.
+    imported_descendant = '''    ref = ac.instance_ref(Peer, "peer")
+    alias = ref
+    @ac.rule
+    def check() -> None:
+        assert alias.read() == 7, "descendant"
+'''
+    cases.append(("used-descendant", [
+        ("peer.py", IMPORT + PEER),
+        ("design.py", IMPORT + "from static_routes.peer import Peer\n" + TOP + imported_descendant),
+    ], "design.Top"))
+    # An ordinary unselected definition resolves the reference against its own
+    # child allocation without creating a selected-root occurrence.
     unused = '''
 @ac.module
 def Unused():
@@ -137,7 +142,7 @@ def Child():
 @ac.system
 def Top():
     parent = Parent()
-""", "Rule receiver must be a direct child or declared Module-reference interface"))
+""", "direct child or declared Module-reference"))
     shadow = '''
 def instance_ref(value: ac.u8) -> ac.u8:
     return value
@@ -151,7 +156,7 @@ def Top():
     return cases
 
 
-def link_rejection_cases():
+def receiver_rejection_cases():
     used = '''
     ref = ac.instance_ref(Peer, "peer")
     @ac.rule
@@ -178,12 +183,16 @@ def Caller():
         assert ref.read() == 7, "contextual caller"
 '''
     return [
-        ("missing-target", base.replace('Peer, "peer"', 'Peer, "missing"')),
-        ("ancestor-escape", base.replace('Peer, "peer"', 'Peer, "..", "peer"')),
-        ("wrong-actual-module", IMPORT + PEER + wrong + TOP.replace("peer = Peer()", "peer = Other()") + used),
+        ("missing-target", base.replace('Peer, "peer"', 'Peer, "missing"'),
+         "no direct child"),
+        ("ancestor-escape", base.replace('Peer, "peer"', 'Peer, "..", "peer"'),
+         "direct child or declared Module-reference"),
+        ("wrong-actual-module", IMPORT + PEER + wrong + TOP.replace("peer = Peer()", "peer = Other()") + used,
+         "nominal Module"),
         ("dead-branch-missing-target", base.replace('Peer, "peer"', 'Peer, "missing"').replace(
             '        assert ref.read() == 7, "topology required"',
-            '        if False:\n            assert ref.read() == 7, "topology required"')),
+            '        if False:\n            assert ref.read() == 7, "topology required"'),
+         "no direct child"),
         ("unused-contextual-definition", IMPORT + PEER + '''
 @ac.module
 def Unused():
@@ -191,7 +200,7 @@ def Unused():
     @ac.method
     def read() -> ac.u8:
         return ref.read()
-''' + TOP),
+''' + TOP, "direct child or declared Module-reference"),
         ("unused-missing-descendant", IMPORT + PEER + '''
 @ac.module
 def Unused():
@@ -199,7 +208,7 @@ def Unused():
     @ac.method
     def read() -> ac.u8:
         return ref.read()
-''' + TOP),
+''' + TOP, "no direct child"),
         ("unused-parent-instantiation", IMPORT + PEER + contextual + '''
 @ac.module
 def ParentA():
@@ -212,7 +221,7 @@ def ParentB():
 @ac.system
 def Top():
     selected = ParentA()
-'''),
+''', "direct child or declared Module-reference"),
         ("unused-zero-depth-transitive-context", IMPORT + PEER + contextual + '''
 @ac.module
 def Unused():
@@ -222,5 +231,5 @@ def Unused():
     @ac.method
     def read() -> ac.u8:
         return ref.read()
-''' + TOP),
+''' + TOP, "direct child or declared Module-reference"),
     ]

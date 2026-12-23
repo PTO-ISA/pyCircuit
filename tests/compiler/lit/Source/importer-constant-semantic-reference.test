@@ -1,0 +1,2 @@
+# Live static call references to source constants are refused.
+# RUN: %python %S/Inputs/importer-constant-semantic-reference.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --optimizer %pycircuit_opt --scratch %t.dir

@@ -1,0 +1,139 @@
+{
+  "pes": [
+    {
+      "core_id": 0,
+      "pe_id": 0,
+      "instructions": [
+        {
+          "op": "CALENDAR_POST_RECEIVE",
+          "round": 1,
+          "opcode": 1,
+          "red_op": 0,
+          "dtype": 0,
+          "members": "0x3",
+          "routebits": "0xe",
+          "src_addr": 0,
+          "dst_addr": 4096,
+          "row_count": 1,
+          "row_bytes": 832,
+          "src_stride": 832,
+          "dst_stride": 832,
+          "rx_base": 0,
+          "rx_capacity": 0
+        },
+        {
+          "op": "CALENDAR_ALIGN",
+          "round": 1
+        },
+        {
+          "op": "CALENDAR_DRAIN_SEND",
+          "round": 1
+        },
+        {
+          "op": "TLOAD",
+          "addr": 0,
+          "dst": "L0",
+          "bytes": 832
+        }
+      ]
+    },
+    {
+      "core_id": 1,
+      "pe_id": 0,
+      "instructions": [
+        {
+          "op": "CALENDAR_POST_RECEIVE",
+          "round": 1,
+          "opcode": 1,
+          "red_op": 0,
+          "dtype": 0,
+          "members": "0x3",
+          "routebits": "0x0",
+          "src_addr": 0,
+          "dst_addr": 0,
+          "row_count": 0,
+          "row_bytes": 0,
+          "src_stride": 0,
+          "dst_stride": 0,
+          "rx_base": 4096,
+          "rx_capacity": 832
+        },
+        {
+          "op": "TLOAD",
+          "addr": 32768,
+          "dst": "L0",
+          "bytes": 832
+        },
+        {
+          "op": "CALENDAR_ALIGN",
+          "round": 1
+        },
+        {
+          "op": "CALENDAR_WAIT_RECEIVE",
+          "round": 1
+        },
+        {
+          "op": "TLOAD",
+          "addr": 4096,
+          "dst": "L1",
+          "bytes": 832
+        },
+        {
+          "op": "TADD",
+          "lhs": "L0",
+          "rhs": "L1",
+          "dst": "L2",
+          "bytes": 832
+        }
+      ]
+    },
+    {
+      "core_id": 0,
+      "pe_id": 1,
+      "instructions": [
+        {
+          "op": "DMA_PUT",
+          "request_id": 1,
+          "dst_core": 1,
+          "src_offset": 8192,
+          "dst_offset": 8192,
+          "rows": 1,
+          "row_bytes": 8192
+        },
+        {
+          "op": "WAIT_ALL"
+        }
+      ]
+    },
+    {
+      "core_id": 1,
+      "pe_id": 1,
+      "instructions": [
+        {
+          "op": "DMA_PUT",
+          "request_id": 2,
+          "dst_core": 8,
+          "src_offset": 16384,
+          "dst_offset": 16384,
+          "rows": 1,
+          "row_bytes": 8192
+        },
+        {
+          "op": "WAIT_ALL"
+        },
+        {
+          "op": "DMA_GET",
+          "request_id": 3,
+          "src_core": 0,
+          "src_offset": 0,
+          "dst_offset": 24576,
+          "rows": 1,
+          "row_bytes": 832
+        },
+        {
+          "op": "WAIT_ALL"
+        }
+      ]
+    }
+  ]
+}

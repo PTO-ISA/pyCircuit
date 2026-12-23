@@ -94,7 +94,7 @@ def authenticate_check_metadata(manifest, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("repo", "source-compiler", "linker", "cxx", "scratch"):
+    for name in ("repo", "source-compiler", "linker", "optimizer", "cxx", "scratch"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--phase", choices=("prepare", "verify"), required=True)
     args = parser.parse_args()
@@ -122,6 +122,7 @@ def main():
         PYTHONDONTWRITEBYTECODE="1",
         PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
         PYCIRCUIT_LINKER=args.linker,
+        PYCIRCUIT_OPT=args.optimizer,
     )
     commands_path = evidence / "commands.json"
     commands = json.loads(commands_path.read_text()) if args.phase == "verify" else []
@@ -137,6 +138,7 @@ def main():
         for path in (
             runtime_root / "runtime/libpyc6_runtime.a",
             runtime_root / "lib/libpyc6_runtime.a",
+            runtime_root / "lib64/libpyc6_runtime.a",
         )
         if path.is_file()
     )
@@ -181,6 +183,22 @@ def main():
         cli(*command)
         return unit
 
+    def link_saved(name, top, *imports):
+        graph = root / (name + ".gfir")
+        final = root / (name + ".ac")
+        cli(
+            "link",
+            "--target",
+            "gfir",
+            *imports,
+            "--top",
+            top,
+            "-o",
+            graph,
+        )
+        cli("link", "--from-gfir", graph, "--target", "final", "-o", final)
+        return final
+
     def occurrence(definition, path):
         parts = [
             (
@@ -192,9 +210,32 @@ def main():
         ]
         return {"site": {"definition": definition, "ast_path": parts}, "expansion": []}
 
-    def source_metadata(name, module_name):
-        # Expected registration/check/spans come from Python AST declarations,
-        # independently of the helper's analysis manifest and generated strings.
+    def source_span(path, node):
+        return {
+            "path": path.name,
+            "line": node.lineno,
+            "column": node.col_offset + 1,
+            "end_line": node.end_lineno,
+            "end_column": node.end_col_offset + 1,
+        }
+
+    def ordered_occurrence(identity, field):
+        definition, path = oracles.occurrence(oracles.attribute(identity, field))
+        assert len(path) == 2 and path[0] == "ordered", identity
+        return occurrence(definition, path)
+
+    def terminal_span(check):
+        location = oracles.attribute(check, "location")
+        span = {
+            name: int(number)
+            for name, number in re.findall(r"(\w+) = (\d+) : i64", location)
+        }
+        span["path"] = re.search(r'path = "([^"]+)"', location)[1]
+        return span
+
+    def source_metadata(name, module_name, final):
+        # Source sites certify the original spans. Check IDs refer to ordered
+        # HWIR positions, which are bound to the verified terminal checks.
         path = fixtures / (name + ".py")
         syntax = ast.parse(path.read_text())
         nodes = list(oracles.ast_paths(syntax))
@@ -202,6 +243,11 @@ def main():
             node.name: node for node, _ in nodes if isinstance(node, ast.FunctionDef)
         }
         owner = functions[module_name]
+        symbol = "execution." + name + "." + module_name
+        text = final.read_text()
+        ir_lines = text.splitlines()
+        registered_sites = oracles.authored_sites(text, symbol, "ac.rule")
+        assertion_sites = oracles.authored_sites(text, symbol, "ac.expect")
         expected = []
 
         def is_rule(function):
@@ -218,7 +264,7 @@ def main():
                 and node in owner.body
                 and is_rule(node)
             ):
-                registrations.append((node, registration))
+                registrations.append((node, node, registration))
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -227,47 +273,66 @@ def main():
             ):
                 rule = functions[node.func.id]
                 if rule in syntax.body and is_rule(rule):
-                    registrations.append((rule, registration))
-        for rule, registration in registrations:
-            symbol = "execution." + name + "." + module_name
-            rule_nodes = set(ast.walk(rule))
-            compiler_sites = [
-                {
-                    "check": occurrence(symbol, site),
-                    # Control IDs retain their source statement; an associated
-                    # condition/value may have the precise sampled expression span.
-                    "locations": [
-                        {
-                            "path": path.name,
-                            "line": child.lineno,
-                            "column": child.col_offset + 1,
-                            "end_line": child.end_lineno,
-                            "end_column": child.end_col_offset + 1,
-                        }
-                        for child in [*ast.walk(node), rule]
-                        if hasattr(child, "lineno")
-                    ],
-                }
-                for node, site in nodes
-                if node in rule_nodes and hasattr(node, "lineno")
+                    registrations.append((rule, node, registration))
+        for rule, registration, path_to_call in registrations:
+            assert registered_sites[path_to_call] == (
+                (registration.lineno, registration.col_offset + 1),
+                rule.name,
+            )
+            materialized = [
+                oracles.occurrence(oracles.attribute(line, "occurrence"))
+                for line in ir_lines
+                if '"ac.rule"(' in line and f'name = "{rule.name}"' in line
             ]
+            paths = [site for definition, site in materialized if definition == symbol]
+            assert len(paths) == 1 and paths[0][0] == "ordered"
+            rule_id = occurrence(symbol, paths[0])
+            terminals = []
+            for check in ir_lines:
+                if '"ac.expect"(' not in check:
+                    continue
+                identity = oracles.attribute(check, "ac.check_id")
+                if ordered_occurrence(identity, "registration") != rule_id:
+                    continue
+                check_id = ordered_occurrence(identity, "check")
+                ordinal = int(re.search(r"obligation = (\d+) : i64", identity)[1])
+                terminals.append((check, check_id, ordinal, terminal_span(check)))
+            rule_nodes = set(ast.walk(rule))
+            condition_spans = [
+                source_span(path, node.test)
+                for node, _ in nodes
+                if isinstance(node, ast.If) and node in rule_nodes
+            ]
+            controls = [row for row in terminals if 'kind = "guard_known"' in row[0]]
+            assert [row[2] for row in controls] == list(range(1 + len(condition_spans)))
+            # The first compiler check protects callable entry. Its identity
+            # matches the registration; remaining controls identify real If
+            # tests and must preserve their independently computed AST spans.
+            assert controls[0][1] == rule_id and controls[0][3]["path"] == path.name
+            assert [row[3] for row in controls[1:]] == condition_spans
+            compiler_sites = [
+                {"check": check_id, "locations": [location]}
+                for _, check_id, _, location in controls
+            ]
+            assertions = [row for row in terminals if 'kind = "assert"' in row[0]]
             authored_ordinal = 0
             for check, site in nodes:
-                if not isinstance(check, ast.Assert) or check not in list(
-                    ast.walk(rule)
-                ):
+                if not isinstance(check, ast.Assert) or check not in rule_nodes:
                     continue
-                location = {
-                    "path": path.name,
-                    "line": check.lineno,
-                    "column": check.col_offset + 1,
-                    "end_line": check.end_lineno,
-                    "end_column": check.end_col_offset + 1,
-                }
+                location = source_span(path, check)
+                assert assertion_sites[site][0] == (
+                    location["line"],
+                    location["column"],
+                    location["end_line"],
+                    location["end_column"],
+                )
+                _, check_id, ordinal, span = assertions[authored_ordinal]
+                assert span == location
+                assert ordinal == len(controls) + authored_ordinal
                 identity = {
-                    "registration": occurrence(symbol, registration),
-                    "check": occurrence(symbol, site),
-                    "obligation": 0,
+                    "registration": rule_id,
+                    "check": check_id,
+                    "obligation": ordinal,
                 }
                 expected.append(
                     {
@@ -284,6 +349,7 @@ def main():
                     }
                 )
                 authored_ordinal += 1
+            assert authored_ordinal == len(assertions)
         assert expected, name
         return expected
 
@@ -311,31 +377,25 @@ def main():
         source_cases = []
         for name in ("matrix", "snapshots"):
             unit = compile_unit(name)
-            final = root / (name + ".ac")
-            cli("link", unit, "--top", "execution." + name + ".Top", "-o", final)
-            source_cases.append((name, final, [source_metadata(name, "Top")]))
+            final = link_saved(name, "execution." + name + ".Top", unit)
+            source_cases.append((name, final, [source_metadata(name, "Top", final)]))
         guard = compile_unit("guard")
         cell = compile_unit("cell", [guard])
         # Parent consumes authoritative interfaces after both provider sources vanish.
         (source / "guard.py").unlink()
         (source / "cell.py").unlink()
         hierarchy = compile_unit("hierarchy", [guard, cell])
-        final = root / "hierarchy.ac"
-        cli(
-            "link",
-            guard,
-            cell,
-            hierarchy,
-            "--top",
-            "execution.hierarchy.Top",
-            "-o",
-            final,
+        final = link_saved(
+            "hierarchy", "execution.hierarchy.Top", guard, cell, hierarchy
         )
         source_cases.append(
             (
                 "hierarchy",
                 final,
-                [source_metadata("cell", "Cell"), source_metadata("guard", "Guard")],
+                [
+                    source_metadata("cell", "Cell", final),
+                    source_metadata("guard", "Guard", final),
+                ],
             )
         )
 
@@ -402,20 +462,14 @@ def main():
         ]
 
         address = compile_unit("address_grants")
-        address_final = root / "address_grants.ac"
-        cli(
-            "link",
-            address,
-            "--top",
-            "execution.address_grants.Top",
-            "-o",
-            address_final,
+        address_final = link_saved(
+            "address_grants", "execution.address_grants.Top", address
         )
         cases.append(
             (
                 "address_grants",
                 address_final,
-                [source_metadata("address_grants", "Top")],
+                [source_metadata("address_grants", "Top", address_final)],
             )
         )
 
@@ -499,31 +553,39 @@ def main():
     for case_index, (name, final, expected_groups) in enumerate(cases):
         hierarchy_names = []
         if name == "hierarchy":
-            syntax = ast.parse((fixtures / "hierarchy.py").read_text())
+            path = fixtures / "hierarchy.py"
+            syntax = ast.parse(path.read_text())
             sites = [
-                path
-                for node, path in oracles.ast_paths(syntax)
+                (node, site)
+                for node, site in oracles.ast_paths(syntax)
                 if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "Cell"
             ]
-            root_ir = next(
-                module
-                for module in oracles.parse_ir(final.read_text())
-                if 'sym_name = "execution.hierarchy.Top"' in module["text"]
-            )
-            for site in sites:
+            text = final.read_text()
+            definition = "execution.hierarchy.Top"
+            instance_sites = oracles.authored_sites(text, definition, "ac.instance")
+            instance_ids = set()
+            for node, site in sites:
+                coordinates, instance_name = instance_sites[site]
+                assert coordinates == (node.lineno, node.col_offset + 1)
                 allocations = [
                     line
-                    for op, _, line in root_ir["ops"].values()
-                    if op == "ac.instance"
-                    and oracles.occurrence(oracles.attribute(line, "occurrence"))
-                    == ("execution.hierarchy.Top", site)
+                    for line in text.splitlines()
+                    if "ac.instance(" in line
+                    and "callee = @execution.cell.Cell" in line
+                    and f'instance_name = "{instance_name}"' in line
+                    and oracles.occurrence(oracles.attribute(line, "occurrence"))[0]
+                    == definition
                 ]
                 assert len(allocations) == 1, (site, allocations)
-                hierarchy_names.append(
-                    re.search(r'instance_name = "([^"]+)"', allocations[0])[1]
+                owner, occurrence_path = oracles.occurrence(
+                    oracles.attribute(allocations[0], "occurrence")
                 )
+                assert owner == definition and occurrence_path[0] == "child"
+                assert occurrence_path not in instance_ids
+                instance_ids.add(occurrence_path)
+                hierarchy_names.append(instance_name)
         generated = root / ("generated-" + name)
         emission = json.loads((generated / "native-emission.json").read_text())
         assert emission == {

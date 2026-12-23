@@ -1,0 +1,10 @@
+# A clocked Relay forwards availability before its own preparation. A failed
+# Consumer Work must not advance that availability into the same-edge retry.
+# Exercise any generated parallel candidate with the cost decision forced.
+# RUN: %pycircuit_opt %inputs/structured-gfir-parallel-retry.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %python %inputs/structured-gfir-parallel-probe.py %t.cpp threshold-only
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-parallel-retry.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: %t.exe 1
+# RUN: %t.exe 2

@@ -1,4 +1,4 @@
-"""Legacy actual-type Rules retain one native transaction path and behavior."""
+"""Actual-type Rules preserve bound owners and results through Structured IR."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def test_unannotated_rules_preserve_owner_aliases_actual_types_and_closed_loops(
     _ok(_compile(source, "unannotated_rules_provider.py", provider))
     receipt = json.loads((provider / "unit.json").read_text())
     body = provider / receipt["files"]["body"]
-    hidden = tmp_path / "hidden.ac"
+    hidden = tmp_path / "hidden.acir"
     (source / "unannotated_rules_provider.py").unlink()
     body.rename(hidden)
     try:
@@ -43,6 +43,8 @@ def test_unannotated_rules_preserve_owner_aliases_actual_types_and_closed_loops(
     _ok(
         _cli(
             "link",
+            "--target",
+            "final",
             str(provider),
             str(consumer),
             "--top",

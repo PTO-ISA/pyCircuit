@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
@@ -48,13 +49,57 @@ parseCanonicalMathInt(StringRef spelling,
 
 namespace detail {
 
+bool isExplicitRegisterImport(ModuleImportOp imported) {
+  if (!imported)
+    return false;
+  auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
+  auto symbol =
+      imported->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (!kind || !symbol)
+    return false;
+  return (kind.getValue() == "dff" &&
+          symbol.getValue() == "pycircuit.__builtins__.dff") ||
+         (kind.getValue() == "dffe" &&
+          symbol.getValue() == "pycircuit.__builtins__.dffe");
+}
+
+bool isExplicitMemoryImport(ModuleImportOp imported) {
+  if (!imported)
+    return false;
+  auto kind = imported->getAttrOfType<StringAttr>("primitive_kind");
+  auto symbol =
+      imported->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (!kind || !symbol)
+    return false;
+  return (kind.getValue() == "sync_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem") ||
+         (kind.getValue() == "sync_mem_dp" &&
+          symbol.getValue() == "pycircuit.__builtins__.sync_mem_dp") ||
+         (kind.getValue() == "byte_mem" &&
+          symbol.getValue() == "pycircuit.__builtins__.byte_mem");
+}
+
+bool isExplicitStorageImport(ModuleImportOp imported) {
+  return isExplicitRegisterImport(imported) || isExplicitMemoryImport(imported);
+}
+
+bool hasCompactStructuredSource(Operation *operation) {
+  auto unit = dyn_cast<mlir::ModuleOp>(operation);
+  if (!unit)
+    unit = operation->getParentOfType<mlir::ModuleOp>();
+  return unit && unit->getAttrOfType<UnitAttr>("ac.source.compact") &&
+         unit->getAttrOfType<StringAttr>("ac.source.unit_kind");
+}
+
 LogicalResult verifyDeclarationMetadata(Operation *operation,
                                         DictionaryAttr owner,
                                         DictionaryAttr origin,
                                         StringAttr role) {
   auto emitError = [&] { return operation->emitOpError(); };
   if (failed(verifySourceOwner(owner, emitError)) ||
-      failed(verifyOccurrence(origin, emitError)))
+      ((!hasCompactStructuredSource(operation) ||
+        operation->hasAttr("ac.origin")) &&
+       failed(verifyOccurrence(origin, emitError))))
     return failure();
   if (!role ||
       (role.getValue() != "definition" && role.getValue() != "import_snapshot"))
@@ -198,7 +243,7 @@ LogicalResult verifySourceEffectMetadata(DictionaryAttr occurrence,
   // design r9: the core layer carries no operation-class symbols).
   llvm::StringRef kind =
       lexicalModule ? lexicalModule->getName().getStringRef() : llvm::StringRef();
-  if (kind != "ac.module" && kind != "ac.module.import")
+  if (kind != "ac.module" && kind != "ac.module.import" && kind != "gfir.module")
     return emitError()
            << "source effect requires a lexical module declaration";
   auto symbol = lexicalModule->getAttrOfType<StringAttr>("sym_name");

@@ -1,0 +1,31 @@
+{
+  "loads": [
+    {
+      "first_round": 1,
+      "schedules": [
+        {
+          "opcode": 1,
+          "members": "0x3",
+          "arm": 8,
+          "deadline": 48,
+          "windows": [
+            {
+              "node": 0,
+              "start": 9,
+              "duration": 16,
+              "source": 0,
+              "ports": 1
+            },
+            {
+              "node": 1,
+              "start": 10,
+              "duration": 16,
+              "source": 0,
+              "ports": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

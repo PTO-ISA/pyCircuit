@@ -96,6 +96,7 @@ test_inputs = {
     )
 }
 final = build / "digital_clock.ac"
+gfir = build / "gfir"
 run(
     [
         args.driver,
@@ -103,11 +104,27 @@ run(
         unit,
         "--top",
         "example_digital_clock.digital_clock.EncodeBcd",
+        "--target",
+        "gfir",
+        "-o",
+        gfir,
+        "--replace",
+    ],
+    "link",
+)
+run(
+    [
+        args.driver,
+        "link",
+        "--from-gfir",
+        gfir,
+        "--target",
+        "final",
         "-o",
         final,
         "--replace",
     ],
-    "link",
+    "lower",
 )
 for target in ("cpp", "verilog"):
     run(
@@ -241,6 +258,8 @@ proof.write_text(
     json.dumps(
         {
             "source_unit": str(unit),
+            "ir": "gfir",
+            "gfir_inputs": inventory(gfir),
             "source_unit_inputs": unit_before,
             "test_inputs": test_inputs,
             "final_sha256": digest(final),

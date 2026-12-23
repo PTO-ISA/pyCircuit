@@ -126,10 +126,14 @@ FailureOr<Value> lowerFixedUnsignedDivRem(
   auto wideType = ac::BitsType::get(
       context, integerExpression(builder,
                                  llvm::APSInt::getUnsigned(productWidth), site));
-  auto multiplier = integerExpression(
-      builder, llvm::APSInt(std::move(reciprocal), true), site);
+  auto constantValue = [&](const llvm::APSInt &value) -> Attribute {
+    if (site.compactConstants)
+      return ac::MathIntAttr::get(context, value);
+    return integerExpression(builder, value, site);
+  };
+  auto multiplier = constantValue(llvm::APSInt(std::move(reciprocal), true));
   auto offset = integerExpression(builder, llvm::APSInt::getUnsigned(low), site);
-  auto divisorValue = integerExpression(builder, divisor, site);
+  auto divisorValue = constantValue(divisor);
   auto originalType = numerator.value.getType();
 
   // Insertion starts only after all semantic and representation proofs succeed.

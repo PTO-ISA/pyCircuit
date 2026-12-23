@@ -213,6 +213,10 @@ LogicalResult Importer::preflightValueHelper(const AstNode &node,
 LogicalResult Importer::declareValueHelper(const AstNode &node,
                                            FlatSymbolRefAttr lexicalOwner,
                                            const llvm::StringMap<Value> &values) {
+  if (auto parameters = node.array("type_params");
+      parameters && !parameters.empty())
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "pure value helpers do not support Python type parameters";
   std::string key = lexicalOwner ? (Twine(lexicalOwner.getValue()) + "." + node.string("name")).str()
                                 : qualify(node.string("name"));
   if (valueHelpers.contains(key))
@@ -233,7 +237,8 @@ LogicalResult Importer::declareValueHelper(const AstNode &node,
     Value value = found->second;
     Value root = originalCaptures.lookup(value);
     if (root) value = root;
-    if (name == "pyc_clk" || name == "pyc_rst" || helperOwnerBindings.contains(name))
+    if (name == "pyc_clk" || name == "pyc_rst" || helperOwnerBindings.contains(name) ||
+        isa<ac::StateType, ac::ModuleRefType, ac::QueueType, ac::PrimitiveType>(value.getType()))
       return mlir::emitError(node.location(b.getContext(), source.path))
              << "pure helper cannot implicitly capture a state or instance owner";
     helper->captures.push_back({name.str(), value});
@@ -345,6 +350,8 @@ FailureOr<ValueHelperDecl *> Importer::resolveValueHelper(const AstNode &functio
   auto helper = std::make_unique<ValueHelperDecl>();
   helper->symbol = binding->symbol;
   helper->function = dyn_cast_or_null<func::FuncOp>(SymbolTable::lookupSymbolIn(*body, binding->symbol));
+  if (!helper->function)
+    helper->function = functionBody;
   if (!helper->function) return error() << "imported helper snapshot is missing";
   helper->state = 2;
   for (Attribute raw : helper->function->getAttrOfType<ArrayAttr>("ac.parameters")) {
@@ -371,7 +378,6 @@ struct Importer::HelperScope {
   RuleEvaluation *rule;
   ModuleStatementContext *moduleStatements;
   ModuleDecl *declaration;
-  SmallVector<StateOwner> *states;
   SourceEffectContext *effects;
   LoopLoweringContext *loop;
   SmallVector<DictionaryAttr> expansion;
@@ -386,7 +392,6 @@ struct Importer::HelperScope {
         rule(std::exchange(importer.activeRule, nullptr)),
         moduleStatements(std::exchange(importer.activeModuleStatements, nullptr)),
         declaration(std::exchange(importer.activeBehavioralDecl, nullptr)),
-        states(std::exchange(importer.activeStates, nullptr)),
         effects(std::exchange(importer.activeSourceEffects, nullptr)),
         loop(std::exchange(importer.activeLoop, nullptr)),
         expansion(std::move(importer.activeSourceExpansion)) {
@@ -400,7 +405,6 @@ struct Importer::HelperScope {
     importer.activeRule = rule;
     importer.activeModuleStatements = moduleStatements;
     importer.activeBehavioralDecl = declaration;
-    importer.activeStates = states;
     importer.activeSourceEffects = effects;
     importer.activeLoop = loop;
     importer.activeSourceExpansion = std::move(expansion);
@@ -474,9 +478,10 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
     }
   }
   auto inside = OpBuilder::atBlockEnd(block);
-  llvm::StringSet<> noOwners;
   AstNode returned;
-  if (failed(statements(helper.node, "body", inside, helper.symbol, environment, noOwners, returned))) return failure();
+  if (failed(structuredStatements(helper.node, "body", inside, helper.symbol,
+                                  environment, returned)))
+    return failure();
   SmallVector<Value> results;
   llvm::StringMap<Instance *> noInstances;
   auto valueNode = returned ? returned.child("value") : AstNode();
@@ -494,12 +499,6 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
     results.push_back(*exact);
   }
   inside.create<func::ReturnOp>(helper.function.getLoc(), results);
-  auto verifyHelper = [&] {
-    return ac::verifySourceValueHelper(helper.function, [&](FlatSymbolRefAttr symbol) {
-      return dyn_cast_or_null<func::FuncOp>(SymbolTable::lookupSymbolIn(*body, symbol));
-    });
-  };
-  if (failed(verifyHelper())) return failure();
   // This is a newly captured local definition, never an imported snapshot.
   // Prepay the scans, metadata erases and use rewrites before changing either
   // its SSA or importer facts. The existing clone planner then sees smaller IR.
@@ -544,7 +543,6 @@ LogicalResult Importer::lowerValueHelper(ValueHelperDecl &helper) {
     result.replaceAllUsesWith(representative);
     constant.erase();
   }
-  if (failed(verifyHelper())) return failure();
   helper.state = 2;
   return success();
 }
@@ -584,7 +582,7 @@ Value Importer::helperCapture(Value original, Block *block, Location location) {
   // Source branches are transparent lexical regions. Their arms may use an
   // ordinary instance output captured by the enclosing Method/Rule block;
   // no new branch argument or synthetic source binding is required.
-  if (isa<ac::SourceBranchOp>(ownerOp))
+  if (isa<ac::SourceIfOp, ac::SourceLoopOp>(ownerOp))
     return helperCapture(original, ownerOp->getBlock(), location);
   if (isa<ac::RuleOp>(ownerOp)) {
     auto *parentBlock = ownerOp->getBlock();
@@ -855,9 +853,9 @@ LogicalResult Importer::reserveValueHelper(func::FuncOp helper, const AstNode &c
 FailureOr<SmallVector<Value>> Importer::instantiateValueHelper(
     ValueHelperDecl &helper, ValueRange inputs, const AstNode &call,
     OpBuilder &at, FlatSymbolRefAttr symbol, bool forceInline) {
-  if (activeValueHelper && !forceInline) {
-    // Loop statement envelopes leave helper expansion to this existing DAG
-    // budget, including typed calls retained until the outer helper is inlined.
+  if (!forceInline) {
+    // Source ACIR preserves a genuine call edge.  Cross-unit helpers deliberately use
+    // the provider's registry definition without cloning it into this unit.
     if (activeLoop && failed(reserveValueHelper(helper.function, call, true))) return failure();
     auto op = at.create<func::CallOp>(call.location(b.getContext(), source.path),
                                     helper.symbol, helper.function.getResultTypes(), inputs);

@@ -26,6 +26,7 @@ for name in (
 args = parser.parse_args()
 repo = Path(args.repo).resolve()
 fixtures = Path(__file__).resolve().parent
+optimizer = Path(args.source_compiler).resolve().with_name("pycircuit-opt")
 scratch = Path(args.scratch).resolve()
 scratch.mkdir(parents=True, exist_ok=True)
 # Retain source units, final IR, receipts, generated files and simulator binaries.
@@ -37,6 +38,7 @@ env = dict(
     PYCIRCUIT_SOURCE_COMPILER=args.source_compiler,
     PYCIRCUIT_LINKER=args.linker,
     PYCIRCUIT_EMITTER=args.emitter,
+    PYCIRCUIT_OPT=str(optimizer),
 )
 commands = []
 
@@ -323,7 +325,7 @@ def native_compile(
     return run(command, accepted, file_size_limit)
 
 
-ordinary_names = ("design.ac", "design.interface.ac", "consumed.json")
+ordinary_names = ("design.acir", "design.interface.acir", "consumed.json")
 default = native / "default"
 default.mkdir()
 off_outputs = [default / name for name in ordinary_names]
@@ -341,214 +343,128 @@ cli("link", unit, "--top", "record_probe.design.Top", "-o", final)
 replay_base = [
     args.linker,
     "--body",
-    unit / "design.ac",
+    unit / "design.acir",
     "--header",
-    unit / "design.interface.ac",
+    unit / "design.interface.acir",
     "--top",
     "record_probe.design.Top",
     "--target",
     "final",
 ]
+native_gfir = native / "native-gfir"
+run([*replay_base, "--output", native_gfir])
+package = build / "saved-gfir"
+cli("link", unit, "--top", "record_probe.design.Top", "--target", "gfir", "-o", package)
+before_package = snapshot(package)
+assert snapshot(native_gfir) == before_package
+gfir = package / "design.gfir.mlir"
 replay = native / "replay-final.ac"
-transaction_input = native / "before-transactions.ac"
-transaction_output = native / "after-transactions.ac"
-run(
-    [
-        *replay_base,
-        "--output",
-        replay,
-        "--transaction-input-out",
-        transaction_input,
-        "--transaction-output-out",
-        transaction_output,
-    ]
-)
-assert replay.read_bytes() == final.read_bytes() == transaction_output.read_bytes()
-before_text = transaction_input.read_text()
-after_text = transaction_output.read_text()
-assert '"ac.transaction"' in before_text and '"ac.transaction"' not in after_text
-assert '"ac.rule"' in after_text
-assert "ac.struct.create" in before_text and "ac.struct.get" in before_text
-# Equivalent Table shapes with different source provenance cannot be replaced
-# directly in SSA. The verified final projection stays as the representation bridge.
-assert "ac.struct.get" in after_text
-optimizer = Path(args.source_compiler).resolve().parent / "pycircuit-opt"
-for stage in (transaction_input, transaction_output):
+run([optimizer, gfir, "--gfir-to-hwir", "--ac-verify-hardware", "-o", replay])
+roundtrip = native / "saved-final.ac"
+cli("link", "--from-gfir", package, "--verify-only")
+cli("link", "--from-gfir", package, "--target", "final", "-o", roundtrip)
+assert snapshot(package) == before_package
+assert replay.read_bytes() == final.read_bytes() == roundtrip.read_bytes()
+assert "ac.source.struct.set" in (unit / "design.acir").read_text()
+assert "gfir.rule" in gfir.read_text()
+assert "ac.struct.get" in final.read_text()
+for stage in (unit / "design.acir", gfir, final):
     run([optimizer, stage, "-o", native / ("parsed-" + stage.name)])
 
 protection = native / "stage-output-protection"
 protection.mkdir()
 sentinel = protection / "sentinel"
-sentinel.write_bytes(b"existing stage bytes\n")
-protected = {
-    path: path.read_bytes() for path in (*unit.rglob("*"), final) if path.is_file()
-}
-protected[sentinel] = sentinel.read_bytes()
-body_alias = protection / "body-alias.ac"
-body_alias.symlink_to(unit / "design.ac")
+sentinel.write_bytes(b"existing output bytes\n")
+body_alias = protection / "body-alias.acir"
+body_alias.symlink_to(unit / "design.acir")
+hard_alias = protection / "hard-body-alias.acir"
+os.link(unit / "design.acir", hard_alias)
+protected_unit = snapshot(unit)
+protected_final = final.read_bytes()
+# Every rejection is pinned to its exact native diagnostic. The native final
+# link now publishes one GFIR directory, so the old stage-output
+# pair is gone: its retired options are usage errors, and the remaining
+# output-protection scenarios apply to the single structured output.
+fresh_directory = "structured output must be a fresh directory: "
 stage_cases = [
-    ("missing-pair", ["--transaction-input-out", protection / "before.ac"], 2),
-    (
-        "verify-mode",
-        [
-            "--verify-only",
-            "--transaction-input-out",
-            protection / "before.ac",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        2,
-    ),
-    (
-        "duplicate-stage-flag",
-        [
-            "--transaction-input-out",
-            protection / "before.ac",
-            "--transaction-input-out",
-            protection / "extra-before.ac",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        2,
-    ),
-    (
-        "same-stage",
-        [
-            "--transaction-input-out",
-            protection / "shared.ac",
-            "--transaction-output-out",
-            protection / "shared.ac",
-        ],
-        1,
-    ),
-    (
-        "body-input-alias",
-        [
-            "--transaction-input-out",
-            body_alias,
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        1,
-    ),
+    ("body-input-alias", body_alias, fresh_directory + "File exists"),
     (
         "header-input-alias",
-        [
-            "--transaction-input-out",
-            unit / "design.interface.ac",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        1,
+        unit / "design.interface.acir",
+        fresh_directory + "File exists",
     ),
-    (
-        "existing-stage",
-        [
-            "--transaction-input-out",
-            sentinel,
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        1,
-    ),
+    ("hard-link-input-alias", hard_alias, fresh_directory + "File exists"),
+    ("existing-final", sentinel, fresh_directory + "File exists"),
     (
         "missing-parent",
-        [
-            "--transaction-input-out",
-            protection / "before.ac",
-            "--transaction-output-out",
-            protection / "absent" / "after.ac",
-        ],
-        1,
+        protection / "absent" / "final.ac",
+        fresh_directory + "No such file or directory",
     ),
-    (
-        "final-alias",
-        [
-            "--transaction-input-out",
-            protection / "final.ac",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        1,
-    ),
-    (
-        "empty-stage",
-        [
-            "--transaction-input-out",
-            "",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        1,
-    ),
-    (
-        "stdout-stage",
-        [
-            "--transaction-input-out",
-            "-",
-            "--transaction-output-out",
-            protection / "after.ac",
-        ],
-        2,
-    ),
+    ("empty-output", "", fresh_directory + "No such file or directory"),
 ]
 stage_rejections = []
-for name, options, expected_exit in stage_cases:
-    run(
-        [*replay_base, "--output", protection / "final.ac", *options],
-        accepted=False,
-        expected_exit=expected_exit,
-    )
-    assert all(path.read_bytes() == value for path, value in protected.items()), name
+for name, output, message in stage_cases:
+    rejected = run([*replay_base, "--output", output], accepted=False)
+    assert rejected.stderr.strip() == "error: " + message, rejected.stderr
+    assert snapshot(unit) == protected_unit, name
+    assert final.read_bytes() == protected_final and snapshot(package) == before_package
+    assert sentinel.read_bytes() == b"existing output bytes\n"
+    stage_rejections.append(name)
+usage_cases = [
+    (
+        "retired-stage-option",
+        (
+            "--output",
+            protection / "retired.ac",
+            "--transaction-input-out",
+            protection / "retired-source.ac",
+        ),
+        "unknown option '--transaction-input-out'",
+    ),
+    (
+        "retired-stage-option-pair",
+        (
+            "--output",
+            protection / "retired.ac",
+            "--transaction-input-out",
+            protection / "retired-source.ac",
+            "--transaction-output-out",
+            protection / "retired-source.ac",
+        ),
+        "unknown option '--transaction-input-out'",
+    ),
+    (
+        "verify-mode",
+        ("--verify-only", "--output", protection / "verified.ac"),
+        "--verify-only requires either --design with an optional entry-owner "
+        "report, or exactly one --body/--header pair with an optional unit-owner report",
+    ),
+    (
+        "duplicate-output",
+        ("--output", protection / "first.ac", "--output", protection / "second.ac"),
+        "duplicate --output",
+    ),
+]
+for name, options, message in usage_cases:
+    rejected = run([*replay_base, *options], accepted=False, expected_exit=2)
+    assert rejected.stderr.strip() == "error: " + message, rejected.stderr
+    assert (
+        snapshot(unit) == protected_unit and snapshot(package) == before_package
+    ), name
     assert not any(
         (protection / filename).exists()
         for filename in (
-            "final.ac",
-            "before.ac",
-            "after.ac",
-            "shared.ac",
-            "extra-before.ac",
+            "retired.ac",
+            "retired-source.ac",
+            "verified.ac",
+            "first.ac",
+            "second.ac",
         )
     ), name
     stage_rejections.append(name)
 
-hard_alias = protection / "hard-body-alias.ac"
-os.link(unit / "design.ac", hard_alias)
-run(
-    [
-        *replay_base,
-        "--output",
-        protection / "final.ac",
-        "--transaction-input-out",
-        hard_alias,
-        "--transaction-output-out",
-        protection / "after.ac",
-    ],
-    accepted=False,
-)
-assert all(path.read_bytes() == value for path, value in protected.items())
-assert not (protection / "final.ac").exists() and not (protection / "after.ac").exists()
-stage_rejections.append("hard-link-input-alias")
-run(
-    [
-        *replay_base,
-        "--output",
-        sentinel,
-        "--transaction-input-out",
-        protection / "before.ac",
-        "--transaction-output-out",
-        protection / "after.ac",
-    ],
-    accepted=False,
-)
-assert all(path.read_bytes() == value for path, value in protected.items())
-assert (
-    not (protection / "before.ac").exists() and not (protection / "after.ac").exists()
-)
-stage_rejections.append("existing-final")
-
-# A child-only POSIX limit induces a real regular-file stream error. All three
-# fresh final-link outputs must be removed when staged publication fails.
+# A child-only size limit proves that a regular-file stream failure cannot
+# leave a new final artifact or replace an existing published final.
 try:
     import resource
     import signal
@@ -558,28 +474,44 @@ else:
     if not hasattr(resource, "RLIMIT_FSIZE") or not hasattr(signal, "SIGXFSZ"):
         stream_failure = "skipped: POSIX file-size limit or signal unavailable"
     else:
-        directory = native / "stage-stream-error"
-        directory.mkdir()
-        outputs = [directory / name for name in ("final.ac", "before.ac", "after.ac")]
-        limit = max(1, len(transaction_input.read_bytes()) // 2)
-        run(
+        limit = max(1, min(len(protected_final), gfir.stat().st_size) // 2)
+        failed_output = protection / "partial.ac"
+        rejected = run(
+            [*replay_base, "--output", failed_output],
+            accepted=False,
+            file_size_limit=limit,
+        )
+        assert (
+            "error: failed writing output '" + str(failed_output) in rejected.stderr
+        ), rejected.stderr
+        assert rejected.stderr.rstrip().endswith(": File too large"), rejected.stderr
+        assert not failed_output.exists()
+        rejected = run(
             [
-                *replay_base,
-                "--output",
-                outputs[0],
-                "--transaction-input-out",
-                outputs[1],
-                "--transaction-output-out",
-                outputs[2],
+                sys.executable,
+                "-m",
+                "pycircuit.cli",
+                "link",
+                "--from-gfir",
+                package,
+                "--target",
+                "final",
+                "-o",
+                final,
+                "--replace",
             ],
             accepted=False,
             file_size_limit=limit,
         )
-        assert not any(path.exists() for path in outputs)
-        stage_rejections.append("stage-stream-error")
+        assert (
+            rejected.stderr.strip() == "pycircuit link: [Errno 27] File too large"
+        ), rejected.stderr
+        assert final.read_bytes() == protected_final
+        assert snapshot(unit) == protected_unit and snapshot(package) == before_package
+        stage_rejections.append("final-stream-error")
         stream_failure = {
             "child_file_size_limit": limit,
-            "fresh_final_and_stages_removed": True,
+            "fresh_final_removed_and_existing_final_preserved": True,
         }
 for target in ("cpp", "verilog"):
     cli("emit", final, "--target", target, "-o", build / target)
@@ -590,6 +522,7 @@ runtime = next(
         for path in (
             toolroot / "runtime/libpyc6_runtime.a",
             toolroot / "lib/libpyc6_runtime.a",
+            toolroot / "lib64/libpyc6_runtime.a",
         )
         if path.is_file()
     ),
@@ -697,23 +630,32 @@ assert [
 protected_unit = snapshot(unit)
 protected_final = final.read_bytes()
 protected_products = {target: snapshot(build / target) for target in ("cpp", "verilog")}
+# Each rejection is pinned to its exact source-kind diagnostic (unchanged text
+# and location from the pre-refactor source compiler).
 cases = {
-    "original-boolean-alias-arithmetic": original.replace(
-        "arithmetic=box.bit + 1", "arithmetic=original_alias + 1"
+    "original-boolean-alias-arithmetic": (
+        original.replace("arithmetic=box.bit + 1", "arithmetic=original_alias + 1"),
+        'loc("design.py":64:45): error: mathematical arithmetic requires known '
+        "Integer kind and finite interval",
     ),
-    "original-boolean-alias-helper": original.replace(
-        "helper=ac.popcount(box.bit)", "helper=ac.popcount(original_alias)"
+    "original-boolean-alias-helper": (
+        original.replace(
+            "helper=ac.popcount(box.bit)", "helper=ac.popcount(original_alias)"
+        ),
+        'loc("design.py":65:38): error: popcount operand requires explicitly '
+        "unsigned fixed bits",
     ),
 }
-for name, invalid in cases.items():
+for name, (invalid, diagnostic) in cases.items():
+    assert invalid != original, name
     design.write_text(invalid)
     (build / (name + ".py")).write_text(invalid)
     for output, replace in ((build / ("invalid-" + name), False), (unit, True)):
         rejected = compile_source(output, accepted=False, replace=replace)
-        assert any(
-            word in rejected.stderr.lower()
-            for word in ("boolean", "integer", "kind", "fixed", "arithmetic")
-        ), commands[-1]
+        assert rejected.stderr.strip() == (
+            "pycircuit compile: native source compiler rejected the source: "
+            + diagnostic
+        ), rejected.stderr
         if not replace:
             assert not output.exists(), name
         assert snapshot(unit) == protected_unit, name
@@ -744,11 +686,11 @@ paths = [
             "rejected_cases": sorted(cases),
             "failed_compile_preserved_unit_and_products": True,
             "state_defaults_branches_authority": "existing focused regression gates",
-            "transaction_stage_retention": {
+            "structured_stage_retention": {
                 "native_body_interface_match_public_compile": True,
                 "ordinary_stdout_bytes_unchanged": True,
-                "before_and_after_parsed_verified": True,
-                "after_matches_native_replay_and_public_final": True,
+                "acir_gfir_and_final_parsed_verified": True,
+                "saved_gfir_matches_native_replay_and_public_final": True,
                 "projection_retained_across_final_lowering": True,
                 "protected_stage_rejections": stage_rejections,
                 "stage_stream_failure": stream_failure,

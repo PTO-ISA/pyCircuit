@@ -1,0 +1,2 @@
+# Queue allocation under runtime control is refused by the new importer.
+# RUN: %python %S/Inputs/importer-queue-runtime-control.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

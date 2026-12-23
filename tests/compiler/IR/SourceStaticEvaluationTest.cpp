@@ -1,4 +1,5 @@
 #include "Dialect/ACIR/ACIRStaticEvaluation.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -7,6 +8,7 @@
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
+#include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
@@ -154,6 +156,41 @@ protected:
   mlir::DictionaryAttr occurrence, sourceLocation;
   std::string diagnostics;
 };
+
+TEST_F(SourceStaticEvaluationTest, FixedBitsWidthsUseIntegerStorage) {
+  auto parsed = mlir::parseType("!ac.bits<32>", &context);
+  ASSERT_TRUE(parsed);
+  auto fixed = mlir::cast<BitsType>(parsed);
+  auto stored = mlir::dyn_cast<MathIntAttr>(fixed.getWidthSpec());
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(stored.getCanonicalValue(), "32");
+  EXPECT_EQ(BitsType::get(&context, stored), fixed);
+
+  std::string compactText;
+  llvm::raw_string_ostream compact(compactText);
+  mlir::Type(fixed).print(compact);
+  EXPECT_EQ(mlir::parseType(compactText, &context), fixed);
+  EXPECT_EQ(mlir::parseType(
+                "!ac.bits<<{kind = \"literal\", value = {kind = \"integer\", "
+                "value = #ac.math_int<32>}}>>",
+                &context),
+            fixed);
+
+  auto sourceWidth = integer("32");
+  std::string legacyText;
+  llvm::raw_string_ostream legacy(legacyText);
+  legacy << "!ac.bits<" << sourceWidth << '>';
+  auto legacyType = mlir::parseType(legacyText, &context);
+  ASSERT_TRUE(legacyType);
+  EXPECT_EQ(mlir::cast<BitsType>(legacyType).getWidthSpec(), sourceWidth);
+  EXPECT_TRUE(areEquivalentHardwareTypes(fixed, legacyType));
+
+  mlir::ScopedDiagnosticHandler ignore(&context,
+                                       [](mlir::Diagnostic &) {
+                                         return mlir::success();
+                                       });
+  EXPECT_FALSE(mlir::parseType("!ac.bits<0>", &context));
+}
 
 TEST_F(SourceStaticEvaluationTest,
        LiteralAndClosedMathematicalResultsRemainExact) {

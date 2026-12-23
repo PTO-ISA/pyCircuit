@@ -208,6 +208,7 @@ module dffe #(
         logic clock_current = 1'b0;
         T q_pending;
         logic clock_pending;
+        // Every instance must see the prepared validity through COMMIT.
         bit pending_valid = 1'b0;
         bit preparation_error = 1'b0;
         logic clock_sample, reset_sample, enable_sample, rising_sample;
@@ -218,7 +219,7 @@ module dffe #(
         always @(pyc_phase) begin
             case (pyc_phase)
                 3'd1: begin // PREPARE: freeze pins and stage old-Q work.
-                    pending_valid = 1'b0;
+                    pending_valid <= 1'b0;
                     preparation_error = 1'b0;
                     q_pending = q_current;
                     clock_pending = clock_current;
@@ -240,7 +241,7 @@ module dffe #(
                                 reset_sample, enable_sample, data_sample,
                                 reset_value_sample);
                             clock_pending = clock_sample;
-                            pending_valid = 1'b1;
+                            pending_valid <= 1'b1;
                         end
                     end
                 end
@@ -252,14 +253,14 @@ module dffe #(
                     pending_valid <= 1'b0;
                 end
                 3'd3: begin // DISCARD preserves committed Q and clock.
-                    pending_valid = 1'b0;
+                    pending_valid <= 1'b0;
                     preparation_error = 1'b0;
                 end
                 3'd4: begin // RESET_PREPARE bypasses ordinary controls.
                     q_pending = pyc_has_initial ? init : 'x;
                     clock_pending = 1'b0;
                     preparation_error = 1'b0;
-                    pending_valid = 1'b1;
+                    pending_valid <= 1'b1;
                 end
                 default: begin end // IDLE has no lifecycle effects.
             endcase

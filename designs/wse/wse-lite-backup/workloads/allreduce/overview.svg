@@ -1,0 +1,921 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1740" height="1818" viewBox="0 0 1740 1818">
+<title>40 核 AllReduce | 160 条 PE 泳道</title>
+<style>text{font-family:"Inter","Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums} .evt:hover{stroke:#132538;stroke-width:1.3}</style>
+<rect class="bg" x="0.00" y="0.00" width="1740.00" height="1818.00" rx="0" fill="#ffffff"></rect>
+<rect class="bg" x="0.00" y="0.00" width="1740.00" height="106.00" rx="0" fill="#11283e"></rect>
+<text x="42.00" y="33" font-size="15" font-weight="650" text-anchor="start" fill="#8fdedc">WSE-LITE  ·  PGAS     /     5 × 8 MESH     /     160 PE</text>
+<text x="40.00" y="80" font-size="33" font-weight="700" text-anchor="start" fill="white">AllReduce   ·   40 核树形求和与广播</text>
+<text x="1050.00" y="55" font-size="30" font-weight="700" text-anchor="start" fill="white">16 KiB</text>
+<text x="1050.00" y="81" font-size="15" font-weight="500" text-anchor="start" fill="#c5d9ec">每核输入  /  FP32</text>
+<text x="1270.00" y="55" font-size="30" font-weight="700" text-anchor="start" fill="white">312</text>
+<text x="1270.00" y="81" font-size="15" font-weight="500" text-anchor="start" fill="#c5d9ec">DMA PUT</text>
+<text x="1480.00" y="55" font-size="30" font-weight="700" text-anchor="start" fill="white">3,616</text>
+<text x="1480.00" y="81" font-size="15" font-weight="500" text-anchor="start" fill="#c5d9ec">模拟周期</text>
+<rect class="bg" x="42.00" y="134.00" width="21.00" height="12.00" rx="2" fill="#087e81"></rect>
+<text x="73.00" y="146" font-size="17" font-weight="600" text-anchor="start" fill="#172f46">归约上行  ·  156 PUT</text>
+<rect class="bg" x="308.00" y="134.00" width="21.00" height="12.00" rx="2" fill="#4460c3"></rect>
+<text x="339.00" y="146" font-size="17" font-weight="600" text-anchor="start" fill="#172f46">广播下行  ·  156 PUT</text>
+<rect class="bg" x="581.00" y="134.00" width="21.00" height="12.00" rx="2" fill="#df631a"></rect>
+<text x="612.00" y="146" font-size="17" font-weight="600" text-anchor="start" fill="#172f46">本地 TADD  ·  156 次</text>
+<rect class="bg" x="862.00" y="134.00" width="21.00" height="12.00" rx="2" fill="#d9e1e9"></rect>
+<text x="893.00" y="146" font-size="17" font-weight="600" text-anchor="start" fill="#172f46">WAIT_FLAG  等待通知</text>
+<text x="1696.00" y="146" font-size="17" font-weight="500" text-anchor="end" fill="#506781">每核从上到下依次为 PE 0、1、2、3</text>
+<rect class="bg" x="40.00" y="172.00" width="1656.00" height="1.00" rx="0" fill="#dce5ed"></rect>
+<text x="43.00" y="211" font-size="15" font-weight="700" text-anchor="start" fill="#506781">CORE</text>
+<rect class="bg" x="18.00" y="234.00" width="6.00" height="286.00" rx="3" fill="#087e81"></rect>
+<text x="37.00" y="255" font-size="13" font-weight="700" text-anchor="start" fill="#506781">R0</text>
+<rect class="bg" x="152.00" y="234.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="257" font-size="17" font-weight="700" text-anchor="end" fill="#087e81">00</text>
+<rect class="bg" x="152.00" y="270.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="293" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">01</text>
+<rect class="bg" x="152.00" y="306.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="329" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">02</text>
+<rect class="bg" x="152.00" y="342.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="365" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">03</text>
+<rect class="bg" x="152.00" y="378.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="401" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">04</text>
+<rect class="bg" x="152.00" y="414.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="437" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">05</text>
+<rect class="bg" x="152.00" y="450.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="473" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">06</text>
+<rect class="bg" x="152.00" y="486.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="509" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">07</text>
+<rect class="bg" x="18.00" y="536.00" width="6.00" height="286.00" rx="3" fill="#97acbf"></rect>
+<text x="37.00" y="557" font-size="13" font-weight="700" text-anchor="start" fill="#506781">R1</text>
+<rect class="bg" x="152.00" y="536.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="559" font-size="17" font-weight="700" text-anchor="end" fill="#087e81">08</text>
+<rect class="bg" x="152.00" y="572.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="595" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">09</text>
+<rect class="bg" x="152.00" y="608.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="631" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">10</text>
+<rect class="bg" x="152.00" y="644.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="667" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">11</text>
+<rect class="bg" x="152.00" y="680.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="703" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">12</text>
+<rect class="bg" x="152.00" y="716.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="739" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">13</text>
+<rect class="bg" x="152.00" y="752.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="775" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">14</text>
+<rect class="bg" x="152.00" y="788.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="811" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">15</text>
+<rect class="bg" x="18.00" y="838.00" width="6.00" height="286.00" rx="3" fill="#97acbf"></rect>
+<text x="37.00" y="859" font-size="13" font-weight="700" text-anchor="start" fill="#506781">R2</text>
+<rect class="bg" x="152.00" y="838.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="861" font-size="17" font-weight="700" text-anchor="end" fill="#087e81">16</text>
+<rect class="bg" x="152.00" y="874.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="897" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">17</text>
+<rect class="bg" x="152.00" y="910.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="933" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">18</text>
+<rect class="bg" x="152.00" y="946.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="969" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">19</text>
+<rect class="bg" x="152.00" y="982.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1005" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">20</text>
+<rect class="bg" x="152.00" y="1018.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1041" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">21</text>
+<rect class="bg" x="152.00" y="1054.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1077" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">22</text>
+<rect class="bg" x="152.00" y="1090.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1113" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">23</text>
+<rect class="bg" x="18.00" y="1140.00" width="6.00" height="286.00" rx="3" fill="#97acbf"></rect>
+<text x="37.00" y="1161" font-size="13" font-weight="700" text-anchor="start" fill="#506781">R3</text>
+<rect class="bg" x="152.00" y="1140.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1163" font-size="17" font-weight="700" text-anchor="end" fill="#087e81">24</text>
+<rect class="bg" x="152.00" y="1176.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1199" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">25</text>
+<rect class="bg" x="152.00" y="1212.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1235" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">26</text>
+<rect class="bg" x="152.00" y="1248.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1271" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">27</text>
+<rect class="bg" x="152.00" y="1284.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1307" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">28</text>
+<rect class="bg" x="152.00" y="1320.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1343" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">29</text>
+<rect class="bg" x="152.00" y="1356.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1379" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">30</text>
+<rect class="bg" x="152.00" y="1392.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1415" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">31</text>
+<rect class="bg" x="18.00" y="1442.00" width="6.00" height="286.00" rx="3" fill="#97acbf"></rect>
+<text x="37.00" y="1463" font-size="13" font-weight="700" text-anchor="start" fill="#506781">R4</text>
+<rect class="bg" x="152.00" y="1442.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1465" font-size="17" font-weight="700" text-anchor="end" fill="#087e81">32</text>
+<rect class="bg" x="152.00" y="1478.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1501" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">33</text>
+<rect class="bg" x="152.00" y="1514.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1537" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">34</text>
+<rect class="bg" x="152.00" y="1550.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1573" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">35</text>
+<rect class="bg" x="152.00" y="1586.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1609" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">36</text>
+<rect class="bg" x="152.00" y="1622.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1645" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">37</text>
+<rect class="bg" x="152.00" y="1658.00" width="1544.00" height="34.00" rx="0" fill="#f2f6fa"></rect>
+<text x="113.00" y="1681" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">38</text>
+<rect class="bg" x="152.00" y="1694.00" width="1544.00" height="34.00" rx="0" fill="#f9fbfd"></rect>
+<text x="113.00" y="1717" font-size="17" font-weight="500" text-anchor="end" fill="#172f46">39</text>
+<rect class="bg" x="152.00" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="152.00" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">0</text>
+<text x="152.00" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">0</text>
+<rect class="bg" x="365.50" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="365.50" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">500</text>
+<text x="365.50" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">500</text>
+<rect class="bg" x="578.99" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="578.99" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">1,000</text>
+<text x="578.99" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">1,000</text>
+<rect class="bg" x="792.49" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="792.49" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">1,500</text>
+<text x="792.49" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">1,500</text>
+<rect class="bg" x="1005.98" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="1005.98" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">2,000</text>
+<text x="1005.98" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">2,000</text>
+<rect class="bg" x="1219.48" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="1219.48" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">2,500</text>
+<text x="1219.48" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">2,500</text>
+<rect class="bg" x="1432.97" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="1432.97" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">3,000</text>
+<text x="1432.97" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">3,000</text>
+<rect class="bg" x="1696.00" y="222.00" width="1.00" height="1506.00" rx="0" fill="#d3dee9"></rect>
+<text x="1696.00" y="211" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">3,616</text>
+<text x="1696.00" y="1752" font-size="15" font-weight="600" text-anchor="middle" fill="#506781">3,616</text>
+<rect class="evt" x="152.43" y="236.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="308.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="380.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="452.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="538.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="610.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="682.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="754.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="840.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="912.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="984.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1056.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1142.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1214.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1286.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1358.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1444.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1516.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1588.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="1660.00" width="37.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 0  |  WAIT_FLAG  |  [1, 89)</title></rect>
+<rect class="evt" x="152.43" y="332.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="476.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="634.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="778.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="936.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="1080.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="1238.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="1382.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="1540.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="1684.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 3  |  WAIT_FLAG  |  [1, 170)</title></rect>
+<rect class="evt" x="152.43" y="260.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="404.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="562.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="706.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="864.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="1008.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="1166.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="1310.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="1468.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="1612.00" width="100.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 3  |  WAIT_FLAG  |  [1, 237)</title></rect>
+<rect class="evt" x="152.43" y="316.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="460.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="618.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="762.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="920.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="1064.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="1222.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="1366.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="1524.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="152.43" y="1668.00" width="106.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 1  |  WAIT_FLAG  |  [1, 251)</title></rect>
+<rect class="evt" x="191.71" y="236.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="380.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="538.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="682.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="840.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="984.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="1142.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="1286.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="1444.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="191.71" y="1588.00" width="72.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 0  |  WAIT_FLAG  |  [93, 262)</title></rect>
+<rect class="evt" x="152.43" y="468.00" width="141.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 2  |  WAIT_FLAG  |  [1, 333)</title></rect>
+<rect class="evt" x="152.43" y="770.00" width="141.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 2  |  WAIT_FLAG  |  [1, 333)</title></rect>
+<rect class="evt" x="152.43" y="1072.00" width="141.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 2  |  WAIT_FLAG  |  [1, 333)</title></rect>
+<rect class="evt" x="152.43" y="1374.00" width="141.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 2  |  WAIT_FLAG  |  [1, 333)</title></rect>
+<rect class="evt" x="152.43" y="1676.00" width="141.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 2  |  WAIT_FLAG  |  [1, 333)</title></rect>
+<rect class="evt" x="152.43" y="252.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="396.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="554.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="698.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="856.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="1000.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="1158.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="1302.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="1460.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="152.43" y="1604.00" width="170.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 2  |  WAIT_FLAG  |  [1, 400)</title></rect>
+<rect class="evt" x="254.90" y="404.00" width="77.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 3  |  WAIT_FLAG  |  [241, 423)</title></rect>
+<rect class="evt" x="254.90" y="706.00" width="77.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 3  |  WAIT_FLAG  |  [241, 423)</title></rect>
+<rect class="evt" x="254.90" y="1008.00" width="77.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 3  |  WAIT_FLAG  |  [241, 423)</title></rect>
+<rect class="evt" x="254.90" y="1310.00" width="77.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 3  |  WAIT_FLAG  |  [241, 423)</title></rect>
+<rect class="evt" x="254.90" y="1612.00" width="77.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 3  |  WAIT_FLAG  |  [241, 423)</title></rect>
+<rect class="evt" x="152.43" y="324.00" width="213.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 2  |  WAIT_FLAG  |  [1, 501)</title></rect>
+<rect class="evt" x="152.43" y="626.00" width="213.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 2  |  WAIT_FLAG  |  [1, 501)</title></rect>
+<rect class="evt" x="152.43" y="928.00" width="213.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 2  |  WAIT_FLAG  |  [1, 501)</title></rect>
+<rect class="evt" x="152.43" y="1230.00" width="213.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 2  |  WAIT_FLAG  |  [1, 501)</title></rect>
+<rect class="evt" x="152.43" y="1532.00" width="213.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 2  |  WAIT_FLAG  |  [1, 501)</title></rect>
+<rect class="evt" x="254.90" y="260.00" width="134.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [241, 557)</title></rect>
+<rect class="evt" x="254.90" y="562.00" width="134.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 3  |  WAIT_FLAG  |  [241, 557)</title></rect>
+<rect class="evt" x="254.90" y="864.00" width="134.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 3  |  WAIT_FLAG  |  [241, 557)</title></rect>
+<rect class="evt" x="254.90" y="1166.00" width="134.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 3  |  WAIT_FLAG  |  [241, 557)</title></rect>
+<rect class="evt" x="254.90" y="1468.00" width="134.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 3  |  WAIT_FLAG  |  [241, 557)</title></rect>
+<rect class="evt" x="152.43" y="244.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="388.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="546.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="690.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="848.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="992.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="1150.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="1294.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="1452.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="152.43" y="1596.00" width="239.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 1  |  WAIT_FLAG  |  [1, 563)</title></rect>
+<rect class="evt" x="394.10" y="388.00" width="3.84" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 1  |  WAIT_FLAG  |  [567, 576)</title></rect>
+<rect class="evt" x="394.10" y="690.00" width="3.84" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 1  |  WAIT_FLAG  |  [567, 576)</title></rect>
+<rect class="evt" x="394.10" y="992.00" width="3.84" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 1  |  WAIT_FLAG  |  [567, 576)</title></rect>
+<rect class="evt" x="394.10" y="1294.00" width="3.84" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 1  |  WAIT_FLAG  |  [567, 576)</title></rect>
+<rect class="evt" x="394.10" y="1596.00" width="3.84" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 1  |  WAIT_FLAG  |  [567, 576)</title></rect>
+<rect class="evt" x="265.58" y="236.00" width="137.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [266, 589)</title></rect>
+<rect class="evt" x="265.58" y="538.00" width="137.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 0  |  WAIT_FLAG  |  [266, 589)</title></rect>
+<rect class="evt" x="265.58" y="840.00" width="137.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 0  |  WAIT_FLAG  |  [266, 589)</title></rect>
+<rect class="evt" x="265.58" y="1142.00" width="137.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 0  |  WAIT_FLAG  |  [266, 589)</title></rect>
+<rect class="evt" x="265.58" y="1444.00" width="137.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 0  |  WAIT_FLAG  |  [266, 589)</title></rect>
+<rect class="evt" x="324.50" y="396.00" width="108.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 2  |  WAIT_FLAG  |  [404, 658)</title></rect>
+<rect class="evt" x="324.50" y="698.00" width="108.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 2  |  WAIT_FLAG  |  [404, 658)</title></rect>
+<rect class="evt" x="324.50" y="1000.00" width="108.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 2  |  WAIT_FLAG  |  [404, 658)</title></rect>
+<rect class="evt" x="324.50" y="1302.00" width="108.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 2  |  WAIT_FLAG  |  [404, 658)</title></rect>
+<rect class="evt" x="324.50" y="1604.00" width="108.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 2  |  WAIT_FLAG  |  [404, 658)</title></rect>
+<rect class="evt" x="394.10" y="546.00" width="67.04" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 1  |  WAIT_FLAG  |  [567, 724)</title></rect>
+<rect class="evt" x="394.10" y="1150.00" width="67.04" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 1  |  WAIT_FLAG  |  [567, 724)</title></rect>
+<rect class="evt" x="394.10" y="1452.00" width="67.04" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 1  |  WAIT_FLAG  |  [567, 724)</title></rect>
+<rect class="evt" x="391.54" y="562.00" width="80.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 3  |  WAIT_FLAG  |  [561, 750)</title></rect>
+<rect class="evt" x="391.54" y="1166.00" width="80.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 3  |  WAIT_FLAG  |  [561, 750)</title></rect>
+<rect class="evt" x="391.54" y="1468.00" width="80.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 3  |  WAIT_FLAG  |  [561, 750)</title></rect>
+<rect class="evt" x="394.10" y="848.00" width="87.11" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 1  |  WAIT_FLAG  |  [567, 771)</title></rect>
+<rect class="evt" x="391.54" y="864.00" width="104.61" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 3  |  WAIT_FLAG  |  [561, 806)</title></rect>
+<rect class="evt" x="394.10" y="244.00" width="118.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [567, 845)</title></rect>
+<rect class="evt" x="324.50" y="554.00" width="206.24" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 2  |  WAIT_FLAG  |  [404, 887)</title></rect>
+<rect class="evt" x="324.50" y="1158.00" width="206.24" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 2  |  WAIT_FLAG  |  [404, 887)</title></rect>
+<rect class="evt" x="324.50" y="1460.00" width="206.24" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 2  |  WAIT_FLAG  |  [404, 887)</title></rect>
+<rect class="evt" x="391.54" y="260.00" width="142.62" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [561, 895)</title></rect>
+<rect class="evt" x="405.21" y="840.00" width="131.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 0  |  WAIT_FLAG  |  [593, 900)</title></rect>
+<rect class="evt" x="462.85" y="546.00" width="74.30" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 1  |  WAIT_FLAG  |  [728, 902)</title></rect>
+<rect class="evt" x="462.85" y="1150.00" width="74.30" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 1  |  WAIT_FLAG  |  [728, 902)</title></rect>
+<rect class="evt" x="462.85" y="1452.00" width="74.30" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 1  |  WAIT_FLAG  |  [728, 902)</title></rect>
+<rect class="evt" x="405.21" y="236.00" width="137.49" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [593, 915)</title></rect>
+<rect class="evt" x="324.50" y="856.00" width="244.67" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 2  |  WAIT_FLAG  |  [404, 977)</title></rect>
+<rect class="evt" x="532.45" y="554.00" width="39.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 2  |  WAIT_FLAG  |  [891, 984)</title></rect>
+<rect class="evt" x="532.45" y="1158.00" width="39.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 2  |  WAIT_FLAG  |  [891, 984)</title></rect>
+<rect class="evt" x="532.45" y="1460.00" width="39.71" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 2  |  WAIT_FLAG  |  [891, 984)</title></rect>
+<rect class="evt" x="482.92" y="848.00" width="93.94" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 1  |  WAIT_FLAG  |  [775, 995)</title></rect>
+<rect class="evt" x="570.88" y="856.00" width="45.69" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 2  |  WAIT_FLAG  |  [981, 1088)</title></rect>
+<rect class="evt" x="324.50" y="252.00" width="326.65" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [404, 1169)</title></rect>
+<rect class="evt" x="652.86" y="252.00" width="10.25" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [1173, 1197)</title></rect>
+<rect class="evt" x="535.87" y="260.00" width="145.18" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [899, 1239)</title></rect>
+<rect class="evt" x="514.52" y="244.00" width="217.77" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [849, 1359)</title></rect>
+<rect class="evt" x="497.86" y="864.00" width="271.99" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 3  |  WAIT_FLAG  |  [810, 1447)</title></rect>
+<rect class="evt" x="664.82" y="252.00" width="110.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [1201, 1459)</title></rect>
+<rect class="evt" x="544.40" y="236.00" width="235.27" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [919, 1470)</title></rect>
+<rect class="evt" x="781.38" y="236.00" width="0.43" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 0  |  WAIT_FLAG  |  [1474, 1475)</title></rect>
+<rect class="evt" x="549.10" y="1444.00" width="274.56" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 0  |  WAIT_FLAG  |  [930, 1573)</title></rect>
+<rect class="evt" x="733.99" y="244.00" width="111.87" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [1363, 1625)</title></rect>
+<rect class="evt" x="618.27" y="856.00" width="259.18" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 2  |  WAIT_FLAG  |  [1092, 1699)</title></rect>
+<rect class="evt" x="682.75" y="260.00" width="200.26" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [1243, 1712)</title></rect>
+<rect class="evt" x="884.72" y="260.00" width="0.43" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 3  |  WAIT_FLAG  |  [1716, 1717)</title></rect>
+<rect class="evt" x="779.68" y="840.00" width="107.17" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 0  |  WAIT_FLAG  |  [1470, 1721)</title></rect>
+<rect class="evt" x="777.54" y="1468.00" width="149.45" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 3  |  WAIT_FLAG  |  [1465, 1815)</title></rect>
+<rect class="evt" x="578.56" y="848.00" width="369.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 1  |  WAIT_FLAG  |  [999, 1864)</title></rect>
+<rect class="evt" x="776.69" y="252.00" width="175.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [1463, 1875)</title></rect>
+<rect class="evt" x="954.32" y="252.00" width="0.43" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 2  |  WAIT_FLAG  |  [1879, 1880)</title></rect>
+<rect class="evt" x="542.70" y="538.00" width="417.17" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 0  |  WAIT_FLAG  |  [915, 1892)</title></rect>
+<rect class="evt" x="472.24" y="1612.00" width="508.55" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 3  |  WAIT_FLAG  |  [750, 1941)</title></rect>
+<rect class="evt" x="536.29" y="1142.00" width="447.91" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 0  |  WAIT_FLAG  |  [900, 1949)</title></rect>
+<rect class="evt" x="883.01" y="864.00" width="112.73" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 3  |  WAIT_FLAG  |  [1712, 1976)</title></rect>
+<rect class="evt" x="403.50" y="682.00" width="596.51" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 0  |  WAIT_FLAG  |  [589, 1986)</title></rect>
+<rect class="evt" x="403.50" y="1588.00" width="611.88" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 0  |  WAIT_FLAG  |  [589, 2022)</title></rect>
+<rect class="evt" x="332.62" y="1684.00" width="686.60" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 3  |  WAIT_FLAG  |  [423, 2031)</title></rect>
+<rect class="evt" x="847.57" y="244.00" width="172.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [1629, 2033)</title></rect>
+<rect class="evt" x="1021.78" y="244.00" width="0.43" height="6.00" rx="0" fill="#d9e1e9"><title>Core 0  PE 1  |  WAIT_FLAG  |  [2037, 2038)</title></rect>
+<rect class="evt" x="403.50" y="1286.00" width="620.85" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 0  |  WAIT_FLAG  |  [589, 2043)</title></rect>
+<rect class="evt" x="403.50" y="380.00" width="628.10" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 0  |  WAIT_FLAG  |  [589, 2060)</title></rect>
+<rect class="evt" x="263.87" y="610.00" width="774.56" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 0  |  WAIT_FLAG  |  [262, 2076)</title></rect>
+<rect class="evt" x="263.87" y="754.00" width="774.56" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 0  |  WAIT_FLAG  |  [262, 2076)</title></rect>
+<rect class="evt" x="389.83" y="1540.00" width="658.42" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 3  |  WAIT_FLAG  |  [557, 2099)</title></rect>
+<rect class="evt" x="263.87" y="1660.00" width="789.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 0  |  WAIT_FLAG  |  [262, 2112)</title></rect>
+<rect class="evt" x="224.59" y="1720.00" width="832.21" height="6.00" rx="0" fill="#d9e1e9"><title>Core 39  PE 3  |  WAIT_FLAG  |  [170, 2119)</title></rect>
+<rect class="evt" x="263.87" y="1214.00" width="798.90" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 0  |  WAIT_FLAG  |  [262, 2133)</title></rect>
+<rect class="evt" x="263.87" y="1358.00" width="798.90" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 0  |  WAIT_FLAG  |  [262, 2133)</title></rect>
+<rect class="evt" x="263.87" y="452.00" width="806.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 0  |  WAIT_FLAG  |  [262, 2150)</title></rect>
+<rect class="evt" x="190.00" y="574.00" width="886.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 9  PE 0  |  WAIT_FLAG  |  [89, 2164)</title></rect>
+<rect class="evt" x="190.00" y="646.00" width="886.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 11  PE 0  |  WAIT_FLAG  |  [89, 2164)</title></rect>
+<rect class="evt" x="190.00" y="718.00" width="886.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 13  PE 0  |  WAIT_FLAG  |  [89, 2164)</title></rect>
+<rect class="evt" x="190.00" y="790.00" width="886.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 15  PE 0  |  WAIT_FLAG  |  [89, 2164)</title></rect>
+<rect class="evt" x="769.86" y="1166.00" width="307.43" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 3  |  WAIT_FLAG  |  [1447, 2167)</title></rect>
+<rect class="evt" x="263.87" y="1516.00" width="818.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 0  |  WAIT_FLAG  |  [262, 2180)</title></rect>
+<rect class="evt" x="224.59" y="1576.00" width="861.24" height="6.00" rx="0" fill="#d9e1e9"><title>Core 35  PE 3  |  WAIT_FLAG  |  [170, 2187)</title></rect>
+<rect class="evt" x="253.20" y="1648.00" width="834.34" height="6.00" rx="0" fill="#d9e1e9"><title>Core 37  PE 3  |  WAIT_FLAG  |  [237, 2191)</title></rect>
+<rect class="evt" x="881.73" y="1460.00" width="208.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 2  |  WAIT_FLAG  |  [1709, 2197)</title></rect>
+<rect class="evt" x="190.00" y="1696.00" width="901.38" height="6.00" rx="0" fill="#d9e1e9"><title>Core 39  PE 0  |  WAIT_FLAG  |  [89, 2200)</title></rect>
+<rect class="evt" x="190.00" y="1178.00" width="910.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 25  PE 0  |  WAIT_FLAG  |  [89, 2221)</title></rect>
+<rect class="evt" x="190.00" y="1250.00" width="910.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 27  PE 0  |  WAIT_FLAG  |  [89, 2221)</title></rect>
+<rect class="evt" x="190.00" y="1322.00" width="910.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 29  PE 0  |  WAIT_FLAG  |  [89, 2221)</title></rect>
+<rect class="evt" x="190.00" y="1394.00" width="910.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 31  PE 0  |  WAIT_FLAG  |  [89, 2221)</title></rect>
+<rect class="evt" x="190.00" y="416.00" width="917.60" height="6.00" rx="0" fill="#d9e1e9"><title>Core 5  PE 0  |  WAIT_FLAG  |  [89, 2238)</title></rect>
+<rect class="evt" x="190.00" y="488.00" width="917.60" height="6.00" rx="0" fill="#d9e1e9"><title>Core 7  PE 0  |  WAIT_FLAG  |  [89, 2238)</title></rect>
+<rect class="evt" x="403.50" y="984.00" width="710.51" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 0  |  WAIT_FLAG  |  [589, 2253)</title></rect>
+<rect class="evt" x="253.20" y="1504.00" width="863.38" height="6.00" rx="0" fill="#d9e1e9"><title>Core 33  PE 3  |  WAIT_FLAG  |  [237, 2259)</title></rect>
+<rect class="evt" x="263.87" y="308.00" width="856.54" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 0  |  WAIT_FLAG  |  [262, 2268)</title></rect>
+<rect class="evt" x="190.00" y="1552.00" width="930.41" height="6.00" rx="0" fill="#d9e1e9"><title>Core 35  PE 0  |  WAIT_FLAG  |  [89, 2268)</title></rect>
+<rect class="evt" x="190.00" y="1624.00" width="932.12" height="6.00" rx="0" fill="#d9e1e9"><title>Core 37  PE 0  |  WAIT_FLAG  |  [89, 2272)</title></rect>
+<rect class="evt" x="472.24" y="1310.00" width="665.25" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 3  |  WAIT_FLAG  |  [750, 2308)</title></rect>
+<rect class="evt" x="496.15" y="1008.00" width="652.44" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 3  |  WAIT_FLAG  |  [806, 2334)</title></rect>
+<rect class="evt" x="190.00" y="1480.00" width="961.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 33  PE 0  |  WAIT_FLAG  |  [89, 2340)</title></rect>
+<rect class="evt" x="263.87" y="1056.00" width="888.57" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 0  |  WAIT_FLAG  |  [262, 2343)</title></rect>
+<rect class="evt" x="681.04" y="562.00" width="473.11" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 3  |  WAIT_FLAG  |  [1239, 2347)</title></rect>
+<rect class="evt" x="190.00" y="344.00" width="967.99" height="6.00" rx="0" fill="#d9e1e9"><title>Core 3  PE 0  |  WAIT_FLAG  |  [89, 2356)</title></rect>
+<rect class="evt" x="389.83" y="1238.00" width="786.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 3  |  WAIT_FLAG  |  [557, 2398)</title></rect>
+<rect class="evt" x="332.62" y="1382.00" width="843.31" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 3  |  WAIT_FLAG  |  [423, 2398)</title></rect>
+<rect class="evt" x="263.87" y="912.00" width="917.60" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 0  |  WAIT_FLAG  |  [262, 2411)</title></rect>
+<rect class="evt" x="332.62" y="1080.00" width="854.41" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 3  |  WAIT_FLAG  |  [423, 2424)</title></rect>
+<rect class="evt" x="572.16" y="1604.00" width="616.15" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 2  |  WAIT_FLAG  |  [984, 2427)</title></rect>
+<rect class="evt" x="190.00" y="272.00" width="998.73" height="6.00" rx="0" fill="#d9e1e9"><title>Core 1  PE 0  |  WAIT_FLAG  |  [89, 2428)</title></rect>
+<rect class="evt" x="190.00" y="1092.00" width="1000.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 23  PE 0  |  WAIT_FLAG  |  [89, 2431)</title></rect>
+<rect class="evt" x="472.24" y="706.00" width="722.04" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 3  |  WAIT_FLAG  |  [750, 2441)</title></rect>
+<rect class="evt" x="253.20" y="1202.00" width="960.30" height="6.00" rx="0" fill="#d9e1e9"><title>Core 25  PE 3  |  WAIT_FLAG  |  [237, 2486)</title></rect>
+<rect class="evt" x="224.59" y="1274.00" width="988.91" height="6.00" rx="0" fill="#d9e1e9"><title>Core 27  PE 3  |  WAIT_FLAG  |  [170, 2486)</title></rect>
+<rect class="evt" x="253.20" y="1346.00" width="960.30" height="6.00" rx="0" fill="#d9e1e9"><title>Core 29  PE 3  |  WAIT_FLAG  |  [237, 2486)</title></rect>
+<rect class="evt" x="224.59" y="1418.00" width="988.91" height="6.00" rx="0" fill="#d9e1e9"><title>Core 31  PE 3  |  WAIT_FLAG  |  [170, 2486)</title></rect>
+<rect class="evt" x="389.83" y="936.00" width="826.23" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 3  |  WAIT_FLAG  |  [557, 2492)</title></rect>
+<rect class="evt" x="190.00" y="948.00" width="1029.05" height="6.00" rx="0" fill="#d9e1e9"><title>Core 19  PE 0  |  WAIT_FLAG  |  [89, 2499)</title></rect>
+<rect class="evt" x="190.00" y="1020.00" width="1030.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 21  PE 0  |  WAIT_FLAG  |  [89, 2503)</title></rect>
+<rect class="evt" x="952.61" y="856.00" width="271.99" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 2  |  WAIT_FLAG  |  [1875, 2512)</title></rect>
+<rect class="evt" x="224.59" y="1116.00" width="1000.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 23  PE 3  |  WAIT_FLAG  |  [170, 2512)</title></rect>
+<rect class="evt" x="530.74" y="1532.00" width="696.00" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 2  |  WAIT_FLAG  |  [887, 2517)</title></rect>
+<rect class="evt" x="432.96" y="1676.00" width="793.78" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 2  |  WAIT_FLAG  |  [658, 2517)</title></rect>
+<rect class="evt" x="389.83" y="634.00" width="842.88" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 3  |  WAIT_FLAG  |  [557, 2531)</title></rect>
+<rect class="evt" x="332.62" y="778.00" width="900.10" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 3  |  WAIT_FLAG  |  [423, 2531)</title></rect>
+<rect class="evt" x="190.00" y="876.00" width="1059.79" height="6.00" rx="0" fill="#d9e1e9"><title>Core 17  PE 0  |  WAIT_FLAG  |  [89, 2571)</title></rect>
+<rect class="evt" x="224.59" y="972.00" width="1029.05" height="6.00" rx="0" fill="#d9e1e9"><title>Core 19  PE 3  |  WAIT_FLAG  |  [170, 2580)</title></rect>
+<rect class="evt" x="253.20" y="1044.00" width="1002.15" height="6.00" rx="0" fill="#d9e1e9"><title>Core 21  PE 3  |  WAIT_FLAG  |  [237, 2584)</title></rect>
+<rect class="evt" x="534.16" y="404.00" width="726.31" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 3  |  WAIT_FLAG  |  [895, 2596)</title></rect>
+<rect class="evt" x="322.80" y="1496.00" width="941.52" height="6.00" rx="0" fill="#d9e1e9"><title>Core 33  PE 2  |  WAIT_FLAG  |  [400, 2605)</title></rect>
+<rect class="evt" x="365.92" y="1568.00" width="898.39" height="6.00" rx="0" fill="#d9e1e9"><title>Core 35  PE 2  |  WAIT_FLAG  |  [501, 2605)</title></rect>
+<rect class="evt" x="322.80" y="1640.00" width="941.52" height="6.00" rx="0" fill="#d9e1e9"><title>Core 37  PE 2  |  WAIT_FLAG  |  [400, 2605)</title></rect>
+<rect class="evt" x="294.19" y="1712.00" width="970.12" height="6.00" rx="0" fill="#d9e1e9"><title>Core 39  PE 2  |  WAIT_FLAG  |  [333, 2605)</title></rect>
+<rect class="evt" x="253.20" y="598.00" width="1017.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 9  PE 3  |  WAIT_FLAG  |  [237, 2619)</title></rect>
+<rect class="evt" x="224.59" y="670.00" width="1045.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 11  PE 3  |  WAIT_FLAG  |  [170, 2619)</title></rect>
+<rect class="evt" x="253.20" y="742.00" width="1017.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 13  PE 3  |  WAIT_FLAG  |  [237, 2619)</title></rect>
+<rect class="evt" x="224.59" y="814.00" width="1045.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 15  PE 3  |  WAIT_FLAG  |  [170, 2619)</title></rect>
+<rect class="evt" x="332.62" y="476.00" width="966.28" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 3  |  WAIT_FLAG  |  [423, 2686)</title></rect>
+<rect class="evt" x="877.46" y="1158.00" width="431.69" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 2  |  WAIT_FLAG  |  [1699, 2710)</title></rect>
+<rect class="evt" x="951.33" y="1452.00" width="368.49" height="6.00" rx="0" fill="#d9e1e9"><title>Core 32  PE 1  |  WAIT_FLAG  |  [1872, 2735)</title></rect>
+<rect class="evt" x="253.20" y="440.00" width="1083.28" height="6.00" rx="0" fill="#d9e1e9"><title>Core 5  PE 3  |  WAIT_FLAG  |  [237, 2774)</title></rect>
+<rect class="evt" x="224.59" y="512.00" width="1111.88" height="6.00" rx="0" fill="#d9e1e9"><title>Core 7  PE 3  |  WAIT_FLAG  |  [170, 2774)</title></rect>
+<rect class="evt" x="253.20" y="900.00" width="1090.54" height="6.00" rx="0" fill="#d9e1e9"><title>Core 17  PE 3  |  WAIT_FLAG  |  [237, 2791)</title></rect>
+<rect class="evt" x="572.16" y="1302.00" width="777.12" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 2  |  WAIT_FLAG  |  [984, 2804)</title></rect>
+<rect class="evt" x="389.83" y="332.00" width="961.16" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 3  |  WAIT_FLAG  |  [557, 2808)</title></rect>
+<rect class="evt" x="537.15" y="1596.00" width="822.81" height="6.00" rx="0" fill="#d9e1e9"><title>Core 36  PE 1  |  WAIT_FLAG  |  [902, 2829)</title></rect>
+<rect class="evt" x="616.57" y="1000.00" width="764.31" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 2  |  WAIT_FLAG  |  [1088, 2878)</title></rect>
+<rect class="evt" x="1020.07" y="848.00" width="365.93" height="6.00" rx="0" fill="#d9e1e9"><title>Core 16  PE 1  |  WAIT_FLAG  |  [2033, 2890)</title></rect>
+<rect class="evt" x="530.74" y="1230.00" width="856.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 2  |  WAIT_FLAG  |  [887, 2894)</title></rect>
+<rect class="evt" x="432.96" y="1374.00" width="954.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 2  |  WAIT_FLAG  |  [658, 2894)</title></rect>
+<rect class="evt" x="224.59" y="368.00" width="1163.98" height="6.00" rx="0" fill="#d9e1e9"><title>Core 3  PE 3  |  WAIT_FLAG  |  [170, 2896)</title></rect>
+<rect class="evt" x="461.14" y="1524.00" width="937.25" height="6.00" rx="0" fill="#d9e1e9"><title>Core 34  PE 1  |  WAIT_FLAG  |  [724, 2919)</title></rect>
+<rect class="evt" x="397.95" y="1668.00" width="1000.44" height="6.00" rx="0" fill="#d9e1e9"><title>Core 38  PE 1  |  WAIT_FLAG  |  [576, 2919)</title></rect>
+<rect class="evt" x="253.20" y="296.00" width="1166.11" height="6.00" rx="0" fill="#d9e1e9"><title>Core 1  PE 3  |  WAIT_FLAG  |  [237, 2968)</title></rect>
+<rect class="evt" x="569.17" y="928.00" width="850.14" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 2  |  WAIT_FLAG  |  [977, 2968)</title></rect>
+<rect class="evt" x="432.96" y="1072.00" width="986.35" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 2  |  WAIT_FLAG  |  [658, 2968)</title></rect>
+<rect class="evt" x="322.80" y="1194.00" width="1102.49" height="6.00" rx="0" fill="#d9e1e9"><title>Core 25  PE 2  |  WAIT_FLAG  |  [400, 2982)</title></rect>
+<rect class="evt" x="365.92" y="1266.00" width="1059.37" height="6.00" rx="0" fill="#d9e1e9"><title>Core 27  PE 2  |  WAIT_FLAG  |  [501, 2982)</title></rect>
+<rect class="evt" x="322.80" y="1338.00" width="1102.49" height="6.00" rx="0" fill="#d9e1e9"><title>Core 29  PE 2  |  WAIT_FLAG  |  [400, 2982)</title></rect>
+<rect class="evt" x="294.19" y="1410.00" width="1131.10" height="6.00" rx="0" fill="#d9e1e9"><title>Core 31  PE 2  |  WAIT_FLAG  |  [333, 2982)</title></rect>
+<rect class="evt" x="392.40" y="1488.00" width="1043.57" height="6.00" rx="0" fill="#d9e1e9"><title>Core 33  PE 1  |  WAIT_FLAG  |  [563, 3007)</title></rect>
+<rect class="evt" x="259.17" y="1560.00" width="1176.79" height="6.00" rx="0" fill="#d9e1e9"><title>Core 35  PE 1  |  WAIT_FLAG  |  [251, 3007)</title></rect>
+<rect class="evt" x="392.40" y="1632.00" width="1043.57" height="6.00" rx="0" fill="#d9e1e9"><title>Core 37  PE 1  |  WAIT_FLAG  |  [563, 3007)</title></rect>
+<rect class="evt" x="259.17" y="1704.00" width="1176.79" height="6.00" rx="0" fill="#d9e1e9"><title>Core 39  PE 1  |  WAIT_FLAG  |  [251, 3007)</title></rect>
+<rect class="evt" x="947.91" y="1150.00" width="505.56" height="6.00" rx="0" fill="#d9e1e9"><title>Core 24  PE 1  |  WAIT_FLAG  |  [1864, 3048)</title></rect>
+<rect class="evt" x="774.98" y="554.00" width="678.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 2  |  WAIT_FLAG  |  [1459, 3049)</title></rect>
+<rect class="evt" x="365.92" y="964.00" width="1090.96" height="6.00" rx="0" fill="#d9e1e9"><title>Core 19  PE 2  |  WAIT_FLAG  |  [501, 3056)</title></rect>
+<rect class="evt" x="322.80" y="1036.00" width="1134.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 21  PE 2  |  WAIT_FLAG  |  [400, 3056)</title></rect>
+<rect class="evt" x="294.19" y="1108.00" width="1162.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 23  PE 2  |  WAIT_FLAG  |  [333, 3056)</title></rect>
+<rect class="evt" x="322.80" y="892.00" width="1164.83" height="6.00" rx="0" fill="#d9e1e9"><title>Core 17  PE 2  |  WAIT_FLAG  |  [400, 3128)</title></rect>
+<rect class="evt" x="845.86" y="546.00" width="642.62" height="6.00" rx="0" fill="#d9e1e9"><title>Core 8  PE 1  |  WAIT_FLAG  |  [1625, 3130)</title></rect>
+<rect class="evt" x="537.15" y="1294.00" width="956.46" height="6.00" rx="0" fill="#d9e1e9"><title>Core 28  PE 1  |  WAIT_FLAG  |  [902, 3142)</title></rect>
+<rect class="evt" x="572.16" y="698.00" width="921.87" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 2  |  WAIT_FLAG  |  [984, 3143)</title></rect>
+<rect class="evt" x="576.86" y="992.00" width="947.92" height="6.00" rx="0" fill="#d9e1e9"><title>Core 20  PE 1  |  WAIT_FLAG  |  [995, 3215)</title></rect>
+<rect class="evt" x="663.11" y="396.00" width="862.52" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 2  |  WAIT_FLAG  |  [1197, 3217)</title></rect>
+<rect class="evt" x="537.15" y="690.00" width="991.47" height="6.00" rx="0" fill="#d9e1e9"><title>Core 12  PE 1  |  WAIT_FLAG  |  [902, 3224)</title></rect>
+<rect class="evt" x="461.14" y="1222.00" width="1070.89" height="6.00" rx="0" fill="#d9e1e9"><title>Core 26  PE 1  |  WAIT_FLAG  |  [724, 3232)</title></rect>
+<rect class="evt" x="397.95" y="1366.00" width="1134.09" height="6.00" rx="0" fill="#d9e1e9"><title>Core 30  PE 1  |  WAIT_FLAG  |  [576, 3232)</title></rect>
+<rect class="evt" x="432.96" y="770.00" width="1099.50" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 2  |  WAIT_FLAG  |  [658, 3233)</title></rect>
+<rect class="evt" x="732.28" y="388.00" width="827.94" height="6.00" rx="0" fill="#d9e1e9"><title>Core 4  PE 1  |  WAIT_FLAG  |  [1359, 3298)</title></rect>
+<rect class="evt" x="530.74" y="626.00" width="1030.76" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 2  |  WAIT_FLAG  |  [887, 3301)</title></rect>
+<rect class="evt" x="481.21" y="920.00" width="1082.00" height="6.00" rx="0" fill="#d9e1e9"><title>Core 18  PE 1  |  WAIT_FLAG  |  [771, 3305)</title></rect>
+<rect class="evt" x="397.95" y="1064.00" width="1165.26" height="6.00" rx="0" fill="#d9e1e9"><title>Core 22  PE 1  |  WAIT_FLAG  |  [576, 3305)</title></rect>
+<rect class="evt" x="432.96" y="468.00" width="1131.10" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 2  |  WAIT_FLAG  |  [658, 3307)</title></rect>
+<rect class="evt" x="397.95" y="762.00" width="1169.10" height="6.00" rx="0" fill="#d9e1e9"><title>Core 14  PE 1  |  WAIT_FLAG  |  [576, 3314)</title></rect>
+<rect class="evt" x="392.40" y="1186.00" width="1177.21" height="6.00" rx="0" fill="#d9e1e9"><title>Core 25  PE 1  |  WAIT_FLAG  |  [563, 3320)</title></rect>
+<rect class="evt" x="259.17" y="1258.00" width="1310.44" height="6.00" rx="0" fill="#d9e1e9"><title>Core 27  PE 1  |  WAIT_FLAG  |  [251, 3320)</title></rect>
+<rect class="evt" x="392.40" y="1330.00" width="1177.21" height="6.00" rx="0" fill="#d9e1e9"><title>Core 29  PE 1  |  WAIT_FLAG  |  [563, 3320)</title></rect>
+<rect class="evt" x="259.17" y="1402.00" width="1310.44" height="6.00" rx="0" fill="#d9e1e9"><title>Core 31  PE 1  |  WAIT_FLAG  |  [251, 3320)</title></rect>
+<rect class="evt" x="294.19" y="806.00" width="1275.85" height="6.00" rx="0" fill="#d9e1e9"><title>Core 15  PE 2  |  WAIT_FLAG  |  [333, 3321)</title></rect>
+<rect class="evt" x="651.15" y="324.00" width="941.94" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 2  |  WAIT_FLAG  |  [1169, 3375)</title></rect>
+<rect class="evt" x="461.14" y="618.00" width="1134.94" height="6.00" rx="0" fill="#d9e1e9"><title>Core 10  PE 1  |  WAIT_FLAG  |  [724, 3382)</title></rect>
+<rect class="evt" x="397.95" y="460.00" width="1200.70" height="6.00" rx="0" fill="#d9e1e9"><title>Core 6  PE 1  |  WAIT_FLAG  |  [576, 3388)</title></rect>
+<rect class="evt" x="365.92" y="662.00" width="1233.15" height="6.00" rx="0" fill="#d9e1e9"><title>Core 11  PE 2  |  WAIT_FLAG  |  [501, 3389)</title></rect>
+<rect class="evt" x="322.80" y="734.00" width="1277.98" height="6.00" rx="0" fill="#d9e1e9"><title>Core 13  PE 2  |  WAIT_FLAG  |  [400, 3393)</title></rect>
+<rect class="evt" x="392.40" y="884.00" width="1208.38" height="6.00" rx="0" fill="#d9e1e9"><title>Core 17  PE 1  |  WAIT_FLAG  |  [563, 3393)</title></rect>
+<rect class="evt" x="259.17" y="956.00" width="1341.61" height="6.00" rx="0" fill="#d9e1e9"><title>Core 19  PE 1  |  WAIT_FLAG  |  [251, 3393)</title></rect>
+<rect class="evt" x="392.40" y="1028.00" width="1208.38" height="6.00" rx="0" fill="#d9e1e9"><title>Core 21  PE 1  |  WAIT_FLAG  |  [563, 3393)</title></rect>
+<rect class="evt" x="259.17" y="1100.00" width="1341.61" height="6.00" rx="0" fill="#d9e1e9"><title>Core 23  PE 1  |  WAIT_FLAG  |  [251, 3393)</title></rect>
+<rect class="evt" x="294.19" y="504.00" width="1307.45" height="6.00" rx="0" fill="#d9e1e9"><title>Core 7  PE 2  |  WAIT_FLAG  |  [333, 3395)</title></rect>
+<rect class="evt" x="259.17" y="798.00" width="1345.45" height="6.00" rx="0" fill="#d9e1e9"><title>Core 15  PE 1  |  WAIT_FLAG  |  [251, 3402)</title></rect>
+<rect class="evt" x="512.81" y="316.00" width="1114.87" height="6.00" rx="0" fill="#d9e1e9"><title>Core 2  PE 1  |  WAIT_FLAG  |  [845, 3456)</title></rect>
+<rect class="evt" x="322.80" y="590.00" width="1307.02" height="6.00" rx="0" fill="#d9e1e9"><title>Core 9  PE 2  |  WAIT_FLAG  |  [400, 3461)</title></rect>
+<rect class="evt" x="365.92" y="360.00" width="1264.75" height="6.00" rx="0" fill="#d9e1e9"><title>Core 3  PE 2  |  WAIT_FLAG  |  [501, 3463)</title></rect>
+<rect class="evt" x="322.80" y="432.00" width="1309.58" height="6.00" rx="0" fill="#d9e1e9"><title>Core 5  PE 2  |  WAIT_FLAG  |  [400, 3467)</title></rect>
+<rect class="evt" x="259.17" y="654.00" width="1374.48" height="6.00" rx="0" fill="#d9e1e9"><title>Core 11  PE 1  |  WAIT_FLAG  |  [251, 3470)</title></rect>
+<rect class="evt" x="392.40" y="726.00" width="1242.97" height="6.00" rx="0" fill="#d9e1e9"><title>Core 13  PE 1  |  WAIT_FLAG  |  [563, 3474)</title></rect>
+<rect class="evt" x="259.17" y="496.00" width="1377.05" height="6.00" rx="0" fill="#d9e1e9"><title>Core 7  PE 1  |  WAIT_FLAG  |  [251, 3476)</title></rect>
+<rect class="evt" x="322.80" y="288.00" width="1338.62" height="6.00" rx="0" fill="#d9e1e9"><title>Core 1  PE 2  |  WAIT_FLAG  |  [400, 3535)</title></rect>
+<rect class="evt" x="392.40" y="582.00" width="1272.01" height="6.00" rx="0" fill="#d9e1e9"><title>Core 9  PE 1  |  WAIT_FLAG  |  [563, 3542)</title></rect>
+<rect class="evt" x="259.17" y="352.00" width="1406.08" height="6.00" rx="0" fill="#d9e1e9"><title>Core 3  PE 1  |  WAIT_FLAG  |  [251, 3544)</title></rect>
+<rect class="evt" x="392.40" y="424.00" width="1274.57" height="6.00" rx="0" fill="#d9e1e9"><title>Core 5  PE 1  |  WAIT_FLAG  |  [563, 3548)</title></rect>
+<rect class="evt" x="392.40" y="280.00" width="1303.60" height="6.00" rx="0" fill="#d9e1e9"><title>Core 1  PE 1  |  WAIT_FLAG  |  [563, 3616)</title></rect>
+<rect class="evt" x="152.43" y="272.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 1  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="344.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 3  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="416.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 5  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="488.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 7  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="574.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 9  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="646.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 11  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="718.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 13  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="790.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 15  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="876.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 17  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="948.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 19  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1020.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 21  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1092.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 23  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1178.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 25  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1250.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 27  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1322.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 29  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1394.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 31  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1480.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 33  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1552.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 35  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1624.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 37  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1696.00" width="36.72" height="6.00" rx="1" fill="#087e81"><title>Core 39  PE 0  |  DMA_PUT  |  [1, 87)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="368.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 3  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="512.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 7  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="670.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 11  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="814.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 15  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="972.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 19  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1116.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 23  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1274.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 27  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1418.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 31  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1576.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 35  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1720.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 39  PE 3  |  DMA_PUT  |  [1, 168)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="296.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 1  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="440.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 5  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="598.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 9  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="742.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 13  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="900.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 17  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1044.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 21  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1202.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 25  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1346.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 29  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1504.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 33  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1648.00" width="99.92" height="6.00" rx="1" fill="#087e81"><title>Core 37  PE 3  |  DMA_PUT  |  [1, 235)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="352.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 3  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="496.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 7  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="654.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 11  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="798.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 15  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="956.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 19  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1100.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 23  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1258.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 27  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1402.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 31  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1560.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 35  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1704.00" width="105.89" height="6.00" rx="1" fill="#087e81"><title>Core 39  PE 1  |  DMA_PUT  |  [1, 249)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="308.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 2  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="452.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 6  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="610.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 10  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="754.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 14  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="912.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 18  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="1056.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 22  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="1214.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 26  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="1358.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 30  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="1516.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 34  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="191.71" y="1660.00" width="71.31" height="6.00" rx="1" fill="#087e81"><title>Core 38  PE 0  |  DMA_PUT  |  [93, 260)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="504.00" width="140.91" height="6.00" rx="1" fill="#087e81"><title>Core 7  PE 2  |  DMA_PUT  |  [1, 331)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="806.00" width="140.91" height="6.00" rx="1" fill="#087e81"><title>Core 15  PE 2  |  DMA_PUT  |  [1, 331)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1108.00" width="140.91" height="6.00" rx="1" fill="#087e81"><title>Core 23  PE 2  |  DMA_PUT  |  [1, 331)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1410.00" width="140.91" height="6.00" rx="1" fill="#087e81"><title>Core 31  PE 2  |  DMA_PUT  |  [1, 331)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1712.00" width="140.91" height="6.00" rx="1" fill="#087e81"><title>Core 39  PE 2  |  DMA_PUT  |  [1, 331)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="288.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 1  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="432.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 5  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="590.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 9  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="734.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 13  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="892.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 17  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1036.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 21  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1194.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 25  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1338.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 29  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1496.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 33  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1640.00" width="169.52" height="6.00" rx="1" fill="#087e81"><title>Core 37  PE 2  |  DMA_PUT  |  [1, 398)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="476.00" width="105.47" height="6.00" rx="1" fill="#087e81"><title>Core 6  PE 3  |  DMA_PUT  |  [174, 421)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="778.00" width="105.47" height="6.00" rx="1" fill="#087e81"><title>Core 14  PE 3  |  DMA_PUT  |  [174, 421)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="1080.00" width="105.47" height="6.00" rx="1" fill="#087e81"><title>Core 22  PE 3  |  DMA_PUT  |  [174, 421)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="1382.00" width="105.47" height="6.00" rx="1" fill="#087e81"><title>Core 30  PE 3  |  DMA_PUT  |  [174, 421)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="1684.00" width="105.47" height="6.00" rx="1" fill="#087e81"><title>Core 38  PE 3  |  DMA_PUT  |  [174, 421)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="360.00" width="212.64" height="6.00" rx="1" fill="#087e81"><title>Core 3  PE 2  |  DMA_PUT  |  [1, 499)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="662.00" width="212.64" height="6.00" rx="1" fill="#087e81"><title>Core 11  PE 2  |  DMA_PUT  |  [1, 499)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="964.00" width="212.64" height="6.00" rx="1" fill="#087e81"><title>Core 19  PE 2  |  DMA_PUT  |  [1, 499)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1266.00" width="212.64" height="6.00" rx="1" fill="#087e81"><title>Core 27  PE 2  |  DMA_PUT  |  [1, 499)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1568.00" width="212.64" height="6.00" rx="1" fill="#087e81"><title>Core 35  PE 2  |  DMA_PUT  |  [1, 499)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="332.00" width="162.68" height="6.00" rx="1" fill="#087e81"><title>Core 2  PE 3  |  DMA_PUT  |  [174, 555)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="634.00" width="162.68" height="6.00" rx="1" fill="#087e81"><title>Core 10  PE 3  |  DMA_PUT  |  [174, 555)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="936.00" width="162.68" height="6.00" rx="1" fill="#087e81"><title>Core 18  PE 3  |  DMA_PUT  |  [174, 555)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="1238.00" width="162.68" height="6.00" rx="1" fill="#087e81"><title>Core 26  PE 3  |  DMA_PUT  |  [174, 555)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="226.30" y="1540.00" width="162.68" height="6.00" rx="1" fill="#087e81"><title>Core 34  PE 3  |  DMA_PUT  |  [174, 555)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="280.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 1  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="424.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 5  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="582.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 9  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="726.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 13  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="884.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 17  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1028.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 21  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1186.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 25  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1330.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 29  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1488.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 33  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="152.43" y="1632.00" width="239.12" height="6.00" rx="1" fill="#087e81"><title>Core 37  PE 1  |  DMA_PUT  |  [1, 561)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="460.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 6  PE 1  |  DMA_PUT  |  [255, 574)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="762.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 14  PE 1  |  DMA_PUT  |  [255, 574)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="1064.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 22  PE 1  |  DMA_PUT  |  [255, 574)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="1366.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 30  PE 1  |  DMA_PUT  |  [255, 574)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="1668.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 38  PE 1  |  DMA_PUT  |  [255, 574)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="265.58" y="380.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 4  PE 0  |  DMA_PUT  |  [266, 587)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="265.58" y="682.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 12  PE 0  |  DMA_PUT  |  [266, 587)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="265.58" y="984.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 20  PE 0  |  DMA_PUT  |  [266, 587)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="265.58" y="1286.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 28  PE 0  |  DMA_PUT  |  [266, 587)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="265.58" y="1588.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 36  PE 0  |  DMA_PUT  |  [266, 587)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="295.90" y="468.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 6  PE 2  |  DMA_PUT  |  [337, 656)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="295.90" y="770.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 14  PE 2  |  DMA_PUT  |  [337, 656)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="295.90" y="1072.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 22  PE 2  |  DMA_PUT  |  [337, 656)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="295.90" y="1374.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 30  PE 2  |  DMA_PUT  |  [337, 656)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="295.90" y="1676.00" width="136.21" height="6.00" rx="1" fill="#087e81"><title>Core 38  PE 2  |  DMA_PUT  |  [337, 656)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="618.00" width="199.40" height="6.00" rx="1" fill="#087e81"><title>Core 10  PE 1  |  DMA_PUT  |  [255, 722)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="1222.00" width="199.40" height="6.00" rx="1" fill="#087e81"><title>Core 26  PE 1  |  DMA_PUT  |  [255, 722)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="1524.00" width="199.40" height="6.00" rx="1" fill="#087e81"><title>Core 34  PE 1  |  DMA_PUT  |  [255, 722)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="334.33" y="706.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 12  PE 3  |  DMA_PUT  |  [427, 748)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="334.33" y="1310.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 28  PE 3  |  DMA_PUT  |  [427, 748)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="334.33" y="1612.00" width="137.06" height="6.00" rx="1" fill="#087e81"><title>Core 36  PE 3  |  DMA_PUT  |  [427, 748)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="920.00" width="219.47" height="6.00" rx="1" fill="#087e81"><title>Core 18  PE 1  |  DMA_PUT  |  [255, 769)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="334.33" y="1008.00" width="160.98" height="6.00" rx="1" fill="#087e81"><title>Core 20  PE 3  |  DMA_PUT  |  [427, 804)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="260.88" y="316.00" width="251.07" height="6.00" rx="1" fill="#087e81"><title>Core 2  PE 1  |  DMA_PUT  |  [255, 843)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="367.63" y="626.00" width="162.26" height="6.00" rx="1" fill="#087e81"><title>Core 10  PE 2  |  DMA_PUT  |  [505, 885)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="367.63" y="1230.00" width="162.26" height="6.00" rx="1" fill="#087e81"><title>Core 26  PE 2  |  DMA_PUT  |  [505, 885)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="367.63" y="1532.00" width="162.26" height="6.00" rx="1" fill="#087e81"><title>Core 34  PE 2  |  DMA_PUT  |  [505, 885)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="334.33" y="404.00" width="198.98" height="6.00" rx="1" fill="#087e81"><title>Core 4  PE 3  |  DMA_PUT  |  [427, 893)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="405.21" y="1142.00" width="130.23" height="6.00" rx="1" fill="#087e81"><title>Core 24  PE 0  |  DMA_PUT  |  [593, 898)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="399.65" y="690.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 12  PE 1  |  DMA_PUT  |  [580, 900)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="399.65" y="1294.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 28  PE 1  |  DMA_PUT  |  [580, 900)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="399.65" y="1596.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 36  PE 1  |  DMA_PUT  |  [580, 900)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="405.21" y="538.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 8  PE 0  |  DMA_PUT  |  [593, 913)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="405.21" y="1444.00" width="143.04" height="6.00" rx="1" fill="#087e81"><title>Core 32  PE 0  |  DMA_PUT  |  [593, 928)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="367.63" y="928.00" width="200.69" height="6.00" rx="1" fill="#087e81"><title>Core 18  PE 2  |  DMA_PUT  |  [505, 975)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="434.67" y="698.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 12  PE 2  |  DMA_PUT  |  [662, 982)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="434.67" y="1302.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 28  PE 2  |  DMA_PUT  |  [662, 982)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="434.67" y="1604.00" width="136.64" height="6.00" rx="1" fill="#087e81"><title>Core 36  PE 2  |  DMA_PUT  |  [662, 982)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="399.65" y="992.00" width="176.35" height="6.00" rx="1" fill="#087e81"><title>Core 20  PE 1  |  DMA_PUT  |  [580, 993)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="434.67" y="1000.00" width="181.04" height="6.00" rx="1" fill="#087e81"><title>Core 20  PE 2  |  DMA_PUT  |  [662, 1086)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="367.63" y="324.00" width="282.67" height="6.00" rx="1" fill="#087e81"><title>Core 2  PE 2  |  DMA_PUT  |  [505, 1167)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="434.67" y="396.00" width="227.59" height="6.00" rx="1" fill="#087e81"><title>Core 4  PE 2  |  DMA_PUT  |  [662, 1195)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="473.95" y="562.00" width="206.24" height="6.00" rx="1" fill="#087e81"><title>Core 8  PE 3  |  DMA_PUT  |  [754, 1237)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="399.65" y="388.00" width="331.77" height="6.00" rx="1" fill="#087e81"><title>Core 4  PE 1  |  DMA_PUT  |  [580, 1357)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="473.95" y="1166.00" width="295.05" height="6.00" rx="1" fill="#087e81"><title>Core 24  PE 3  |  DMA_PUT  |  [754, 1445)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="573.87" y="554.00" width="200.26" height="6.00" rx="1" fill="#087e81"><title>Core 8  PE 2  |  DMA_PUT  |  [988, 1457)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="473.95" y="1468.00" width="302.74" height="6.00" rx="1" fill="#087e81"><title>Core 32  PE 3  |  DMA_PUT  |  [754, 1463)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="538.00" y="840.00" width="240.82" height="6.00" rx="1" fill="#087e81"><title>Core 16  PE 0  |  DMA_PUT  |  [904, 1468)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="783.52" y="236.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [1479, 1571)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="538.85" y="546.00" width="306.15" height="6.00" rx="1" fill="#087e81"><title>Core 8  PE 1  |  DMA_PUT  |  [906, 1623)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="573.87" y="1158.00" width="302.74" height="6.00" rx="1" fill="#087e81"><title>Core 24  PE 2  |  DMA_PUT  |  [988, 1697)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="573.87" y="1460.00" width="307.01" height="6.00" rx="1" fill="#087e81"><title>Core 32  PE 2  |  DMA_PUT  |  [988, 1707)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="771.56" y="864.00" width="110.59" height="6.00" rx="1" fill="#087e81"><title>Core 16  PE 3  |  DMA_PUT  |  [1451, 1710)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="823.66" y="236.00" width="62.34" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [1573, 1719)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="886.85" y="260.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [1721, 1813)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="538.85" y="1150.00" width="408.20" height="6.00" rx="1" fill="#087e81"><title>Core 24  PE 1  |  DMA_PUT  |  [906, 1862)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="538.85" y="1452.00" width="411.62" height="6.00" rx="1" fill="#087e81"><title>Core 32  PE 1  |  DMA_PUT  |  [906, 1870)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="879.17" y="856.00" width="72.59" height="6.00" rx="1" fill="#087e81"><title>Core 16  PE 2  |  DMA_PUT  |  [1703, 1873)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="886.85" y="236.00" width="72.16" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [1721, 1890)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="926.99" y="1468.00" width="52.95" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 3  |  DMA_PUT  |  [1815, 1939)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="886.85" y="840.00" width="96.50" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 0  |  DMA_PUT  |  [1721, 1947)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="926.99" y="260.00" width="67.89" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [1815, 1974)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="959.87" y="538.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 0  |  DMA_PUT  |  [1892, 1984)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="823.66" y="1444.00" width="190.87" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 0  |  DMA_PUT  |  [1573, 2020)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="980.79" y="1612.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 3  |  DMA_PUT  |  [1941, 2029)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="949.62" y="848.00" width="69.60" height="6.00" rx="1" fill="#087e81"><title>Core 16  PE 1  |  DMA_PUT  |  [1868, 2031)  |  → Core 0  ·  4096 B</title></rect>
+<rect class="evt" x="984.21" y="1142.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 0  |  DMA_PUT  |  [1949, 2041)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="959.87" y="236.00" width="70.88" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [1892, 2058)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="1000.00" y="538.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 0  |  DMA_PUT  |  [1986, 2074)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="1000.00" y="682.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 0  |  DMA_PUT  |  [1986, 2074)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="980.79" y="1468.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 3  |  DMA_PUT  |  [1941, 2097)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="1015.38" y="1588.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 0  |  DMA_PUT  |  [2022, 2110)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="1019.22" y="1684.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 38  PE 3  |  DMA_PUT  |  [2031, 2117)  |  → Core 39  ·  4096 B</title></rect>
+<rect class="evt" x="1024.34" y="1142.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 0  |  DMA_PUT  |  [2043, 2131)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="1024.34" y="1286.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 0  |  DMA_PUT  |  [2043, 2131)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="1031.60" y="380.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 0  |  DMA_PUT  |  [2060, 2148)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="1038.43" y="538.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 0  |  DMA_PUT  |  [2076, 2162)  |  → Core 9  ·  4096 B</title></rect>
+<rect class="evt" x="1038.43" y="610.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 10  PE 0  |  DMA_PUT  |  [2076, 2162)  |  → Core 11  ·  4096 B</title></rect>
+<rect class="evt" x="1038.43" y="682.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 0  |  DMA_PUT  |  [2076, 2162)  |  → Core 13  ·  4096 B</title></rect>
+<rect class="evt" x="1038.43" y="754.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 14  PE 0  |  DMA_PUT  |  [2076, 2162)  |  → Core 15  ·  4096 B</title></rect>
+<rect class="evt" x="995.73" y="864.00" width="80.70" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 3  |  DMA_PUT  |  [1976, 2165)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="1015.38" y="1444.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 0  |  DMA_PUT  |  [2022, 2178)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="1048.25" y="1540.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 34  PE 3  |  DMA_PUT  |  [2099, 2185)  |  → Core 35  ·  4096 B</title></rect>
+<rect class="evt" x="1019.22" y="1612.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 3  |  DMA_PUT  |  [2031, 2189)  |  → Core 37  ·  4096 B</title></rect>
+<rect class="evt" x="956.45" y="252.00" width="132.79" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [1884, 2195)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="1053.81" y="1660.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 38  PE 0  |  DMA_PUT  |  [2112, 2198)  |  → Core 39  ·  4096 B</title></rect>
+<rect class="evt" x="1062.77" y="1142.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 0  |  DMA_PUT  |  [2133, 2219)  |  → Core 25  ·  4096 B</title></rect>
+<rect class="evt" x="1062.77" y="1214.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 26  PE 0  |  DMA_PUT  |  [2133, 2219)  |  → Core 27  ·  4096 B</title></rect>
+<rect class="evt" x="1062.77" y="1286.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 0  |  DMA_PUT  |  [2133, 2219)  |  → Core 29  ·  4096 B</title></rect>
+<rect class="evt" x="1062.77" y="1358.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 30  PE 0  |  DMA_PUT  |  [2133, 2219)  |  → Core 31  ·  4096 B</title></rect>
+<rect class="evt" x="1070.03" y="380.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 0  |  DMA_PUT  |  [2150, 2236)  |  → Core 5  ·  4096 B</title></rect>
+<rect class="evt" x="1070.03" y="452.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 6  PE 0  |  DMA_PUT  |  [2150, 2236)  |  → Core 7  ·  4096 B</title></rect>
+<rect class="evt" x="984.21" y="840.00" width="128.95" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 0  |  DMA_PUT  |  [1949, 2251)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="1048.25" y="1468.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 3  |  DMA_PUT  |  [2099, 2257)  |  → Core 33  ·  4096 B</title></rect>
+<rect class="evt" x="1031.60" y="236.00" width="87.96" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [2060, 2266)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="1082.84" y="1516.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 34  PE 0  |  DMA_PUT  |  [2180, 2266)  |  → Core 35  ·  4096 B</title></rect>
+<rect class="evt" x="1053.81" y="1588.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 0  |  DMA_PUT  |  [2112, 2270)  |  → Core 37  ·  4096 B</title></rect>
+<rect class="evt" x="1077.29" y="1166.00" width="59.35" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 3  |  DMA_PUT  |  [2167, 2306)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="1077.29" y="864.00" width="70.45" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 3  |  DMA_PUT  |  [2167, 2332)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="1082.84" y="1444.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 0  |  DMA_PUT  |  [2180, 2338)  |  → Core 33  ·  4096 B</title></rect>
+<rect class="evt" x="1114.01" y="984.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 0  |  DMA_PUT  |  [2253, 2341)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="995.73" y="260.00" width="157.56" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [1976, 2345)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="1120.42" y="308.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 2  PE 0  |  DMA_PUT  |  [2268, 2354)  |  → Core 3  ·  4096 B</title></rect>
+<rect class="evt" x="1137.50" y="1166.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 3  |  DMA_PUT  |  [2308, 2396)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="1137.50" y="1310.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 3  |  DMA_PUT  |  [2308, 2396)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="1114.01" y="840.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 0  |  DMA_PUT  |  [2253, 2409)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="1148.60" y="1008.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 3  |  DMA_PUT  |  [2334, 2422)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="1090.10" y="1460.00" width="97.35" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 2  |  DMA_PUT  |  [2197, 2425)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="1120.42" y="236.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 0  |  DMA_PUT  |  [2268, 2426)  |  → Core 1  ·  4096 B</title></rect>
+<rect class="evt" x="1152.44" y="1056.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 22  PE 0  |  DMA_PUT  |  [2343, 2429)  |  → Core 23  ·  4096 B</title></rect>
+<rect class="evt" x="1154.15" y="562.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 3  |  DMA_PUT  |  [2347, 2439)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="1175.92" y="1166.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 3  |  DMA_PUT  |  [2398, 2484)  |  → Core 25  ·  4096 B</title></rect>
+<rect class="evt" x="1175.92" y="1238.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 26  PE 3  |  DMA_PUT  |  [2398, 2484)  |  → Core 27  ·  4096 B</title></rect>
+<rect class="evt" x="1175.92" y="1310.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 3  |  DMA_PUT  |  [2398, 2484)  |  → Core 29  ·  4096 B</title></rect>
+<rect class="evt" x="1175.92" y="1382.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 30  PE 3  |  DMA_PUT  |  [2398, 2484)  |  → Core 31  ·  4096 B</title></rect>
+<rect class="evt" x="1148.60" y="864.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 3  |  DMA_PUT  |  [2334, 2490)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="1181.48" y="912.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 18  PE 0  |  DMA_PUT  |  [2411, 2497)  |  → Core 19  ·  4096 B</title></rect>
+<rect class="evt" x="1152.44" y="984.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 0  |  DMA_PUT  |  [2343, 2501)  |  → Core 21  ·  4096 B</title></rect>
+<rect class="evt" x="1090.10" y="252.00" width="133.65" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [2197, 2510)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="1187.03" y="1080.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 22  PE 3  |  DMA_PUT  |  [2424, 2510)  |  → Core 23  ·  4096 B</title></rect>
+<rect class="evt" x="1188.31" y="1460.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 2  |  DMA_PUT  |  [2427, 2515)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="1188.31" y="1604.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 2  |  DMA_PUT  |  [2427, 2515)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="1194.29" y="562.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 3  |  DMA_PUT  |  [2441, 2529)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="1194.29" y="706.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 3  |  DMA_PUT  |  [2441, 2529)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="1181.48" y="840.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 0  |  DMA_PUT  |  [2411, 2569)  |  → Core 17  ·  4096 B</title></rect>
+<rect class="evt" x="1216.06" y="936.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 18  PE 3  |  DMA_PUT  |  [2492, 2578)  |  → Core 19  ·  4096 B</title></rect>
+<rect class="evt" x="1187.03" y="1008.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 3  |  DMA_PUT  |  [2424, 2582)  |  → Core 21  ·  4096 B</title></rect>
+<rect class="evt" x="1154.15" y="260.00" width="105.47" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [2347, 2594)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="1226.74" y="1460.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 2  |  DMA_PUT  |  [2517, 2603)  |  → Core 33  ·  4096 B</title></rect>
+<rect class="evt" x="1226.74" y="1532.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 34  PE 2  |  DMA_PUT  |  [2517, 2603)  |  → Core 35  ·  4096 B</title></rect>
+<rect class="evt" x="1226.74" y="1604.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 2  |  DMA_PUT  |  [2517, 2603)  |  → Core 37  ·  4096 B</title></rect>
+<rect class="evt" x="1226.74" y="1676.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 38  PE 2  |  DMA_PUT  |  [2517, 2603)  |  → Core 39  ·  4096 B</title></rect>
+<rect class="evt" x="1232.71" y="562.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 3  |  DMA_PUT  |  [2531, 2617)  |  → Core 9  ·  4096 B</title></rect>
+<rect class="evt" x="1232.71" y="634.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 10  PE 3  |  DMA_PUT  |  [2531, 2617)  |  → Core 11  ·  4096 B</title></rect>
+<rect class="evt" x="1232.71" y="706.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 3  |  DMA_PUT  |  [2531, 2617)  |  → Core 13  ·  4096 B</title></rect>
+<rect class="evt" x="1232.71" y="778.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 14  PE 3  |  DMA_PUT  |  [2531, 2617)  |  → Core 15  ·  4096 B</title></rect>
+<rect class="evt" x="1260.47" y="404.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 3  |  DMA_PUT  |  [2596, 2684)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="1224.60" y="856.00" width="83.69" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 2  |  DMA_PUT  |  [2512, 2708)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="1023.92" y="244.00" width="295.05" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [2042, 2733)  |  → Core 32  ·  4096 B</title></rect>
+<rect class="evt" x="1298.90" y="404.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 3  |  DMA_PUT  |  [2686, 2772)  |  → Core 5  ·  4096 B</title></rect>
+<rect class="evt" x="1298.90" y="476.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 6  PE 3  |  DMA_PUT  |  [2686, 2772)  |  → Core 7  ·  4096 B</title></rect>
+<rect class="evt" x="1216.06" y="864.00" width="126.82" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 3  |  DMA_PUT  |  [2492, 2789)  |  → Core 17  ·  4096 B</title></rect>
+<rect class="evt" x="1309.15" y="1158.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 2  |  DMA_PUT  |  [2710, 2802)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="1260.47" y="260.00" width="89.67" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [2596, 2806)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="1319.82" y="1452.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 1  |  DMA_PUT  |  [2735, 2827)  |  → Core 36  ·  4096 B</title></rect>
+<rect class="evt" x="1309.15" y="856.00" width="70.88" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 2  |  DMA_PUT  |  [2710, 2876)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="1319.82" y="244.00" width="65.33" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [2735, 2888)  |  → Core 16  ·  4096 B</title></rect>
+<rect class="evt" x="1349.28" y="1158.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 2  |  DMA_PUT  |  [2804, 2892)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="1349.28" y="1302.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 2  |  DMA_PUT  |  [2804, 2892)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="1350.99" y="332.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 2  PE 3  |  DMA_PUT  |  [2808, 2894)  |  → Core 3  ·  4096 B</title></rect>
+<rect class="evt" x="1359.96" y="1452.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 1  |  DMA_PUT  |  [2829, 2917)  |  → Core 34  ·  4096 B</title></rect>
+<rect class="evt" x="1359.96" y="1596.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 1  |  DMA_PUT  |  [2829, 2917)  |  → Core 38  ·  4096 B</title></rect>
+<rect class="evt" x="1350.99" y="260.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 3  |  DMA_PUT  |  [2808, 2966)  |  → Core 1  ·  4096 B</title></rect>
+<rect class="evt" x="1380.88" y="856.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 2  |  DMA_PUT  |  [2878, 2966)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="1380.88" y="1000.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 2  |  DMA_PUT  |  [2878, 2966)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="1387.71" y="1158.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 2  |  DMA_PUT  |  [2894, 2980)  |  → Core 25  ·  4096 B</title></rect>
+<rect class="evt" x="1387.71" y="1230.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 26  PE 2  |  DMA_PUT  |  [2894, 2980)  |  → Core 27  ·  4096 B</title></rect>
+<rect class="evt" x="1387.71" y="1302.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 2  |  DMA_PUT  |  [2894, 2980)  |  → Core 29  ·  4096 B</title></rect>
+<rect class="evt" x="1387.71" y="1374.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 30  PE 2  |  DMA_PUT  |  [2894, 2980)  |  → Core 31  ·  4096 B</title></rect>
+<rect class="evt" x="1398.39" y="1452.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 32  PE 1  |  DMA_PUT  |  [2919, 3005)  |  → Core 33  ·  4096 B</title></rect>
+<rect class="evt" x="1398.39" y="1524.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 34  PE 1  |  DMA_PUT  |  [2919, 3005)  |  → Core 35  ·  4096 B</title></rect>
+<rect class="evt" x="1398.39" y="1596.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 36  PE 1  |  DMA_PUT  |  [2919, 3005)  |  → Core 37  ·  4096 B</title></rect>
+<rect class="evt" x="1398.39" y="1668.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 38  PE 1  |  DMA_PUT  |  [2919, 3005)  |  → Core 39  ·  4096 B</title></rect>
+<rect class="evt" x="1386.00" y="848.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 1  |  DMA_PUT  |  [2890, 3046)  |  → Core 24  ·  4096 B</title></rect>
+<rect class="evt" x="1224.60" y="252.00" width="228.44" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [2512, 3047)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="1419.31" y="928.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 18  PE 2  |  DMA_PUT  |  [2968, 3054)  |  → Core 19  ·  4096 B</title></rect>
+<rect class="evt" x="1419.31" y="1000.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 2  |  DMA_PUT  |  [2968, 3054)  |  → Core 21  ·  4096 B</title></rect>
+<rect class="evt" x="1419.31" y="1072.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 22  PE 2  |  DMA_PUT  |  [2968, 3054)  |  → Core 23  ·  4096 B</title></rect>
+<rect class="evt" x="1419.31" y="856.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 2  |  DMA_PUT  |  [2968, 3126)  |  → Core 17  ·  4096 B</title></rect>
+<rect class="evt" x="1386.00" y="244.00" width="101.62" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [2890, 3128)  |  → Core 8  ·  4096 B</title></rect>
+<rect class="evt" x="1453.47" y="1150.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 1  |  DMA_PUT  |  [3048, 3140)  |  → Core 28  ·  4096 B</title></rect>
+<rect class="evt" x="1453.90" y="554.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 2  |  DMA_PUT  |  [3049, 3141)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="1453.47" y="848.00" width="70.45" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 1  |  DMA_PUT  |  [3048, 3213)  |  → Core 20  ·  4096 B</title></rect>
+<rect class="evt" x="1453.90" y="252.00" width="70.88" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [3049, 3215)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="1488.48" y="546.00" width="39.28" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 1  |  DMA_PUT  |  [3130, 3222)  |  → Core 12  ·  4096 B</title></rect>
+<rect class="evt" x="1493.61" y="1150.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 1  |  DMA_PUT  |  [3142, 3230)  |  → Core 26  ·  4096 B</title></rect>
+<rect class="evt" x="1493.61" y="1294.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 1  |  DMA_PUT  |  [3142, 3230)  |  → Core 30  ·  4096 B</title></rect>
+<rect class="evt" x="1494.03" y="698.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 2  |  DMA_PUT  |  [3143, 3231)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="1488.48" y="244.00" width="70.88" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [3130, 3296)  |  → Core 4  ·  4096 B</title></rect>
+<rect class="evt" x="1494.03" y="554.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 2  |  DMA_PUT  |  [3143, 3299)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="1524.78" y="848.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 1  |  DMA_PUT  |  [3215, 3303)  |  → Core 18  ·  4096 B</title></rect>
+<rect class="evt" x="1524.78" y="992.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 1  |  DMA_PUT  |  [3215, 3303)  |  → Core 22  ·  4096 B</title></rect>
+<rect class="evt" x="1525.63" y="396.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 2  |  DMA_PUT  |  [3217, 3305)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="1528.62" y="690.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 1  |  DMA_PUT  |  [3224, 3312)  |  → Core 14  ·  4096 B</title></rect>
+<rect class="evt" x="1532.04" y="1150.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 24  PE 1  |  DMA_PUT  |  [3232, 3318)  |  → Core 25  ·  4096 B</title></rect>
+<rect class="evt" x="1532.04" y="1222.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 26  PE 1  |  DMA_PUT  |  [3232, 3318)  |  → Core 27  ·  4096 B</title></rect>
+<rect class="evt" x="1532.04" y="1294.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 28  PE 1  |  DMA_PUT  |  [3232, 3318)  |  → Core 29  ·  4096 B</title></rect>
+<rect class="evt" x="1532.04" y="1366.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 30  PE 1  |  DMA_PUT  |  [3232, 3318)  |  → Core 31  ·  4096 B</title></rect>
+<rect class="evt" x="1532.46" y="770.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 14  PE 2  |  DMA_PUT  |  [3233, 3319)  |  → Core 15  ·  4096 B</title></rect>
+<rect class="evt" x="1525.63" y="252.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [3217, 3373)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="1528.62" y="546.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 1  |  DMA_PUT  |  [3224, 3380)  |  → Core 10  ·  4096 B</title></rect>
+<rect class="evt" x="1560.22" y="388.00" width="37.58" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 1  |  DMA_PUT  |  [3298, 3386)  |  → Core 6  ·  4096 B</title></rect>
+<rect class="evt" x="1561.50" y="626.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 10  PE 2  |  DMA_PUT  |  [3301, 3387)  |  → Core 11  ·  4096 B</title></rect>
+<rect class="evt" x="1532.46" y="698.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 2  |  DMA_PUT  |  [3233, 3391)  |  → Core 13  ·  4096 B</title></rect>
+<rect class="evt" x="1563.21" y="848.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 16  PE 1  |  DMA_PUT  |  [3305, 3391)  |  → Core 17  ·  4096 B</title></rect>
+<rect class="evt" x="1563.21" y="920.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 18  PE 1  |  DMA_PUT  |  [3305, 3391)  |  → Core 19  ·  4096 B</title></rect>
+<rect class="evt" x="1563.21" y="992.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 20  PE 1  |  DMA_PUT  |  [3305, 3391)  |  → Core 21  ·  4096 B</title></rect>
+<rect class="evt" x="1563.21" y="1064.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 22  PE 1  |  DMA_PUT  |  [3305, 3391)  |  → Core 23  ·  4096 B</title></rect>
+<rect class="evt" x="1564.06" y="468.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 6  PE 2  |  DMA_PUT  |  [3307, 3393)  |  → Core 7  ·  4096 B</title></rect>
+<rect class="evt" x="1567.05" y="762.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 14  PE 1  |  DMA_PUT  |  [3314, 3400)  |  → Core 15  ·  4096 B</title></rect>
+<rect class="evt" x="1560.22" y="244.00" width="66.61" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [3298, 3454)  |  → Core 2  ·  4096 B</title></rect>
+<rect class="evt" x="1561.50" y="554.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 2  |  DMA_PUT  |  [3301, 3459)  |  → Core 9  ·  4096 B</title></rect>
+<rect class="evt" x="1593.10" y="324.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 2  PE 2  |  DMA_PUT  |  [3375, 3461)  |  → Core 3  ·  4096 B</title></rect>
+<rect class="evt" x="1564.06" y="396.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 2  |  DMA_PUT  |  [3307, 3465)  |  → Core 5  ·  4096 B</title></rect>
+<rect class="evt" x="1596.08" y="618.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 10  PE 1  |  DMA_PUT  |  [3382, 3468)  |  → Core 11  ·  4096 B</title></rect>
+<rect class="evt" x="1567.05" y="690.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 12  PE 1  |  DMA_PUT  |  [3314, 3472)  |  → Core 13  ·  4096 B</title></rect>
+<rect class="evt" x="1598.65" y="460.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 6  PE 1  |  DMA_PUT  |  [3388, 3474)  |  → Core 7  ·  4096 B</title></rect>
+<rect class="evt" x="1593.10" y="252.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 2  |  DMA_PUT  |  [3375, 3533)  |  → Core 1  ·  4096 B</title></rect>
+<rect class="evt" x="1596.08" y="546.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 8  PE 1  |  DMA_PUT  |  [3382, 3540)  |  → Core 9  ·  4096 B</title></rect>
+<rect class="evt" x="1627.68" y="316.00" width="36.72" height="6.00" rx="1" fill="#4460c3"><title>Core 2  PE 1  |  DMA_PUT  |  [3456, 3542)  |  → Core 3  ·  4096 B</title></rect>
+<rect class="evt" x="1598.65" y="388.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 4  PE 1  |  DMA_PUT  |  [3388, 3546)  |  → Core 5  ·  4096 B</title></rect>
+<rect class="evt" x="1627.68" y="244.00" width="67.46" height="6.00" rx="1" fill="#4460c3"><title>Core 0  PE 1  |  DMA_PUT  |  [3456, 3614)  |  → Core 1  ·  4096 B</title></rect>
+<rect class="evt" x="189.66" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="307.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 2  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="379.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="451.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 6  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="537.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="609.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 10  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="681.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="753.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 14  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="839.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="911.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 18  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="983.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1055.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 22  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1141.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1213.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 26  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1285.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1357.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 30  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1443.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1515.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 34  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1587.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="189.66" y="1659.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 38  PE 0  |  TADD  |  [91, 92)</title></rect>
+<rect class="evt" x="224.24" y="331.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 2  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="475.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 6  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="633.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 10  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="777.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 14  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="935.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 18  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="1079.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 22  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="1237.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 26  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="1381.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 30  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="1539.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 34  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="224.24" y="1683.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 38  PE 3  |  TADD  |  [172, 173)</title></rect>
+<rect class="evt" x="252.85" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="403.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="561.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="705.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="863.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="1007.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="1165.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="1309.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="1467.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="252.85" y="1611.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 3  |  TADD  |  [239, 240)</title></rect>
+<rect class="evt" x="258.83" y="315.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 2  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="459.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 6  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="617.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 10  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="761.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 14  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="919.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 18  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="1063.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 22  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="1221.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 26  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="1365.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 30  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="1523.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 34  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="258.83" y="1667.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 38  PE 1  |  TADD  |  [253, 254)</title></rect>
+<rect class="evt" x="263.53" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="379.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="537.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="681.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="839.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="983.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="1141.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="1285.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="1443.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="263.53" y="1587.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 0  |  TADD  |  [264, 265)</title></rect>
+<rect class="evt" x="293.84" y="467.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 6  PE 2  |  TADD  |  [335, 336)</title></rect>
+<rect class="evt" x="293.84" y="769.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 14  PE 2  |  TADD  |  [335, 336)</title></rect>
+<rect class="evt" x="293.84" y="1071.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 22  PE 2  |  TADD  |  [335, 336)</title></rect>
+<rect class="evt" x="293.84" y="1373.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 30  PE 2  |  TADD  |  [335, 336)</title></rect>
+<rect class="evt" x="293.84" y="1675.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 38  PE 2  |  TADD  |  [335, 336)</title></rect>
+<rect class="evt" x="322.45" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="395.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="553.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="697.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="855.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="999.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="1157.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="1301.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="1459.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="322.45" y="1603.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 2  |  TADD  |  [402, 403)</title></rect>
+<rect class="evt" x="332.27" y="403.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 3  |  TADD  |  [425, 426)</title></rect>
+<rect class="evt" x="332.27" y="705.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 3  |  TADD  |  [425, 426)</title></rect>
+<rect class="evt" x="332.27" y="1007.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 3  |  TADD  |  [425, 426)</title></rect>
+<rect class="evt" x="332.27" y="1309.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 3  |  TADD  |  [425, 426)</title></rect>
+<rect class="evt" x="332.27" y="1611.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 3  |  TADD  |  [425, 426)</title></rect>
+<rect class="evt" x="365.58" y="323.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 2  PE 2  |  TADD  |  [503, 504)</title></rect>
+<rect class="evt" x="365.58" y="625.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 10  PE 2  |  TADD  |  [503, 504)</title></rect>
+<rect class="evt" x="365.58" y="927.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 18  PE 2  |  TADD  |  [503, 504)</title></rect>
+<rect class="evt" x="365.58" y="1229.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 26  PE 2  |  TADD  |  [503, 504)</title></rect>
+<rect class="evt" x="365.58" y="1531.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 34  PE 2  |  TADD  |  [503, 504)</title></rect>
+<rect class="evt" x="389.49" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [559, 560)</title></rect>
+<rect class="evt" x="389.49" y="561.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 3  |  TADD  |  [559, 560)</title></rect>
+<rect class="evt" x="389.49" y="863.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 3  |  TADD  |  [559, 560)</title></rect>
+<rect class="evt" x="389.49" y="1165.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 3  |  TADD  |  [559, 560)</title></rect>
+<rect class="evt" x="389.49" y="1467.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 3  |  TADD  |  [559, 560)</title></rect>
+<rect class="evt" x="392.05" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="387.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="545.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="689.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="847.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="991.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="1149.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="1293.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="1451.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="392.05" y="1595.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 1  |  TADD  |  [565, 566)</title></rect>
+<rect class="evt" x="397.60" y="387.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 1  |  TADD  |  [578, 579)</title></rect>
+<rect class="evt" x="397.60" y="689.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 1  |  TADD  |  [578, 579)</title></rect>
+<rect class="evt" x="397.60" y="991.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 1  |  TADD  |  [578, 579)</title></rect>
+<rect class="evt" x="397.60" y="1293.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 1  |  TADD  |  [578, 579)</title></rect>
+<rect class="evt" x="397.60" y="1595.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 1  |  TADD  |  [578, 579)</title></rect>
+<rect class="evt" x="403.15" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [591, 592)</title></rect>
+<rect class="evt" x="403.15" y="537.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 0  |  TADD  |  [591, 592)</title></rect>
+<rect class="evt" x="403.15" y="839.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 0  |  TADD  |  [591, 592)</title></rect>
+<rect class="evt" x="403.15" y="1141.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 0  |  TADD  |  [591, 592)</title></rect>
+<rect class="evt" x="403.15" y="1443.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 0  |  TADD  |  [591, 592)</title></rect>
+<rect class="evt" x="432.61" y="395.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 4  PE 2  |  TADD  |  [660, 661)</title></rect>
+<rect class="evt" x="432.61" y="697.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 12  PE 2  |  TADD  |  [660, 661)</title></rect>
+<rect class="evt" x="432.61" y="999.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 20  PE 2  |  TADD  |  [660, 661)</title></rect>
+<rect class="evt" x="432.61" y="1301.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 28  PE 2  |  TADD  |  [660, 661)</title></rect>
+<rect class="evt" x="432.61" y="1603.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 36  PE 2  |  TADD  |  [660, 661)</title></rect>
+<rect class="evt" x="460.80" y="545.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 1  |  TADD  |  [726, 727)</title></rect>
+<rect class="evt" x="460.80" y="1149.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 1  |  TADD  |  [726, 727)</title></rect>
+<rect class="evt" x="460.80" y="1451.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 1  |  TADD  |  [726, 727)</title></rect>
+<rect class="evt" x="471.90" y="561.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 3  |  TADD  |  [752, 753)</title></rect>
+<rect class="evt" x="471.90" y="1165.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 3  |  TADD  |  [752, 753)</title></rect>
+<rect class="evt" x="471.90" y="1467.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 3  |  TADD  |  [752, 753)</title></rect>
+<rect class="evt" x="480.86" y="847.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 1  |  TADD  |  [773, 774)</title></rect>
+<rect class="evt" x="495.81" y="863.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 3  |  TADD  |  [808, 809)</title></rect>
+<rect class="evt" x="512.46" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [847, 848)</title></rect>
+<rect class="evt" x="530.40" y="553.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 2  |  TADD  |  [889, 890)</title></rect>
+<rect class="evt" x="530.40" y="1157.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 2  |  TADD  |  [889, 890)</title></rect>
+<rect class="evt" x="530.40" y="1459.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 2  |  TADD  |  [889, 890)</title></rect>
+<rect class="evt" x="533.81" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [897, 898)</title></rect>
+<rect class="evt" x="535.95" y="839.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 0  |  TADD  |  [902, 903)</title></rect>
+<rect class="evt" x="536.80" y="545.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 1  |  TADD  |  [904, 905)</title></rect>
+<rect class="evt" x="536.80" y="1149.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 1  |  TADD  |  [904, 905)</title></rect>
+<rect class="evt" x="536.80" y="1451.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 1  |  TADD  |  [904, 905)</title></rect>
+<rect class="evt" x="542.35" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [917, 918)</title></rect>
+<rect class="evt" x="568.82" y="855.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 2  |  TADD  |  [979, 980)</title></rect>
+<rect class="evt" x="571.81" y="553.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 8  PE 2  |  TADD  |  [986, 987)</title></rect>
+<rect class="evt" x="571.81" y="1157.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 24  PE 2  |  TADD  |  [986, 987)</title></rect>
+<rect class="evt" x="571.81" y="1459.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 32  PE 2  |  TADD  |  [986, 987)</title></rect>
+<rect class="evt" x="576.51" y="847.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 1  |  TADD  |  [997, 998)</title></rect>
+<rect class="evt" x="616.22" y="855.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 2  |  TADD  |  [1090, 1091)</title></rect>
+<rect class="evt" x="650.81" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [1171, 1172)</title></rect>
+<rect class="evt" x="662.76" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [1199, 1200)</title></rect>
+<rect class="evt" x="680.70" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [1241, 1242)</title></rect>
+<rect class="evt" x="731.93" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [1361, 1362)</title></rect>
+<rect class="evt" x="769.51" y="863.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 3  |  TADD  |  [1449, 1450)</title></rect>
+<rect class="evt" x="774.63" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [1461, 1462)</title></rect>
+<rect class="evt" x="779.33" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [1472, 1473)</title></rect>
+<rect class="evt" x="781.47" y="235.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 0  |  TADD  |  [1477, 1478)</title></rect>
+<rect class="evt" x="845.51" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [1627, 1628)</title></rect>
+<rect class="evt" x="877.11" y="855.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 2  |  TADD  |  [1701, 1702)</title></rect>
+<rect class="evt" x="882.66" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [1714, 1715)</title></rect>
+<rect class="evt" x="884.80" y="259.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 3  |  TADD  |  [1719, 1720)</title></rect>
+<rect class="evt" x="947.57" y="847.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 16  PE 1  |  TADD  |  [1866, 1867)</title></rect>
+<rect class="evt" x="952.26" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [1877, 1878)</title></rect>
+<rect class="evt" x="954.40" y="251.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 2  |  TADD  |  [1882, 1883)</title></rect>
+<rect class="evt" x="1019.73" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [2035, 2036)</title></rect>
+<rect class="evt" x="1021.86" y="243.50" width="2.40" height="7.00" rx="0.5" fill="#df631a"><title>Core 0  PE 1  |  TADD  |  [2040, 2041)</title></rect>
+<text x="40.00" y="1792" font-size="16" font-weight="500" text-anchor="start" fill="#506781">横轴为模拟周期。色条表示发送端从提交到收到 ACK 的时间。橙色刻度标记一拍加法，宽度为便于阅读而放大。</text>
+<text x="1696.00" y="1792" font-size="14" font-weight="650" text-anchor="end" fill="#506781">SOURCE   /   trace.json</text>
+</svg>

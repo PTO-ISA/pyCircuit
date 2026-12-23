@@ -37,25 +37,26 @@ _SOURCE_ROOTS = (
 _CLI = "import sys; from pycircuit.cli import main; sys.exit(main(sys.argv[1:]))"
 
 DECLARATION = """\
-from typing import Annotated
+import pycircuit as ac
 
-Word = Annotated[int, range(256)]
+@ac.struct
+class Word:
+    value: ac.u8
 """
 
 COUNTER = """\
-from pycircuit import module, rule
-from .types import Word
+import pycircuit as ac
+from demo.types import Word
 
-@module
-def Counter():
-    total: Word = {initial}
+@ac.module
+def Counter() -> ac.u8:
+    total: ac.u8 = {initial}
 
-    @rule
+    @ac.rule
     def tick():
-        nonlocal total
-        total = (total + 1) & 255
+        total = total + 1
 
-    tick()
+    return Word(value=total).value
 """
 
 BROKEN = """\
@@ -65,10 +66,8 @@ from pycircuit import module, rule
 def Broken():
 
     @rule
-    def tick():
+    def tick() -> None:
         return 1
-
-    tick()
 """
 
 
@@ -97,6 +96,8 @@ def harnesses() -> dict[str, str]:
             "PYCIRCUIT_SOURCE_COMPILER", "pycircuit-source-unit"
         ),
         "PYCIRCUIT_LINKER": _tool("PYCIRCUIT_LINKER", "pycircuit-link"),
+        "PYCIRCUIT_EMITTER": _tool("PYCIRCUIT_EMITTER", "pycircuit-emit"),
+        "PYCIRCUIT_OPT": _tool("PYCIRCUIT_OPT", "pycircuit-opt"),
     }
 
 
@@ -267,28 +268,60 @@ def _direct_program(
 
     scratch.mkdir(parents=True, exist_ok=True)
     program = scratch / "direct.ac"
+    gfir = scratch / "gfir"
     report = scratch / "direct-owner.json"
     command = [harnesses["PYCIRCUIT_LINKER"]]
     for stem in stems:
         command += [
             "--body",
-            str(workspace.units / stem / f"{stem}.ac"),
+            str(workspace.units / stem / f"{stem}.acir"),
             "--header",
-            str(workspace.units / stem / f"{stem}.interface.ac"),
+            str(workspace.units / stem / f"{stem}.interface.acir"),
         ]
     command += [
         "--top",
         top,
-        "--target",
-        "final",
         "--output",
-        str(program),
-        "--entry-owner-out",
-        str(report),
+        str(gfir),
     ]
-    completed = subprocess.run(command, text=True, capture_output=True, check=False)
-    assert completed.returncode == 0, completed.stderr
+    for invocation in (
+        command,
+        [
+            harnesses["PYCIRCUIT_OPT"],
+            str(gfir / "design.gfir.mlir"),
+            "--gfir-to-hwir",
+            "--ac-verify-hardware",
+            "-o",
+            str(program),
+        ],
+        [
+            harnesses["PYCIRCUIT_LINKER"],
+            "--verify-only",
+            "--design",
+            str(program),
+            "--entry-owner-out",
+            str(report),
+        ],
+    ):
+        _ok(subprocess.run(invocation, text=True, capture_output=True, check=False))
     return program, json.loads(report.read_text(encoding="utf-8"))
+
+
+def _counter_initial(text: str) -> int:
+    instance = next(
+        line
+        for line in text.splitlines()
+        if "ac.instance(" in line and 'instance_name = "total"' in line
+    )
+    operands = instance.split("ac.instance(", 1)[1].split(")", 1)[0].split(", ")
+    init = operands[-1]
+    literal = re.search(
+        rf'^[ \t]*{re.escape(init)} = "ac\.bits\.constant".*#ac\.math_int<(\d+)>',
+        text,
+        flags=re.MULTILINE,
+    )
+    assert literal is not None
+    return int(literal.group(1))
 
 
 # --------------------------------------------------------------------------
@@ -306,32 +339,34 @@ def test_compile_publishes_the_four_file_set_and_receipt(
     _ok(result)
     unit = workspace.units / "types"
     assert sorted(entry.name for entry in unit.iterdir()) == [
-        "types.ac",
         "types.d",
-        "types.interface.ac",
+        "types.interface.acir",
+        "types.acir",
         "unit.json",
     ]
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8")) == {
-        "kind": "pycircuit-source-unit",
+        "kind": "pycircuit-acir-unit",
         "source": {"package": "demo", "path": "types.py"},
         "files": {
-            "body": "types.ac",
-            "interface": "types.interface.ac",
+            "body": "types.acir",
+            "interface": "types.interface.acir",
             "depfile": "types.d",
         },
     }
     target, prerequisites = _depfile((unit / "types.d").read_text(encoding="utf-8"))
-    assert target == str(unit / "types.ac")
+    assert target == str(unit / "types.acir")
     assert prerequisites == [
         str(workspace.root / "types.py"),
         harnesses["PYCIRCUIT_SOURCE_COMPILER"],
     ]
     # A declaration-only source is published as declarations: it gains no
     # fabricated module, and it exports the declared name.
-    body = (unit / "types.ac").read_text(encoding="utf-8")
-    assert 'ac.unit_kind = "declarations"' in body
-    assert '"ac.module"' not in body
-    assert 'name = "Word"' in (unit / "types.interface.ac").read_text(encoding="utf-8")
+    body = (unit / "types.acir").read_text(encoding="utf-8")
+    assert 'ac.source.stage = "source"' in body
+    assert "ac.source.module " not in body
+    assert 'name = "Word"' in (unit / "types.interface.acir").read_text(
+        encoding="utf-8"
+    )
     # Nothing but the unit and its publication control directory is created.
     assert sorted(entry.name for entry in workspace.units.iterdir()) == [
         ".types.pycircuit-publication",
@@ -367,9 +402,9 @@ def test_compile_consumes_a_declaration_provider_through_interface_unit(
     _ok(result)
     unit = workspace.units / "counter"
     assert sorted(entry.name for entry in unit.iterdir()) == [
-        "counter.ac",
         "counter.d",
-        "counter.interface.ac",
+        "counter.interface.acir",
+        "counter.acir",
         "unit.json",
     ]
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8"))["source"] == {
@@ -377,22 +412,22 @@ def test_compile_consumes_a_declaration_provider_through_interface_unit(
         "path": "counter.py",
     }
     target, prerequisites = _depfile((unit / "counter.d").read_text(encoding="utf-8"))
-    assert target == str(unit / "counter.ac")
+    assert target == str(unit / "counter.acir")
     assert prerequisites == [
         str(workspace.root / "counter.py"),
-        str(workspace.units / "types" / "types.interface.ac"),
+        str(workspace.units / "types" / "types.interface.acir"),
         str(workspace.units / "types" / "unit.json"),
         harnesses["PYCIRCUIT_SOURCE_COMPILER"],
     ]
     # The consumed provider is the managed interface; its body is not a
     # prerequisite and is never opened by this compile.
-    assert str(workspace.units / "types" / "types.ac") not in prerequisites
-    body = (unit / "counter.ac").read_text(encoding="utf-8")
+    assert str(workspace.units / "types" / "types.acir") not in prerequisites
+    body = (unit / "counter.acir").read_text(encoding="utf-8")
     assert 'ac.source_owner = {package = "demo", path = "counter.py"}' in body
-    assert 'name = "Counter"' in body
-    assert 'name = "Counter"' in (unit / "counter.interface.ac").read_text(
-        encoding="utf-8"
-    )
+    assert "ac.source.module @demo.counter.Counter" in body
+    assert "ac.source.module.import @demo.counter.Counter" in (
+        unit / "counter.interface.acir"
+    ).read_text(encoding="utf-8")
 
 
 def test_compile_rejects_an_interface_unit_that_is_not_published(
@@ -424,14 +459,15 @@ def test_compile_existing_destination_requires_replace(
 
     # The same owner republishes; the interface really carries the new content.
     (workspace.root / "types.py").write_text(
-        DECLARATION + "\nAlias = Word\n", encoding="utf-8"
+        DECLARATION + "\n@ac.struct\nclass Alias:\n    value: ac.u8\n",
+        encoding="utf-8",
     )
     replaced = _compile(cli_environment, workspace, "types.py", replace=True)
 
     _ok(replaced)
     after = {entry.name: entry.read_bytes() for entry in unit.iterdir()}
-    assert after["types.interface.ac"] != before["types.interface.ac"]
-    assert "Alias" in (unit / "types.interface.ac").read_text(encoding="utf-8")
+    assert after["types.interface.acir"] != before["types.interface.acir"]
+    assert "Alias" in (unit / "types.interface.acir").read_text(encoding="utf-8")
     assert json.loads((unit / "unit.json").read_text(encoding="utf-8"))["source"] == {
         "package": "demo",
         "path": "types.py",
@@ -455,7 +491,7 @@ def test_compile_rejects_an_invalid_source_with_a_single_line_diagnostic(
     diagnostic = _diagnostic(result, "compile")
     assert "rejected the source" in diagnostic
     # The rejection is the intended frontend rule, not an incidental failure.
-    assert "lexical rules cannot return data" in diagnostic
+    assert "None Rule cannot return a value" in diagnostic
     _assert_nothing_published(workspace.units / "broken")
 
     absent = _compile(
@@ -526,13 +562,13 @@ def test_link_publishes_one_program_file_and_the_control_directory(
     }
     # The published bytes are exactly what the documented helper invocation
     # produces from the same published units.
-    direct, _ = _direct_program(
+    direct, report = _direct_program(
         harnesses, workspace, "demo.counter.Counter", tmp_path / "direct"
     )
     assert destination.read_bytes() == direct.read_bytes()
     text = destination.read_text(encoding="utf-8")
-    assert "ac.initial_value = 0 : i8" in text
-    assert 'ac.source_owner = {package = "demo", path = "counter.py"}' in text
+    assert _counter_initial(text) == 0
+    assert report["source"] == {"package": "demo", "path": "counter.py"}
     # Linking did not modify, add, or remove anything among its inputs.
     assert _tree(workspace.units) == units_before
 
@@ -553,45 +589,35 @@ def test_published_program_is_admitted_by_both_backends(
         )
     )
 
-    cpp = workspace.out / "design.cpp"
-    emitted = subprocess.run(
-        [
-            harnesses["PYCIRCUIT_LINKER"],
-            "--design",
-            str(destination),
-            "--target",
-            "cpp",
-            "--output",
-            str(cpp),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert emitted.returncode == 0, emitted.stderr
-    cpp_text = cpp.read_text(encoding="utf-8")
-    assert '#include "gfsim/SimSystem.h"' in cpp_text
-    assert '#include "gfsim/SimDFF.h"' in cpp_text
-
-    verilog = workspace.out / "design.sv"
-    emitted = subprocess.run(
-        [
-            harnesses["PYCIRCUIT_LINKER"],
-            "--design",
-            str(destination),
-            "--target",
-            "verilog",
-            "--output",
-            str(verilog),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert emitted.returncode == 0, emitted.stderr
-    verilog_text = verilog.read_text(encoding="utf-8")
-    assert re.search(r"^module\s+\S+\s*\(", verilog_text, re.MULTILINE), verilog_text
-    assert re.search(r"\balways\b", verilog_text), verilog_text
+    for target in ("cpp", "verilog"):
+        generated = workspace.out / target
+        _ok(
+            _cli(
+                cli_environment,
+                "emit",
+                str(destination),
+                "--target",
+                target,
+                "-o",
+                str(generated),
+            )
+        )
+        receipt = json.loads((generated / "generated.json").read_text(encoding="utf-8"))
+        ports = json.loads((generated / "ports.json").read_text(encoding="utf-8"))
+        assert receipt["target"] == target
+        assert [(port["name"], port["width"]) for port in ports["outputs"]] == [
+            ("result", 8)
+        ]
+        if target == "cpp":
+            header = (generated / "pycircuit_system.hpp").read_text(encoding="utf-8")
+            assert "class pyc_dut" in header
+            assert any(
+                re.search(r"\bdffe?_kernel\b", path.read_text(encoding="utf-8"))
+                for path in (generated / "sources").rglob("*.hpp")
+            )
+        else:
+            verilog = (generated / "design_top.sv").read_text(encoding="utf-8")
+            assert re.search(r"^module\s+pyc_root\s*\(", verilog, re.MULTILINE)
 
 
 @pytest.mark.parametrize("top", ["demo.types.Word", "Counter", "demo.other.Counter"])
@@ -612,8 +638,7 @@ def test_link_top_must_name_the_linked_graph_root(
     )
 
     diagnostic = _diagnostic(result, "link")
-    assert "does not match the selected source graph root" in diagnostic
-    assert "'demo.counter.Counter'" in diagnostic
+    assert f"no supplied Source ACIR unit provides @{top}" in diagnostic
     _assert_nothing_published(destination)
 
 
@@ -642,7 +667,7 @@ def test_link_replace_republishes_a_genuinely_different_program(
     destination = workspace.out / "program.ac"
     _ok(_link(cli_environment, (types, counter), "demo.counter.Counter", destination))
     before = destination.read_bytes()
-    assert "ac.initial_value = 0 : i8" in before.decode("utf-8")
+    assert _counter_initial(before.decode("utf-8")) == 0
 
     rejected = _link(
         cli_environment, (types, counter), "demo.counter.Counter", destination
@@ -672,8 +697,7 @@ def test_link_replace_republishes_a_genuinely_different_program(
     after = destination.read_bytes()
     assert after != before
     text = after.decode("utf-8")
-    assert "ac.initial_value = 9 : i8" in text
-    assert "ac.initial_value = 0 : i8" not in text
+    assert _counter_initial(text) == 9
     control = _control(destination)
     assert sorted(entry.name for entry in control.iterdir()) == ["lock", "owner.json"]
     assert json.loads((control / "owner.json").read_text(encoding="utf-8")) == {
@@ -729,10 +753,7 @@ def test_link_replace_refuses_a_path_this_driver_did_not_publish(
     )
 
     diagnostic = _diagnostic(result, "link")
-    assert (
-        "refusing to replace a path without a publication control directory naming it"
-        in (diagnostic)
-    )
+    assert "unmanaged publication input is not accepted" in diagnostic
     assert str(foreign) in diagnostic
     # The user file is untouched and no publication control directory was
     # created beside it.
@@ -753,10 +774,7 @@ def test_link_replace_refuses_a_path_this_driver_did_not_publish(
         replace=True,
     )
     diagnostic = _diagnostic(result, "link")
-    assert (
-        "refusing to replace a path without a publication control directory naming it"
-        in (diagnostic)
-    )
+    assert "unmanaged publication input is not accepted" in diagnostic
     assert str(dangling) in diagnostic
     assert dangling.is_symlink()
     assert not (workspace.out / "missing-target.ac").exists()
@@ -780,7 +798,7 @@ def test_link_parameter_binding_rules(
     units = (types, counter)
 
     nonempty = tmp_path / "nonempty.json"
-    nonempty.write_text('[{"name": "Width", "value": 8}]', encoding="utf-8")
+    nonempty.write_text('[{"name": "Width", "value": "8"}]', encoding="utf-8")
     result = _link(
         cli_environment,
         units,
@@ -788,9 +806,7 @@ def test_link_parameter_binding_rules(
         workspace.out / "nonempty.ac",
         parameters=nonempty,
     )
-    assert "static parameter bindings are not implemented yet" in _diagnostic(
-        result, "link"
-    )
+    assert "unknown integer root parameter" in _diagnostic(result, "link")
     _assert_nothing_published(workspace.out / "nonempty.ac")
 
     not_an_array = tmp_path / "object.json"
@@ -802,7 +818,7 @@ def test_link_parameter_binding_rules(
         workspace.out / "object.ac",
         parameters=not_an_array,
     )
-    assert "must be an ordered JSON array" in _diagnostic(result, "link")
+    assert "must be a JSON array" in _diagnostic(result, "link")
     _assert_nothing_published(workspace.out / "object.ac")
 
     malformed = tmp_path / "malformed.json"
@@ -814,7 +830,7 @@ def test_link_parameter_binding_rules(
         workspace.out / "malformed.ac",
         parameters=malformed,
     )
-    assert "not valid JSON" in _diagnostic(result, "link")
+    assert "not stable strict JSON" in _diagnostic(result, "link")
     _assert_nothing_published(workspace.out / "malformed.ac")
 
     absent = tmp_path / "absent.json"
@@ -855,9 +871,7 @@ def test_link_parameter_binding_rules(
         parameters=nonempty,
         replace=True,
     )
-    assert "static parameter bindings are not implemented yet" in _diagnostic(
-        result, "link"
-    )
+    assert "unknown integer root parameter" in _diagnostic(result, "link")
     assert explicit.read_bytes() == before
 
 
@@ -929,11 +943,11 @@ def test_link_requires_the_full_body_closure_that_compile_does_not(
     _ok(_link(cli_environment, (types, counter), "demo.counter.Counter", destination))
     published = destination.read_bytes()
 
-    body = types / "types.ac"
+    body = types / "types.acir"
     body.unlink()
     assert sorted(entry.name for entry in types.iterdir()) == [
         "types.d",
-        "types.interface.ac",
+        "types.interface.acir",
         "unit.json",
     ]
 

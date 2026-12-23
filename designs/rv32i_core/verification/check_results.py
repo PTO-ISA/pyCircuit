@@ -18,6 +18,15 @@ def main():
     rows = json.loads((a.results / "summary.json").read_text())
     if not isinstance(rows, list) or not rows:
         raise AssertionError("no execution views in summary")
+    # Historical results do not record the IR selection and used the Source ACIR layout.
+    selections = {row.get("ir", "acir") for row in rows}
+    build_root = a.results / "build"
+    if selections == {"gfir"}:
+        build_root /= "gfir"
+    elif selections == {"structured"}:
+        build_root /= "structured"
+    elif selections != {"acir"}:
+        raise AssertionError("results use mixed or unknown IR pipelines")
     required = {(s, t) for s in ("timing", "functional") for t in ("cpp", "verilog")}
     groups = {}
     for row in rows:
@@ -37,7 +46,7 @@ def main():
             raise AssertionError("non-passing execution remains in results")
         view = f'{row["strategy"]}-{row["target"]}'
         output = a.results / "runs" / row["case"] / row["schedule"] / view
-        build = a.results / "build" / view
+        build = build_root / view
         result = compare(
             a.programs / row["case"],
             output,
@@ -53,8 +62,8 @@ def main():
         states[key] = state
         count += 1
     for strategy in ["timing", "functional"]:
-        native = a.results / "build" / f"{strategy}-cpp/core.ac"
-        rtl = a.results / "build" / f"{strategy}-verilog/core.ac"
+        native = build_root / f"{strategy}-cpp/core.ac"
+        rtl = build_root / f"{strategy}-verilog/core.ac"
         assert (
             native.read_bytes() == rtl.read_bytes()
         ), "backends did not consume identical final IR"

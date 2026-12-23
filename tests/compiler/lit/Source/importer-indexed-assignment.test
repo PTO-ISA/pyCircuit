@@ -1,0 +1,2 @@
+# Indexed assignment targets require a table payload.
+# RUN: %python %S/Inputs/importer-indexed-assignment.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --emitter %pycircuit_emit --scratch %t.dir

@@ -47,13 +47,13 @@ These cases are covered by their current compiler test owners.
 | inferred_nested_module_pipeline | [test](../tests/compiler/lit/Source/Inputs/direct-call-graph.py) | — |
 | inferred_nested_rule | [test](../tests/compiler/lit/Source/Inputs/direct-call-graph.py) | — |
 | inferred_stateful_module | [test](../tests/compiler/lit/Source/Inputs/direct-call-graph.py) | — |
-| mem_rdw_olddata | [test](../tests/compiler/lit/Source/Inputs/pythonic-memory.py) | — |
-| memory_busy | [test](../tests/compiler/lit/Source/Inputs/pythonic-memory.py) | — |
-| memory_pipeline | [test](../tests/compiler/lit/Source/Inputs/pythonic-memory.py) | — |
-| memory_simple | [test](../tests/compiler/lit/Source/Inputs/pythonic-memory.py) | — |
+| mem_rdw_olddata | [test](../tests/system/test_raw_memory_source.py) | — |
+| memory_busy | [test](../tests/system/test_raw_memory_source.py) | — |
+| memory_pipeline | [test](../tests/system/test_raw_memory_source.py) | — |
+| memory_simple | [test](../tests/system/test_raw_memory_source.py) | — |
 | reorder_pipeline | [test](../tests/compiler/lit/Source/Inputs/queue-source.py) | — |
 | route_merge_pipeline | [test](../tests/compiler/lit/Source/Inputs/queue-source.py) | — |
-| sync_mem_init_zero | [test](../tests/compiler/lit/Source/Inputs/pythonic-memory.py) | — |
+| sync_mem_init_zero | [test](../tests/system/test_raw_memory_source.py) | — |
 | typed_integer_operations | [test](../tests/compiler/lit/Source/Inputs/static-divrem.py) | — |
 | reset_invalidate_order_smoke | [test](../tests/compiler/lit/Source/source-historical-features.test) | [history_features.bench.ResetInvalidateOrderSystem](../tests/compiler/lit/Source/Inputs/history-features/bench.py) |
 | trace_dsl_smoke | [test](../tests/compiler/lit/Source/source-historical-features.test) | [history_features.bench.TraceDslSystem](../tests/compiler/lit/Source/Inputs/history-features/bench.py) |
@@ -67,7 +67,7 @@ These cases are covered by their current compiler test owners.
 | scalar_parameterized_types | [test](../tests/compiler/lit/Source/source-historical-scalar-parameterized.test) | [history_scalar_parameterized.bench.ScalarParameterizedTypesSystem](../tests/compiler/lit/Source/Inputs/history-scalar-parameterized-types/bench.py) |
 | slot_rule_mailbox | [test](../tests/compiler/lit/Source/source-historical-slot-issue.test) | [history_slot_issue.systems.slot_rule_mailbox](../tests/compiler/lit/Source/Inputs/history-slot-issue/systems.py) |
 | issue | [test](../tests/compiler/lit/Source/source-historical-slot-issue.test) | [history_slot_issue.systems.resident_issue](../tests/compiler/lit/Source/Inputs/history-slot-issue/systems.py) |
-| routed_dependency_pipeline | [test](../tests/compiler/lit/Source/source-historical-routed.test) | [history_routed.routed_systems.routed_dependency_pipeline](../tests/compiler/lit/Source/Inputs/history-routed/routed_systems.py) |
+| routed_dependency_pipeline | [test](../tests/system/test_structured_historical_graph.py) | [history_routed.routed_systems.routed_dependency_pipeline](../tests/system/fixtures/history_routed/routed_systems.py) |
 
 ## Build and run
 

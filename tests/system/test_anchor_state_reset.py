@@ -1,17 +1,42 @@
-"""Consume a hand-authored logical anchor without a Python DUT or source routing."""
+"""Exercise saved GFIR and final hardware clock and reset behavior."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import sys
 from collections import deque
 from pathlib import Path
 
 import pytest
+from test_public_emit import _tree
 from test_source_system_execution import _bundle, _cli, _install, _ok, _records, _run
 
 pytestmark = pytest.mark.system
+
+
+def _portable_gfir(package, assembly, root, source):
+    package.mkdir()
+    design = package / "design.gfir.mlir"
+    design.write_text(
+        assembly.replace(
+            "module attributes {",
+            'module attributes {gfir.profile = "pycircuit-v1", ',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    manifest = {
+        "kind": "pycircuit-gfir",
+        "root": f"@{root}",
+        "design": {
+            "path": design.name,
+            "sha256": hashlib.sha256(design.read_bytes()).hexdigest(),
+        },
+        "sources": [{"source": {"package": root.split(".", 1)[0], "path": source}}],
+    }
+    (package / "gfir.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 CPP = r"""
@@ -250,53 +275,120 @@ endmodule
 """
 
 
-@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "entry_boundary"])
-def test_native_contract_async_negative_public_consumers(
-    tmp_path, monkeypatch, boundary
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_BOUNDARY_STATE_ANCHOR"
-        if boundary
-        else "PYCIRCUIT_TEST_ASYNC_STATE_ANCHOR"
-    )
-    fixture = (
-        "PublishNativeEntryBoundaryForIndependentConsumers"
-        if boundary
-        else "PublishAsyncNegativeStateForIndependentConsumers"
-    )
-    monkeypatch.setenv(variable, str(anchor))
+_ASYNC_NEGATIVE_FINAL = (
+    Path(__file__).parent / "fixtures/state_reset/async_negative_final.mlir"
+)
+
+
+def _native_reset_fixture(tmp_path, *, boundary=False, retained=False):
+    # The native fixture uses a falling-edge Rule with an asynchronous,
+    # active-low reset. The Python Rule surface has no such policy.
+    # Variants exercise a physical hierarchy or add a reset-free candidate.
+    assembly = _ASYNC_NEGATIVE_FINAL.read_text(encoding="utf-8")
+    if boundary:
+        system = '  "ac.system"() {entry = {callee = @reset_value.fixture.Held,'
+        assembly = (
+            assembly[: assembly.index(system)]
+            + """
+  "ac.module"() ({
+  ^bb0(%enable: !bit, %clk: !bit, %rst: !bit):
+    %q = "ac.instance"(%enable, %clk, %rst) {
+      instance_name = "entry", callee = @reset_value.fixture.Held, parameters = [], type_arguments = [],
+      occurrence = {site = {definition = @reset_value.fixture.Entry, ast_path = []}, expansion = []},
+      ac.domain_bindings = {D = "D"}
+    } : (!bit, !bit, !bit) -> !word
+    "ac.yield"(%q) : (!word) -> ()
+  }) {
+    sym_name = "reset_value.fixture.Entry", source_owner = #owner, parameters = [], type_parameters = [],
+    function_type = (!bit, !bit, !bit) -> !word, input_names = ["enable", "pyc_clk", "pyc_rst"], output_names = ["q"],
+    ac.domain_inputs = {clock = 1 : i64, reset = 2 : i64},
+    ac.domain_params = ["D"], ac.default_domain = "D", ac.domain_clock_inputs = {D = 1 : i32}
+  } : () -> ()
+  "ac.system"() {
+    entry = {callee = @reset_value.fixture.Entry, parameters = [], type_arguments = []}, domain = "default"
+  } : () -> ()
+}
+"""
+        )
+    if retained:
+        candidate = "{state = #held_state, data = 0 : i64, enable = 1 : i64}"
+        declarations = """
+#retained = {site = {definition = @reset_value.fixture.Held, ast_path = [{kind = "index", value = 7 : i64}]}, expansion = []}
+#retained_state = {owner = {instance_path = []}, declaration = #retained, element = []}
+"""
+        allocation = """
+    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %retained_q = "ac.instance"(%clk, %off, %retained_enabled, %retained_next, %initial, %retained_q) {
+      callee = @pycircuit.__builtins__.dffe_policy, instance_name = "retained", occurrence = #retained,
+      parameters = [], type_arguments = [!word], edge = "negedge", init_kind = "explicit", reset_kind = "none"
+    } : (!bit, !bit, !bit, !word, !word, !word) -> !word
+"""
+        for original, updated in (
+            ("module attributes", declarations + "module attributes"),
+            (
+                '    %next, %enabled, %fire, %raw, %reached = "ac.rule"',
+                allocation
+                + '    %next, %enabled, %retained_next, %retained_enabled, %fire, %raw, %reached = "ac.rule"',
+            ),
+            (
+                '"ac.yield"(%sum, %write, %run, %allow, %one) : (!word, !bit, !bit, !bit, !bit)',
+                '"ac.yield"(%sum, %write, %sum, %write, %run, %allow, %one) : (!word, !bit, !word, !bit, !bit, !bit, !bit)',
+            ),
+            (
+                "-> (!word, !bit, !bit, !bit, !bit)",
+                "-> (!word, !bit, !word, !bit, !bit, !bit, !bit)",
+            ),
+            ("fire_result = 2 : i64", "fire_result = 4 : i64"),
+            (
+                '"ac.yield"(%q) : (!word)',
+                '"ac.yield"(%q, %retained_q) : (!word, !word)',
+            ),
+            (
+                "function_type = (!bit, !bit, !bit) -> !word",
+                "function_type = (!bit, !bit, !bit) -> (!word, !word)",
+            ),
+            (
+                'output_names = ["q"],\n    ac.domain_inputs',
+                'output_names = ["q", "retained"],\n    ac.domain_inputs',
+            ),
+            ("states = [#held]", "states = [#held, #retained]"),
+            (
+                candidate,
+                candidate
+                + ", {state = #retained_state, data = 2 : i64, enable = 3 : i64}",
+            ),
+        ):
+            assert assembly.count(original) == 1, original
+            assembly = assembly.replace(original, updated)
+    final = tmp_path / "reset.ac"
+    final.write_text(assembly, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    linker = str(_install() / "bin" / f"pycircuit-link{suffix}")
+    owner = tmp_path / "entry-owner.json"
     _ok(
         _run(
             [
-                str(producer),
-                f"--gtest_filter=StateResetValueTest.{fixture}",
+                linker,
+                "--design",
+                str(final),
+                "--verify-only",
+                "--require-final",
+                "--entry-owner-out",
+                str(owner),
             ]
         )
     )
-    monkeypatch.delenv(variable)
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    configuration = manifest["configuration"]
-    assert configuration["root"]["definition"] == '@"reset_value.fixture.Held"'
-    if boundary:
-        assert (
-            configuration["implementation_root"]["definition"]
-            == '@"pycircuit.__link_entry__"'
-        )
-    else:
-        assert "implementation_root" not in configuration
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
+    return final, json.loads(owner.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "native_wrapper"])
+def test_native_contract_async_negative_public_consumers(tmp_path, boundary):
+    final, owner = _native_reset_fixture(tmp_path, boundary=boundary)
+    root = "Entry" if boundary else "Held"
+    assert owner == {
+        "source": {"package": "reset_value", "path": "fixture.py"},
+        "definition": f'@"reset_value.fixture.{root}"',
     }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
     identity = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"
     _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(cpp)))
@@ -365,9 +457,6 @@ def test_native_contract_async_negative_public_consumers(
         if mode == "physical":
             assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 2
     assert hashlib.sha256(final.read_bytes()).hexdigest() == identity
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
 
 
 def _fifo_rows():
@@ -414,7 +503,7 @@ def _build_native_probe(final, root, source):
         )
     )
     _ok(_run(["cmake", "--build", str(build), "--target", "probe"]))
-    _ok(_run([str(next(build.rglob("probe")))]))
+    return _ok(_run([str(next(build.rglob("probe")))]))
 
 
 MIXED_CPP = r"""
@@ -471,25 +560,8 @@ endmodule
 """
 
 
-def test_mixed_reset_whole_transaction_public_consumers(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_MIXED_STATE_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishMixedResetStateForIndependentConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_MIXED_STATE_ANCHOR")
-    final = tmp_path / "mixed.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def test_mixed_reset_whole_transaction_public_consumers(tmp_path):
+    final, _ = _native_reset_fixture(tmp_path, retained=True)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, MIXED_CPP)
     for mode in ("managed", "physical"):
@@ -584,32 +656,175 @@ def _fifo_scoreboard(
     return observations
 
 
-@pytest.mark.parametrize("generic", [False, True], ids=["packet", "generic_packet"])
-def test_fifo_system_saved_anchor_independent_scoreboard(
-    tmp_path, monkeypatch, generic
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_GENERIC_FIFO_ANCHOR"
-        if generic
-        else "PYCIRCUIT_TEST_FIFO_ANCHOR"
+STRUCTURED_FIFO_SYSTEM = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.scoreboard.Packet">
+!t = !ac.type_param<@pycircuit.__builtins__.dffe, "T">
+#owner = {package = "cdc", path = "scoreboard.py"}
+#site = {site = {definition = @cdc.scoreboard.Top, ast_path = []}, expansion = []}
+#span = {path = "scoreboard.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {sym_name = "cdc.scoreboard.Packet", ac.source_owner = #owner,
+    fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}]} : () -> ()
+  "ac.module.import"() {
+    sym_name = "pycircuit.__builtins__.dffe", source_owner = {package = "pycircuit", path = "__builtins__.py"},
+    parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !bit, !t, !t, !t) -> !t,
+    input_names = ["clk", "rst", "en", "d", "init", "reset_value"], output_names = ["q"],
+    semantic_kind = "hardware", primitive_kind = "dffe", ac.register_contract = 3 : i64,
+    dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]
+  } : () -> ()
+@MONITORS@
+  gfir.module @cdc.scoreboard.Top(%wclk: !bit, %rclk: !bit, %rst: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["write_clock", "pyc_clk", "pyc_rst"],
+        output_names = [], domains = ["W", "R"]} {
+    %zero = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+    %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+@LANES@
+    gfir.yield
+  }
+  gfir.root @cdc.scoreboard.Top kind "system" {
+    domains = [{name = "W", edge = "rising", clock = {input = 0 : i64}, reset = {input = 2 : i64}},
+      {name = "R", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}],
+    system_samples = {inputs = [0 : i32, 1 : i32, 2 : i32], rows = [@ROWS@], origin = #site, location = #span}
+  }
+}
+"""
+
+
+def _fifo_monitor(symbol, event, size):
+    words = [f"data{index}" for index in range(size)]
+    capture_names = ["valid", *words, "clock"]
+    capture_types = ["!bit", *(["!word"] * size), "!bit"]
+    args = ", ".join(
+        f"%{name}: {type_}"
+        for name, type_ in zip(capture_names, capture_types, strict=True)
     )
-    fixture = (
-        "PublishGenericFIFOSystemForIndependentScoreboard"
-        if generic
-        else "PublishFIFOSystemForIndependentScoreboard"
+    formal = ", ".join(
+        f"%arg_{name}: {type_}"
+        for name, type_ in zip(capture_names, capture_types, strict=True)
     )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-    monkeypatch.delenv(variable)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+    inputs = ", ".join(f"%{name}" for name in capture_names)
+    signature = ", ".join(capture_types)
+    values = ", ".join([*(f"%arg_{name}" for name in words), "%arg_clock", "%inactive"])
+    value_types = ", ".join(capture_types[1:] + ["!bit"])
+    items = ", ".join(
+        f'{{kind = "value", ordinal = {i} : i32}}' for i in range(size + 2)
+    )
+    return f"""
+  gfir.module @cdc.scoreboard.{symbol}({args}) -> ()
+      attributes {{source_owner = #owner, input_names = {json.dumps(capture_names)},
+        output_names = [], domains = ["default"], reset_kind = "async"}} {{
+    "gfir.rule"({inputs}) ({{
+    ^bb0({formal}):
+      gfir.guard %arg_valid : !bit
+      %inactive = "ac.bits.constant"() {{value = #ac.math_int<0>}} : () -> !bit
+      gfir.effect log({values}) {{spec = {{level = "info", event = "{event}", items = [{items}]}}}} : ({value_types})
+      gfir.yield
+    }}) {{sym_name = "publish", function_type = ({signature}) -> ()}} : ({signature}) -> ()
+    gfir.yield
+  }}
+"""
+
+
+FIFO_FORWARD_PUSH = """
+  gfir.module @cdc.scoreboard.ForwardPush(%valid: !bit, %data: !word, %clock: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["valid", "data", "clock"], output_names = [], domains = ["default"]} {
+    gfir.instance @fifo of @cdc.scoreboard.Push {domains = {default = "default"}}
+    gfir.call @fifo(%valid, %data, %clock) : (!bit, !word, !bit) -> ()
+    gfir.yield
+  }
+"""
+
+
+def _fifo_system_lane(lane, instance, *, zero_payload, capacity, scalar, forward=False):
+    writer = "ForwardPush" if forward else "Push"
+    datum = "%zero" if zero_payload else f"%{lane}_sequence"
+    if scalar:
+        payload_type = "!word"
+        payload = ""
+        value = datum
+        read = ""
+        pop = f"%{lane}_head"
+        monitor = "ScalarPop"
+        fields = "!word"
+    else:
+        payload_type = "!packet"
+        value = f"%{lane}_packet"
+        checksum = "%zero" if zero_payload else f"%{lane}_checksum"
+        payload = f"""
+    %{lane}_checksum = "ac.bits.unary"(%{lane}_sequence) {{opcode = "not"}} : (!word) -> !word
+    {value} = "ac.struct.create"({datum}, {checksum}) : (!word, !word) -> !packet
+"""
+        read = f"""
+    %{lane}_data = "ac.struct.get"(%{lane}_head) {{field = "sequence"}} : (!packet) -> !word
+    %{lane}_tag = "ac.struct.get"(%{lane}_head) {{field = "checksum"}} : (!packet) -> !word
+"""
+        pop = f"%{lane}_data, %{lane}_tag"
+        monitor = "PacketPop"
+        fields = "!word, !word"
+    return f"""
+    %{lane}_sequence = "gfir.register"(%wclk, %rst, %{lane}_write, %{lane}_next, %zero, %zero) {{
+      instance_name = "{lane}_sequence",
+      occurrence = {{site = {{definition = @cdc.scoreboard.Top, ast_path = [{{kind = "field", name = "{lane}_sequence"}}]}}, expansion = []}},
+      callee = @pycircuit.__builtins__.dffe,
+      type_arguments = [!word], edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"
+    }} : (!bit, !bit, !bit, !word, !word, !word) -> !word
+    %{lane}_next = "ac.bits.binary"(%{lane}_sequence, %one) {{opcode = "add"}} : (!word, !word) -> !word
+{payload}
+    %{lane}_head, %{lane}_write, %{lane}_read = "gfir.async_fifo"(%wclk, %rclk, %rst, %rst, {value}, %yes, %yes) {{
+      instance_name = "{lane}_cdc", occurrence = {{site = {{definition = @cdc.scoreboard.Top, ast_path = [{{kind = "field", name = "{lane}"}}]}}, expansion = []}},
+      depth = {capacity} : i64, write_domain = "W", read_domain = "R", write_edge = "posedge",
+      read_edge = "posedge", write_reset_polarity = "high", read_reset_polarity = "high"
+    }} : (!bit, !bit, !bit, !bit, {payload_type}, !bit, !bit) -> ({payload_type}, !bit, !bit)
+{read}
+    gfir.instance @{instance} of @cdc.scoreboard.{writer} {{domains = {{default = "W"}}}}
+    gfir.call @{instance}(%{lane}_write, %{lane}_sequence, %wclk) : (!bit, !word, !bit) -> ()
+    gfir.instance @{lane}_pop of @cdc.scoreboard.{monitor} {{domains = {{default = "R"}}}}
+    gfir.call @{lane}_pop(%{lane}_read, {pop}, %rclk) : (!bit, {fields}, !bit) -> ()
+"""
+
+
+def _saved_fifo_system(tmp_path, *, zero_payload, mixed=False, bound=False):
+    rows, _ = _fifo_rows()
+    samples = ", ".join(json.dumps("".join(map(str, row))) for row in rows)
+    monitors = _fifo_monitor("Push", "fifo push", 1) + _fifo_monitor(
+        "PacketPop", "fifo pop", 2
+    )
+    lanes = _fifo_system_lane(
+        "packet", "generic_fifo", zero_payload=zero_payload, capacity=4, scalar=False
+    )
+    if mixed:
+        monitors += _fifo_monitor("ScalarPop", "scalar fifo pop", 1)
+        if bound:
+            monitors += FIFO_FORWARD_PUSH
+        lanes += _fifo_system_lane(
+            "scalar",
+            "scalar_fifo",
+            zero_payload=True,
+            capacity=8 if bound else 4,
+            scalar=True,
+            forward=bound,
         )
+    assembly = (
+        STRUCTURED_FIFO_SYSTEM.replace("@MONITORS@", monitors)
+        .replace("@LANES@", lanes)
+        .replace("@ROWS@", samples)
     )
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, assembly, "cdc.scoreboard.Top", "scoreboard.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    final = tmp_path / "fifo.ac"
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
+    assert _tree(anchor) == original
+    return final
+
+
+@pytest.mark.parametrize("generic", [False, True], ids=["packet", "generic_packet"])
+def test_fifo_system_saved_gfir_independent_scoreboard(tmp_path, generic):
+    final = _saved_fifo_system(tmp_path, zero_payload=generic)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     traces = [
         _fifo_scoreboard(records, zero_payload=generic)
@@ -620,38 +835,8 @@ def test_fifo_system_saved_anchor_independent_scoreboard(
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["same_depth", "bound_depths"])
-def test_mixed_actual_fifo_saved_anchor_independent_scoreboards(
-    tmp_path, monkeypatch, bound
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_BOUND_ACTUAL_FIFO_ANCHOR"
-        if bound
-        else "PYCIRCUIT_TEST_MIXED_ACTUAL_FIFO_ANCHOR"
-    )
-    fixture = (
-        "PublishBoundActualFIFOSystemForIndependentScoreboards"
-        if bound
-        else "PublishMixedActualFIFOSystemForIndependentScoreboards"
-    )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                f"--gtest_filter=StateResetValueTest.{fixture}",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "mixed_fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def test_mixed_actual_fifo_saved_gfir_independent_scoreboards(tmp_path, bound):
+    final = _saved_fifo_system(tmp_path, zero_payload=True, mixed=True, bound=bound)
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     traces = []
     for records in _system_target_records(final, tmp_path):
@@ -714,14 +899,7 @@ def _system_target_records(final, tmp_path):
     return traces
 
 
-def _async_reg_trace(records):
-    observed = {}
-    for record in records:
-        if record.get("kind") != "log" or record["spec"]["event"] != "async level":
-            continue
-        epoch = int(record["evaluation_epoch"])
-        assert epoch not in observed
-        observed[epoch] = tuple(int(value["value"]) for value in record["values"])
+def _async_reg_schedule():
     # Source clock stays low for every row. Stable-level eventual visibility is
     # independent of that clock and does not assert an internal stage count.
     rows = [(0, 0, 0, 1), (0, 0, 0, 0)]
@@ -735,6 +913,11 @@ def _async_reg_trace(records):
             level = int(phase == 1)
             rows.extend([(level, 0, 0, 0), (level, 0, 1, 0)])
         checkpoints.append((len(rows) - 1, int(phase == 1)))
+    return rows, checkpoints
+
+
+def _assert_async_reg_trace(observed):
+    rows, checkpoints = _async_reg_schedule()
     for epoch, (value, clock, reset) in observed.items():
         assert (clock, reset) == rows[epoch][2:]
         assert value in (0, 1)
@@ -746,34 +929,267 @@ def _async_reg_trace(records):
     assert all(
         value[0] == 0 for epoch, value in observed.items() if epoch >= pulse_start
     )
+
+
+def _async_reg_trace(records):
+    observed = {}
+    for record in records:
+        if record.get("kind") != "log" or record["spec"]["event"] != "async level":
+            continue
+        epoch = int(record["evaluation_epoch"])
+        assert epoch not in observed
+        observed[epoch] = tuple(int(value["value"]) for value in record["values"])
+    _assert_async_reg_trace(observed)
     return observed
 
 
-def test_async_reg_system_saved_anchor_independent_trace(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_ASYNC_REG_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishAsyncRegSystemForIndependentTrace",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_ASYNC_REG_ANCHOR")
+STRUCTURED_ASYNC_SYSTEM = r"""
+!b = !ac.bits<1>
+#owner = {package = "cdc", path = "level_system.py"}
+#site = {site = {definition = @cdc.level_system.Top, ast_path = []}, expansion = []}
+#span = {path = "level_system.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @cdc.level_system.Monitor(%value: !b, %clock: !b) -> ()
+      attributes {source_owner = #owner, input_names = ["value", "clock"], output_names = [], domains = ["default"], reset_kind = "async"} {
+    %inactive_reset = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !b
+    "gfir.rule"(%value, %clock, %inactive_reset) ({
+    ^bb0(%level: !b, %sample_clock: !b, %sample_reset: !b):
+      gfir.effect log(%level, %sample_clock, %sample_reset) {
+        spec = {level = "info", event = "async level", items = [{kind = "value", ordinal = 0 : i32},
+          {kind = "value", ordinal = 1 : i32}, {kind = "value", ordinal = 2 : i32}]}
+      } : (!b, !b, !b)
+      gfir.yield
+    }) {sym_name = "observe_level", function_type = (!b, !b, !b) -> ()} : (!b, !b, !b) -> ()
+    gfir.yield
+  }
+  gfir.module @cdc.level_system.Top(%data: !b, %wclk: !b, %rclk: !b, %rst: !b) -> ()
+      attributes {source_owner = #owner, input_names = ["source_bit", "write_clock", "pyc_clk", "pyc_rst"], output_names = [], domains = ["W", "R"]} {
+    %q = "gfir.async_reg"(%wclk, %rclk, %rst, %data) {
+      instance_name = "level", occurrence = #site, source_domain = "W", target_domain = "R", target_edge = "posedge", reset_polarity = "high"
+    } : (!b, !b, !b, !b) -> !b
+    gfir.instance @monitor of @cdc.level_system.Monitor {domains = {default = "R"}}
+    gfir.call @monitor(%q, %rclk) : (!b, !b) -> ()
+    gfir.yield
+  }
+  gfir.root @cdc.level_system.Top kind "system" {
+    domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}},
+      {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}],
+    system_samples = {inputs = [0 : i32, 1 : i32, 2 : i32, 3 : i32], rows = [@ROWS@], origin = #site, location = #span}
+  }
+}
+"""
+
+
+def test_async_reg_system_saved_gfir_independent_trace(tmp_path):
+    rows, _ = _async_reg_schedule()
+    samples = ", ".join(json.dumps("".join(map(str, row))) for row in rows)
+    anchor = tmp_path / "saved-gfir"
+    assembly = STRUCTURED_ASYNC_SYSTEM.replace("@ROWS@", samples)
+    _portable_gfir(anchor, assembly, "cdc.level_system.Top", "level_system.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
     final = tmp_path / "async_reg.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
+    assert "ac.routed_contract" not in final.read_text(encoding="utf-8")
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     traces = [
         _async_reg_trace(records) for records in _system_target_records(final, tmp_path)
     ]
     assert traces[0] == traces[1] == traces[2]
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+    assert _tree(anchor) == original
+
+    fewer_inputs = assembly.replace("2 : i32, 3 : i32], rows", "2 : i32], rows")
+    fewer_rows = ", ".join(json.dumps("".join(map(str, row[:3]))) for row in rows)
+    wide_input = assembly.replace(
+        "%rclk: !b, %rst: !b) -> ()",
+        "%rclk: !b, %rst: !b, %unused: !ac.bits<2>) -> ()",
+    ).replace(
+        '"pyc_clk", "pyc_rst"], output_names',
+        '"pyc_clk", "pyc_rst", "unused"], output_names',
+    )
+    wide_input = wide_input.replace("3 : i32], rows", "3 : i32, 4 : i32], rows")
+    wide_rows = ", ".join(json.dumps("".join(map(str, row)) + "0") for row in rows)
+    for label, invalid, diagnostic in (
+        (
+            "incomplete",
+            fewer_inputs.replace(samples, fewer_rows),
+            "explicit System samples must cover its closed logical input boundary",
+        ),
+        (
+            "out-of-range",
+            assembly.replace("3 : i32], rows", "4 : i32], rows"),
+            "System sample inputs require unique logical input ordinals",
+        ),
+        (
+            "wide",
+            wide_input.replace(samples, wide_rows),
+            "System sample controls require one-bit logical inputs",
+        ),
+    ):
+        invalid_package = tmp_path / label
+        _portable_gfir(
+            invalid_package, invalid, "cdc.level_system.Top", "level_system.py"
+        )
+        rejected = _cli(
+            "link",
+            "--from-gfir",
+            str(invalid_package),
+            "--target",
+            "final",
+            "-o",
+            str(final),
+            "--replace",
+        )
+        assert (
+            rejected.returncode != 0 and diagnostic in rejected.stderr
+        ), rejected.stderr
+        assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+
+
+STRUCTURED_ASYNC_REG = r"""
+!b = !ac.bits<1>
+#owner = {package = "cdc", path = "level.py"}
+#site = {site = {definition = @cdc.level.Sync, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @cdc.level.Sync(%data: !b, %wclk: !b, %rclk: !b, %rst: !b) -> (!b)
+      attributes {source_owner = #owner, input_names = ["source_bit", "write_clock", "read_clock", "reset"], output_names = ["q"], domains = ["W", "R"], ac.port_domains = {outputs = {q = "R"}}} {
+    %q = "gfir.async_reg"(%wclk, %rclk, %rst, %data) {instance_name = "level", occurrence = #site, source_domain = "W", target_domain = "R", target_edge = "posedge", reset_polarity = "high"} : (!b, !b, !b, !b) -> !b
+    gfir.yield %q : !b
+  }
+  gfir.root @cdc.level.Sync kind "module" {domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}}, {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}]}
+}
+"""
+
+
+STRUCTURED_ASYNC_REG_CPP = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+#include <stdexcept>
+using Bit = gfsim::wire<gfsim::Bits<1>>;
+static Bit bit(unsigned v) { return Bit::known(gfsim::Bits<1>{v}); }
+int main() {
+  const unsigned rows[][4] = {@ROWS@};
+  for (unsigned workers : {1u, 2u}) {
+    pyc_dut dut(workers);
+    dut.drive({bit(0), bit(0), bit(0), bit(1)});
+    dut.system().Build();
+    dut.system().Reset();
+    unsigned epoch = 0;
+    for (const auto &row : rows) {
+      dut.drive({bit(row[0]), bit(row[1]), bit(row[2]), bit(row[3])});
+      if (dut.system().Step() != gfsim::SimStepResult::Running)
+        throw std::runtime_error("async register step failed");
+      auto q = dut.sample().q.packed();
+      if (q.knownMask().value() != 1 || q.zMask().value() != 0)
+        throw std::runtime_error("async register output is unknown");
+      std::cout << workers << ' ' << epoch++ << ' ' << q.value().value() << '\n';
+    }
+  }
+}
+"""
+
+
+def test_structured_async_reg_preserves_stable_levels_and_loses_unclocked_pulse(
+    tmp_path,
+):
+    design = tmp_path / "level.gfir.mlir"
+    design.write_text(STRUCTURED_ASYNC_REG, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "level.ac"
+    _ok(
+        _run(
+            [
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
+        )
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert "ac.cdc.refinement" in hardware
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+
+    wrong = tmp_path / "wrong.gfir.mlir"
+    wrong.write_text(
+        STRUCTURED_ASYNC_REG.replace(
+            "(%wclk, %rclk, %rst, %data)", "(%data, %rclk, %rst, %data)", 1
+        ),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(wrong), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "pins must match their declared domain inputs" in rejected.stderr
+    wrong_final = tmp_path / "wrong-domain.ac"
+    port_domain = 'outputs = {q = "R"}'
+    assert port_domain in hardware
+    wrong_final.write_text(
+        hardware.replace(port_domain, 'outputs = {q = "W"}', 1), encoding="utf-8"
+    )
+    rejected = _run([optimizer, str(wrong_final), "--ac-verify-hardware"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "ordinary data/control connection crosses actual" in rejected.stderr
+
+    rows, _ = _async_reg_schedule()
+    cpp = STRUCTURED_ASYNC_REG_CPP.replace(
+        "@ROWS@", ",".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+    )
+    cpp_stdout = _build_native_probe(final, tmp_path, cpp)
+    native = {1: {}, 2: {}}
+    for line in cpp_stdout.splitlines():
+        workers, epoch, value = map(int, line.split())
+        assert epoch not in native[workers]
+        native[workers][epoch] = (value, *rows[epoch][2:])
+    assert native[1] == native[2]
+
+    rtl = tmp_path / "rtl"
+    _ok(
+        _cli(
+            "emit",
+            str(final),
+            "--target",
+            "verilog",
+            "--rtl-mode",
+            "physical",
+            "-o",
+            str(rtl),
+        )
+    )
+    bench = tmp_path / "probe.sv"
+    stimuli = "\n".join(
+        f"    {{data, wclk, rclk, reset}} <= 4'b{''.join(map(str, row))}; #2; "
+        f'$display("{epoch} %b", q);'
+        for epoch, row in enumerate(rows)
+    )
+    bench.write_text(
+        "module async_reg_probe;\n"
+        "  logic data=0, wclk=0, rclk=0, reset=0;\n"
+        "  wire q;\n"
+        "  pyc_root dut(.source_bit(data), .write_clock(wclk),\n"
+        "               .read_clock(rclk), .reset(reset), .q(q));\n"
+        "  initial begin\n" + stimuli + "\n    $finish;\n  end\nendmodule\n",
+        encoding="utf-8",
+    )
+    observed_rtl = {}
+    stdout = _simulate_rtl(rtl, bench, tmp_path / "level.vvp", "async_reg_probe")
+    for line in stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0].isdigit():
+            epoch = int(fields[0])
+            assert epoch not in observed_rtl
+            observed_rtl[epoch] = (int(fields[1], 2), *rows[epoch][2:])
+
+    for observed in (native[1], observed_rtl):
+        assert set(observed) == set(range(len(rows)))
+        _assert_async_reg_trace(observed)
+        for epoch, row in enumerate(rows):
+            if row[3]:
+                assert observed[epoch + 1][0] == 0
 
 
 PHYSICAL_BARRIER_RTL = r"""
@@ -862,25 +1278,7 @@ endmodule
 """
 
 
-def test_two_domain_event_batch_has_one_commit_barrier(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_PHYSICAL_BARRIER_ANCHOR", str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishTwoDomainPhysicalBarrierForIndependentTrace",
-            ]
-        )
-    )
-    monkeypatch.delenv("PYCIRCUIT_TEST_PHYSICAL_BARRIER_ANCHOR")
-    final = tmp_path / "barrier.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def _verify_two_domain_event_consumers(final, tmp_path):
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, BARRIER_CPP)
     for mode, source, top, marker in (
@@ -919,35 +1317,116 @@ def test_two_domain_event_batch_has_one_commit_barrier(tmp_path, monkeypatch):
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
 
 
-def test_ir_anchor_reset_value_public_consumers(tmp_path, monkeypatch):
-    build = os.environ.get("PYC_BUILD_DIR")
-    assert build, "set PYC_BUILD_DIR to this candidate's build"
-    producer = Path(build) / "bin/ACIRAnchorArtifactTests"
-    assert producer.is_file(), producer
-    anchor = tmp_path / "anchor"
-    monkeypatch.setenv("PYCIRCUIT_TEST_STATE_RESET_ANCHOR", str(anchor))
+STRUCTURED_BARRIER_LANE = r"""
+  gfir.module @cdc.barrier.@LANE@() -> (!word)
+      attributes {source_owner = #owner, input_names = [], output_names = ["q"], domains = ["default"]} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %reset_value = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    gfir.var @count init %initial reset(%reset_value : !word) : !word
+    "gfir.rule"() ({
+      %old = gfir.read @count : !word
+      %limit = "ac.bits.constant"() {value = #ac.math_int<7>} : () -> !word
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+      %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+      %poison = "ac.bits.constant4"() {pattern = "@POISON@"} : () -> !bit
+      %at_limit = "ac.bits.compare"(%old, %limit) {predicate = "case_eq"} : (!word, !word) -> !bit
+      %enable = "ac.bits.select"(%at_limit, %poison, %yes) : (!bit, !bit, !bit) -> !bit
+      gfir.guard %enable : !bit
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!word, !word) -> !word
+      "gfir.write"(%next) {state = @count} : (!word) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = () -> ()} : () -> ()
+    %q = gfir.read @count : !word
+    gfir.yield %q : !word
+  }
+"""
+
+
+STRUCTURED_TWO_DOMAIN_BARRIER = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+#owner = {package = "cdc", path = "barrier.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+@LANES@
+  gfir.module @cdc.barrier.Top(%fast: !bit, %slow: !bit, %reset: !bit) -> ()
+      attributes {source_owner = #owner, input_names = ["write_clock", "pyc_clk", "pyc_rst"], output_names = [], domains = ["W", "R"]} {
+    gfir.instance @fast of @cdc.barrier.Fast {domains = {default = "W"}}
+    gfir.instance @slow of @cdc.barrier.Slow {domains = {default = "R"}}
+    %fast_q = gfir.call @fast() : () -> !word
+    %slow_q = gfir.call @slow() : () -> !word
+    gfir.yield
+  }
+  gfir.root @cdc.barrier.Top kind "module" {domains = [{name = "R", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}, {name = "W", edge = "rising", clock = {input = 0 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+def test_structured_two_domain_event_batch_has_one_commit_barrier(tmp_path):
+    lanes = [
+        STRUCTURED_BARRIER_LANE.replace("@LANE@", name).replace("@POISON@", guard)
+        for name, guard in (("Fast", "1"), ("Slow", "x"))
+    ]
+    design = tmp_path / "barrier.gfir.mlir"
+    design.write_text(
+        STRUCTURED_TWO_DOMAIN_BARRIER.replace("@LANES@", "".join(lanes)),
+        encoding="utf-8",
+    )
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "barrier.ac"
     _ok(
         _run(
             [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "SavedLogicalStateRetainsDistinctInitializationAndReset",
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
             ]
         )
     )
-    monkeypatch.delenv("PYCIRCUIT_TEST_STATE_RESET_ANCHOR")
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
+    assert "ac.routed_contract" not in final.read_text(encoding="utf-8")
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    _verify_two_domain_event_consumers(final, tmp_path)
+
+
+STRUCTURED_RESET_VALUE = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+#owner = {package = "reset_value", path = "fixture.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @reset_value.fixture.Held(%enable: !bit) -> !word
+      attributes {source_owner = #owner, input_names = ["enable"], output_names = ["q"], domains = ["default"]} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %reset_value = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !word
+    gfir.var @count init %initial reset(%reset_value : !word) : !word
+    "gfir.rule"(%enable) ({
+    ^bb0(%allow: !bit):
+      gfir.guard %allow : !bit
+      %old = gfir.read @count : !word
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !word
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!word, !word) -> !word
+      "gfir.write"(%next) {state = @count} : (!word) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = (!bit) -> ()} : (!bit) -> ()
+    %q = gfir.read @count : !word
+    gfir.yield %q : !word
+  }
+  gfir.root @reset_value.fixture.Held kind "module" {domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]}
+}
+"""
+
+
+def test_saved_gfir_reset_value_public_consumers(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(
+        anchor, STRUCTURED_RESET_VALUE, "reset_value.fixture.Held", "fixture.py"
     )
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    final = tmp_path / "final.ac"
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     identity = hashlib.sha256(final.read_bytes()).hexdigest()
     cpp = tmp_path / "cpp"
     _ok(_cli("emit", str(final), "--target", "cpp", "-o", str(cpp)))
@@ -1003,9 +1482,7 @@ def test_ir_anchor_reset_value_public_consumers(tmp_path, monkeypatch):
     assert "STATE_RESET_PHYSICAL_OK" in transcript
     assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 1
     assert hashlib.sha256(final.read_bytes()).hexdigest() == identity
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(anchor) == original
 
 
 CDC_ROLLBACK_CPP = r"""
@@ -1098,26 +1575,57 @@ endmodule
 """
 
 
-def test_cdc_release_and_data_rollback_match_successful_replay(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_CDC_ROLLBACK_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishCDCRollbackForIndependentReplay",
-            ]
-        )
+def test_cdc_release_and_data_rollback_match_successful_replay(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    synchronizer = STRUCTURED_ASYNC_REG.replace(
+        'target_edge = "posedge", reset_polarity = "high"',
+        'target_edge = "negedge", reset_polarity = "low"',
     )
-    monkeypatch.delenv(variable)
-    final = tmp_path / "rollback.ac"
+    _portable_gfir(anchor, synchronizer, "cdc.level.Sync", "level.py")
+    original = _tree(anchor)
+    refined = tmp_path / "synchronizer.ac"
     _ok(
         _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+            "link", "--from-gfir", str(anchor), "--target", "final", "-o", str(refined)
         )
     )
+    hardware = refined.read_text(encoding="utf-8")
+    first_module = hardware.index("\n") + 1
+    entry = hardware.index('  "ac.system"')
+    component = hardware[first_module:entry]
+    component = component.replace(', ac.port_domains = {outputs = {q = "R"}}', "")
+    component = component.replace(', ac.default_domain = "W"', "")
+    assert "ac.cdc.refinement" in component
+    assert 'sym_name = "pycircuit.__builtins__.dffe_policy"' not in component
+
+    # The original native sampled Rule uses falling-edge/active-low policy.
+    # Its CDC inputs were both bound to the same actual clock. Keep that
+    # binding while taking the complete synchronizer from Structured lowering.
+    native = _ASYNC_NEGATIVE_FINAL.read_text(encoding="utf-8")
+    native = native.replace(
+        "ac.source_units = [#owner]",
+        'ac.source_units = [{package = "cdc", path = "level.py"}, #owner]',
+    )
+    begin = native.index('  "ac.module.import"')
+    native = native[:begin] + component + native[begin:]
+    clocked_call = """
+    %synced = "ac.instance"(%enable, %clk, %clk, %rst) {
+      callee = @cdc.level.Sync, instance_name = "synchronizer", parameters = [], type_arguments = [],
+      occurrence = {site = {definition = @reset_value.fixture.Held, ast_path = [{kind = "index", value = 8 : i64}]}, expansion = []},
+      ac.domain_bindings = {W = "D", R = "D"}
+    } : (!bit, !bit, !bit, !bit) -> !bit
+    "ac.yield"(%q, %synced) : (!word, !bit) -> ()
+"""
+    native = native.replace('    "ac.yield"(%q) : (!word) -> ()', clocked_call)
+    native = native.replace(
+        "function_type = (!bit, !bit, !bit) -> !word,",
+        "function_type = (!bit, !bit, !bit) -> (!word, !bit),",
+    ).replace(
+        'output_names = ["q"],\n    ac.domain_inputs',
+        'output_names = ["q", "synced"],\n    ac.domain_inputs',
+    )
+    final = tmp_path / "rollback.ac"
+    final.write_text(native, encoding="utf-8")
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, _cdc_rollback_cpp)
     generated = tmp_path / "rtl"
@@ -1128,48 +1636,26 @@ def test_cdc_release_and_data_rollback_match_successful_replay(tmp_path, monkeyp
         generated, bench, tmp_path / "rollback.vvp", "cdc_rollback_probe"
     )
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
+    assert _tree(anchor) == original
 
 
-def test_unsupported_fifo_capacity_preserves_existing_public_output(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchors = []
-    for label, variable, fixture in (
-        (
-            "supported",
-            "PYCIRCUIT_TEST_FIFO_ANCHOR",
-            "PublishFIFOSystemForIndependentScoreboard",
-        ),
-        (
-            "logical_three",
-            "PYCIRCUIT_TEST_DEPTH_THREE_FIFO_ANCHOR",
-            "PublishLogicalDepthThreeFIFOWithoutPhysicalization",
-        ),
-    ):
-        anchor = tmp_path / label
-        monkeypatch.setenv(variable, str(anchor))
-        _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-        monkeypatch.delenv(variable)
-        _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-        anchors.append(anchor)
+def test_unsupported_fifo_capacity_preserves_existing_public_output(tmp_path):
+    package = tmp_path / "supported"
+    _portable_gfir(package, STRUCTURED_ASYNC_FIFO, "cdc.fifo.Buffer", "fifo.py")
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
     final = tmp_path / "protected.ac"
     _ok(
-        _cli(
-            "link",
-            "--from-anchor",
-            str(anchors[0]),
-            "--target",
-            "final",
-            "-o",
-            str(final),
-        )
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
     )
     before = final.read_bytes()
+
+    invalid = tmp_path / "invalid"
+    assembly = STRUCTURED_ASYNC_FIFO.replace("depth = 4", "depth = 3", 1)
+    _portable_gfir(invalid, assembly, "cdc.fifo.Buffer", "fifo.py")
     rejected = _cli(
         "link",
-        "--from-anchor",
-        str(anchors[1]),
+        "--from-gfir",
+        str(invalid),
         "--target",
         "final",
         "-o",
@@ -1177,6 +1663,7 @@ def test_unsupported_fifo_capacity_preserves_existing_public_output(
         "--replace",
     )
     assert rejected.returncode != 0
+    assert "depth must be a power of two at least two" in rejected.stderr
     assert final.read_bytes() == before
 
 
@@ -1205,29 +1692,30 @@ def _compile_synthesis(generated, binary):
     )
 
 
-def test_table_selected_reset_retains_index_dependency_in_managed_metadata(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_TABLE_RESET_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "PublishTableSelectedResetForManagedMetadata",
-            ]
+def test_table_selected_reset_retains_index_dependency_in_managed_metadata(tmp_path):
+    # The original negative-edge native Rule samples the same selected reset
+    # as storage. The independent metadata oracle checks that real path.
+    assembly = (
+        _ASYNC_NEGATIVE_FINAL.read_text(encoding="utf-8")
+        .replace(
+            "!word = !ac.bits<9>",
+            """!word = !ac.bits<9>
+#two = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}}>
+!reset_table = !ac.table<[#two], !bit>""",
+        )
+        .replace(
+            "    %initial =",
+            """    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %on = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+    %levels = "ac.table.create"(%off, %on) : (!bit, !bit) -> !reset_table
+    %selected = "ac.table.read"(%levels, %enable) : (!reset_table, !bit) -> !bit
+    %initial =""",
         )
     )
-    monkeypatch.delenv(variable)
+    for original in ("%clk, %rst,", "%clk, %rst)"):
+        assembly = assembly.replace(original, original.replace("%rst", "%selected"))
     final = tmp_path / "table-reset.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    final.write_text(assembly, encoding="utf-8")
     generated = tmp_path / "managed"
     _ok(
         _cli(
@@ -1332,31 +1820,50 @@ endmodule
 """
 
 
-def test_fifo_external_payload_preserves_x_and_z(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_FIFO_PAYLOAD_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest."
-                "PublishFIFOExternalPayloadForIndependentFourState",
-            ]
-        )
+STRUCTURED_FIFO_EXTERNAL_PAYLOAD = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.fifo_payload.Packet">
+#owner = {package = "cdc", path = "fifo_payload.py"}
+#site = {site = {definition = @cdc.fifo_payload.Buffer, ast_path = []}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {
+    sym_name = "cdc.fifo_payload.Packet",
+    fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}],
+    ac.source_owner = #owner
+  } : () -> ()
+  gfir.module @cdc.fifo_payload.Buffer(%data: !word, %wclk: !bit, %rclk: !bit, %rst: !bit) -> (!word, !bit)
+      attributes {source_owner = #owner, input_names = ["data", "write_clock", "pyc_clk", "pyc_rst"], output_names = ["head", "available"], domains = ["W", "R"], ac.port_domains = {outputs = {head = "R", available = "R"}}} {
+    %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !bit
+    %checksum = "ac.bits.unary"(%data) {opcode = "not"} : (!word) -> !word
+    %packet = "ac.struct.create"(%data, %checksum) : (!word, !word) -> !packet
+    %front, %ready, %valid = "gfir.async_fifo"(%wclk, %rclk, %rst, %rst, %packet, %yes, %yes) {
+      instance_name = "requests", occurrence = #site, depth = 4 : i64,
+      write_domain = "W", read_domain = "R", write_edge = "posedge", read_edge = "posedge",
+      write_reset_polarity = "high", read_reset_polarity = "high"
+    } : (!bit, !bit, !bit, !bit, !packet, !bit, !bit) -> (!packet, !bit, !bit)
+    %head = "ac.struct.get"(%front) {field = "sequence"} : (!packet) -> !word
+    gfir.yield %head, %valid : !word, !bit
+  }
+  gfir.root @cdc.fifo_payload.Buffer kind "module" {
+    domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}}, {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}]
+  }
+}
+"""
+
+
+def test_fifo_external_payload_preserves_x_and_z(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(
+        anchor,
+        STRUCTURED_FIFO_EXTERNAL_PAYLOAD,
+        "cdc.fifo_payload.Buffer",
+        "fifo_payload.py",
     )
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
     final = tmp_path / "payload.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, _fifo_payload_cpp)
     generated = tmp_path / "rtl"
@@ -1367,31 +1874,46 @@ def test_fifo_external_payload_preserves_x_and_z(tmp_path, monkeypatch):
         generated, bench, tmp_path / "payload.vvp", "fifo_payload_probe"
     )
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(anchor) == original
 
 
-def test_unchecked_reset_free_storage_exports_endpoints(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_UNCHECKED_STORAGE_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishUncheckedResetFreeStorageForConsumers",
-            ]
-        )
+STRUCTURED_RESET_FREE = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!t = !ac.type_param<@pycircuit.__builtins__.dffe, "T">
+#owner = {package = "reset_value", path = "fixture.py"}
+#site = {site = {definition = @reset_value.fixture.Held, ast_path = []}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.module.import"() {
+    sym_name = "pycircuit.__builtins__.dffe", source_owner = {package = "pycircuit", path = "__builtins__.py"},
+    parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !bit, !t, !t, !t) -> !t,
+    input_names = ["clk", "rst", "en", "d", "init", "reset_value"], output_names = ["q"],
+    semantic_kind = "hardware", primitive_kind = "dffe", ac.register_contract = 3 : i64,
+    dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]
+  } : () -> ()
+  gfir.module @reset_value.fixture.Held(%enable: !bit, %clk: !bit, %rst: !bit) -> !word
+      attributes {source_owner = #owner, input_names = ["enable", "pyc_clk", "pyc_rst"], output_names = ["q"], domains = ["D"]} {
+    %off = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !bit
+    %initial = "ac.bits.constant"() {value = #ac.math_int<5>} : () -> !word
+    %q = "gfir.register"(%clk, %off, %off, %q, %initial, %q) {
+      callee = @pycircuit.__builtins__.dffe, instance_name = "held", occurrence = #site,
+      type_arguments = [!word], edge = "posedge", init_kind = "explicit", reset_kind = "none"
+    } : (!bit, !bit, !bit, !word, !word, !word) -> !word
+    gfir.yield %q : !word
+  }
+  gfir.root @reset_value.fixture.Held kind "module" {domains = [{name = "D", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+def test_unchecked_reset_free_storage_exports_endpoints(tmp_path):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(
+        anchor, STRUCTURED_RESET_FREE, "reset_value.fixture.Held", "fixture.py"
     )
-    monkeypatch.delenv(variable)
     final = tmp_path / "final.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    _ok(_cli("link", "--from-gfir", str(anchor), "--target", "final", "-o", str(final)))
     for target, mode in (
         ("cpp", "managed"),
         ("verilog", "managed"),
@@ -1417,30 +1939,63 @@ def test_unchecked_reset_free_storage_exports_endpoints(tmp_path, monkeypatch):
             _compile_synthesis(generated, tmp_path / "unchecked-storage.vvp")
 
 
-def test_schema6_deep_hardware_path_reaches_native_link(tmp_path, monkeypatch):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_DEEP_HIERARCHY_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
+def test_saved_gfir_reloads_deep_hardware_hierarchy(tmp_path):
+    # The transport must carry a real instance chain beyond the old manifest's
+    # generic 32-level limit, including a clocked leaf.
+    levels = []
+    for level in range(34):
+        if level < 33:
+            body = (
+                f"    gfir.instance @child of @cdc.deep.N{level + 1} "
+                '{domains = {default = "default"}}\n'
+                "    gfir.call @child() : () -> ()"
+            )
+        else:
+            body = """
+    %initial = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !ac.bits<1>
+    gfir.var @held init %initial : !ac.bits<1>
+    "gfir.rule"() ({
+      %old = gfir.read @held : !ac.bits<1>
+      %next = "ac.bits.unary"(%old) {opcode = "not"} : (!ac.bits<1>) -> !ac.bits<1>
+      "gfir.write"(%next) {state = @held} : (!ac.bits<1>) -> ()
+      gfir.yield
+    }) {sym_name = "toggle", function_type = () -> ()} : () -> ()
+"""
+        levels.append(
+            f"""
+  gfir.module @cdc.deep.N{level}() -> ()
+      attributes {{source_owner = #owner, input_names = [], output_names = [], domains = ["default"]}} {{
+{body}
+    gfir.yield
+  }}
+"""
+        )
+    assembly = (
+        """
+#owner = {package = "cdc", path = "deep.py"}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+"""
+        + "".join(levels)
+        + """
+  gfir.root @cdc.deep.N0 kind "module" {
+    domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]
+  }
+}
+"""
+    )
+    package = tmp_path / "saved-gfir"
+    _portable_gfir(package, assembly, "cdc.deep.N0", "deep.py")
+    original = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "deep.ac"
     _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishDeepHardwareHierarchyForTransport",
-            ]
-        )
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
     )
-    monkeypatch.delenv(variable)
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    assert (manifest["schema"], manifest["routed_contract"]) == (6, 7)
-    assert (
-        max(
-            len(row["instance_path"])
-            for row in manifest["configuration"]["domain_bindings"]
-        )
-        == 33
-    )
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    hardware = final.read_text(encoding="utf-8")
+    assert hardware.count('instance_name = "child"') == 33
+    for level in range(1, 34):
+        assert f"callee = @cdc.deep.N{level}," in hardware
+    assert _tree(package) == original
 
 
 PORT_DOMAIN_CPP = r"""
@@ -1534,47 +2089,88 @@ def _assert_port_domain_metadata(ports):
         assert (companion["domain"], companion["clock_input"]) == (domain, clock)
 
 
-@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "entry_boundary"])
-def test_port_domain_cdc_public_consumers(tmp_path, monkeypatch, boundary):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = (
-        "PYCIRCUIT_TEST_PORT_DOMAIN_BOUNDARY_ANCHOR"
-        if boundary
-        else "PYCIRCUIT_TEST_PORT_DOMAIN_CDC_ANCHOR"
-    )
-    fixture = (
-        "PublishPortDomainEntryBoundaryForIndependentConsumers"
-        if boundary
-        else "PublishPortDomainCDCForIndependentConsumers"
-    )
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    manifest = json.loads((anchor / "anchor.json").read_text())
-    bindings = manifest["configuration"]["port_domain_bindings"]
-    for direction, ordinal, domain, clock in (
-        ("input", 0, "W", 1),
-        ("input", 4, "R", 2),
-        ("output", 0, "W", 1),
-        ("output", 1, "R", 2),
-    ):
-        row = next(
-            row
-            for row in bindings
-            if (row["direction"], row["source_ordinal"]) == (direction, ordinal)
-        )
-        assert (row["domain"], row["clock_input"]) == (domain, clock)
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "domains.ac"
+STRUCTURED_PORT_DOMAIN_CDC = r"""
+!b = !ac.bits<1>
+#owner = {package = "cdc", path = "ports.py"}
+#wa = {site = {definition = @cdc.ports.Top, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+#rb = {site = {definition = @cdc.ports.Top, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  gfir.module @cdc.ports.Top(%adata: !b, %wclk: !b, %rclk: !b, %rst: !b, %bdata: !b) -> (!b, !b, !b, !b)
+      attributes {source_owner = #owner, input_names = ["adata", "wclk", "rclk", "rst", "bdata"],
+        output_names = ["aq2_data", "bq2_data", "aq2_available", "bq2_available"], domains = ["W", "R"],
+        ac.port_domains = {inputs = {adata = "W", bdata = "R"}, outputs = {aq2_data = "W", bq2_data = "R"}}} {
+    %a = "gfir.async_reg"(%rclk, %wclk, %rst, %bdata)
+      {instance_name = "to_w", occurrence = #wa, source_domain = "R", target_domain = "W", target_edge = "posedge", reset_polarity = "high"} : (!b, !b, !b, !b) -> !b
+    %b = "gfir.async_reg"(%wclk, %rclk, %rst, %adata)
+      {instance_name = "to_r", occurrence = #rb, source_domain = "W", target_domain = "R", target_edge = "posedge", reset_polarity = "high"} : (!b, !b, !b, !b) -> !b
+    %yes = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !b
+    gfir.yield %a, %b, %yes, %yes : !b, !b, !b, !b
+  }
+  gfir.root @cdc.ports.Top kind "module" {
+    domains = [{name = "W", edge = "rising", clock = {input = 1 : i64}, reset = {input = 3 : i64}},
+      {name = "R", edge = "rising", clock = {input = 2 : i64}, reset = {input = 3 : i64}}]
+  }
+}
+"""
+
+
+PORT_DOMAIN_WRAPPER = r"""
+  "ac.module"() ({
+  ^bb0(%a: !ac.bits<1>, %w: !ac.bits<1>, %r: !ac.bits<1>, %rst: !ac.bits<1>, %b: !ac.bits<1>):
+    %x:4 = "ac.instance"(%a, %w, %r, %rst, %b) {
+      callee = @cdc.ports.Top, instance_name = "entry", parameters = [], type_arguments = [],
+      occurrence = {site = {definition = @cdc.ports.Entry, ast_path = []}, expansion = []},
+      ac.domain_bindings = {W = "W", R = "R"}
+    } : (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>) -> (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>)
+    "ac.yield"(%x#0, %x#1, %x#2, %x#3) : (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>) -> ()
+  }) {
+    sym_name = "cdc.ports.Entry", source_owner = {package = "cdc", path = "ports.py"}, parameters = [], type_parameters = [],
+    function_type = (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>) -> (!ac.bits<1>, !ac.bits<1>, !ac.bits<1>, !ac.bits<1>),
+    input_names = ["adata", "wclk", "rclk", "rst", "bdata"], output_names = ["aq2_data", "bq2_data", "aq2_available", "bq2_available"],
+    ac.domain_params = ["W", "R"], ac.default_domain = "W", ac.domain_clock_inputs = {W = 1 : i32, R = 2 : i32},
+    ac.port_domains = {inputs = {adata = "W", bdata = "R"}, outputs = {aq2_data = "W", bq2_data = "R"}}, @AVAILABILITY@
+  } : () -> ()
+"""
+
+
+@pytest.mark.parametrize("boundary", [False, True], ids=["direct", "native_wrapper"])
+def test_port_domain_cdc_public_consumers(tmp_path, boundary):
+    anchor = tmp_path / "saved-gfir"
+    _portable_gfir(anchor, STRUCTURED_PORT_DOMAIN_CDC, "cdc.ports.Top", "ports.py")
+    original = _tree(anchor)
+    _ok(_cli("link", "--from-gfir", str(anchor), "--verify-only"))
+    refined = tmp_path / "refined.ac"
     _ok(
         _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+            "link", "--from-gfir", str(anchor), "--target", "final", "-o", str(refined)
         )
     )
+
+    # The old fixture declares two always-available outputs. Pair these actual
+    # data and companion ports using the final hardware interface contract.
+    availability = (
+        "ac.internal_ports = {source_inputs = 5 : i64, source_outputs = 2 : i64, root_inputs = []}, "
+        "ac.output_validity = [2 : i64, 3 : i64]"
+    )
+    hardware = refined.read_text(encoding="utf-8")
+    marker = "}) {ac.default_domain"
+    assert hardware.count(marker) == 1
+    hardware = hardware.replace(marker, f"}}) {{{availability}, ac.default_domain")
+    if boundary:
+        # The public wrapper states the two port domains. The internal module
+        # derives its data domains from those actual connections.
+        hardware = hardware.replace(
+            ', ac.port_domains = {inputs = {adata = "W", bdata = "R"}, outputs = {aq2_data = "W", bq2_data = "R"}}',
+            "",
+        ).replace(', ac.default_domain = "W"', "")
+        start = hardware.index('  "ac.system"')
+        hardware = (
+            hardware[:start]
+            + PORT_DOMAIN_WRAPPER.replace("@AVAILABILITY@", availability)
+            + hardware[start:].replace("@cdc.ports.Top", "@cdc.ports.Entry")
+        )
+    final = tmp_path / "domains.ac"
+    final.write_text(hardware, encoding="utf-8")
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     _build_native_probe(final, tmp_path, PORT_DOMAIN_CPP)
     cpp = tmp_path / "cpp"
@@ -1605,14 +2201,17 @@ def test_port_domain_cdc_public_consumers(tmp_path, monkeypatch, boundary):
     assert correct_map in final.read_text()
     wrong.write_text(final.read_text().replace(correct_map, 'bq2_data = "W"'))
     before = {p.relative_to(cpp): p.read_bytes() for p in cpp.rglob("*") if p.is_file()}
-    assert _cli("emit", str(wrong), "--target", "cpp", "-o", str(cpp)).returncode != 0
+    rejected = _cli("emit", str(wrong), "--target", "cpp", "-o", str(cpp), "--replace")
+    assert rejected.returncode != 0, rejected.stderr
+    assert (
+        "ordinary data/control connection crosses actual clock domains"
+        in rejected.stderr
+    )
     assert before == {
         p.relative_to(cpp): p.read_bytes() for p in cpp.rglob("*") if p.is_file()
     }
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(anchor) == original
 
 
 def _independent_reset_fifo_rows():
@@ -1780,32 +2379,7 @@ endmodule
 """
 
 
-def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
-    tmp_path, monkeypatch
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    variable = "PYCIRCUIT_TEST_INDEPENDENT_RESET_FIFO_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(
-        _run(
-            [
-                str(producer),
-                "--gtest_filter=StateResetValueTest.PublishIndependentResetFIFOForConsumers",
-            ]
-        )
-    )
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
-    final = tmp_path / "fifo.ac"
-    _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
-        )
-    )
+def _verify_independent_reset_fifo_consumers(final, tmp_path):
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
     rows = _independent_reset_fifo_rows()
     cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
@@ -1841,12 +2415,301 @@ def test_independent_reset_fifo_flush_recovery_and_fault_rollback(
         if mode == "physical":
             assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == 1
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
+
+
+STRUCTURED_ASYNC_FIFO = (
+    Path(__file__).parent / "fixtures/state_reset/async_fifo_structured.mlir"
+).read_text(encoding="utf-8")
+
+
+def _structured_async_fifo_hardware(tmp_path, assembly):
+    design = tmp_path / "fifo.gfir.mlir"
+    design.write_text(assembly, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
+    final = tmp_path / "fifo.ac"
+    _ok(
+        _run(
+            [
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
+        )
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert "ac.cdc.refinement" in hardware
+    assert hardware.count('"ac.rule"') == 2
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    return optimizer, final
+
+
+def test_structured_async_fifo_flush_recovery_and_fault_rollback(tmp_path):
+    optimizer, final = _structured_async_fifo_hardware(tmp_path, STRUCTURED_ASYNC_FIFO)
+
+    wrong = tmp_path / "invalid-depth.gfir.mlir"
+    wrong.write_text(
+        STRUCTURED_ASYNC_FIFO.replace("depth = 4", "depth = 3", 1),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(wrong), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "depth must be a power of two at least two" in rejected.stderr
+    package = tmp_path / "portable"
+    _portable_gfir(package, STRUCTURED_ASYNC_FIFO, "cdc.fifo.Buffer", "fifo.py")
+    before = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    reloaded = final.with_name("fifo-reloaded.ac")
+    _ok(
+        _cli(
+            "link",
+            "--from-gfir",
+            str(package),
+            "--target",
+            "final",
+            "-o",
+            str(reloaded),
+        )
+    )
+    _verify_independent_reset_fifo_consumers(reloaded, tmp_path)
+    assert _tree(package) == before
+
+
+STRUCTURED_SHARED_RESET_FIFO = r"""
+!bit = !ac.bits<1>
+!word = !ac.bits<9>
+!packet = !ac.struct<"cdc.shared.Packet">
+#owner = {package = "cdc", path = "shared.py"}
+#site = {site = {definition = @cdc.shared.Buffer, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.struct"() {sym_name = "cdc.shared.Packet", fields = [{name = "sequence", type = !word}, {name = "checksum", type = !word}], ac.source_owner = #owner} : () -> ()
+  gfir.module @cdc.shared.Buffer(%data: !word, %push: !bit, %pop: !bit, %wclk: !bit, %rclk: !bit, %reset: !bit) -> (!word, !word, !bit, !bit)
+      attributes {source_owner = #owner, input_names = ["data", "push", "pop", "wclk", "rclk", "reset"], output_names = ["head", "checksum", "write_ready", "read_ready"], domains = ["W", "R"], ac.port_domains = {inputs = {pop = "R"}, outputs = {head = "R", checksum = "R", read_ready = "R"}}} {
+    %checksum = "ac.bits.unary"(%data) {opcode = "not"} : (!word) -> !word
+    %packet = "ac.struct.create"(%data, %checksum) : (!word, !word) -> !packet
+    %front, %write_ready, %read_ready = "gfir.async_fifo"(%wclk, %rclk, %reset, %reset, %packet, %push, %pop)
+        {instance_name = "requests", occurrence = #site, depth = 4 : i64, write_domain = "W", read_domain = "R", write_edge = "posedge", read_edge = "posedge", write_reset_polarity = "high", read_reset_polarity = "high"} : (!bit, !bit, !bit, !bit, !packet, !bit, !bit) -> (!packet, !bit, !bit)
+    %head = "ac.struct.get"(%front) {field = "sequence"} : (!packet) -> !word
+    %tag = "ac.struct.get"(%front) {field = "checksum"} : (!packet) -> !word
+    gfir.yield %head, %tag, %write_ready, %read_ready : !word, !word, !bit, !bit
+  }
+  gfir.root @cdc.shared.Buffer kind "module" {domains = [{name = "W", edge = "rising", clock = {input = 3 : i64}, reset = {input = 5 : i64}}, {name = "R", edge = "rising", clock = {input = 4 : i64}, reset = {input = 5 : i64}}]}
+}
+"""
+
+
+SHARED_RESET_FIFO_CPP = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+#include <stdexcept>
+using Bit = gfsim::wire<gfsim::Bits<1>>;
+using Word = gfsim::wire<gfsim::Bits<9>>;
+static Bit bit(unsigned value) { return Bit::known(gfsim::Bits<1>{value}); }
+int main() {
+  const unsigned rows[][6] = {@ROWS@};
+  for (unsigned workers : {1u, 2u}) {
+    gfsim::WorkExecutor executor(workers);
+    pyc_root dut("root", &executor);
+    dut.wclk = bit(0);
+    dut.rclk = bit(0);
+    dut.reset = bit(1);
+    dut.push = bit(0);
+    dut.pop = bit(0);
+    dut.data = Word::known(gfsim::Bits<9>{0});
+    dut.Reset();
+    dut.Xfer();
+    unsigned epoch = 0;
+    for (const auto &row : rows) {
+      dut.wclk = bit(row[0]);
+      dut.rclk = bit(row[1]);
+      dut.reset = bit(row[2]);
+      dut.data = Word::known(gfsim::Bits<9>{row[3]});
+      dut.push = bit(row[4]);
+      dut.pop = bit(row[5]);
+      dut.Work();
+      gfsim::SimFailureInfo failure{};
+      if (!dut.pyc_validate_checks(failure) ||
+          !dut.write_ready.packed().isFullyKnown() ||
+          !dut.read_ready.packed().isFullyKnown() ||
+          !dut.head.packed().isFullyKnown() ||
+          !dut.checksum.packed().isFullyKnown())
+        throw std::runtime_error("FIFO controls or packed payload were unknown");
+      std::cout << workers << ' ' << epoch++ << ' ' << dut.write_ready.value().value()
+                << ' ' << dut.read_ready.value().value() << ' ' << dut.head.value().value()
+                << ' ' << dut.checksum.value().value() << '\n';
+      dut.Xfer();
     }
+  }
+}
+"""
 
 
-def _derived_clock_rows(initial_high):
+def _shared_reset_fifo_rows():
+    rows = [(0, 0, 1, 0, 0, 0)]
+
+    def pulses(count, wclk=1, rclk=1, push=0, pop=0):
+        for _ in range(count):
+            data = len(rows) // 2
+            rows.extend(((0, 0, 0, data, push, pop), (wclk, rclk, 0, data, push, pop)))
+
+    pulses(12)
+    pulses(16, rclk=0, push=1)
+    pulses(16, wclk=0, pop=1)
+    pulses(48, push=1, pop=1)
+    pulses(16, rclk=0, push=1)
+    rows.append((0, 0, 1, 0, 0, 0))
+    pulses(12, rclk=0, push=1)
+    pulses(12)
+    pulses(16, rclk=0, push=1)
+    pulses(16, wclk=0, pop=1)
+    return rows
+
+
+def _verify_shared_reset_fifo_scoreboard(rows, outputs):
+    assert len(outputs) == len(rows)
+    queue = []
+    previous_write = previous_read = 0
+    pushes = pops = max_depth = 0
+    accepted = []
+    for epoch, (pins, result) in enumerate(zip(rows, outputs, strict=True)):
+        write, read, reset, data, push, pop = pins
+        write_ready, read_ready, head, checksum = result
+        assert write_ready in (0, 1) and read_ready in (0, 1)
+        if reset:
+            if epoch:
+                assert queue, "shared reset must flush outstanding packets"
+            queue.clear()
+        else:
+            if read and not previous_read and read_ready and pop:
+                assert queue, f"phantom read at row {epoch}"
+                expected = queue.pop(0)
+                assert (head, checksum) == (expected, expected ^ 511), epoch
+                accepted.append((epoch, "pop", head))
+                pops += 1
+            if write and not previous_write and write_ready and push:
+                queue.append(data)
+                accepted.append((epoch, "push", data))
+                pushes += 1
+                assert len(queue) <= 4, f"FIFO exceeded its capacity at row {epoch}"
+                max_depth = max(max_depth, len(queue))
+        previous_write, previous_read = write, read
+    assert max_depth == 4 and pushes > 20 and pops > 16
+    assert not queue, "final read-only phase failed to drain the FIFO"
+    return accepted
+
+
+def _shared_reset_fifo_rtl(rows, *, physical):
+    connections = (
+        ""
+        if physical
+        else ", .pyc_phase(phase), .pyc_root_commit_ok(permit),\n"
+        "    .pyc_check_complete(complete), .pyc_sampling_error(sampling), .pyc_local_error(error)"
+    )
+    init = "" if physical else "phase=4; #1; permit=1; phase=2; #1; phase=0; permit=0;"
+    prepare = (
+        ""
+        if physical
+        else "wclk=wc; rclk=rc; #1; phase=1; #1;"
+        'if(error!==0 || sampling!==0 || complete!==1) $fatal(1,"FIFO sampling failed");'
+    )
+    commit = (
+        "wclk=wc; rclk=rc; #2;"
+        if physical
+        else "permit=1; phase=2; #1; phase=0; permit=0; #1;"
+    )
+    calls = "\n".join("    step(" + ",".join(map(str, row)) + ");" for row in rows)
+    return f"""
+module shared_reset_fifo_probe;
+  logic wclk=0, rclk=0, reset=1, push=0, pop=0, permit=0;
+  logic [2:0] phase=0;
+  logic [8:0] data=0;
+  wire [8:0] head, checksum;
+  wire write_ready, read_ready, complete, error, sampling;
+  integer epoch=0;
+  pyc_root dut(.data(data), .push(push), .pop(pop), .wclk(wclk), .rclk(rclk),
+    .reset(reset), .head(head), .checksum(checksum), .write_ready(write_ready),
+    .read_ready(read_ready){connections});
+  task step(input bit wc, rc, rst, input logic [8:0] d, input bit pi, po);
+    reset=rst; data=d; push=pi; pop=po; #1;
+    {prepare}
+    $display("%0d %0d %0d %0d %0d", epoch, write_ready, read_ready, head, checksum);
+    epoch=epoch+1;
+    {commit}
+  endtask
+  initial begin
+    {init}
+{calls}
+    $finish;
+  end
+endmodule
+"""
+
+
+def test_structured_async_fifo_shared_reset_nominal_scoreboard(tmp_path):
+    optimizer, final = _structured_async_fifo_hardware(
+        tmp_path, STRUCTURED_SHARED_RESET_FIFO
+    )
+    assert 'logical_kind = "async_fifo"' in final.read_text()
+    invalid = tmp_path / "inconsistent-polarities.gfir.mlir"
+    invalid.write_text(
+        STRUCTURED_SHARED_RESET_FIFO.replace(
+            'read_reset_polarity = "high"', 'read_reset_polarity = "low"'
+        ),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(invalid), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "shared reset requires the same polarity" in rejected.stderr
+
+    rows = _shared_reset_fifo_rows()
+    cpp_rows = ",".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+    stdout = _build_native_probe(
+        final, tmp_path, SHARED_RESET_FIFO_CPP.replace("@ROWS@", cpp_rows)
+    )
+    native = {1: [], 2: []}
+    for line in stdout.splitlines():
+        workers, epoch, *data = map(int, line.split())
+        assert epoch == len(native[workers])
+        native[workers].append(data)
+    assert native[1] == native[2]
+    transfers = _verify_shared_reset_fifo_scoreboard(rows, native[1])
+    for mode in ("managed", "physical"):
+        generated = tmp_path / mode
+        _ok(
+            _cli(
+                "emit",
+                str(final),
+                "--target",
+                "verilog",
+                "--rtl-mode",
+                mode,
+                "-o",
+                str(generated),
+            )
+        )
+        bench = tmp_path / f"{mode}.sv"
+        bench.write_text(
+            _shared_reset_fifo_rtl(rows, physical=mode == "physical"),
+            encoding="utf-8",
+        )
+        rtl_out = _simulate_rtl(
+            generated, bench, tmp_path / f"{mode}.vvp", "shared_reset_fifo_probe"
+        )
+        observed = []
+        for line in rtl_out.splitlines():
+            fields = line.split()
+            if fields and fields[0].isdigit():
+                epoch, *data = map(int, fields)
+                assert epoch == len(observed)
+                observed.append(data)
+        assert _verify_shared_reset_fifo_scoreboard(rows, observed) == transfers
+
+
+def _derived_clock_rows(initial_high, *, late_fault=True):
     """Independent divider/counter recurrence over committed macrosteps."""
     rows = []
     previous_clock = 0
@@ -1884,7 +2747,7 @@ def _derived_clock_rows(initial_high):
             step(1, limit)  # held root level cannot produce another child event
             step(0, limit)
     # A dormant child's X guard does not fault until a real derived edge.
-    step(0, 0, guard=2)
+    step(0, 0, guard=2 if late_fault else 1)
     if phase:
         step(1, count)  # falling derived edge, no child write
         step(0, 0)
@@ -1896,7 +2759,8 @@ def _derived_clock_rows(initial_high):
     assert count != committed_limit
     # Parent is ready to toggle 0->1. The late child failure must discard the
     # parent counter/phase and root-clock history along with the child's state.
-    step(1, count, guard=2, failure=True)
+    if late_fault:
+        step(1, count, guard=2, failure=True)
     step(1, count, guard=1)  # retry exactly the same root edge
     step(1, 0)
     step(0, 0)
@@ -1951,8 +2815,8 @@ def _derived_clock_rtl(rows, *, physical):
     # Physical discards the same late failure, then remains sticky. Managed and
     # native instead discard/retry and commit the exact same root edge.
     selected = rows
-    if physical:
-        failure = next(i for i, row in enumerate(rows) if row[-1])
+    failure = next((i for i, row in enumerate(rows) if row[-1]), None)
+    if physical and failure is not None:
         selected = []
         previous_event, published = rows[0][:2], rows[0][4:7]
         for i, row in enumerate(rows):
@@ -2018,46 +2882,152 @@ endmodule
 """
 
 
-@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
-def test_programmable_derived_clock_cascades_and_rolls_back(
-    tmp_path, monkeypatch, initial_high
-):
-    producer = Path(os.environ["PYC_BUILD_DIR"]) / "bin/ACIRAnchorArtifactTests"
-    anchor = tmp_path / "anchor"
-    fixture = (
-        "PublishInitiallyHighDerivedClockForConsumers"
-        if initial_high
-        else "PublishDerivedClockDividerForConsumers"
+STRUCTURED_DERIVED_CLOCK = r"""
+!bit = !ac.bits<1>
+!count = !ac.bits<8>
+!state = !ac.bits<9>
+!t = !ac.type_param<@pycircuit.__builtins__.dff, "T">
+#low = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<0>}}>
+#offset = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}}>
+#owner = {package = "cdc", path = "divider.py"}
+#producer = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 0 : i64}]}, expansion = []}
+#source = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 1 : i64}]}, expansion = []}
+#consumer = {site = {definition = @cdc.divider.Top, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
+module attributes {gfir.contract = 1 : i64, ac.source_units = [#owner]} {
+  "ac.module.import"() {sym_name = "pycircuit.__builtins__.dff", source_owner = {package = "pycircuit", path = "__builtins__.py"}, parameters = [], type_parameters = ["T"], function_type = (!bit, !bit, !t, !t, !t) -> !t, input_names = ["clk", "rst", "d", "init", "reset_value"], output_names = ["q"], semantic_kind = "hardware", primitive_kind = "dff", ac.register_contract = 3 : i64, dependency_summary = [{output = {port = 0 : i64, path = []}, inputs = []}]} : () -> ()
+@CHILD_DEFINITIONS@
+  gfir.module @cdc.divider.Top(%limit: !count, %clock: !bit, %reset: !bit, %guard: !bit) -> (!state, !state, !count)
+      attributes {source_owner = #owner, input_names = ["limit", "clock", "reset", "guard"], output_names = ["divider", "child_q", "echo"], domains = ["D", "S"], ac.port_domains = {inputs = {guard = "S"}, outputs = {child_q = "S"}}} {
+    %initial = "ac.bits.constant"() {value = #ac.math_int<@INIT@>} : () -> !state
+    %zero_state = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !state
+    %zero_count = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !count
+    %one_count = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !count
+    %one_state = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !state
+    %q = "gfir.register"(%clock, %reset, %next, %initial, %zero_state)
+        {instance_name = "producer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #producer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
+        : (!bit, !bit, !state, !state, !state) -> !state
+    %count = "ac.bits.extract"(%q) {low = #low} : (!state) -> !count
+    %phase = "ac.bits.extract"(%q) {low = #offset} : (!state) -> !bit
+    %hit = "ac.bits.compare"(%count, %limit) {predicate = "eq"} : (!count, !count) -> !bit
+    %inc = "ac.bits.binary"(%count, %one_count) {opcode = "add"} : (!count, !count) -> !count
+    %next_count = "ac.bits.select"(%hit, %zero_count, %inc) : (!bit, !count, !count) -> !count
+    %next_phase = "ac.bits.binary"(%phase, %hit) {opcode = "xor"} : (!bit, !bit) -> !bit
+    %next = "ac.bits.concat"(%next_phase, %next_count) : (!bit, !count) -> !state
+    %slow = "gfir.clock_source"(%phase) {domain = "S", source_domain = "D", occurrence = #source} : (!bit) -> !bit
+@CHILD_CALL@
+    gfir.yield %q, %child, %limit : !state, !state, !count
+  }
+  gfir.root @cdc.divider.Top kind "module" {domains = [{name = "D", edge = "rising", clock = {input = 1 : i64}, reset = {input = 2 : i64}}]}
+}
+"""
+
+
+REGISTERED_COUNTER_BODY = r"""
+    %child = "gfir.register"(%slow, %reset, %child_next, %zero_state, %zero_state)
+        {instance_name = "consumer", callee = @pycircuit.__builtins__.dff, type_arguments = [!state], occurrence = #consumer, edge = "posedge", reset_kind = "async", reset_polarity = "high", init_kind = "explicit"}
+        : (!bit, !bit, !state, !state, !state) -> !state
+    %child_inc = "ac.bits.binary"(%child, %one_state) {opcode = "add"} : (!state, !state) -> !state
+    %child_next = "ac.bits.select"(%guard, %child_inc, %child) : (!bit, !state, !state) -> !state
+"""
+
+
+SAMPLED_COUNTER_MODULES = r"""
+  gfir.module @cdc.divider.Counter(%guard: !bit) -> (!state)
+      attributes {source_owner = #owner, input_names = ["guard"], output_names = ["q"], domains = ["default"], reset_kind = "async"} {
+    %zero = "ac.bits.constant"() {value = #ac.math_int<0>} : () -> !state
+    gfir.var @value init %zero : !state
+    "gfir.rule"(%guard) ({
+    ^bb0(%enable: !bit):
+      gfir.guard %enable : !bit
+      %old = gfir.read @value : !state
+      %one = "ac.bits.constant"() {value = #ac.math_int<1>} : () -> !state
+      %next = "ac.bits.binary"(%old, %one) {opcode = "add"} : (!state, !state) -> !state
+      "gfir.write"(%next) {state = @value} : (!state) -> ()
+      gfir.yield
+    }) {sym_name = "advance", function_type = (!bit) -> ()} : (!bit) -> ()
+    %q = gfir.read @value : !state
+    gfir.yield %q : !state
+  }
+  gfir.module @cdc.divider.Forward(%guard: !bit) -> (!state)
+      attributes {source_owner = #owner, input_names = ["guard"], output_names = ["q"], domains = ["default"]} {
+    gfir.instance @counter of @cdc.divider.Counter {domains = {default = "default"}}
+    %q = gfir.call @counter(%guard) : (!bit) -> !state
+    gfir.yield %q : !state
+  }
+"""
+
+
+def _registered_clock_assembly(initial_high, *, hierarchical):
+    child = (
+        '    gfir.instance @forward of @cdc.divider.Forward {domains = {default = "S"}}\n'
+        "    %child = gfir.call @forward(%guard) : (!bit) -> !state"
+        if hierarchical
+        else REGISTERED_COUNTER_BODY
     )
-    variable = "PYCIRCUIT_TEST_DERIVED_CLOCK_ANCHOR"
-    monkeypatch.setenv(variable, str(anchor))
-    _ok(_run([str(producer), f"--gtest_filter=StateResetValueTest.{fixture}"]))
-    monkeypatch.delenv(variable)
-    original = {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
-    configuration = json.loads((anchor / "anchor.json").read_text())["configuration"]
-    parent, derived = configuration["clock_sources"]
-    assert parent["identity"] == {"kind": "root_input", "input": 1}
-    assert derived["parent"] == parent["identity"]
-    assert derived["identity"]["kind"] == "registered"
-    assert derived["initial_level"] == int(initial_high) and derived["bit_offset"] == 8
-    assert {
-        len(row["instance_path"])
-        for row in configuration["domain_bindings"]
-        if row.get("clock_source") == derived["identity"]
-    } == ({0, 1, 2, 3} if initial_high else {0, 1, 2})
-    if initial_high:
-        assert len(derived["identity"]["owner_path"]) == 1
-    _ok(_cli("link", "--from-anchor", str(anchor), "--verify-only"))
+    return (
+        STRUCTURED_DERIVED_CLOCK.replace("@INIT@", "256" if initial_high else "0")
+        .replace("@CHILD_DEFINITIONS@", SAMPLED_COUNTER_MODULES if hierarchical else "")
+        .replace("@CHILD_CALL@", child)
+    )
+
+
+def _structured_registered_clock(tmp_path, initial_high, *, hierarchical):
+    assembly = _registered_clock_assembly(initial_high, hierarchical=hierarchical)
+    design = tmp_path / "divider.gfir.mlir"
+    design.write_text(assembly, encoding="utf-8")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    optimizer = str(_install() / "bin" / f"pycircuit-opt{suffix}")
     final = tmp_path / "divider.ac"
     _ok(
-        _cli(
-            "link", "--from-anchor", str(anchor), "--target", "final", "-o", str(final)
+        _run(
+            [
+                optimizer,
+                str(design),
+                "--gfir-to-hwir",
+                "--ac-verify-hardware",
+                "-o",
+                str(final),
+            ]
         )
     )
-    digest = hashlib.sha256(final.read_bytes()).hexdigest()
-    rows = _derived_clock_rows(initial_high)
+    hardware = final.read_text(encoding="utf-8")
+    assert '"ac.clock.source"' in hardware
+    assert "ac.routed_contract" not in hardware
+    _ok(_run([optimizer, str(final), "--ac-verify-hardware", "-o", os.devnull]))
+    return optimizer, assembly, final
+
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_structured_registered_clock_requires_physical_parent(tmp_path, initial_high):
+    optimizer, assembly, final = _structured_registered_clock(
+        tmp_path, initial_high, hierarchical=False
+    )
+    invalid = tmp_path / "unregistered-clock.gfir.mlir"
+    invalid.write_text(
+        assembly.replace('"gfir.clock_source"(%phase)', '"gfir.clock_source"(%guard)'),
+        encoding="utf-8",
+    )
+    rejected = _run([optimizer, str(invalid), "--gfir-to-hwir"])
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "clock source:" in rejected.stderr
+
+    _verify_derived_clock_consumers(
+        final, tmp_path, _derived_clock_rows(initial_high, late_fault=False)
+    )
+
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_structured_registered_clock_hierarchy_rolls_back(tmp_path, initial_high):
+    _, _, final = _structured_registered_clock(
+        tmp_path, initial_high, hierarchical=True
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert 'ac.domain_bindings = {default = "S"}' in hardware
+    assert "reset_masked = true" in hardware
+    _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(initial_high))
+
+
+def _verify_derived_clock_consumers(final, tmp_path, rows):
     cpp_rows = ",".join("{" + ",".join(str(int(v)) for v in row) + "}" for row in rows)
     _build_native_probe(
         final, tmp_path, DERIVED_CLOCK_CPP.replace("PYC_ROWS", cpp_rows)
@@ -2082,8 +3052,55 @@ def test_programmable_derived_clock_cascades_and_rolls_back(
             generated, bench, tmp_path / f"{mode}.vvp", "derived_clock_probe"
         )
         assert "DERIVED_CLOCK_OK" in transcript
-        assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == int(mode == "physical")
+        faults = int(mode == "physical" and any(row[-1] for row in rows))
+        assert transcript.count("PYCIRCUIT_PHYSICAL_FAULT") == faults
+
+
+@pytest.mark.parametrize("initial_high", [False, True], ids=["low", "high"])
+def test_saved_gfir_programmable_derived_clock_cascades_and_rolls_back(
+    tmp_path, initial_high
+):
+    assembly = _registered_clock_assembly(initial_high, hierarchical=True)
+    if initial_high:
+        begin = assembly.index("    %initial =")
+        end = assembly.index("    %slow =", begin)
+        producer = assembly[begin:end].replace(
+            "occurrence = #producer",
+            "occurrence = {site = {definition = @cdc.divider.Producer, ast_path = []}, expansion = []}",
+        )
+        declaration = (
+            """
+  gfir.module @cdc.divider.Producer(%limit: !count, %clock: !bit, %reset: !bit) -> !state
+      attributes {source_owner = #owner, input_names = ["limit", "clock", "reset"], output_names = ["q"]} {
+"""
+            + producer
+            + """
+    gfir.yield %q : !state
+  }
+"""
+        )
+        use = """
+    gfir.instance @producer of @cdc.divider.Producer
+    %q = gfir.call @producer(%limit, %clock, %reset) : (!count, !bit, !bit) -> !state
+    %phase = "ac.bits.extract"(%q) {low = #offset} : (!state) -> !bit
+"""
+        assembly = assembly[:begin] + use + assembly[end:]
+        start = assembly.index("  gfir.module @cdc.divider.Top")
+        assembly = assembly[:start] + declaration + assembly[start:]
+
+    package = tmp_path / "saved-gfir"
+    _portable_gfir(package, assembly, "cdc.divider.Top", "divider.py")
+    original = _tree(package)
+    _ok(_cli("link", "--from-gfir", str(package), "--verify-only"))
+    final = tmp_path / "saved-divider.ac"
+    _ok(
+        _cli("link", "--from-gfir", str(package), "--target", "final", "-o", str(final))
+    )
+    hardware = final.read_text(encoding="utf-8")
+    assert '"ac.clock.source"' in hardware
+    if initial_high:
+        assert "callee = @cdc.divider.Producer" in hardware
+    digest = hashlib.sha256(final.read_bytes()).hexdigest()
+    _verify_derived_clock_consumers(final, tmp_path, _derived_clock_rows(initial_high))
     assert hashlib.sha256(final.read_bytes()).hexdigest() == digest
-    assert original == {
-        p.relative_to(anchor): p.read_bytes() for p in anchor.rglob("*") if p.is_file()
-    }
+    assert _tree(package) == original

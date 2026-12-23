@@ -33,6 +33,14 @@ mlir::FailureOr<HardwareSourceCheckPlan>
 buildSourceCheckPlan(const HardwareAnalysis &analysis,
                      HardwareSourceCheckLimits limits,
                      const PackageStagePolicy &policy =
-                         PackageStagePolicy::hardware());
+                         PackageStagePolicy::hardware(),
+                     HardwareOccurrenceInventory inventory =
+                         HardwareOccurrenceInventory::Required);
+mlir::FailureOr<HardwareSourceCheckPlan>
+buildSourceCheckPlan(const HardwareAnalysis &analysis, SourceCheckBudget &budget,
+                     const PackageStagePolicy &policy =
+                         PackageStagePolicy::hardware(),
+                     HardwareOccurrenceInventory inventory =
+                         HardwareOccurrenceInventory::Required);
 } // namespace acir::ac::detail
 #endif
