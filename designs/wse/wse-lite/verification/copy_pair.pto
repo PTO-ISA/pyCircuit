@@ -1,0 +1,13 @@
+!T = !pto.linx.tile_buf<local, 1x2xf32>
+!G = !pto.linx.partition_tensor_view<1x2xf32>
+module attributes {pto.target_arch = "linx", pto.linx_profile = "cpu-sim"} {
+  func.func @copy_pair(%a: !G, %b: !G, %dst0: !G, %dst1: !G) {
+    %ta = pto.linx.alloc_tile : !T
+    %tb = pto.linx.alloc_tile : !T
+    pto.linx.tload ins(%a : !G) outs(%ta : !T)
+    pto.linx.tload ins(%b : !G) outs(%tb : !T)
+    pto.linx.tstore ins(%tb : !T) outs(%dst0 : !G)
+    pto.linx.tstore ins(%ta : !T) outs(%dst1 : !G)
+    return
+  }
+}

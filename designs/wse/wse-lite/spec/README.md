@@ -48,7 +48,7 @@ WriteNotify 将完整 Tile 快照放入两项发送队列后即可继续。独�
 ## 验收 {#WSE-VER-001}
 <!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-001,WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003 -->
 
-[双节点场景](../verification/bench.py) 在行为级 C++ 仿真中运行 80 周期。
+[双节点场景](../verification/bench.py) 在行为级 C++ 仿真中先装载 32 周期，再执行 80 周期。
 两轮分别等待 C1 达到 2 和 4，检查最后一字提交时机、部分字覆盖、完整数据和反向回复。
 核以回复作为复用缓冲区的许可。检查本地读回值 204、迟到订阅、WaitAny 掩码及低编号优先级，
 两个核都必须 (MUST) 到达 HALT。
@@ -63,6 +63,7 @@ WriteNotify 将完整 Tile 快照放入两项发送队列后即可继续。独�
 
 输入必须 (MUST) 通过 PTOAS 的 Linx 校验。部署给出核、PE、调用顺序和视图地址。
 导入必须保留函数内的读写依赖、形状和布局。仅凭调用顺序不得推断跨核通信或同步。
+更换支持的拷贝 IR 或调度时，必须复用同一份双节点可执行文件。
 
 ## PE 指令流 {#WSE-SPEC-004}
 <!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
@@ -84,3 +85,19 @@ WriteNotify 将完整 Tile 快照放入两项发送队列后即可继续。独�
 [独立验收](../verification/pto.py)检查矩阵乘布局、地址和读写关系、Softmax 操作顺序以及错误形状的拒绝。
 向量加法在 40 个核的 PE 0 上各展开为两次加载、一次加法和一次存储。旧版 Mesh 兼容性测试逐条核对发射记录。
 双节点示例中的两个核必须 (MUST) 在 80 周期内停止，源端无通知、目的端 C1 为 2，地址 64 至 92 的 8 个字与独立 FP32 位模式一致。
+
+## 运行时装载 {#WSE-SPEC-006}
+<!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
+
+[运行时驱动](../pto/replay.py)必须 (MUST) 从 `workload.json` 生成两份指令序列，
+通过 [C++ driver](../pto/host.cpp) 和 [Pair](../node.py) 的两个程序端口同时装载。
+每拍每核写一条指令，短程序用 HALT 补齐。装载期间 PC 保持为零，不能提前执行访存或通信。
+释放装载信号后两个核自主取指，运行期不得由主机替代 PC 推进。两个核均取到 HALT 时结束。
+装载拍数包含最后的 HALT，执行拍数从释放装载到首次观测到双核停机，复位单独处理。
+
+## 运行时装载验收 {#WSE-VER-003}
+<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-002,WSE-SPEC-006 -->
+
+[固定回归](../verification/bench.py)必须 (MUST) 核对装载期间的 PC 和执行后的停机状态。
+[运行时测试](../verification/pto.py)依次输入原始拷贝、重排后的部署和不同 IR，
+逐次核对接收顺序、地址、位模式和双方计数。三次执行前后的仿真器 SHA-256 和修改时间必须一致。

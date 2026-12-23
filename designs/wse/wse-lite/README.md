@@ -1,7 +1,10 @@
 # WSE-Lite 双节点
 
-两个 [Node](node.py) 运行各自的 [persistent kernel](kernel.py)，用两条单向 FIFO 互连。
-[顶层](verification/bench.py) 只连接节点、观察结果和检查断言。每个节点有三条自主执行的 Rule。
+[Pair](node.py) 用两条单向 FIFO 连接两个自主取指的 Node。
+[运行时 driver](pto/README.md) 从 `workload.json` 装载双节点拷贝程序，换 IR 或调度时直接复用同一份仿真器。
+[闭合 System](verification/bench.py) 通过相同端口装载[固定回归程序](kernel.py)，观察结果并检查断言。
+
+装载时 `load_program` 每拍写入一条指令。执行时有三条独立推进的 Rule。
 
 - `execute` 用本地 PC 取指，执行计算、访存、分支和通信指令。
 - `transmit` 把 TX 队列中的完整 Tile 送到对端。
@@ -18,15 +21,16 @@
 bash designs/wse/wse-lite/test.sh
 ```
 
-脚本从已验证的 GFIR 直接生成行为级 C++，运行 80 个周期。
+脚本从已验证的 GFIR 直接生成行为级 C++，先装载 32 拍，再执行原有的 80 拍回归。
 SDK 和构建目录默认为 `.pycircuit_out/install` 和 `.pycircuit_out/wse-lite-behavioral`，
 可用 `PYC_TOOLCHAIN_ROOT` 和 `WSE_BUILD_DIR` 指定其他绝对路径。
 成功时 `WSE-Lite complete` 记录 4 次数据通知、2 次结果通知和最终值 204。
 
 ## 程序与接口
 
-每个核有 5 位 PC 和 8 个 128 位寄存器。`fetch(image, pc)` 读取编译时固定的指令 ROM。
-`image` 选择程序，目的节点由 TX 链路确定，地址均为节点内的字节偏移。
+每个核有 5 位 PC、32 项指令表和 8 个 128 位寄存器。`ProgramWord` 提供装载标志、地址和指令。
+两个核装载完毕后从 PC 0 开始执行。`NodeState` 返回 PC、停机状态、寄存器和通知计数器。
+目的节点由 TX 链路确定，地址均为节点内的字节偏移。
 
 | 指令 | 行为 |
 | --- | --- |

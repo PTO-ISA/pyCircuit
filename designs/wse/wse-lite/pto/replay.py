@@ -1,12 +1,14 @@
-"""Create a pyCircuit System for a copy stream between two autonomous Nodes."""
+"""Load a WSE copy workload into the compiled pair and report observed state."""
 
 import argparse
 import json
-import shutil
 import struct
+import subprocess
+from itertools import zip_longest
 from pathlib import Path
 
-from system import CYCLES, render
+# Numeric encoding of the Instruction subset in kernel.py.
+HALT, MOV, LOAD, SUBSCRIBE, WAIT, WRITE_NOTIFY = 0, 1, 4, 6, 7, 9
 
 
 def key(operand):
@@ -70,38 +72,95 @@ def copy_writes(program):
     return writes
 
 
+def instruction(op, reg=0, imm=0, addr=0, length=0, counter=0, spr=0):
+    """One typed instruction on the host's input stream, low word first."""
+    return f"{op} {reg} {imm & ((1 << 64) - 1)} {imm >> 64} {addr} {length} {counter} {spr}"
+
+
+# ndf: implements=WSE-SPEC-006
+def run(writes, sim):
+    sender, receiver = [], []
+    counts = [0] * 4
+    reads = {}
+    for item in writes:
+        dst, words = item["dst"], item["words"]
+        counter, spr = item["counter"], item["spr"]
+        data = sum(x << (32 * i) for i, x in enumerate(words))
+        sender.append(instruction(MOV, imm=data))
+        sender.append(
+            instruction(WRITE_NOTIFY, addr=dst, length=len(words) * 4, counter=counter)
+        )
+        counts[counter] += 1
+        receiver.append(instruction(MOV, imm=counts[counter]))
+        receiver.append(instruction(SUBSCRIBE, counter=counter, spr=spr))
+        receiver.append(instruction(WAIT, spr=spr))
+        for i in range(len(words)):
+            receiver.append(instruction(LOAD, reg=i + 1, addr=dst + 4 * i))
+        # At this PC the synchronous LOADs have committed, before reuse of R1..R4.
+        reads[len(receiver)] = (dst, len(words))
+
+    if not reads or max(len(sender), len(receiver)) >= 32:
+        raise ValueError(
+            "expected a non-empty program with space for HALT at a five-bit PC"
+        )
+    load_cycles = 1 + max(len(sender), len(receiver))
+    rows = [str(load_cycles)]
+    halt = instruction(HALT)
+    for a, b in zip_longest(sender + [halt], receiver + [halt], fillvalue=halt):
+        rows.append(f"{a} {b}")
+    result = subprocess.run(
+        [sim],
+        input="\n".join(rows) + "\n",
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    words = []
+    samples = result.stdout.splitlines()
+    if not samples:
+        raise ValueError("no state received from the simulator")
+    for row in samples:
+        pa, pb, *values = map(int, row.split())
+        source_counts, dest_counts, registers = values[:4], values[4:8], values[8:]
+        if pb in reads:
+            dst, size = reads.pop(pb)
+            for i in range(size):
+                words.append({"addr": dst + 4 * i, "value": registers[i]})
+    if (pa, pb) != (len(sender), len(receiver)):
+        raise ValueError("unexpected HALT address")
+    if reads or any(source_counts) or dest_counts != counts:
+        raise ValueError("incomplete readback or unexpected notification counts")
+    return {
+        "load_cycles": load_cycles,
+        "cycles": len(samples) - 1,
+        "pcs": [pa, pb],
+        "counts": [source_counts, dest_counts],
+        "words": words,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workload", type=Path)
-    parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--sim",
+        type=Path,
+        default=Path(__file__).resolve().parents[1]
+        / ".pycircuit_out/pto/node/wse-pair",
+    )
     args = parser.parse_args()
     try:
-        src = Path(__file__).resolve().parents[1]
         writes = copy_writes(json.loads(args.workload.read_text()))
-        kernel, bench = render((src / "kernel.py").read_text(), writes)
-        out = args.directory
-        out.mkdir(parents=True, exist_ok=True)
-        marker = out / ".wse-pto-replay"
-        if not marker.is_file() and any(out.iterdir()):
-            raise ValueError("choose a fresh output directory for System sources")
-        marker.touch()
-        shutil.copyfile(src / "node.py", out / "node.py")
-        (out / "kernel.py").write_text(kernel)
-        (out / "bench.py").write_text(bench)
-        (out / "CMakeLists.txt").write_text(
-            f"""cmake_minimum_required(VERSION 3.25)
-project(WseReplay LANGUAGES CXX)
-find_package(pycircuit CONFIG REQUIRED COMPONENTS Runtime)
-include("${{PYCIRCUIT_CMAKE_DIR}}/PycircuitExamples.cmake")
-pycircuit_add_example(wse_replay
-  PACKAGE wse
-  TOP wse.bench.Replay
-  ENTRY_SOURCE bench
-  CYCLES {CYCLES}
-  SOURCES kernel.py node.py bench.py)
-"""
-        )
-    except (KeyError, OSError, ValueError, TypeError, OverflowError) as exc:
+        print(json.dumps(run(writes, args.sim.resolve()), indent=2))
+    except (
+        KeyError,
+        IndexError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        subprocess.CalledProcessError,
+    ) as exc:
         parser.error(str(exc))
 
 

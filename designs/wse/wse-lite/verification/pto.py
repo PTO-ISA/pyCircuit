@@ -1,5 +1,6 @@
 """Check the typed import, driver compatibility and independent Node readback."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -102,40 +103,72 @@ def check_mesh(run_mesh):
         assert not expected
 
 
-# ndf: verifies=WSE-VER-002
+# ndf: verifies=WSE-VER-002,WSE-VER-003
 def check_node():
-    copy = json.loads((build / "workload.json").read_text())
-    first, store, second, last = copy["pes"][0]["instructions"]
+    sim = build / "node" / "wse-pair"
+
+    def identity():
+        return hashlib.sha256(sim.read_bytes()).hexdigest(), sim.stat().st_mtime_ns
+
+    original = identity()
+    print(f"wse-pair sha256={original[0]} mtime_ns={original[1]}")
+
+    def run(name, ir, placement, expected, counters):
+        workload = build / f"{name}.json"
+        (pe,) = compile_workload(ir, placement, workload)
+        raw = subprocess.check_output(
+            [sys.executable, pto / "replay.py", workload, "--sim", sim]
+        )
+        (build / f"{name}.result.json").write_bytes(raw)
+        result = json.loads(raw)
+        assert identity() == original, f"{name} changed the simulator"
+        assert 0 < result["cycles"] <= 80
+        assert result["counts"] == [[0, 0, 0, 0], counters]
+        assert [(w["addr"], w["value"]) for w in result["words"]] == expected
+        print(
+            f"PASS {name} load_cycles={result['load_cycles']} cycles={result['cycles']} "
+            f"pcs={result['pcs']} counts={result['counts']} words={len(expected)}"
+        )
+        return pe["instructions"]
+
+    # Independent FP32 bit patterns in SRAM readback order.
+    low = [(64, 0x3F800000), (68, 0xC0200000), (72, 0x40500000), (76, 0x40800000)]
+    high = [(80, 0x40A00000), (84, 0x40C00000), (88, 0x40E00000), (92, 0xC1000000)]
+    ir = pto / "copy.pto"
+    first, store, second, last = run(
+        "workload", ir, pto / "copy.json", low + high, [0, 2, 0, 0]
+    )
     assert first["outputs"] == store["inputs"]
     assert second["outputs"] == last["inputs"]
     assert first["outputs"] != second["outputs"]
-    # Independent FP32 bit patterns for copy.json. Inspect rising samples.
-    expected = [
-        0x3F800000,
-        0xC0200000,
-        0x40500000,
-        0x40800000,
-        0x40A00000,
-        0x40C00000,
-        0x40E00000,
-        0xC1000000,
+
+    # Keep the IR, change only call order and notification placement.
+    placement = json.loads((pto / "copy.json").read_text())
+    calls = placement["pes"][0]["instructions"]
+    calls.reverse()
+    calls[0]["args"][1]["notify"] = {"counter": 2, "spr": 0}
+    schedule = build / "rescheduled.placement.json"
+    schedule.write_text(json.dumps(placement))
+    run("rescheduled", ir, schedule, high + low, [0, 1, 1, 0])
+
+    # A different function keeps two 8-byte Tiles live and stores B before A.
+    args = [
+        {"addr": 0, "data": [1.0, -2.5]},
+        {"addr": 8, "data": [3.25, 4.0]},
+        {"addr": 128, "notify": {"counter": 3, "spr": 1}},
+        {"addr": 136, "notify": {"counter": 3, "spr": 1}},
     ]
-    seen = []
-    counts = []
-    path = build / "node/system-verification/serial.stdout"
-    for line in path.read_text().splitlines():
-        if not line.startswith("{"):
-            continue
-        event = json.loads(line)
-        if event.get("kind") != "log" or not int(event["evaluation_epoch"]) % 2:
-            continue
-        values = tuple(int(x["value"]) for x in event["values"])
-        if event["spec"]["event"] == "PTO word":
-            seen.append(values)
-        elif event["spec"]["event"] == "PTO complete":
-            counts.append(values)
-    assert counts == [(0, 2, 0, 0)]
-    assert seen == [(64 + 4 * i, value) for i, value in enumerate(expected)]
+    call = {"call": "copy_pair", "args": args}
+    pe = {"core_id": 0, "pe_id": 0, "instructions": [call]}
+    schedule = build / "paired.placement.json"
+    schedule.write_text(json.dumps({"pes": [pe]}))
+    expected = [
+        (128, 0x40500000),
+        (132, 0x40800000),
+        (136, 0x3F800000),
+        (140, 0xC0200000),
+    ]
+    run("paired", root / "verification/copy_pair.pto", schedule, expected, [0, 0, 0, 2])
 
 
 if __name__ == "__main__":
