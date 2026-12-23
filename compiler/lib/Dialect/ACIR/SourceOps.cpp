@@ -347,6 +347,36 @@ LogicalResult SourceModuleOp::verify() {
   return success();
 }
 
+LogicalResult StaticGetOp::verify() {
+  auto count = getIndices().size();
+  if (getKind() == "literal") {
+    if (!isa<BitsType>(getResult().getType()) || getValues().empty() ||
+        !getDrivers().empty() || count || !getSources().empty() ||
+        !llvm::all_of(getValues(), [](Attribute a) { return isa<MathIntAttr>(a); }))
+      return emitOpError("expected a nonempty vector of static integer literals");
+    return success();
+  }
+  if (!getValues().empty() || !count ||
+      llvm::any_of(getIndices(), [](int32_t i) { return i < 0; }))
+    return emitOpError("requires nonnegative construction indices");
+  if (getKind() == "extract") {
+    if (getDrivers().size() != 1 || !getSources().empty() ||
+        !isa<BitsType>(getDrivers().front().getType()) ||
+        !isa<BitsType>(getResult().getType()))
+      return emitOpError("expected one Bits operand and a Bits result");
+    return success();
+  }
+  if (getKind() != "select" || getSources().size() != count ||
+      llvm::any_of(getSources(), [&](int32_t s) {
+        return s < 0 || size_t(s) >= getDrivers().size();
+      }))
+    return emitOpError("invalid construction source map");
+  for (auto driver : getDrivers())
+    if (driver.getType() != getResult().getType())
+      return emitOpError("construction driver changes the hardware type");
+  return success();
+}
+
 LogicalResult SourceModuleOp::verifyRegions() {
   Block &body = getBody().front();
   if (body.empty() || !isa<SourceYieldOp>(body.back()))

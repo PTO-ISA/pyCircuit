@@ -162,8 +162,10 @@ add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
+add_acir_api_test(ACIRIndexedScheduleTests IndexedGraphTest.cpp IndexedScheduleTest.cpp)
+target_link_libraries(ACIRIndexedScheduleTests PRIVATE GFIRStructured)
 add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp
-    StaticExpressionTest.cpp)
+    StaticExpressionTest.cpp ConstructionTest.cpp)
 add_acir_api_test(ACIRSourceIdentifierTests SourceIdentifierTest.cpp SourceIdentifierOracleTest.cpp
   SourceIdentityContractsTest.cpp)
 target_link_libraries(ACIRSourceIdentifierTests PRIVATE Threads::Threads)
@@ -263,7 +265,7 @@ add_custom_target(check-pycircuit
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   DEPENDS pycircuit-opt pycircuit-emit pycircuit-source-unit pycircuit-link
     pycircuit-test-field-dependencies
-    ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
+    ACIRIndexedScheduleTests ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests
     ACIRSourceContractsTests ACIRTransactionEffectsTests

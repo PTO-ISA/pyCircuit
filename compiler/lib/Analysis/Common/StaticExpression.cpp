@@ -1,6 +1,6 @@
 #include "pycircuit/Analysis/Common/StaticExpression.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
-#include "Dialect/ACIR/SourceValueSemantics.h"
+#include "StaticScalar.h"
 #include "pycircuit/Dialect/ACIR/ACIRTypes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
@@ -262,8 +262,7 @@ private:
     bool needRight = demand;
     if (demand && info.evaluation != ValueEvaluation::Strict) {
       if (auto boolean = dyn_cast<BoolAttr>(*lhs)) {
-        if (boolean.getValue() ==
-            (info.evaluation == ValueEvaluation::OrShortCircuit))
+        if (shortCircuits(info.evaluation, boolean.getValue()))
           return *lhs;
       } else if (isa<StaticExprAttr>(*lhs)) {
         needRight = false;

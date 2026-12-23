@@ -306,6 +306,29 @@ if (node.kind() == "Subscript") {
         resolveSlice(node.child("slice"), base->getType(), ownerSymbol);
     if (failed(shape))
       return failure();
+    auto slice = node.child("slice");
+    if (auto lows = slice.child("lower") ? slice.child("lower").value.getAs<ArrayAttr>("construction_values") : ArrayAttr()) {
+      auto highs = slice.child("upper") ? slice.child("upper").value.getAs<ArrayAttr>("construction_values") : ArrayAttr();
+      if (!highs || highs.size() != lows.size())
+        return error() << "static construction requires fixed slice width";
+      SmallVector<int32_t> offsets;
+      uint64_t size = 0;
+      for (auto [a, c] : llvm::zip(lows, highs)) {
+        auto loc = node.location(b.getContext(), source.path);
+        auto low = analysis::ConstructionContext::integer(loc, a);
+        auto high = analysis::ConstructionContext::integer(loc, c);
+        if (failed(low) || failed(high) || *high <= *low || *low > INT32_MAX ||
+            (size && *high - *low != size))
+          return error() << "static construction requires fixed slice width";
+        offsets.push_back(*low);
+        size = *high - *low;
+      }
+      auto result = indexedValue(at, node.location(b.getContext(), source.path),
+                                 shape->type, "extract", {*base}, {}, offsets);
+      remember(result, std::nullopt);
+      fixedValues.insert(result);
+      return result;
+    }
     auto result =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsExtractOp::getOperationName(), {*base},

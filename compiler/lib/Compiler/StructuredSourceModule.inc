@@ -137,6 +137,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         fixedValues.insert(value);
     }
   }
+  // Declare all array reads before lowering pins. Producers can be later
+  // statements or another iteration of the same syntactic construction site.
+  if (decl.graph)
+    for (const auto &[key, read] : decl.graph->accesses) {
+      auto value = indexedValue(at, read.site.location(b.getContext(), source.path),
+                                read.type, "select", {}, {}, {});
+      moduleValues[read.name.getValue()] = value;
+      if (isa<ac::BitsType>(read.type))
+        fixedValues.insert(value);
+    }
   llvm::StringMap<StateOwner> states;
   llvm::StringMap<Value> stateHandles;
   llvm::StringMap<Instance *> instances;
@@ -4450,6 +4460,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       model.set("worker", symbol);
       module->setAttr("execution_model", model.getDictionary(b.getContext()));
     }
+  }
+  if (decl.graph && !decl.graph->roots.empty()) {
+#include "StructuredConstruction.inc"
   }
   createOp(at, decl.node.location(b.getContext(), source.path), "ac.source.yield",
            moduleOutputs, {}, {});

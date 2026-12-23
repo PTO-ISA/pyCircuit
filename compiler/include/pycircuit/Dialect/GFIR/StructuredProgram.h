@@ -9,6 +9,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include <compare>
 #include <optional>
+#include <memory>
 
 namespace acir::gfir {
 
@@ -310,7 +311,9 @@ struct StructuredClockedCall {
   std::optional<std::pair<unsigned, unsigned>> domainInputs;
 };
 
+struct ConstructionPlan;
 struct StructuredDefinition {
+  std::shared_ptr<const ConstructionPlan> construction;
   bool explicitDomains = false;
   bool fourStateAvailability = false;
   ModuleOp module;

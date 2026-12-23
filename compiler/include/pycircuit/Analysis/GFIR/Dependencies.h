@@ -2,6 +2,7 @@
 #ifndef PYCIRCUIT_ANALYSIS_GFIR_DEPENDENCIES_H
 #define PYCIRCUIT_ANALYSIS_GFIR_DEPENDENCIES_H
 
+#include "pycircuit/Analysis/GFIR/IndexedSchedule.h"
 #include "pycircuit/Analysis/GFIR/Queues.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
@@ -33,7 +34,11 @@ struct ProgramDependencies {
   llvm::DenseMap<mlir::Value, llvm::SmallVector<unsigned, 2>> projections;
   /// External observations and raw handshakes are sinks even without a Rule.
   std::vector<unsigned> sinks;
-  /// One producer-before-consumer order, including transfers across instances.
+  /// For a construction, each node represents one operation in a domain.
+  /// order is then a projection of the schedule bodies (not an execution
+  /// order over fully expanded instances). Recurrences require the axes.
+  std::optional<IndexedGraph> indexedGraph;
+  IndexedSchedule indexedSchedule;
   std::vector<unsigned> order;
 };
 
@@ -41,7 +46,9 @@ struct ProgramDependencies {
 /// the representative node, owner[i] is a locality hint, never a constraint.
 mlir::FailureOr<std::vector<unsigned>>
 orderMaterializations(const StructuredProgram &program, llvm::ArrayRef<unsigned> group,
-                      llvm::ArrayRef<unsigned> owner);
+                      llvm::ArrayRef<unsigned> owner,
+                      IndexedGraph *indexedGraph = nullptr,
+                      IndexedSchedule *indexedSchedule = nullptr);
 
 /// Optional transitive projection for the human-readable schedule report.
 mlir::FailureOr<std::vector<QueueDependency>>

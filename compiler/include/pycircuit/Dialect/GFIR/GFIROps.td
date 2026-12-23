@@ -37,6 +37,27 @@ def GFIR_ModuleOp : GFIR_Op<"module", [
   let hasRegionVerifier = 1;
 }
 
+// The graph region owns construction order. Bindings capture typed hardware
+// templates in the enclosing graph (including forward references). Integer
+// locals are carried by name; hardware data cannot drive these regions.
+def GFIR_StaticForOp : GFIR_Op<"static_for",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins StrAttr:$index, I64Attr:$count, ArrayAttr:$iter_args);
+  let regions = (region AnyRegion:$body);
+}
+def GFIR_StaticIfOp : GFIR_Op<"static_if",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins ArrayAttr:$condition);
+  let regions = (region AnyRegion:$thenBody, AnyRegion:$elseBody);
+}
+def GFIR_StaticBindOp : GFIR_Op<"static_bind"> {
+  let arguments = (ins Variadic<AnyType>:$templates, DenseI32ArrayAttr:$active,
+                       ArrayAttr:$targets, ArrayAttr:$expression);
+}
+def GFIR_StaticYieldOp : GFIR_Op<"static_yield"> {
+  let arguments = (ins ArrayAttr:$names);
+}
+
 def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
   let summary = "Declare a static child module instance";
   let description = [{

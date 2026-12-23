@@ -5,6 +5,7 @@
 #include "Dialect/GFIR/StructuredClocked.h"
 #include "Dialect/GFIR/StructuredVerification.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
+#include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "pycircuit/Transforms/GFIR/ReuseReads.h"
 #include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
@@ -732,7 +733,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
            (!reset || reset == body->getArgument(pins->second.second));
   };
   for (Operation &op : *body) {
-    if (isa<InstanceOp, ClockSourceOp>(op) ||
+    if (isa<InstanceOp, ClockSourceOp, StaticForOp, ac::StaticGetOp>(op) ||
         (clocked && isa<VarOp, MethodOp, RuleOp, ReadOp>(op)))
       continue;
     if (clocked && isa<ResultOp>(op)) {
@@ -2508,6 +2509,11 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         if (dependency.output.port == result && dependency.output.path == endpoint.path)
           for (const ac::PortEndpoint &input : dependency.inputs)
             edges.push_back({memory.getInputs()[input.port], input.path});
+    } else if (auto get = dyn_cast_or_null<ac::StaticGetOp>(op)) {
+      // A shifted array edge belongs to the indexed dependency graph. A
+      // scalar definition order cannot decide its direction or legality.
+      if (get.getKind() == "extract")
+        edges.push_back({get.getDrivers().front(), {}});
     } else if (auto clock = dyn_cast_or_null<ClockSourceOp>(op)) {
       edges.push_back({clock.getInput(), {}});
     } else if (op && !isa<RegisterOp, AsyncRegOp, AsyncFifoOp>(op)) {
@@ -2647,6 +2653,25 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
     }
     for (unsigned input : preparationInputs.set_bits())
       definition.preparationInputs.push_back(input);
+  }
+  if (llvm::any_of(body, [](Operation &op) {
+        return isa<StaticForOp, StaticIfOp, StaticBindOp, StaticYieldOp, ac::StaticGetOp>(op);
+      })) {
+    auto construction = bindConstruction(module);
+    if (failed(construction))
+      return failure();
+    definition.construction = std::make_shared<ConstructionPlan>(std::move(*construction));
+  }
+  for (auto &wire : definition.wires) {
+    auto get = wire.endpoint.value.getDefiningOp<ac::StaticGetOp>();
+    if (!get || get.getKind() != "select")
+      continue;
+    for (Value driver : get.getDrivers()) {
+      auto dep = findWire(definition, {driver, wire.endpoint.path}, get);
+      if (failed(dep))
+        return failure();
+      wire.dependencies.push_back(*dep);
+    }
   }
   return definition;
 }

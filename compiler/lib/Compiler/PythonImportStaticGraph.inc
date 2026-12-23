@@ -23,7 +23,14 @@ class Importer::StaticGraphBuilder {
   llvm::StringMap<StringAttr> indices, integers;
   SmallVector<DictionaryAttr, 2> frames;
   llvm::DenseMap<DictionaryAttr, uint64_t> loopNodes, trips;
-  std::optional<ac::HardwareAnalysis> hardware;
+  std::optional<analysis::ConstructionQueries> hardware;
+  analysis::ConstructionContext construction;
+  llvm::DenseMap<DictionaryAttr, SmallVector<Attribute>> constants;
+  llvm::DenseMap<DictionaryAttr, StringAttr> destinations;
+  llvm::StringMap<ac::MathIntAttr> environment;
+  llvm::DenseMap<DictionaryAttr, ac::MathIntAttr> literals;
+  SmallVector<unsigned> axes;
+  bool compact = false;
 
   InFlightDiagnostic error(const AstNode &site) {
     return mlir::emitError(site.location(b.getContext(), imp.source.path));
@@ -51,8 +58,8 @@ class Importer::StaticGraphBuilder {
     // The package is immutable during construction. Build its symbol index
     // lazily, once for all the loops and slots in this Module.
     if (!hardware)
-      hardware.emplace(*imp.body);
-    auto raw = hardware->tryEvaluateStatic(*expr, {}, imp.body->getOperation());
+      hardware.emplace(*imp.body->getBody());
+    auto raw = hardware->resolveStatic(*expr, {}, imp.body->getOperation());
     if (failed(raw))
       return failure();
     auto value = dyn_cast<ac::MathIntAttr>(raw->value);
@@ -172,6 +179,31 @@ class Importer::StaticGraphBuilder {
                              bool index = false) {
     if (node.kind() == "FunctionDef" || node.kind() == "ClassDef")
       return node;
+    if (compact) {
+      if (auto id = destinations.lookup(node.value))
+        return asName(node, id);
+      auto access = decl.graph->accesses.find(node.value);
+      if (access != decl.graph->accesses.end())
+        return asName(node, access->second.name);
+      auto found = constants.find(node.value);
+      if (found != constants.end()) {
+        auto &laneValues = found->second;
+        auto maximum = cast<ac::MathIntAttr>(laneValues.front());
+        for (auto v : laneValues) {
+          auto n = cast<ac::MathIntAttr>(v);
+          if (llvm::APSInt::compareValues(llvm::APSInt(n.getCanonicalValue()),
+                                         llvm::APSInt(maximum.getCanonicalValue())) > 0)
+            maximum = n;
+        }
+        auto item = asInteger(node, b.getStringAttr(maximum.getCanonicalValue()));
+        if (!llvm::all_equal(laneValues)) {
+          NamedAttrList fields(item.value);
+          fields.set("construction_values", b.getArrayAttr(laneValues));
+          item.value = fields.getDictionary(b.getContext());
+        }
+        return item;
+      }
+    }
     if (node.kind() == "Subscript" && node.child("value").kind() == "Name") {
       auto found = arrays.find(node.child("value").string("id"));
       if (found != arrays.end())
@@ -336,8 +368,8 @@ class Importer::StaticGraphBuilder {
         return bit.getValue();
     if (node.kind() != "Compare" || node.array("ops").size() != 1)
       return error(node) << "static construction requires a closed Boolean condition";
-    auto lhs = integer(node.child("left"));
-    auto rhs = integer(node.item("comparators", 0));
+    auto lhs = compact ? scalar(node.child("left")) : integer(node.child("left"));
+    auto rhs = compact ? scalar(node.item("comparators", 0)) : integer(node.item("comparators", 0));
     if (failed(lhs) || failed(rhs))
       return failure();
     int order = llvm::APSInt::compareValues(llvm::APSInt(lhs->getCanonicalValue()),
@@ -457,6 +489,8 @@ class Importer::StaticGraphBuilder {
     }
     return success();
   }
+
+#include "PythonImportConstruction.inc"
 
   // Update aliases only after the RHS was rewritten. This preserves both
   // x = Child(x) and link = link + 1 across iterations and branch boundaries.
@@ -634,6 +668,8 @@ public:
       return success();
 
     decl.graph.emplace();
+    if (!expansions.empty() && std::getenv("PYC_STATIC_CONSTRUCTION"))
+      return construct(expansions);
     for (position = 0; position < size; ++position) {
       auto stmt = decl.node.item("body", position);
       if (stmt.kind() == "Assign" && arrayCall(stmt.child("value")))

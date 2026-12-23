@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Analysis/GFIR/DependencyAnalysis.h"
+#include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/STLExtras.h"
@@ -54,6 +55,7 @@ class Builder {
                               SmallVectorImpl<unsigned> &inputs);
   LogicalResult roots();
   LogicalResult expand(unsigned id);
+  LogicalResult indexConstruction(const ConstructionPlan &construction);
   LogicalResult sort();
   LogicalResult cycle(ArrayRef<unsigned> pending);
 
@@ -320,7 +322,92 @@ static bool linearize(const ProgramDependencies &graph, ArrayRef<unsigned> group
   return order.size() == count;
 }
 
+static LogicalResult scheduleSites(RootOp root, const IndexedGraph &indexed,
+                                   IndexedSchedule &schedule,
+                                   std::vector<unsigned> &order) {
+  std::string error;
+  if (!scheduleIndexed(indexed, schedule, error))
+    return root.emitOpError() << error;
+  for (auto &group : schedule.groups)
+    llvm::append_range(order, group.body);
+  return success();
+}
+
+// Ownership is breadth-first. The entire subtree of a constructed instance
+// runs once for each selected coordinate of that declaration. Root graph
+// operations instead have their own domains, including the Queue queries.
+LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
+  std::vector<const ConstructionDomain *> inherited(hierarchy.occurrences.size());
+  for (auto [owner, instance] : llvm::enumerate(hierarchy.occurrences)) {
+    if (!instance.parent)
+      continue;
+    auto parent = *instance.parent;
+    inherited[owner] = hierarchy.occurrences[parent].parent
+        ? inherited[parent] : construction.domain(instance.declaration);
+  }
+  auto &indexed = graph.indexedGraph.emplace();
+  indexed.nodes.reserve(graph.nodes.size());
+  for (auto [id, node] : llvm::enumerate(graph.nodes)) {
+    auto *site = inherited[node.owner];
+    std::string name = hierarchy.describe("root", node.owner);
+    if (node.field) {
+      auto &def = definition(node.owner);
+      auto *op = def.wires[*node.field].endpoint.value.getDefiningOp();
+      if (!hierarchy.occurrences[node.owner].parent)
+        site = construction.domain(op);
+      name += ".field[" + std::to_string(*node.field) + "]";
+    } else {
+      name += "." + SymbolTable::getSymbolName(txs[id].rule).str();
+    }
+    if (site) {
+      if (failed(budget.debit(site->active.size(), definition(node.owner).module)))
+        return failure();
+      indexed.addNode(site->extents, std::move(name), site->active);
+    } else {
+      indexed.addNode({}, std::move(name));
+    }
+  }
+
+  // Preserve every original field dependency. Only a select changes the
+  // coordinate: dense lane numbers in the binding are relative to the
+  // selected producer and to the consumer, not to a shared storage array.
+  for (auto [id, node] : llvm::enumerate(graph.nodes)) {
+    auto &def = definition(node.owner);
+    ac::StaticGetOp get;
+    if (node.field)
+      get = def.wires[*node.field].endpoint.value.getDefiningOp<ac::StaticGetOp>();
+    if (!get || get.getKind() != "select") {
+      for (unsigned input : node.inputs)
+        indexed.addEdge(input, id);
+      continue;
+    }
+    auto &target = indexed.nodes[id].active;
+    if (get.getSources().size() != (target.empty() ? 1 : target.size()))
+      return get.emitOpError("coordinate count differs from the consumer domain");
+    unsigned ordinal = *node.field - def.valueWires.at(get.getResult()).front();
+    for (auto [lane, source] : llvm::enumerate(get.getSources())) {
+      auto &leaves = def.valueWires.at(get.getDrivers()[source]);
+      if (ordinal >= leaves.size())
+        return get.emitOpError("missing selected driver field");
+      auto it = fields.find({node.owner, leaves[ordinal]});
+      if (it == fields.end())
+        return get.emitOpError("missing selected driver dependency");
+      auto &origin = indexed.nodes[it->second].active;
+      unsigned index = get.getIndices()[lane];
+      if (index >= (origin.empty() ? 1 : origin.size()))
+        return get.emitOpError("driver lane outside construction domain at lane ")
+               << lane << ": " << index;
+      indexed.addMapping(it->second, id, origin.empty() ? 0 : origin[index],
+                         target.empty() ? 0 : target[lane]);
+    }
+  }
+  return scheduleSites(program.root, indexed, graph.indexedSchedule, graph.order);
+}
+
 LogicalResult Builder::sort() {
+  auto &root = program.definitions[program.rootIndex];
+  if (root.construction)
+    return indexConstruction(*root.construction);
   std::vector<unsigned> pending;
   std::vector<unsigned> owner;
   for (auto &node : graph.nodes) {
@@ -382,7 +469,8 @@ LogicalResult analyzeDependencies(StructuredProgram &program, Budget &budget,
 
 FailureOr<std::vector<unsigned>>
 orderMaterializations(const StructuredProgram &program, ArrayRef<unsigned> group,
-                      ArrayRef<unsigned> owner) {
+                      ArrayRef<unsigned> owner, IndexedGraph *indexedGraph,
+                      IndexedSchedule *indexedSchedule) {
   const auto &graph = *program.dependencies;
   RootOp root = program.root;
   if (group.size() != graph.nodes.size() || owner.size() != graph.nodes.size())
@@ -393,6 +481,40 @@ orderMaterializations(const StructuredProgram &program, ArrayRef<unsigned> group
                       graph.nodes[i].owner != graph.nodes[rep].owner)))
       return root.emitOpError("invalid field materialization group");
   std::vector<unsigned> order, pending;
+  if (graph.indexedGraph) {
+    // Keep the representative's original ID. Non-representative fields
+    // have no domain of their own, but contribute ALL their indexed edges.
+    IndexedGraph physical;
+    const auto &logical = *graph.indexedGraph;
+    physical.nodes.reserve(group.size());
+    for (auto [id, rep] : llvm::enumerate(group)) {
+      const auto &node = logical.nodes[id];
+      if (id == rep) {
+        physical.nodes.push_back(node);
+      } else {
+        if (node.extents != logical.nodes[rep].extents ||
+            node.active != logical.nodes[rep].active)
+          return root.emitOpError("cannot materialize fields from different domains");
+        physical.addNode({0});
+      }
+    }
+    for (auto &edge : logical.edges) {
+      unsigned from = group[edge.from], to = group[edge.to];
+      if (edge.coordinates.empty())
+        physical.addEdge(from, to, edge.offset);
+      else
+        for (auto [p, c] : edge.coordinates)
+          physical.addMapping(from, to, p, c);
+    }
+    IndexedSchedule schedule;
+    if (failed(scheduleSites(root, physical, schedule, order)))
+      return failure();
+    if (indexedGraph)
+      *indexedGraph = std::move(physical);
+    if (indexedSchedule)
+      *indexedSchedule = std::move(schedule);
+    return order;
+  }
   if (!linearize(graph, group, owner, order, pending))
     return root.emitOpError("materializing fields together would introduce a same-cycle dependency cycle");
   return order;

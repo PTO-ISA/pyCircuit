@@ -16,6 +16,37 @@ class ACIR_SourceOp<string mnemonic, list<Trait> traits = []>
 // operation this vocabulary mirrors the GFIR package; the link
 // swaps each op one-to-one and never rewrites bodies.
 
+// The graph region owns construction order. Bindings capture typed hardware
+// templates in the enclosing graph (including forward references). Integer
+// locals are carried by name; hardware data cannot drive these regions.
+def ACIR_SourceStaticForOp : ACIR_SourceOp<"static_for",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins StrAttr:$index, I64Attr:$count, ArrayAttr:$iter_args);
+  let regions = (region AnyRegion:$body);
+}
+def ACIR_SourceStaticIfOp : ACIR_SourceOp<"static_if",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins ArrayAttr:$condition);
+  let regions = (region AnyRegion:$thenBody, AnyRegion:$elseBody);
+}
+def ACIR_SourceStaticBindOp : ACIR_SourceOp<"static_bind"> {
+  let arguments = (ins Variadic<AnyType>:$templates, DenseI32ArrayAttr:$active,
+                       ArrayAttr:$targets, ArrayAttr:$expression);
+}
+def ACIR_SourceStaticYieldOp : ACIR_SourceOp<"static_yield"> {
+  let arguments = (ins ArrayAttr:$names);
+}
+// An indexed wire endpoint, integer literal or fixed-width extract.
+// Selector tables are in dense consumer order. Each selected producer is
+// addressed by its own dense lane, independent of scheduling direction.
+def ACIR_StaticGetOp : ACIR_Op<"static.get", [Pure]> {
+  let arguments = (ins Variadic<AnyType>:$drivers, StrAttr:$kind,
+                       DenseI32ArrayAttr:$sources, DenseI32ArrayAttr:$indices,
+                       ArrayAttr:$values);
+  let results = (outs AnyType:$result);
+  let hasVerifier = 1;
+}
+
 def ACIR_SourceModuleOp : ACIR_SourceOp<"module", [
     Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {

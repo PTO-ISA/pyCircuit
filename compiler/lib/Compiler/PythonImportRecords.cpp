@@ -1,4 +1,6 @@
 #include "PythonImportRecords.h"
+#include "pycircuit/Analysis/Common/Construction.h"
+#include <cstdlib>
 #include "ExecutionProjection.h"
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
@@ -78,6 +80,27 @@ struct StaticModuleGraph {
   SmallVector<Statement, 0> statements;
   llvm::StringMap<Type> elementTypes;
   ArrayAttr loops;
+  struct Driver {
+    StringAttr name;
+    int32_t lane;
+  };
+  struct Access {
+    AstNode site;
+    Type type;
+    StringAttr name;
+    SmallVector<std::pair<StringAttr, uint64_t>> keys;
+  };
+  struct Site {
+    SmallVector<int32_t> active;
+    SmallVector<StringAttr> outputs;
+    ArrayAttr expression, targets, carry;
+    uint64_t count = 0;
+    bool integer = false;
+  };
+  llvm::DenseMap<DictionaryAttr, Site> sites;
+  llvm::DenseMap<std::pair<StringAttr, uint64_t>, Driver> drivers;
+  llvm::MapVector<DictionaryAttr, Access> accesses;
+  SmallVector<AstNode, 1> roots;
 };
 struct ModuleDecl {
   AstNode node;
@@ -520,6 +543,16 @@ private:
                llvm::StringMap<SmallVector<Value>> *captures = nullptr);
   LogicalResult scanModules();
   class StaticGraphBuilder;
+  Value indexedValue(OpBuilder &at, Location loc, Type type, StringRef kind,
+                     ValueRange inputs, ArrayRef<int32_t> sources,
+                     ArrayRef<int32_t> indices, ArrayAttr data = {}) {
+    return createOp(at, loc, "ac.static.get", inputs, {type},
+                    {at.getNamedAttr("kind", at.getStringAttr(kind)),
+                     at.getNamedAttr("indices", at.getDenseI32ArrayAttr(indices)),
+                     at.getNamedAttr("sources", at.getDenseI32ArrayAttr(sources)),
+                     at.getNamedAttr("values", data ? data : at.getArrayAttr({}))})
+        ->getResult(0);
+  }
   LogicalResult prepareStaticGraphs();
   LogicalResult scanSourceCallables();
   LogicalResult scanStaticInstanceReferences();
@@ -3451,6 +3484,18 @@ FailureOr<Value> Importer::expression(
           ac::MathIntAttr::get(at.getContext(), encoded), node, ownerSymbol);
     } else if (known) {
       payload = ac::MathIntAttr::get(at.getContext(), *known);
+    }
+    if (auto lanes = node.value.getAs<ArrayAttr>("construction_values")) {
+      Value value = indexedValue(at, node.location(b.getContext(), source.path),
+                                 type, "literal", {}, {}, {}, lanes);
+      auto hi = llvm::APSInt(cast<ac::MathIntAttr>(payload).getCanonicalValue());
+      if (hi.isNegative())
+        return error() << "negative construction literal requires a fixed unsigned representation";
+      auto upper = hi.zext(hi.getBitWidth() + 2);
+      ++upper;
+      remember(value, ValueKind::Integer, IntegerInterval{
+          llvm::APSInt::getUnsigned(0), llvm::APSInt(upper, false)});
+      return value;
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
