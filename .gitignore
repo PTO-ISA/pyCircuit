@@ -98,6 +98,9 @@ docs/_build/
 # PyBuilder
 .pybuilder/
 target/
+# The emitter backends live in a source directory of that name. On a
+# case-insensitive checkout the rule above would hide it from git.
+!compiler/lib/Target/
 
 # Jupyter Notebook
 .ipynb_checkpoints

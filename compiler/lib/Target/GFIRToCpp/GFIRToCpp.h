@@ -1,0 +1,27 @@
+#ifndef PYCIRCUIT_TARGET_GFIRTOCPP_GFIRTOCPP_H
+#define PYCIRCUIT_TARGET_GFIRTOCPP_GFIRTOCPP_H
+
+#include "Target/Common/EmitResult.h"
+#include "llvm/Support/JSON.h"
+#include "mlir/Support/LogicalResult.h"
+
+#include <string>
+
+namespace acir::gfir_to_cpp {
+
+// The project in the JSON layout the Python reader unpacks: the fields every
+// output reports, then the behavioral ones (layout, root_cpp_name, the
+// support, system and driver files) and the module files grouped by source.
+mlir::FailureOr<llvm::json::Object>
+buildGFIRCppJson(const acir::target::EmitResult &result);
+
+// The same project as one translation unit: the support header, the module
+// headers, the system header, the module implementations and the system
+// implementation, each kind with the definitions a module instantiates
+// first. The driver stays a file of its own.
+mlir::FailureOr<std::string>
+renderGFIRCppSource(const acir::target::EmitResult &result);
+
+} // namespace acir::gfir_to_cpp
+
+#endif

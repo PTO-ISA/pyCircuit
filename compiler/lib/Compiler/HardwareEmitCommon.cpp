@@ -2,6 +2,7 @@
 #include "../Dialect/ACIR/HardwareSourceChecks.h"
 #include "FinalCppNames.h"
 #include "HardwareEmitCommon.h"
+#include "Target/Common/Metadata.h"
 #include "mlir/IR/Builders.h"
 #include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "llvm/ADT/APSInt.h"
@@ -1612,7 +1613,11 @@ rootControlSource(HardwareEmitContext &context, Value value, uint64_t owner,
     memo.try_emplace(key, *computed);
   return computed;
 }
-FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site);
+// The conversion lives in Target/Common; the local name stays for the callers
+// that read the value instead of its text.
+FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site) {
+  return acir::target::emissionMetadataValue(value, site);
+}
 
 FailureOr<llvm::json::Array>
 domainEndpointMetadata(HardwareEmitContext &context,
@@ -2461,42 +2466,6 @@ observationEmissionPlan(HardwareEmitContext &context) {
   return buildObservationPlan(context);
 }
 namespace {
-FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site) {
-  if (auto item = dyn_cast<StringAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<FlatSymbolRefAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<BoolAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<IntegerAttr>(value)) {
-    if (item.getValue().getActiveBits() > 64)
-      return site->emitOpError() << "emission metadata integer exceeds u64";
-    return llvm::json::Value(item.getValue().getZExtValue());
-  }
-  if (auto item = dyn_cast<ac::MathIntAttr>(value))
-    return llvm::json::Value(item.getCanonicalValue());
-  if (auto items = dyn_cast<ArrayAttr>(value)) {
-    llvm::json::Array result;
-    for (Attribute item : items) {
-      auto converted = metadataValue(item, site);
-      if (failed(converted))
-        return failure();
-      result.push_back(std::move(*converted));
-    }
-    return llvm::json::Value(std::move(result));
-  }
-  if (auto items = dyn_cast<DictionaryAttr>(value)) {
-    llvm::json::Object result;
-    for (auto item : items) {
-      auto converted = metadataValue(item.getValue(), site);
-      if (failed(converted))
-        return failure();
-      result[item.getName().strref()] = std::move(*converted);
-    }
-    return llvm::json::Value(std::move(result));
-  }
-  return site->emitOpError() << "unsupported emission metadata attribute";
-}
 std::string cppMetadataString(StringRef value) {
   std::string text;
   llvm::raw_string_ostream out(text);
@@ -2507,13 +2476,7 @@ std::string cppMetadataString(StringRef value) {
 }
 } // namespace
 FailureOr<std::string> emissionMetadataJson(Attribute value, Operation *site) {
-  auto converted = metadataValue(value, site);
-  if (failed(converted))
-    return failure();
-  std::string text;
-  llvm::raw_string_ostream out(text);
-  out << *converted;
-  return text;
+  return acir::target::emissionMetadataJson(value, site);
 }
 static FailureOr<std::string>
 observationSiteMetadataJson(DictionaryAttr identity, Operation *site) {
