@@ -168,6 +168,20 @@ def GFIR_ReadOp : GFIR_Op<"read", [
   let hasVerifier = 1;
 }
 
+def GFIR_StructUpdateOp : GFIR_Op<"struct.update", [Pure]> {
+  let summary = "Return a Struct value with one field path replaced";
+  let description = [{
+    A pure ordered-body expression in a hierarchy package. Unchanged
+    leaves retain their exact input values. This is not a state write.
+  }];
+  let arguments = (ins ACIR_StructType:$record, AnyType:$value,
+                       StrArrayAttr:$fields);
+  let results = (outs ACIR_StructType:$result);
+  let assemblyFormat =
+      "$record $fields `,` $value attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def GFIR_WriteOp : GFIR_Op<"write", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Update a transaction candidate, nested field or indexed row";

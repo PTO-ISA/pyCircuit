@@ -11,7 +11,9 @@ target_sources(ACIRCodegen PRIVATE
   Emit/EmitScheduled.cpp
   Emit/EmitComputation.cpp
   Emit/EmitRegion.cpp
+  Emit/EmitHistory.cpp
   Emit/EmitValues.cpp
+  Emit/EmitTables.cpp
   Emit/EmitPorts.cpp
   Emit/EmitSystem.cpp
   Emit/EmitBundle.cpp

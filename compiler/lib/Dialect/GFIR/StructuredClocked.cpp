@@ -180,7 +180,8 @@ LogicalResult ClockedAnalyzer::collect() {
   llvm::StringMap<unsigned> ruleIndices;
   for (Operation &op : module.getBody().front()) {
     if (auto var = dyn_cast<VarOp>(op)) {
-      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint"})) ||
+      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint",
+                                        "gfir.table_kind", "gfir.table_pattern"})) ||
           failed(verifyValueType(hardware, var.getInitial().getType(), var, /*maxTableRank=*/1)) ||
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
@@ -597,6 +598,17 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
         return ordinal.emitOpError("Bits width cannot represent every range ordinal");
     } else if (auto read = dyn_cast<ReadOp>(op)) {
       if (failed(bindState(read, read.getStateAttr(), read.getValue(), {}, &uses, false)))
+        return failure();
+    } else if (auto update = dyn_cast<StructUpdateOp>(op)) {
+      if (failed(verifyAttributes(update, {"fields"})))
+        return failure();
+      auto path = describeStateFields(hardware, budget, update.getRecord().getType(),
+                                      update.getFields(), update);
+      if (failed(path))
+        return failure();
+      if (!ac::areEquivalentHardwareTypes(path->types.back(), update.getValue().getType()))
+        return update.emitOpError("replacement type does not match the selected field");
+      if (failed(verifyValueType(hardware, update.getResult().getType(), update)))
         return failure();
     } else if (auto write = dyn_cast<WriteOp>(op)) {
       if (failed(bindState(write, write.getStateAttr(), write.getValue(),

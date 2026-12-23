@@ -584,6 +584,24 @@ void ReadOp::getEffects(
                        ac::SourceStateResource::get());
 }
 
+LogicalResult StructUpdateOp::verify() {
+  auto *owner = (*this)->getParentOp();
+  while (isa_and_nonnull<IfOp, LoopOp>(owner))
+    owner = owner->getParentOp();
+  auto package = (*this)->getParentOfType<mlir::ModuleOp>();
+  if (!package || !package->hasAttr("gfir.hierarchy") ||
+      !isa_and_nonnull<RuleOp, MethodOp>(owner))
+    return emitOpError("requires an ordered hierarchy Rule or Method body");
+  if (getResult().getType() != getRecord().getType())
+    return emitOpError("result must retain its record type");
+  if (getFields().empty() || llvm::any_of(getFields(), [](Attribute field) {
+        return cast<StringAttr>(field).getValue().empty();
+      }))
+    return emitOpError("field path must contain nonempty names");
+  // The closed package resolves every nominal field and its payload type.
+  return success();
+}
+
 ParseResult WriteOp::parse(OpAsmParser &parser, OperationState &result) {
   FlatSymbolRefAttr state;
   OpAsmParser::UnresolvedOperand value, index;

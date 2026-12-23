@@ -6,5 +6,6 @@ target_sources(GFIRStructured PRIVATE
   GFIR/DependencyAnalysis.cpp
   GFIR/TransactionAnalysis.cpp
   GFIR/QueueAnalysis.cpp
+  GFIR/TableAnalysis.cpp
   GFIR/TransactionPrinter.cpp
 )

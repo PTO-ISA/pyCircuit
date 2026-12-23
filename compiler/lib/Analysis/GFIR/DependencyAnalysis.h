@@ -7,6 +7,7 @@
 
 namespace acir::gfir {
 mlir::LogicalResult analyzeDependencies(StructuredProgram &program,
-                                       ac::detail::SourceCheckBudget &budget);
+                                       ac::detail::SourceCheckBudget &budget,
+                                       TableDemand demand);
 }
 #endif

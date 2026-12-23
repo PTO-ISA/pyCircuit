@@ -12,7 +12,7 @@ emitGFIRToCpp(mlir::ModuleOp package) {
   if (!package->hasAttr("gfir.hierarchy"))
     return package.emitOpError(
         "behavioral C++ requires GFIR linked with --preserve-hierarchy");
-  auto program = acir::gfir::analyzeProgram(package);
+  auto program = acir::gfir::analyzeProgram(package, gfir::TableDemand::WholeRows);
   if (mlir::failed(program))
     return mlir::failure();
   if (!program->hierarchy || !program->transactions || !program->dependencies)

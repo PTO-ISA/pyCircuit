@@ -258,8 +258,44 @@ FailureOr<Value> selectStructuredValue(ac::HardwareAnalysis &hardware,
   return site.emitOpError("unsupported conditional value result type ") << type;
 }
 
+// Never turn a replacement assembled from a different SSA version into
+// a patch of the current record. Unchanged fields would come from the
+// wrong object, even if both get chains happen to name the same fields.
+static bool projects(Value source, Value record, ArrayAttr path) {
+  for (Attribute field : llvm::reverse(path)) {
+    auto get = source.getDefiningOp<ac::StructGetOp>();
+    if (!get || get.getFieldAttr() != field)
+      return false;
+    source = get.getValue();
+  }
+  return source == record;
+}
+
+static bool orderedBody(Operation *op) {
+  auto *owner = op->getParentOp();
+  while (isa_and_nonnull<gfir::IfOp, gfir::LoopOp>(owner))
+    owner = owner->getParentOp();
+  return isa_and_nonnull<gfir::RuleOp, gfir::MethodOp>(owner);
+}
+
+static Value preserveUpdate(ac::SourceStructSetOp op, OpBuilder &builder) {
+  ArrayAttr path = op.getFields();
+  Value value = op.getValue();
+  if (auto inner = value.getDefiningOp<gfir::StructUpdateOp>();
+      inner && projects(inner.getRecord(), op.getRecord(), path)) {
+    SmallVector<Attribute> joined(path.begin(), path.end());
+    llvm::append_range(joined, inner.getFields());
+    path = builder.getArrayAttr(joined);
+    value = inner.getValue();
+  }
+  return make(builder, op.getLoc(), gfir::StructUpdateOp::getOperationName(),
+              {op.getRecord(), value}, {op.getResult().getType()},
+              {builder.getNamedAttr("fields", path)})->getResult(0);
+}
+
 LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
   ac::HardwareAnalysis hardware(package);
+  const bool hierarchy = package->hasAttr("gfir.hierarchy");
   SmallVector<Operation *> updates;
   package.walk([&](Operation *op) {
     if (isa<ac::SourceStructSetOp, ac::SourceTableSetOp>(op))
@@ -268,15 +304,32 @@ LogicalResult lowerStructuredValueUpdates(ModuleOp package) {
   for (Operation *op : updates) {
     OpBuilder builder(op);
     FailureOr<Value> replacement = failure();
-    if (auto update = dyn_cast<ac::SourceStructSetOp>(op))
-      replacement = replaceField(hardware, op, builder, update.getRecord(),
-                                 update.getValue(), update.getFields().getValue());
-    else
+    Value nested;
+    if (auto update = dyn_cast<ac::SourceStructSetOp>(op)) {
+      // Graph expressions, Table row regions and closed hardware packages
+      // retain the established field-wise lowering and dependency rules.
+      if (hierarchy && orderedBody(op)) {
+        nested = update.getValue();
+        replacement = preserveUpdate(update, builder);
+      } else {
+        replacement = replaceField(hardware, op, builder, update.getRecord(),
+                                   update.getValue(), update.getFields().getValue());
+      }
+    } else {
       replacement = replaceTableRow(hardware, cast<ac::SourceTableSetOp>(op), builder);
+    }
     if (failed(replacement))
       return failure();
     op->getResult(0).replaceAllUsesWith(*replacement);
     op->erase();
+    // A shared intermediate is still a live independent SSA version.
+    while (nested && nested.use_empty()) {
+      auto *dead = nested.getDefiningOp();
+      if (!isa_and_nonnull<gfir::StructUpdateOp, ac::StructGetOp>(dead))
+        break;
+      nested = dead->getOperand(0);
+      dead->erase();
+    }
   }
   return success();
 }

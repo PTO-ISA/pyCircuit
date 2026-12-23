@@ -12,8 +12,8 @@ namespace acir::gfir_to_cpp {
 
 namespace {
 // A pure value whose inputs are total needs just a C++ value. Only a
-// potentially absent Rule result and its users need a status.
-// Propagate in the physical order, then take the union
+// potentially absent Rule result or a checked lookup (and their users)
+// needs a status. Propagate in the physical order, then take the union
 // over instances so the shared class has a single layout.
 void planStorage(const gfir::StructuredProgram &program, ArrayRef<unsigned> group,
                  ArrayRef<unsigned> order, SchedulePlan &plan) {
@@ -37,13 +37,14 @@ void planStorage(const gfir::StructuredProgram &program, ArrayRef<unsigned> grou
     auto &def = program.definitions[defId];
     Value v = def.wires[*node.field].endpoint.value;
     auto *op = v.getDefiningOp();
-    bool needsCheck = isa_and_nonnull<gfir::ResultOp>(op);
+    bool needsCheck = isa_and_nonnull<gfir::ResultOp, ac::TableReadOp, ac::TableMapOp>(op) ||
+        (isa_and_nonnull<ac::TableGetOp>(op) && !cast<OpResult>(v).getResultNumber());
     for (unsigned i = id; i < nodes.size(); i = next[i])
       for (unsigned input : nodes[i].inputs)
         needsCheck |= checked[group[input]];
     checked[id] = needsCheck;
     if (needsCheck) {
-      unsigned slot = op ? def.valueWires.at(v).front() : *node.field;
+      unsigned slot = op ? def.valueWires.at(v).front() : plan.inputSlot[defId][*node.field];
       plan.checked[defId][slot] = true;
     }
   }
@@ -62,14 +63,24 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   SchedulePlan plan;
   plan.segments.resize(program.definitions.size());
   plan.live.resize(program.definitions.size());
-  for (auto [i, def] : llvm::enumerate(program.definitions))
+  plan.inputSlot.resize(program.definitions.size());
+  for (auto [i, def] : llvm::enumerate(program.definitions)) {
     plan.live[i].resize(def.wires.size());
+    auto &slots = plan.inputSlot[i];
+    for (auto [id, wire] : llvm::enumerate(def.wires)) {
+      bool sameTable = wire.tableField && id &&
+          def.wires[id - 1].endpoint.value == wire.endpoint.value &&
+          def.wires[id - 1].low == wire.low;
+      slots.push_back(sameTable ? slots.back() : unsigned(id));
+    }
+  }
 
-  // Some producers (e.g. Rule results returning records) create several
+  // Some producers (e.g. Table reads returning records) create several
   // logical fields in one operation. Union ALL their dependencies before
   // scheduling; choosing the first field encountered can read stale data.
   bool grouped = false;
   std::vector<unsigned> group, owner;
+  llvm::DenseMap<std::pair<unsigned, unsigned>, unsigned> packedInputs;
   llvm::DenseMap<std::pair<unsigned, Value>, unsigned> producer;
   for (auto [id, node] : llvm::enumerate(graph.nodes)) {
     group.push_back(id);
@@ -81,8 +92,14 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     auto &wire = program.definitions[actual.definition].wires[*node.field];
     Value v = wire.endpoint.value;
     auto *op = v.getDefiningOp();
-    if (!op && actual.parent)
+    if (!op && actual.parent) {
       owner[id] = *actual.parent;
+      if (wire.tableField) {
+        unsigned slot = plan.inputSlot[actual.definition][*node.field];
+        group[id] = packedInputs.try_emplace({node.owner, slot}, id).first->second;
+        grouped |= group[id] != id;
+      }
+    }
     if (!op || wire.call || isa<gfir::ReadOp, ac::BitsConstantOp, ac::BitsConstant4Op,
                                 ac::ValueZeroOp, ac::StructCreateOp, ac::StructGetOp>(op))
       continue;
@@ -119,7 +136,8 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     Value v = wire.endpoint.value;
     if (isa<BlockArgument>(v) && actual.parent) {
       auto &source = graph.nodes[node.inputs.front()];
-      steps.push_back({*actual.parent, {*source.field, actual.declaration, field}});
+      unsigned slot = plan.inputSlot[actual.definition][field];
+      steps.push_back({*actual.parent, {*source.field, actual.declaration, slot}});
     } else if (producer.contains({node.owner, v})) {
       steps.push_back({node.owner, {field}});
     }
@@ -200,7 +218,7 @@ FailureOr<std::string> describeSchedule(ModuleOp package) {
   if (!package->hasAttr("gfir.hierarchy"))
     return package.emitOpError(
         "Work scheduling requires GFIR linked with --preserve-hierarchy");
-  auto program = gfir::analyzeProgram(package);
+  auto program = gfir::analyzeProgram(package, gfir::TableDemand::WholeRows);
   if (failed(program))
     return failure();
   auto plan = buildSchedulePlan(*program);

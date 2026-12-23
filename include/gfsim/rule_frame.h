@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <stdexcept>
+#include <vector>
 
 namespace gfsim {
 
@@ -81,6 +82,32 @@ public:
     static_assert(std::is_nothrow_copy_assignable_v<T>);
     if (const T *value = accepted())
       current = *value;
+    clear();
+  }
+};
+
+// Copy only written paths from each private snapshot into the shared value.
+template <class T, std::size_t Writers> class FieldCandidates {
+  using Projection = void (*)(T &, const T &) noexcept;
+  struct Patch { const bool *fire; Projection apply; };
+  Candidates<T, Writers> values_;
+  std::vector<Patch> patches_;
+public:
+  const T &read(const bool &fire, const T &current) const noexcept {
+    return values_.read(fire, current);
+  }
+  T &project(const bool &fire, const T &initial, Projection apply) {
+    patches_.push_back({&fire, apply});
+    return values_.edit(fire, initial);
+  }
+  T &edit(const bool &fire, const T &initial) {
+    return project(fire, initial, [](T &dst, const T &src) noexcept { dst = src; });
+  }
+  void clear() noexcept { patches_.clear(); values_.clear(); }
+  void commit(T &current) noexcept {
+    for (auto &patch : patches_)
+      if (*patch.fire)
+        patch.apply(current, values_.read(*patch.fire, current));
     clear();
   }
 };

@@ -37,7 +37,8 @@ struct SchedulePlan {
     unsigned rootSegment;
   };
   std::vector<Step> steps; // Interleaved calculations and transactions.
-  std::vector<std::vector<bool>> checked; // Storage needs availability.
+  std::vector<std::vector<unsigned>> inputSlot; // Packed row fields share one input.
+  std::vector<std::vector<bool>> checked; // Storage needs availability or a fault.
   std::vector<std::vector<bool>> live; // Fields demanded by any occurrence.
   std::vector<std::vector<WorkSegment>> segments; // indexed by definition
 };

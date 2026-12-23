@@ -1,11 +1,29 @@
 #include "Analysis/GFIR/TransactionAnalysis.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/SymbolTable.h"
 
 using namespace mlir;
 
 namespace acir::gfir {
+
+bool WriteRegion::disjoint(const WriteRegion &other) const {
+  auto separate = [](ArrayAttr a, ArrayAttr b) {
+    if (a && b)
+      for (auto [left, right] : llvm::zip(a, b))
+        if (left != right)
+          return true;
+    // Identical paths and prefix paths include at least one common leaf.
+    return false;
+  };
+  if (separate(fields, other.fields))
+    return true;
+  if (!indexed || !other.indexed || fields != other.fields)
+    return false;
+  return (row && other.row && row != other.row) || separate(rowFields, other.rowFields);
+}
+
 namespace {
 
 using Literal = analysis::Literal;
@@ -42,6 +60,9 @@ private:
   // versions are path-local. Save the entry version of touched keys only.
   using Versions = llvm::DenseMap<Key, ReachingWrite>;
   Versions versions;
+  // A Method's index argument can bind to a different literal at each
+  // call. Hold only the known rows until indexWrites records this Rule.
+  llvm::DenseMap<unsigned, uint64_t> fixedRows;
   Versions *branchEntry = nullptr;
   llvm::DenseSet<Key> written;
   unsigned atoms = 0;
@@ -138,6 +159,19 @@ Literal AnalysisSession::literal(Frame &frame, Value value) {
   return negate ? inverted(it->second) : it->second;
 }
 
+static std::optional<uint64_t> fixedRow(Value index) {
+  uint64_t row;
+  if (auto constant = index.getDefiningOp<ac::BitsConstantOp>()) {
+    auto number = ac::directBitsConstantInteger(constant.getValue());
+    if (number && !number.getCanonicalValue().getAsInteger(10, row))
+      return row;
+  }
+  if (auto constant = index.getDefiningOp<ac::BitsConstant4Op>())
+    if (!constant.getPattern().getAsInteger(2, row))
+      return row;
+  return std::nullopt;
+}
+
 LogicalResult AnalysisSession::access(Frame &frame, Operation *op, Path path) {
   auto &plan = *definition(frame.owner).clocked;
   StateKey state{};
@@ -156,8 +190,18 @@ LogicalResult AnalysisSession::access(Frame &frame, Operation *op, Path path) {
   if (writing) {
     if (written.insert(key).second)
       transaction().writes.push_back(state);
-    setVersion(key, {ReachingWrite::Single,
-                     static_cast<unsigned>(transaction().effects.size() - 1)});
+    unsigned step = transaction().effects.size() - 1;
+    setVersion(key, {ReachingWrite::Single, step});
+    if (Value index = cast<WriteOp>(op).getIndex()) {
+      auto binding = frame.values.find(index);
+      if (binding != frame.values.end() && binding->second.positive) {
+        auto source = result.sources.find(binding->second.atom);
+        if (source != result.sources.end())
+          index = source->second.second;
+      }
+      if (auto row = fixedRow(index))
+        fixedRows.try_emplace(step, *row);
+    }
   } else if (effect.previousWrite.kind == ReachingWrite::Initial &&
              !plan.formalAccesses.contains(op)) {
     auto initialValue = atStart(key.first, key.second, op->getResult(0));
@@ -316,6 +360,32 @@ static std::string named(const StructuredHierarchy &hierarchy, unsigned occurren
          SymbolTable::getSymbolName(op).str();
 }
 
+static unsigned pathLength(const WriteRegion &region) {
+  return (region.fields ? region.fields.size() : 0) +
+         (region.rowFields ? region.rowFields.size() : 0);
+}
+
+static std::string describe(const WriteRegion &region) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  auto append = [&](ArrayAttr fields) {
+    if (fields)
+      for (Attribute field : fields)
+        os << "." << cast<StringAttr>(field).getValue();
+  };
+  append(region.fields);
+  if (region.indexed) {
+    os << "[";
+    if (region.row)
+      os << *region.row;
+    else
+      os << "?";
+    os << "]";
+    append(region.rowFields);
+  }
+  return text.empty() ? "<whole>" : text;
+}
+
 LogicalResult AnalysisSession::indexWrites(unsigned index) {
   auto &tx = transaction();
   auto &conditions = result.conditions;
@@ -323,6 +393,11 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
     if (effect.kind != Kind::Write)
       continue;
     auto &state = result.states[{effect.ownerOccurrence, effect.target}];
+    auto write = cast<WriteOp>(effect.site);
+    WriteRegion region{write.getFieldsAttr(), bool(write.getIndex()), std::nullopt,
+                       write.getRowFieldsAttr()};
+    if (auto row = fixedRows.find(offset); row != fixedRows.end())
+      region.row = row->second;
     Path effective = tx.required;
     if (failed(budget.debit(conditions.term(effect.path).length, effect.site)))
       return failure();
@@ -334,8 +409,12 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
       if (prior.transaction == index)
         break;
       ++result.comparisons;
-      if (failed(budget.debit(1 + conditions.term(effective).length +
-                             conditions.term(prior.condition).length, effect.site)))
+      if (failed(budget.debit(1 + pathLength(region) + pathLength(prior.region), effect.site)))
+        return failure();
+      if (prior.region.disjoint(region))
+        continue;
+      if (failed(budget.debit(conditions.term(effective).length +
+                              conditions.term(prior.condition).length, effect.site)))
         return failure();
       if (conditions.disjoint(prior.condition, effective))
         continue;
@@ -345,6 +424,9 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
           << named(hierarchy, other.originOccurrence, other.rule) << " and "
           << named(hierarchy, tx.originOccurrence, tx.rule)
           << " (cannot prove mutually exclusive write conditions)";
+      if (region.indexed || prior.region.indexed || region.fields || prior.region.fields)
+        problem << " overlapping regions " << describe(prior.region)
+                << " and " << describe(region);
       problem.attachNote(other.effects[prior.effect].site->getLoc()) << "other write here";
       problem.attachNote(other.rule->getLoc()) << "first transaction starts here";
       problem.attachNote(tx.rule->getLoc()) << "second transaction starts here";
@@ -362,7 +444,7 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
     }
     if (state.writers.empty() || state.writers.back() != index)
       state.writers.push_back(index);
-    state.writes.push_back({index, static_cast<unsigned>(offset), effective});
+    state.writes.push_back({index, static_cast<unsigned>(offset), effective, region});
   }
   return success();
 }
@@ -389,6 +471,7 @@ LogicalResult AnalysisSession::run() {
       unsigned index = result.transactions.size();
       result.transactions.push_back({owner, rule, {}, {}});
       versions.clear();
+      fixedRows.clear();
       written.clear();
       Frame root;
       root.owner = owner;

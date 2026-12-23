@@ -1320,6 +1320,19 @@ FailureOr<SmallVector<ac::WireEndpoint>> Analyzer::pureLoopDependencies(
 
 FailureOr<SmallVector<ac::WireEndpoint>>
 Analyzer::dependencies(ac::WireEndpoint endpoint) {
+  if (auto update = endpoint.value.getDefiningOp<StructUpdateOp>()) {
+    auto path = update.getFields();
+    if (failed(budget.debit(path.size(), update)))
+      return failure();
+    if (path.size() <= endpoint.path.size() &&
+        std::equal(path.begin(), path.end(), endpoint.path.begin())) {
+      endpoint.path.erase(endpoint.path.begin(), endpoint.path.begin() + path.size());
+      endpoint.value = update.getValue();
+    } else {
+      endpoint.value = update.getRecord();
+    }
+    return SmallVector<ac::WireEndpoint>{std::move(endpoint)};
+  }
   if (auto loop = endpoint.value.getDefiningOp<LoopOp>())
     return pureLoopDependencies(loop, cast<OpResult>(endpoint.value).getResultNumber(),
                                 std::move(endpoint.path));
@@ -1387,7 +1400,7 @@ Analyzer::isCommittedSnapshot(ac::WireEndpoint endpoint,
       continue;
     }
     if (!producer || producer->getBlock() != &rule.getBody().front() ||
-        !detail::isCombinational(producer))
+        (!detail::isCombinational(producer) && !isa<StructUpdateOp>(producer)))
       return false;
     auto inputs = dependencies(std::move(current));
     if (failed(inputs))
@@ -1605,6 +1618,34 @@ LogicalResult Analyzer::analyzeOrderedCaptureAvailability(
               leaf.fields.erase(leaf.fields.begin());
             }
             result.push_back(std::move(leaf));
+          }
+          continue;
+        }
+        if (auto update = dyn_cast<StructUpdateOp>(op)) {
+          // Rebase only the replacement subtree. A dependency on a whole
+          // record (e.g. a conditional selection) must remain on every
+          // inherited leaf but must NOT guard the overwritten leaves.
+          auto fields = hardware.getFieldPaths(update.getRecord().getType(), {}, update,
+              [&](uint64_t work, Operation *site) { return budget.debit(work, site); });
+          if (failed(fields))
+            return failure();
+          auto base = projected(update.getRecord());
+          auto replacement = projected(update.getValue());
+          auto path = update.getFields();
+          auto &result = values[update.getResult()];
+          for (auto &field : *fields) {
+            ArrayRef<StringAttr> source(field);
+            bool replaced = path.size() <= field.size() &&
+                            std::equal(path.begin(), path.end(), field.begin());
+            if (replaced)
+              source = source.drop_front(path.size());
+            const auto &dependencies = replaced ? replacement : base;
+            if (failed(budget.debit((1 + dependencies.size()) * (1 + field.size()), update)))
+              return failure();
+            for (const auto &leaf : dependencies)
+              if (leaf.fields.size() <= source.size() &&
+                  std::equal(leaf.fields.begin(), leaf.fields.end(), source.begin()))
+                result.push_back({{field.begin(), field.end()}, leaf.availability});
           }
           continue;
         }
@@ -2710,9 +2751,17 @@ public:
   }
 };
 
+// Rewrites can change the provenance of table results and the writer graph.
+// Never verify the new graph against copied labels from the previous graph.
 LogicalResult verifyAfterRewrite(mlir::ModuleOp package) {
-  if (failed(mlir::verify(package)) || failed(analyzeProgram(package)))
+  clearTableAnnotations(package);
+  if (failed(mlir::verify(package)))
     return failure();
+  // The pass manager still holds the pre-rewrite facts until this pass exits.
+  auto program = analyzeProgram(package);
+  if (failed(program))
+    return failure();
+  program->tables.annotate();
   return success();
 }
 
@@ -2836,6 +2885,7 @@ FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
 }
 
 void registerStructuredGFIRPasses() {
+  registerTableAnalysisPass();
   PassRegistration<PrintTransactionsPass>();
   PassRegistration<VerifyStructuredPass>();
   PassRegistration<RecoverStructuredRowWritePass>();

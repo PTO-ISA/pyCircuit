@@ -701,11 +701,14 @@ mlir::LogicalResult runVerify(const Options &options,
       }
       // An execution model and the hierarchy representation both need the
       // complete binding check; other packages keep the envelope check.
-      if (((*input)->hasAttr("gfir.execution_model") ||
-           (*input)->hasAttr("gfir.execution_selection") ||
-           (*input)->hasAttr("gfir.hierarchy")) &&
-          mlir::failed(acir::gfir::analyzeStructured(*input)))
+      if ((*input)->hasAttr("gfir.execution_model") ||
+          (*input)->hasAttr("gfir.execution_selection") ||
+          (*input)->hasAttr("gfir.hierarchy")) {
+        if (mlir::failed(acir::gfir::analyzeStructured(*input)))
+          return mlir::failure();
+      } else if (mlir::failed(acir::gfir::verifyTableAnnotations(*input))) {
         return mlir::failure();
+      }
       if (options.entryOwnerOutput &&
           !writeEntryOwner(*options.entryOwnerOutput, root->getSourceOwner(),
                            root->getSymName()))

@@ -70,11 +70,21 @@ LogicalResult ScheduledModule::declarations() {
   }
   for (Operation &op : module.op->getRegion(0).front()) {
     if (auto var = dyn_cast<gfir::VarOp>(op)) {
+      if (history)
+        continue;
       auto name = nameOf(var);
       auto &type = plan.type(var.getInitial().getType());
+      if (isa<ac::TableType>(var.getInitial().getType())) {
+        h << "    gfsim::BoundTable<" << type << ", " << plan.writers.lookup(var)
+          << "> state_" << name << ";\n";
+        clear += "    state_" + name + ".discard();\n";
+        commit += "    state_" + name + ".commit();\n";
+        continue;
+      }
       h << "    " << type << " state_" << name << "{};\n";
       if (auto capacity = plan.writers.lookup(var)) {
-        h << "    gfsim::Candidates<" << type << ", " << capacity
+        h << (isa<ac::StructType>(var.getInitial().getType()) ?
+              "    gfsim::FieldCandidates<" : "    gfsim::Candidates<") << type << ", " << capacity
           << "> next_" << name << ";\n";
         clear += "    next_" + name + ".clear();\n";
         commit += "    next_" + name + ".commit(state_" + name + ");\n";
@@ -226,7 +236,7 @@ LogicalResult ScheduledModule::run() {
       << "    ::std::array<bool, " << module.ownSites << "> reached{};\n";
     clear += "    reached.fill(false);\n";
   }
-  if (failed(declarations()) || failed(graphValues()))
+  if (failed(planHistory()) || failed(declarations()) || failed(graphValues()))
     return failure();
   if (def.clocked)
     for (auto method : def.clocked->methods)

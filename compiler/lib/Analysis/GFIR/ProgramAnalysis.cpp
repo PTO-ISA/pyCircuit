@@ -4,11 +4,13 @@
 #include "Analysis/GFIR/DependencyAnalysis.h"
 #include "Analysis/GFIR/TransactionAnalysis.h"
 #include "Dialect/GFIR/StructuredVerification.h"
+#include "pycircuit/Analysis/GFIR/TableAnalysis.h"
 #include <utility>
 
 namespace acir::gfir {
 
-mlir::FailureOr<StructuredProgram> analyzeProgram(mlir::ModuleOp package) {
+mlir::FailureOr<StructuredProgram> analyzeProgram(mlir::ModuleOp package,
+                                                   TableDemand demand) {
   // Keep the same symbol/type queries and work budget across all phases.
   ac::HardwareAnalysis hardware(package);
   ac::detail::SourceCheckBudget budget{{}};
@@ -28,10 +30,16 @@ mlir::FailureOr<StructuredProgram> analyzeProgram(mlir::ModuleOp package) {
                                                   budget)))
     return mlir::failure();
 
+  if (mlir::failed(analyzeTables(package, hardware, program->tables)) ||
+      mlir::failed(buildTableIndices(hardware, program->tables)))
+    return mlir::failure();
+
+  // Closed packages have no instance-bound Rule plan. For preserved
+  // hierarchies, Queue accesses belong to the already bound transactions.
   if (program->hierarchy &&
       (mlir::failed(analyzeTransactions(*program, budget)) ||
        mlir::failed(analyzeQueues(*program, budget)) ||
-       mlir::failed(analyzeDependencies(*program, budget))))
+       mlir::failed(analyzeDependencies(*program, budget, demand))))
     return mlir::failure();
   return program;
 }

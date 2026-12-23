@@ -35,6 +35,13 @@ struct ScheduledModule {
   std::vector<std::string> fields;
   llvm::DenseMap<mlir::Value, std::string> compute;
   std::string clear, reset, commit, collect, init;
+  const gfir::HistoryShift *history = nullptr;
+  std::vector<std::pair<std::string, mlir::Value>> historyFields;
+  llvm::DenseSet<mlir::Value> historyCone;
+  mlir::LogicalResult planHistory();
+  void historyRule();
+  bool ringRead(mlir::Value value) const;
+  std::string historyRecord() const;
 
   ScheduledModule(const CppModel &model, unsigned index);
   mlir::LogicalResult run();

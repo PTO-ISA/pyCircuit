@@ -333,6 +333,18 @@ clock and reset describe a single domain and have no input wires here.
    one cycle and invalidates the last output sample. `Reset()` restarts
    the run at cycle zero. Neither operation runs the normal Rule bodies.
 
+The scheduled path interns concrete Bits, named Enums, Structs and rank-one
+Tables, including nested element types. Preserved ordered updates can use
+`gfir.struct.update` to name a field path while keeping the old SSA value.
+The shared analysis verifies the pair `gfir.table_kind` and
+`gfir.table_pattern` when present. Use `--gfir-classify-tables` in
+`pycircuit-opt` to regenerate the pair after changing a producer.
+Views can remap a row index directly. A proven history shift uses a single
+ring. Other state Tables keep per-Rule pending updates on the owning instance.
+An earlier SSA snapshot excludes later edits, even within the same Rule.
+Writes from separate Rules must be provably exclusive or disjoint. Unknown
+aliasing on the same field is diagnosed before scheduling.
+
 Same-cycle Rule results impose dependencies even when their values come
 from committed state and no Queue is present. Inspect the schedule to
 check producer-before-consumer order across instance boundaries.

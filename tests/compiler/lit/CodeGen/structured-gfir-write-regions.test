@@ -1,0 +1,15 @@
+// RUN: %python %inputs/structured_gfir_write_regions.py --opt %pycircuit_opt > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: ACCEPT struct-fields
+// CHECK-NEXT: REJECT struct-prefix
+// CHECK-NEXT: ACCEPT rows
+// CHECK-NEXT: ACCEPT row-fields
+// CHECK-NEXT: REJECT same-field
+// CHECK-NEXT: REJECT row-prefix
+// CHECK-NEXT: REJECT unknown-row
+// CHECK-NEXT: ACCEPT independent-fields
+// CHECK-NEXT: REJECT whole-table
+// CHECK-NEXT: ACCEPT exclusive
+// CHECK-NEXT: ACCEPT method-rows
+// CHECK-NEXT: REJECT method-overlap

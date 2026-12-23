@@ -24,7 +24,9 @@ class Builder {
   const StructuredHierarchy &hierarchy;
   const std::vector<BoundTransaction> &txs;
   const QueueAnalysis *queues;
+  TableDemand demand;
   ProgramDependencies graph;
+  llvm::DenseSet<Point> packed;
   llvm::DenseMap<Key, unsigned> rules, children;
   llvm::DenseMap<Point, unsigned> fields;
   std::vector<CallOp> incoming;
@@ -56,10 +58,10 @@ class Builder {
   LogicalResult cycle(ArrayRef<unsigned> pending);
 
 public:
-  Builder(StructuredProgram &p, Budget &b)
+  Builder(StructuredProgram &p, Budget &b, TableDemand mode)
       : program(p), budget(b), hierarchy(*p.hierarchy),
         txs(p.transactions->transactions),
-        queues(p.queueAnalysis ? &*p.queueAnalysis : nullptr),
+        queues(p.queueAnalysis ? &*p.queueAnalysis : nullptr), demand(mode),
         incoming(hierarchy.occurrences.size()) {}
 
   LogicalResult run() {
@@ -199,6 +201,23 @@ LogicalResult Builder::expand(unsigned id) {
   if (failed(budget.debit(1 + wire.dependencies.size(), def.module)))
     return failure();
 
+  if (demand == TableDemand::WholeRows && wire.tableField) {
+    // The selected packed Table is one physical operand. Retain each path
+    // as an individual fact; the consumer can group its producer once.
+    if (packed.insert({owner, index}).second) {
+      auto &leaves = def.valueWires.at(wire.endpoint.value);
+      unsigned start = index;
+      while (start > leaves.front() && def.wires[start - 1].low == wire.low)
+        --start;
+      for (unsigned other = start;
+           other <= leaves.back() && def.wires[other].low == wire.low; ++other) {
+        if (failed(budget.debit(1, def.module)))
+          return failure();
+        packed.insert({owner, other});
+        field(owner, other);
+      }
+    }
+  }
   if (auto arg = dyn_cast<BlockArgument>(wire.endpoint.value)) {
     if (!occurrence.parent)
       return success();
@@ -356,8 +375,9 @@ LogicalResult Builder::cycle(ArrayRef<unsigned> pending) {
 }
 } // namespace
 
-LogicalResult analyzeDependencies(StructuredProgram &program, Budget &budget) {
-  return Builder(program, budget).run();
+LogicalResult analyzeDependencies(StructuredProgram &program, Budget &budget,
+                                  TableDemand demand) {
+  return Builder(program, budget, demand).run();
 }
 
 FailureOr<std::vector<unsigned>>

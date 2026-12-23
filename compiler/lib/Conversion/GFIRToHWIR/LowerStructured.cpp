@@ -591,6 +591,7 @@ materializeStructuredHardware(mlir::ModuleOp package,
             result.replaceAllUsesWith(mapping.lookup(result));
         loop.erase();
       }
+    gfir::clearTableAnnotations(*expanded);
     if (failed(verify(*expanded)))
       return failure();
     package = *expanded;
@@ -600,6 +601,7 @@ materializeStructuredHardware(mlir::ModuleOp package,
   }
   auto reduced = pruneUnusedAggregates(package, *program);
   if (reduced) {
+    gfir::clearTableAnnotations(*reduced);
     if (failed(verify(*reduced)))
       return failure();
     package = *reduced;
@@ -660,6 +662,8 @@ materializeStructuredHardware(mlir::ModuleOp package,
       !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
+  // Generic ACIR operation clones must not leak GFIR annotations into HWIR.
+  gfir::clearTableAnnotations(*candidate);
   if (failed(materializeStructuredCDC(*candidate)) || failed(verify(*candidate)))
     return failure();
   if (linkBudget ? failed(ac::detail::buildSourceCheckPlan(

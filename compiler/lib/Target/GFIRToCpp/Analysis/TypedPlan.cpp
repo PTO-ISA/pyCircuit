@@ -1,7 +1,9 @@
 #include "Target/GFIRToCpp/Model/TypedPlan.h"
 #include "Target/GFIRToCpp/Support/CppSupport.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/STLExtras.h"
+#include <limits>
 #include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
@@ -15,7 +17,7 @@ std::string identifier(StringRef name) {
 }
 
 bool isTypeOrResource(Operation *op) {
-  return isa<ac::StructOp, gfir::PrimitiveOp>(op);
+  return isa<ac::StructOp, ac::EnumOp, gfir::PrimitiveOp>(op);
 }
 
 gfir::VarOp stateForAccess(const gfir::StructuredDefinition &definition,
@@ -38,6 +40,14 @@ std::string nominalName(StringRef name) {
   return cpp;
 }
 
+bool fitsWidth(ac::MathIntAttr number) {
+  if (!number)
+    return false;
+  llvm::APSInt width(number.getCanonicalValue());
+  return !width.isNegative() && !width.isZero() &&
+         width.getLimitedValue() <= std::numeric_limits<unsigned>::max();
+}
+
 struct Registry {
   TypedPlan &plan;
   llvm::StringMap<ac::StructOp> records;
@@ -48,10 +58,26 @@ struct Registry {
       return found->second;
     ValueType entry{t, {}, {}};
     if (auto bits = dyn_cast<ac::BitsType>(t)) {
-      auto width = literalInteger(bits.getLiteralWidth());
-      if (!width || !*width || *width > 64)
-        return site->emitOpError("expected a concrete Bits width in 1..64");
-      entry.cpp = "gfsim::Bits<" + std::to_string(*width) + ">";
+      auto width = bits.getLiteralWidth();
+      if (!fitsWidth(width))
+        return site->emitOpError("expected a positive concrete Bits width fitting unsigned");
+      entry.cpp = "gfsim::Bits<" + width.getCanonicalValue().str() + ">";
+    } else if (auto enumeration = dyn_cast<ac::EnumType>(t)) {
+      auto name = enumeration.getName();
+      auto decl = site->getParentOfType<ModuleOp>().lookupSymbol<ac::EnumOp>(name);
+      if (!decl || !fitsWidth(decl.getWidth()))
+        return site->emitOpError("expected a declared Enum with a representable width");
+      entry.cpp = nominalName(name.getValue());
+    } else if (auto table = dyn_cast<ac::TableType>(t)) {
+      auto dims = table.getShape();
+      if (dims.size() != 1)
+        return site->emitOpError("scheduled C++ expects a rank-one Table");
+      auto rows = literalInteger(dims[0]);
+      auto row = add(table.getElementType(), site);
+      if (failed(row) || !rows || !*rows)
+        return site->emitOpError("expected a positive, concrete Table shape");
+      entry.cpp = "gfsim::Table<" + plan.types[*row].cpp + ", " +
+                  std::to_string(*rows) + ">";
     } else if (auto record = dyn_cast<ac::StructType>(t)) {
       StringRef name = record.getName().getValue();
       auto decl = records.lookup(name);
@@ -74,6 +100,37 @@ struct Registry {
     return id;
   }
 };
+
+// Keep an Enum nominal even if its physical code has no named member.
+// The carrier is exactly W bits, including for enums wider than uint64_t.
+void emitEnum(llvm::raw_ostream &out, StringRef name, ac::EnumOp decl) {
+  auto width = decl.getWidth().getCanonicalValue();
+  auto memberName = [&](Attribute attr) {
+    auto member = cast<DictionaryAttr>(attr).getAs<StringAttr>("name").getValue();
+    auto id = identifier(member);
+    return id == name ? target::encodedIdentifier(member) : id;
+  };
+  out << "struct " << name << " {\n"
+      << "    ::gfsim::Bits<" << width << "> pyc_code{};\n";
+  for (Attribute attr : decl.getMembers())
+    out << "    static const " << name << " " << memberName(attr) << ";\n";
+  out << "    bool operator==(const " << name << "&) const = default;\n"
+      << "    static bool pyc_member(const ::gfsim::Bits<" << width
+      << ">& pyc_raw) noexcept {\n        return ";
+  llvm::interleave(decl.getMembers(), out, [&](Attribute member) {
+    out << "pyc_raw == " << memberName(member) << ".pyc_code";
+  }, " || ");
+  out << ";\n    }\n};\n";
+  for (Attribute attr : decl.getMembers()) {
+    auto value = cast<DictionaryAttr>(attr).getAs<ac::MathIntAttr>("code");
+    llvm::APSInt code(value.getCanonicalValue());
+    out << "inline const " << name << " " << name << "::" << memberName(attr)
+        << "{::gfsim::Bits<" << width << ">{";
+    for (unsigned i = 0; i < code.getActiveWords(); ++i)
+      out << (i ? ", " : "") << code.getRawData()[i] << "ULL";
+    out << "}};\n";
+  }
+}
 
 // Follow verified receiver steps rather than textual symbol paths. Accesses
 // through an alias stay relative to the formal even when several formals
@@ -288,10 +345,13 @@ std::string typedSupport(const TypedPlan &plan) {
   llvm::raw_string_ostream out(text);
   out << R"cpp(
 #include <gfsim/rule_frame.h>
+#include <gfsim/state_table.h>
 #include <gfsim/wire.h>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -301,16 +361,28 @@ template<class F> bool take(F predicate) {
     try { return predicate(); }
     catch (const Unavailable&) { return false; }
 }
+template<class Rows, class Source, unsigned W>
+auto row(const Source &rows, const gfsim::Bits<W> &index) {
+    if (!Rows::inRange(index)) throw std::out_of_range("two-state Table read");
+    return rows.read(index.value());
+}
 // assign executes immediately at the statically scheduled point. read never
 // traverses dependencies. An unused arm cannot fail its enclosing Rule.
 template<class T> struct Computed {
     std::optional<T> value;
+    std::exception_ptr fault;
     template<class F> void assign(F expression) {
+        fault = {};
         try { value.emplace(expression()); }
         catch (const Unavailable&) { value.reset(); }
+        catch (const std::out_of_range&) {
+            value.reset();
+            fault = std::current_exception();
+        }
     }
     const T& read() const {
         if (value) return *value;
+        if (fault) std::rethrow_exception(fault);
         throw Unavailable{};
     }
 };
@@ -321,12 +393,23 @@ template<unsigned W> unsigned amount(const gfsim::Bits<W>& v) noexcept {
     return v.value() > limit ? limit : static_cast<unsigned>(v.value());
 }
 using Frame = gfsim::RuleFrame<)cpp" << plan.popCapacity << ">;\n}\n";
+  gfir::RootOp root = plan.program.root;
+  auto package = root->getParentOfType<ModuleOp>();
   for (const auto &entry : plan.types) {
-    if (!isa<ac::StructType>(entry.type))
+    if (!isa<ac::StructType, ac::EnumType>(entry.type))
       continue;
     auto [ns, name] = StringRef(entry.cpp).rsplit("::");
     if (!ns.empty())
       out << "namespace " << ns.drop_front(2) << " {\n";
+    if (auto e = dyn_cast<ac::EnumType>(entry.type)) {
+      emitEnum(out, name, package.lookupSymbol<ac::EnumOp>(e.getName()));
+      if (!ns.empty())
+        out << "}\n";
+      out << "template<> struct gfsim::hardware_traits<" << entry.cpp
+          << "> : gfsim::hardware_struct_traits<" << entry.cpp << ", &"
+          << entry.cpp << "::pyc_code> {};\n";
+      continue;
+    }
     out << "struct " << name << " {\n";
     for (auto &[field, type] : entry.fields)
       out << "    " << plan.types[type].cpp << " " << field << "{};\n";

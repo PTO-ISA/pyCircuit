@@ -1,4 +1,5 @@
 #include "Target/GFIRToCpp/Emit/EmitValues.h"
+#include "Target/GFIRToCpp/Emit/EmitTables.h"
 #include "Target/GFIRToCpp/Support/CppSupport.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "llvm/ADT/APSInt.h"
@@ -30,13 +31,34 @@ FailureOr<std::string> typedExpression(const TypedPlan &plan, OpResult result,
   const std::string &cpp = plan.type(type);
   if (isa<ac::ValueZeroOp>(op))
     return cpp + "{}";
+  if (isa<ac::TableCreateOp, ac::TableSplatOp, ac::TableGetOp, ac::TableReadOp,
+          ac::TableIndexOp, ac::TableViewOp, ac::TableMapOp>(op))
+    return tableExpression(plan, result, args);
   if (isa<ac::BitsConstantOp, ac::BitsConstant4Op>(op)) {
     auto value = knownInteger(op);
     if (!value)
       return op->emitOpError("expected a two-state integer constant without X/Z");
-    if (value->getActiveBits() > 64)
-      return op->emitOpError("expected a scalar constant fitting uint64_t");
-    return cpp + "(" + std::to_string(value->getZExtValue()) + "ULL)";
+    if (value->getActiveBits() <= 64)
+      return cpp + "(" + std::to_string(value->getZExtValue()) + "ULL)";
+    // Bits initializer lists take the low word first.
+    std::vector<std::string> words;
+    for (unsigned i = 0; i < value->getActiveWords(); ++i)
+      words.push_back(std::to_string(value->getRawData()[i]) + "ULL");
+    return cpp + "{" + target::join(words, ", ") + "}";
+  }
+  if (auto create = dyn_cast<ac::EnumCreateOp>(op)) {
+    auto member = identifier(create.getMember());
+    if (member == StringRef(cpp).rsplit("::").second)
+      member = target::encodedIdentifier(create.getMember());
+    return cpp + "::" + member;
+  }
+  if (isa<ac::EnumToBitsOp>(op))
+    return "(" + args[0] + ").pyc_code";
+  if (auto from = dyn_cast<ac::EnumFromBitsOp>(op)) {
+    if (result.getResultNumber() == 0)
+      return cpp + "{" + args[0] + "}";
+    return cpp + "(" + plan.type(from.getValue().getType()) +
+           "::pyc_member(" + args[0] + "))";
   }
   if (isa<ac::StructCreateOp>(op))
     return cpp + "{" + target::join(args, ", ") + "}";

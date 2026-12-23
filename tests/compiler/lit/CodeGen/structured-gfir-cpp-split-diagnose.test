@@ -59,6 +59,14 @@
 // RUN: FileCheck --check-prefix=PATH %s < %t.negative_path.err
 // PATH: error: 'gfir.effect' op {{.*}}source path
 
+// Wide state is supported. A log value must still fit its observation slot.
+// RUN: sed 's/!ac.bits<8>/!ac.bits<65>/g' %inputs/structured-cpp-split/hello_counter.mlir > %t.width.mlir
+// RUN: %pycircuit_opt %t.width.mlir --gfir-verify -o %t.width.verify.mlir
+// RUN: not %pycircuit_emit %t.width.mlir --input-stage gfir --target cpp 2> %t.width.err > %t.width.out
+// RUN: cmp %t.width.out /dev/null
+// RUN: FileCheck --check-prefix=LOG %s < %t.width.err
+// LOG: error: 'gfir.effect' op {{.*}}64
+
 // Source names that acquire a distinct C++ spelling are legal. Exercise
 // them through the generated model so a preprocessor collision is visible.
 // RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
@@ -91,6 +99,11 @@
 // RUN: %pycircuit_emit %inputs/structured-cpp-split/explicit_domain.mlir --input-stage gfir --target cpp > %t.explicit_domain.json
 // RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.explicit_domain --cycles 3 --json %t.explicit_domain.json > %t.explicit_domain.events
 // RUN: %python %inputs/structured_cpp_events.py %t.explicit_domain.events --cycles 3 --instances root --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2
+
+// A wide module constant does not constrain the width of a log value.
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/wide_module.mlir --input-stage gfir --target cpp > %t.wide_module.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.wide_module --cycles 3 --json %t.wide_module.json > %t.wide_module.events
+// RUN: %python %inputs/structured_cpp_events.py %t.wide_module.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
 
 // A root with no Rules still advances on the requested cycle budget.
 // RUN: %pycircuit_emit %inputs/structured-cpp-split/emptyroot.mlir --input-stage gfir --target cpp > %t.emptyroot.json

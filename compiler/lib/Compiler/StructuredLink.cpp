@@ -1817,9 +1817,17 @@ private:
     if (failed(verify(*package_)))
       return failure();
     // A hierarchy package is published only once it binds on its own.
-    if (hierarchy == HierarchyMode::Preserve &&
-        failed(gfir::analyzeStructured(*package_)))
-      return failure();
+    if (hierarchy == HierarchyMode::Preserve) {
+      auto program = gfir::analyzeStructured(*package_);
+      if (failed(program))
+        return failure();
+      program->tables.annotate();
+    } else {
+      gfir::TableAnalysis tables;
+      if (failed(gfir::analyzeTables(*package_, ac::HardwareAnalysis(*package_), tables)))
+        return failure();
+      tables.annotate();
+    }
     WalkResult residual = package_->walk([](Operation *op) {
       if (op->hasTrait<ac::SourceOnlyOpTrait>()) {
         op->emitOpError("ACIR source operation cannot appear in GFIR");

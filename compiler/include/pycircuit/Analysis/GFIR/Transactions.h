@@ -2,6 +2,7 @@
 #define PYCIRCUIT_ANALYSIS_GFIR_TRANSACTIONS_H
 
 #include "pycircuit/Analysis/Common/Condition.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Value.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/raw_ostream.h"
@@ -59,10 +60,23 @@ struct BoundTransaction {
   analysis::Conditions::Id required = analysis::Conditions::always;
 };
 
+/// Verified path within one actual StateKey. An absent path denotes the
+/// whole object at that level. An indexed write with no fixed row may
+/// reach any row. The original dynamic index stays on the WriteOp.
+struct WriteRegion {
+  mlir::ArrayAttr fields;
+  bool indexed;
+  std::optional<uint64_t> row;
+  mlir::ArrayAttr rowFields;
+
+  bool disjoint(const WriteRegion &other) const;
+};
+
 struct WriteSite {
   unsigned transaction;
   unsigned effect;
   analysis::Conditions::Id condition;
+  WriteRegion region;
 };
 
 struct StateAccesses {

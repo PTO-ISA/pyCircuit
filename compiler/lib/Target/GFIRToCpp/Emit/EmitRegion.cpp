@@ -1,4 +1,5 @@
 #include "Target/GFIRToCpp/Emit/Scheduled.h"
+#include "Target/GFIRToCpp/Emit/EmitTables.h"
 #include "Target/Common/Metadata.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/JSON.h"
@@ -6,6 +7,19 @@
 using namespace mlir;
 namespace acir::gfir_to_cpp {
 namespace {
+
+std::string pathText(ArrayAttr fields) {
+  std::string path;
+  if (fields)
+    for (Attribute f : fields)
+      path += "." + identifier(cast<StringAttr>(f).getValue());
+  return path;
+}
+
+std::string projection(StringRef type, const std::string &path) {
+  return "[](" + type.str() + "& dst, const " + type.str() +
+         "& src) noexcept { dst" + path + " = src" + path + "; }";
+}
 
 struct RegionWriter {
   ScheduledModule &owner;
@@ -74,13 +88,18 @@ void RegionWriter::planDemand(Block &body) {
         required.insert(select.getCondition());
         continue;
       }
+      // Testing in_range does not read the row, or even the table.
+      if (isa<ac::TableGetOp>(op) && !required.contains(op.getResult(0))) {
+        required.insert(op.getOperand(1));
+        continue;
+      }
     }
     for (Value operand : op.getOperands())
       required.insert(operand);
   }
 }
 
-// Only pure SSA expressions can move. State reads, Queue accesses
+// Only pure SSA expressions can move. State reads, snapshots, Queue accesses
 // and Method calls are bound at their original position in the transaction.
 void RegionWriter::pure(Value result, std::string expr) {
   if (result.use_empty())
@@ -252,11 +271,41 @@ LogicalResult RegionWriter::writeState(gfir::WriteOp op) {
   auto var = stateForAccess(owner.def, op);
   if (!var)
     return op.emitOpError("unbound state write");
-  if (op.getIndex() || op.getFieldsAttr() || op.getRowFieldsAttr())
-    return op.emitOpError("expected a whole-state write");
+  auto t = var.getInitial().getType();
   auto name = nameOf(var);
-  out << pad << "next_" << name << ".edit(tx.fire, state_" << name << ") = "
-      << get(op.getValue()) << ";\n";
+  auto path = pathText(op.getFieldsAttr());
+  auto rhs = get(op.getValue());
+  // HardwareAnalysis proves the full unsigned index is in range before
+  // a checked gfir.write can reach emission, even for a wide Bits index.
+  if (auto table = dyn_cast<ac::TableType>(t)) {
+    auto view = "state_" + name + ".view(tx.fire)";
+    if (Value index = op.getIndex()) {
+      auto row = get(index) + ".value()";
+      auto field = pathText(op.getRowFieldsAttr());
+      if (field.empty())
+        out << pad << view << ".write(" << row << ", " << rhs << ");\n";
+      else
+        out << pad << view << ".project(" << row << ", "
+            << projection(plan.type(table.getElementType()), field) << ")"
+            << field << " = " << rhs << ";\n";
+    } else if (auto fill = op.getValue().getDefiningOp<ac::TableSplatOp>()) {
+      out << pad << view << ".fill(" << get(fill.getInput()) << ");\n";
+    } else {
+      out << pad << view << ".writeAll(" << rhs << ");\n";
+    }
+    return success();
+  }
+  if (path.empty()) {
+    out << pad << "next_" << name << ".edit(tx.fire, state_" << name << ") = " << rhs << ";\n";
+    return success();
+  }
+  if (op.getIndex() && plan.writers.lookup(var) > 1)
+    return op.emitOpError("multi-writer indexed update inside a Struct needs a nested Table slot");
+  out << pad << "next_" << name << ".project(tx.fire, state_" << name << ", "
+      << projection(plan.type(t), path) << ")" << path;
+  if (op.getIndex())
+    out << "[" << get(op.getIndex()) << ".value()]" << pathText(op.getRowFieldsAttr());
+  out << " = " << rhs << ";\n";
   return success();
 }
 
@@ -269,9 +318,43 @@ LogicalResult RegionWriter::block(Block &block) {
       if (!state)
         return op->emitOpError("unbound state read");
       auto name = nameOf(state);
+      if (isa<ac::TableType>(op->getResult(0).getType())) {
+        bool sparse = llvm::all_of(op->getUsers(), [&](Operation *use) {
+          // writeAll accepts a snapshot. A Struct member or Table row
+          // instead owns a concrete value, fixed at this read's version.
+          if (auto write = dyn_cast<gfir::WriteOp>(use)) {
+            auto dst = stateForAccess(owner.def, write);
+            return dst && !write.getIndex() &&
+                   isa<ac::TableType>(dst.getInitial().getType());
+          }
+          return isa<ac::TableReadOp, ac::TableGetOp, ac::TableViewOp, ac::TableMapOp>(use);
+        });
+        bind(op->getResult(0), "state_" + name + ".snapshot(tx.fire)" +
+             (sparse ? "" : ".materialize()"));
+        continue;
+      }
       bind(op->getResult(0), plan.writers.lookup(state)
              ? "next_" + name + ".read(tx.fire, state_" + name + ")"
              : "state_" + name);
+    } else if (auto update = dyn_cast<gfir::StructUpdateOp>(op)) {
+      auto before = update.getRecord();
+      auto name = get(before);
+      if (deferred.contains(update.getResult())) {
+        auto copy = fresh();
+        pure(update.getResult(), "[&] { auto " + copy + " = " + name + "; " + copy +
+             pathText(update.getFields()) + " = " + get(update.getValue()) +
+             "; return " + copy + "; }()");
+        continue;
+      }
+      if (deferred.contains(before) || !before.hasOneUse() ||
+          !before.getDefiningOp<gfir::StructUpdateOp>() ||
+          before.getDefiningOp()->getBlock() != op->getBlock()) {
+        name = fresh();
+        out << pad << "[[maybe_unused]] auto " << name << " = " << get(before) << ";\n";
+      }
+      locals[update.getResult()] = name;
+      out << pad << name << pathText(update.getFields()) << " = "
+          << get(update.getValue()) << ";\n";
     } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
       if (failed(writeState(write)))
         return failure();
@@ -292,6 +375,8 @@ LogicalResult RegionWriter::block(Block &block) {
     } else {
       if (!op->getNumResults())
         return op->emitOpError("unsupported ordered effect");
+      if (indexedView(op))
+        continue;
       if (auto field = dyn_cast<ac::StructGetOp>(op)) {
         auto &projected = plan.program.dependencies->projections;
         auto result = field.getResult();
@@ -303,7 +388,7 @@ LogicalResult RegionWriter::block(Block &block) {
       }
       std::vector<std::string> args;
       for (Value v : op->getOperands())
-        args.push_back(get(v));
+        args.push_back(get(tableSource(op, v)));
       for (OpResult result : op->getResults()) {
         auto value = typedExpression(plan, result, args);
         if (failed(value))
@@ -334,6 +419,11 @@ LogicalResult ScheduledModule::body(Operation *op, const Rule *rule) {
   }
   h << "    " << ret << " " << name << "(" << params << ");\n";
   out << ret << " " << module.className << "::" << name << "(" << params << ") {\n";
+  if (history && rule) {
+    historyRule();
+    out << "}\n";
+    return success();
+  }
   if (rule)
     for (auto [i, arg] : llvm::enumerate(block.getArguments()))
       // Demand a capture at its actual use. The unselected arm of an if

@@ -3,6 +3,7 @@
 
 #include "pycircuit/Analysis/GFIR/Dependencies.h"
 #include "pycircuit/Analysis/GFIR/Queues.h"
+#include "pycircuit/Analysis/GFIR/TableAnalysis.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseSet.h"
@@ -406,6 +407,7 @@ struct StructuredProgram {
   std::optional<TransactionAnalysis> transactions;
   std::optional<QueueAnalysis> queueAnalysis;
   std::optional<ProgramDependencies> dependencies;
+  TableAnalysis tables;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
   /// Module graph CallOp -> owned ordinary instance, including zero outputs.
   llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;
