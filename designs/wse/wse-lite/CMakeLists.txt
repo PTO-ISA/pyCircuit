@@ -7,5 +7,5 @@ pycircuit_add_example(wse_lite
   PACKAGE wse
   TOP wse.verification.bench.Exercise
   ENTRY_SOURCE bench
-  CYCLES 112
-  SOURCES kernel.py node.py verification/bench.py)
+  CYCLES 128
+  SOURCES kernel.py router.py node.py mesh.py verification/bench.py)

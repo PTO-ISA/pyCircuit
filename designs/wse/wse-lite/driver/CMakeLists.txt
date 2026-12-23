@@ -1,8 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(WseLiteDriver LANGUAGES CXX)
+find_package(pycircuit CONFIG REQUIRED COMPONENTS Runtime)
 
-# The emitted SDK target owns the source list and its Runtime dependency.
-add_subdirectory("${CMAKE_BINARY_DIR}/cpp" model)
-add_executable(wse-pair host.cpp)
-target_compile_features(wse-pair PRIVATE cxx_std_20)
-target_link_libraries(wse-pair PRIVATE pycircuit_modules)
+set(cpp "${CMAKE_BINARY_DIR}/cpp")
+file(READ "${cpp}/sources.rsp" sources)
+separate_arguments(sources UNIX_COMMAND "${sources}")
+add_executable(wse-mesh host.cpp ${sources})
+target_compile_features(wse-mesh PRIVATE cxx_std_20)
+target_include_directories(wse-mesh PRIVATE "${cpp}")
+target_link_libraries(wse-mesh PRIVATE pycircuit::pyc6_runtime)

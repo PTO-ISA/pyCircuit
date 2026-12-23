@@ -1,4 +1,4 @@
-"""Autonomous in-order WSE node with a point-to-point Tile link."""
+"""Autonomous in-order WSE node with its own mesh router."""
 
 # ruff: noqa: F823, N802 -- captured state and WSE instruction names.
 import pycircuit as ac
@@ -17,27 +17,7 @@ from wse.kernel import (
     WRITE_NOTIFY,
     Instruction,
 )
-
-
-@ac.struct
-class Tile:
-    dst: ac.u19
-    data: ac.bits[128]
-    length: ac.u5
-    counter: ac.u2
-
-
-@ac.module
-def Link():
-    fifo = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
-
-    @ac.method
-    def send(packet: Tile) -> None:
-        fifo.push(packet)
-
-    @ac.method
-    def receive() -> Tile:
-        return fifo.pop()
+from wse.router import Link, Router, Tile
 
 
 @ac.struct
@@ -68,7 +48,19 @@ class NodeState:
 
 # ndf: implements=WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003,WSE-SPEC-006
 @ac.module
-def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
+def Node(
+    program: ProgramWord,
+    x: ac.u1,
+    y: ac.u1,
+    x_in: Link,
+    x_out: Link,
+    y_in: Link,
+    y_out: Link,
+) -> NodeState:
+    tx = Link()
+    rx = Link()
+    Router(program.loading, x, y, tx, rx, x_in, x_out, y_in, y_out)
+
     code: ac.table[32, Instruction] = 0
     pc: ac.u5 = 0
     regs: ac.table[8, ac.bits[128]] = 0
@@ -77,8 +69,7 @@ def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
     value = regs[inst.reg]
 
     sram = ac.sync_mem[ac.u32](depth=131072)
-    sends = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
-    tile: Tile = Tile()
+    tile: Tile = Tile(x=0, y=0, dst=0, data=0, length=0, counter=0)
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
 
@@ -87,18 +78,16 @@ def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
         code[program.address] = program.instruction
 
     @ac.method
-    def WriteNotify(dst: ac.u19, y: ac.bits[128], length: ac.u5, notify: ac.u2) -> None:
+    def WriteNotify(packet: Tile) -> None:
+        dst = packet.dst
+        length = packet.length
         assert dst[0:2] == 0, "unaligned Tile"
         assert (length > 0) & (length <= 16), "invalid Tile length"
         end: ac.u20 = dst
         size: ac.u20 = length
         end = end + size
         assert end <= 524288, "Tile exceeds SRAM"
-        sends.push(Tile(dst=dst, data=y, length=length, counter=notify))
-
-    @ac.rule
-    def transmit() -> None:
-        tx.send(sends.pop())
+        tx.send(packet)
 
     # Core stores take the single write port. Otherwise SHA drains one word.
     @ac.rule(guard=lambda: ~program.loading)
@@ -187,7 +176,16 @@ def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
             winner: ac.bits[128] = WaitAny(inst.mask)
             regs[inst.reg] = winner
         elif op == WRITE_NOTIFY:
-            WriteNotify(inst.addr, value, inst.length, inst.counter)
+            WriteNotify(
+                Tile(
+                    x=inst.x,
+                    y=inst.y,
+                    dst=inst.addr,
+                    data=value,
+                    length=inst.length,
+                    counter=inst.counter,
+                )
+            )
         elif (op == JMP) | ((op == BNE) & (value != inst.imm)):
             next_pc = inst.target
         pc = next_pc
@@ -195,12 +193,3 @@ def Node(program: ProgramWord, tx: Link, rx: Link) -> NodeState:
     return NodeState(
         pc=pc, halted=~program.loading & (inst.op == HALT), regs=regs, counts=counts
     )
-
-
-@ac.module
-def Pair(a: ProgramWord, b: ProgramWord) -> tuple[NodeState, NodeState]:
-    forward = Link()
-    reverse = Link()
-    sender = Node(a, forward, reverse)
-    receiver = Node(b, reverse, forward)
-    return sender, receiver

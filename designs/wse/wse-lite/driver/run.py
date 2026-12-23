@@ -1,4 +1,4 @@
-"""Load two explicit instruction streams into one prebuilt WSE-Lite Pair."""
+"""Load a 2×2 mesh or a legacy two-core program into one WSE-Lite simulator."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# One JSON object per kernel.py Instruction. Only ADD/MUL have an optional latency.
+# One JSON object per kernel.py Instruction.
 OPS = {
     "HALT": (0, ()),
     "MOV": (1, ("reg", "imm")),
@@ -18,13 +18,15 @@ OPS = {
     "SUBSCRIBE": (6, ("counter", "reg", "spr")),
     "WAIT": (7, ("spr",)),
     "WAIT_ANY": (8, ("mask", "reg")),
-    "WRITE_NOTIFY": (9, ("reg", "addr", "length", "counter")),
+    "WRITE_NOTIFY": (9, ("reg", "x", "y", "addr", "length", "counter")),
     "BNE": (10, ("reg", "imm", "target")),
     "JMP": (11, ("target",)),
 }
 WIDTHS = {
     "reg": 3,
     "imm": 128,
+    "x": 1,
+    "y": 1,
     "addr": 19,
     "length": 5,
     "counter": 2,
@@ -67,19 +69,23 @@ def word(inst, size):
     # Match host.cpp readWord, splitting the 128-bit immediate low word first.
     hi, lo = divmod(args["imm"], 1 << 64)
     return (
-        f"{code} {args['reg']} {lo} {hi} {args['addr']} {args['length']} "
+        f"{code} {args['reg']} {lo} {hi} {args['x']} {args['y']} {args['addr']} {args['length']} "
         f"{args['counter']} {args['spr']} {args['mask']} {args['target']} {args['latency']}"
     )
 
 
 # ndf: implements=WSE-SPEC-004
-def program(core, instructions):
+def program(core, instructions, pair):
     if not isinstance(instructions, list) or not 1 <= len(instructions) <= 32:
         raise ValueError(f"core {core} needs 1..32 instructions")
     if instructions[-1] != {"op": "HALT"}:
         raise ValueError(f"core {core} must end in HALT")
     for pc, inst in enumerate(instructions):
         try:
+            if pair and isinstance(inst, dict) and inst.get("op") == "WRITE_NOTIFY":
+                if "x" in inst or "y" in inst:
+                    raise ValueError("use four cores for explicit destinations")
+                inst = {**inst, "x": 1 - core, "y": 0}
             yield word(inst, len(instructions))
         except ValueError as exc:
             raise ValueError(f"core {core} PC {pc}: {exc}") from exc
@@ -103,22 +109,27 @@ def run(path, sim, limit):
     if not isinstance(doc, dict) or doc.keys() != {"cores"}:
         raise ValueError("expected a cores object")
     cores = doc["cores"]
-    if not isinstance(cores, dict) or cores.keys() != {"0", "1"}:
-        raise ValueError("supply both core 0 and core 1")
+    if not isinstance(cores, dict) or cores.keys() not in (
+        {"0", "1"},
+        {"0", "1", "2", "3"},
+    ):
+        raise ValueError("supply cores 0..3 or a legacy pair 0..1")
     if not 1 <= limit < 1 << 32:
         raise ValueError("invalid cycle limit")
-    a = program(0, cores["0"])
-    b = program(1, cores["1"])
-    rows = list(zip_longest(a, b, fillvalue=word({"op": "HALT"}, 1)))
-    data = f"{len(rows)} {limit}\n" + "".join(f"{x} {y}\n" for x, y in rows)
+    streams = [
+        program(i, cores.get(str(i), [{"op": "HALT"}]), len(cores) == 2)
+        for i in range(4)
+    ]
+    rows = list(zip_longest(*streams, fillvalue=word({"op": "HALT"}, 1)))
+    data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
     result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
     if result.returncode:
         raise SystemExit(1)
-    cycles, first, second = result.stdout.splitlines()
+    cycles, *states = result.stdout.splitlines()
     return {
         "load_cycles": len(rows),
         "execution_cycles": int(cycles),
-        "cores": {"0": state(first), "1": state(second)},
+        "cores": {key: state(states[int(key)]) for key in cores},
     }
 
 
@@ -126,7 +137,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     parser.add_argument(
-        "--sim", type=Path, default=ROOT / ".pycircuit_out/driver/wse-pair"
+        "--sim", type=Path, default=ROOT / ".pycircuit_out/driver/wse-mesh"
     )
     parser.add_argument("--max-cycles", type=int, default=10000)
     options = parser.parse_args()
