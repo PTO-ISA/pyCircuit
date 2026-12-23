@@ -53,6 +53,7 @@ struct SchedulePlan {
 
 mlir::FailureOr<SchedulePlan>
 buildSchedulePlan(const gfir::StructuredProgram &program,
-                  MergePolicy policy = MergePolicy::LinearChain);
+                  MergePolicy policy = MergePolicy::LinearChain,
+                  bool fuseLoops = true);
 } // namespace acir::gfir_to_cpp
 #endif

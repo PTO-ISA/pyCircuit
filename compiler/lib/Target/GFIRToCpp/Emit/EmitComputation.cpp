@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Target/GFIRToCpp/Emit/Scheduled.h"
 #include "Target/GFIRToCpp/Emit/EmitTables.h"
+#include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 
 using namespace mlir;
 namespace acir::gfir_to_cpp {
 namespace {
 std::string slot(unsigned field) { return "value_" + std::to_string(field); }
+std::string storageSlot(const gfir::StructuredDefinition &def, unsigned field) {
+  auto *op = def.wires[field].endpoint.value.getDefiningOp();
+  bool indexed = def.construction && def.construction->domain(op);
+  return slot(field) + (indexed ? "[lane]" : "");
+}
 
 // A Table remains a single C++ value even if the semantic graph distinguishes
 // fields of its rows. Only descend through actual Struct members.
@@ -104,16 +110,23 @@ LogicalResult ScheduledModule::initializers() {
 
 // Join only fields of the requested subtree. A one-member Struct is
 // still a Struct, while multiple row paths can denote one packed Table.
-std::string ScheduledModule::assemble(Type type, ArrayRef<unsigned> ids) const {
+std::string ScheduledModule::assemble(Type type, ArrayRef<unsigned> ids,
+                                       ArrayRef<unsigned> demand) const {
   if (ids.size() == 1 && !isa<ac::StructType>(type))
     return fields[ids.front()];
   unsigned pos = 0;
   auto build = [&](auto &&self, TypeId id) -> std::string {
     auto &layout = plan.types[id];
     if (layout.fields.empty()) {
+      unsigned start = pos;
       auto field = ids[pos++];
       while (pos < ids.size() && def.wires[ids[pos]].low == def.wires[field].low)
         ++pos;
+      if (!demand.empty()) {
+        auto &live = plan.schedule.live[plan.definition.at(module.op)];
+        if (!llvm::any_of(demand.slice(start, pos - start), [&](unsigned i) { return live[i]; }))
+          return layout.cpp + "{}";
+      }
       return fields[field];
     }
     std::vector<std::string> args;
@@ -134,6 +147,9 @@ LogicalResult ScheduledModule::graphValues() {
     std::string storage = plan.type(type);
     if (checked[id])
       storage = "pyc_model::Computed<" + storage + ">";
+    if (def.construction)
+      if (auto domain = def.construction->domain(def.wires[id].endpoint.value.getDefiningOp()))
+        storage = "::std::array<" + storage + ", " + std::to_string(domain->active.size()) + ">";
     h << "    " << storage << " " << name << "{};\n";
   };
   fields.resize(def.wires.size());
@@ -166,6 +182,14 @@ LogicalResult ScheduledModule::graphValues() {
       }
       continue;
     }
+    if (auto read = dyn_cast<ac::StaticGetOp>(op);
+        read && read.getKind() == "select" && wire.dependencies.size() == 1 &&
+        def.wires[wire.dependencies.front()].call) {
+      // Reading a single output field must not sample a sibling whose
+      // producing transaction has yet to run (e.g. status.done vs rx_bytes).
+      text = indexedChildField(read, wire.dependencies.front());
+      continue;
+    }
     if (wire.call) {
       auto &child = module.instances[bindings.graphCalls.at(op)];
       text = child.member + ".read_field_" + std::to_string(wire.call->output) + "()";
@@ -194,7 +218,7 @@ LogicalResult ScheduledModule::graphValues() {
         continue;
       if (storage.insert(v).second)
         declare(first(v), v.getType(), slot(first(v)));
-      text = slot(first(v)) + (checked[first(v)] ? ".read()" : "");
+      text = storageSlot(def, first(v)) + (checked[first(v)] ? ".read()" : "");
     }
     text += project(plan, wire);
   }
@@ -212,7 +236,7 @@ LogicalResult ScheduledModule::graphValues() {
     } else if (auto arg = dyn_cast<BlockArgument>(v)) {
       graph[v] = "input_" + std::to_string(root ? arg.getArgNumber() : ids.front());
     } else {
-      graph[v] = slot(ids.front());
+      graph[v] = storageSlot(def, ids.front());
     }
   }
 
@@ -222,7 +246,7 @@ LogicalResult ScheduledModule::graphValues() {
           (!def.clocked || !def.clocked->fifoCalls.contains(call)))
         return call.emitOpError("unsupported module graph interface");
     } else if (!op.getNumResults() && !isa<gfir::RuleOp, gfir::MethodOp,
-                 gfir::InstanceOp, gfir::YieldOp, gfir::VarOp>(op))
+                 gfir::InstanceOp, gfir::StaticForOp, gfir::YieldOp, gfir::VarOp>(op))
       return op.emitOpError("unsupported module graph effect");
     for (OpResult result : op.getResults())
       if (storage.contains(result) && failed(expression(result)))
@@ -251,7 +275,9 @@ LogicalResult ScheduledModule::graphValues() {
 LogicalResult ScheduledModule::expression(OpResult result) {
   auto *op = result.getOwner();
   std::string expr, check;
-  if (auto value = dyn_cast<gfir::ResultOp>(op)) {
+  if (auto read = dyn_cast<ac::StaticGetOp>(op)) {
+    expr = indexedValue(read);
+  } else if (auto value = dyn_cast<gfir::ResultOp>(op)) {
     auto name = identifier(value.getRule());
     check = "if (!fire_" + name + ") throw pyc_model::Unavailable{}; ";
     expr = "result_" + name + "_" + std::to_string(value.getOrdinal());
@@ -280,18 +306,18 @@ LogicalResult ScheduledModule::expression(OpResult result) {
       return failure();
     expr = std::move(*value);
   }
-  if (constantTable(plan, result)) {
+  if (constantTable(plan, result) && !(def.construction && def.construction->domain(op))) {
     check = "static const auto pyc_rows = " + expr + "; ";
     expr = "pyc_rows";
   }
   unsigned first = def.valueWires.at(result).front();
   if (plan.schedule.checked[plan.definition.at(module.op)][first])
-    compute[result] = "    " + slot(first) + ".assign([&] { " + check +
+    compute[result] = "    " + storageSlot(def, first) + ".assign([&] { " + check +
                       "return " + expr + "; });\n";
   else if (!check.empty())
-    compute[result] = "    { " + check + slot(first) + " = " + expr + "; }\n";
+    compute[result] = "    { " + check + storageSlot(def, first) + " = " + expr + "; }\n";
   else
-    compute[result] = "    " + slot(first) + " = " + expr + ";\n";
+    compute[result] = "    " + storageSlot(def, first) + " = " + expr + ";\n";
   return success();
 }
 

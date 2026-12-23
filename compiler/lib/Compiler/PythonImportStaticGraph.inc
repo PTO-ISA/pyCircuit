@@ -13,15 +13,11 @@ class Importer::StaticGraphBuilder {
   };
   llvm::StringMap<Array> arrays;
   llvm::StringSet<> reserved;
-  llvm::StringSet<> owners, assigned;
+  llvm::StringSet<> owners, assigned, binders;
   llvm::StringSet<> driven;
   llvm::MapVector<StringAttr, AstNode> reads;
-  llvm::StringMap<StringAttr> locals;
-  SmallVector<Attribute> loops;
   SourceWalkSummary work;
   unsigned position = 0;
-  llvm::StringMap<StringAttr> indices, integers;
-  SmallVector<DictionaryAttr, 2> frames;
   llvm::DenseMap<DictionaryAttr, uint64_t> loopNodes, trips;
   std::optional<analysis::ConstructionQueries> hardware;
   analysis::ConstructionContext construction;
@@ -30,7 +26,6 @@ class Importer::StaticGraphBuilder {
   llvm::StringMap<ac::MathIntAttr> environment;
   llvm::DenseMap<DictionaryAttr, ac::MathIntAttr> literals;
   SmallVector<unsigned> axes;
-  bool compact = false;
 
   InFlightDiagnostic error(const AstNode &site) {
     return mlir::emitError(site.location(b.getContext(), imp.source.path));
@@ -49,8 +44,8 @@ class Importer::StaticGraphBuilder {
            llvm::is_contained(sourceGrammarBindings, name);
   }
 
-  // The ordinary closed-Integer evaluator also handles imported constants
-  // and arithmetic on an already substituted induction variable.
+  // Ordinary static expressions and imported constants share the package
+  // queries. Iteration-local integers live only in the construction frame.
   FailureOr<ac::MathIntAttr> integer(const AstNode &site) {
     auto expr = imp.staticExpr(site, decl.symbol, nullptr, false);
     if (failed(expr))
@@ -149,10 +144,14 @@ class Importer::StaticGraphBuilder {
            closed(node.child("left")) && closed(node.child("right"));
   }
 
+  enum class Rewrite { Statement, ArrayIndex, Template };
+
+  // An array without a construction loop needs only one scalar SSA name
+  // per used endpoint. Forward reads and later writes share that name.
   FailureOr<AstNode> slot(const AstNode &node, Array &array, bool target) {
     if (position <= array.declaration)
       return error(node) << "declare ac.array before use";
-    auto index = rewrite(node.child("slice"), /*target=*/false, /*index=*/true);
+    auto index = rewrite(node.child("slice"), false, Rewrite::ArrayIndex);
     if (failed(index))
       return failure();
     auto i = number(*index);
@@ -176,33 +175,30 @@ class Importer::StaticGraphBuilder {
   }
 
   FailureOr<AstNode> rewrite(const AstNode &node, bool target = false,
-                             bool index = false) {
+                             Rewrite mode = Rewrite::Statement) {
     if (node.kind() == "FunctionDef" || node.kind() == "ClassDef")
       return node;
-    if (compact) {
-      if (auto id = destinations.lookup(node.value))
-        return asName(node, id);
-      auto access = decl.graph->accesses.find(node.value);
-      if (access != decl.graph->accesses.end())
-        return asName(node, access->second.name);
-      auto found = constants.find(node.value);
-      if (found != constants.end()) {
-        auto &laneValues = found->second;
-        auto maximum = cast<ac::MathIntAttr>(laneValues.front());
-        for (auto v : laneValues) {
-          auto n = cast<ac::MathIntAttr>(v);
-          if (llvm::APSInt::compareValues(llvm::APSInt(n.getCanonicalValue()),
-                                         llvm::APSInt(maximum.getCanonicalValue())) > 0)
-            maximum = n;
-        }
-        auto item = asInteger(node, b.getStringAttr(maximum.getCanonicalValue()));
-        if (!llvm::all_equal(laneValues)) {
-          NamedAttrList fields(item.value);
-          fields.set("construction_values", b.getArrayAttr(laneValues));
-          item.value = fields.getDictionary(b.getContext());
-        }
-        return item;
+    if (auto id = destinations.lookup(node.value))
+      return asName(node, id);
+    auto access = decl.graph->accesses.find(node.value);
+    if (access != decl.graph->accesses.end())
+      return asName(node, access->second.name);
+    if (auto found = constants.find(node.value); found != constants.end()) {
+      auto &laneValues = found->second;
+      auto maximum = cast<ac::MathIntAttr>(laneValues.front());
+      for (auto v : laneValues) {
+        auto n = cast<ac::MathIntAttr>(v);
+        if (llvm::APSInt::compareValues(llvm::APSInt(n.getCanonicalValue()),
+                                       llvm::APSInt(maximum.getCanonicalValue())) > 0)
+          maximum = n;
       }
+      auto item = asInteger(node, b.getStringAttr(maximum.getCanonicalValue()));
+      if (!llvm::all_equal(laneValues)) {
+        NamedAttrList fields(item.value);
+        fields.set("construction_values", b.getArrayAttr(laneValues));
+        item.value = fields.getDictionary(b.getContext());
+      }
+      return item;
     }
     if (node.kind() == "Subscript" && node.child("value").kind() == "Name") {
       auto found = arrays.find(node.child("value").string("id"));
@@ -222,19 +218,12 @@ class Importer::StaticGraphBuilder {
       StringRef name = node.string("id");
       if (arrays.contains(name))
         return error(node) << "ac.array requires a static element index: " << name;
-      if (auto value = indices.lookup(name)) {
-        if (target)
-          return error(node) << "cannot reassign a static loop index";
-        return asInteger(node, value);
-      }
-      if (!target && (index || !frames.empty()))
-        if (auto value = integers.lookup(name))
-          return asInteger(node, value);
-      if (auto id = locals.lookup(name))
-        return asName(node, id);
+      if (!target && mode == Rewrite::ArrayIndex)
+        if (auto value = environment.lookup(name))
+          return asInteger(node, b.getStringAttr(value.getCanonicalValue()));
       return node;
     }
-    if (node.kind() == "Lambda" && (!frames.empty() || !locals.empty()))
+    if (node.kind() == "Lambda" && mode == Rewrite::Template)
       return error(node) << "lambda captures in static construction are unsupported";
     NamedAttrList fields(node.fields());
     for (NamedAttribute field : node.fields()) {
@@ -245,7 +234,7 @@ class Importer::StaticGraphBuilder {
       if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
         if (!child.getAs<StringAttr>("kind"))
           continue;
-        auto result = rewrite(node.child(key), lhs, index);
+        auto result = rewrite(node.child(key), lhs, mode);
         if (failed(result))
           return failure();
         fields.set(key, result->value);
@@ -255,7 +244,7 @@ class Importer::StaticGraphBuilder {
           Attribute transformed = item;
           if (auto dict = dyn_cast<DictionaryAttr>(item);
               dict && dict.getAs<StringAttr>("kind")) {
-            auto result = rewrite(node.item(key, i), lhs, index);
+            auto result = rewrite(node.item(key, i), lhs, mode);
             if (failed(result))
               return failure();
             transformed = result->value;
@@ -266,7 +255,7 @@ class Importer::StaticGraphBuilder {
       }
     }
     auto result = replace(node, node.kind(), fields.getDictionary(b.getContext()));
-    if ((index || !frames.empty()) && result.kind() == "BinOp") {
+    if (mode == Rewrite::ArrayIndex && result.kind() == "BinOp") {
       auto op = result.child("op").kind();
       if ((op == "FloorDiv" || op == "Mod") &&
           closed(result.child("left")) && closed(result.child("right"))) {
@@ -274,10 +263,8 @@ class Importer::StaticGraphBuilder {
         auto rhs = integer(result.child("right"));
         if (failed(lhs) || failed(rhs))
           return failure();
-        using ac::detail::ValueOpcode;
-        auto value = ac::detail::evaluateValue(
-            op == "FloorDiv" ? ValueOpcode::FloorDiv : ValueOpcode::Mod,
-            {*lhs, *rhs}, [&] { return error(node); });
+        auto value = construction.binary(
+            loc(node), op == "FloorDiv" ? "floordiv" : "mod", *lhs, *rhs);
         if (failed(value))
           return failure();
         auto folded = cast<ac::MathIntAttr>(*value).getCanonicalValue();
@@ -293,6 +280,14 @@ class Importer::StaticGraphBuilder {
     auto str = [&](StringRef text) { return b.getStringAttr(text); };
     if (!node)
       return b.getArrayAttr({str("none")});
+    if (node.kind() == "Name" || node.kind() == "Attribute") {
+      if (auto value = imp.sourceConstant(node)) {
+        if (auto number = value.getAs<ac::MathIntAttr>("value"))
+          return b.getArrayAttr({str("integer"), str(number.getCanonicalValue())});
+        if (auto bit = value.getAs<BoolAttr>("value"))
+          return b.getArrayAttr({str("bool"), str(bit.getValue() ? "true" : "false")});
+      }
+    }
     if (node.kind() == "Name")
       return b.getArrayAttr({str("name"), str(node.string("id"))});
     if (node.kind() == "Constant") {
@@ -368,8 +363,8 @@ class Importer::StaticGraphBuilder {
         return bit.getValue();
     if (node.kind() != "Compare" || node.array("ops").size() != 1)
       return error(node) << "static construction requires a closed Boolean condition";
-    auto lhs = compact ? scalar(node.child("left")) : integer(node.child("left"));
-    auto rhs = compact ? scalar(node.item("comparators", 0)) : integer(node.item("comparators", 0));
+    auto lhs = scalar(node.child("left"));
+    auto rhs = scalar(node.item("comparators", 0));
     if (failed(lhs) || failed(rhs))
       return failure();
     int order = llvm::APSInt::compareValues(llvm::APSInt(lhs->getCanonicalValue()),
@@ -387,7 +382,7 @@ class Importer::StaticGraphBuilder {
   // Validate and reserve the complete rectangular iteration space before
   // producing instances. Each syntactic loop owns just one template, even
   // when an enclosing induction variable selects a different branch.
-  LogicalResult planLoop(const AstNode &loop, uint64_t parents, ArrayAttr guard = {}) {
+  LogicalResult planLoop(const AstNode &loop, uint64_t parents) {
     auto diagnostic = [&] { return error(loop); };
     if (failed(checkRangeForSyntax(loop, diagnostic)))
       return failure();
@@ -399,10 +394,10 @@ class Importer::StaticGraphBuilder {
       return failure();
     StringRef binder = loop.child("target").string("id");
     if (arrays.contains(binder) || protectedName(binder) ||
-        assigned.contains(binder) || indices.contains(binder))
+        assigned.contains(binder) || binders.contains(binder))
       return error(loop) << "static loop index shadows an existing binding";
-    indices[binder] = {};
-    auto restore = llvm::scope_exit([&] { indices.erase(binder); });
+    binders.insert(binder);
+    auto restore = llvm::scope_exit([&] { binders.erase(binder); });
     uint64_t total, nodes = loopNodes.lookup(loop.value);
     TableQueryCharge charge;
     std::string reason;
@@ -412,49 +407,26 @@ class Importer::StaticGraphBuilder {
         !TableQueryBudget::addProduct(charge, TableQueryResource::Slots,
                                       total, loop.array("body").size() + nodes) ||
         !imp.queryBudget.reserve(charge, reason))
-      return error(loop) << "static loop expansion exceeds the compiler budget " << reason;
+      return error(loop) << "static construction exceeds the compiler budget " << reason;
 
     trips[loop.value] = *count;
-    SmallVector<Attribute> bindings, path;
-    for (auto &step : loop.path) {
-      if (step.index)
-        path.push_back(b.getI64IntegerAttr(*step.index));
-      else
-        path.push_back(b.getStringAttr(step.field));
-    }
-    auto slot = loops.size();
-    loops.emplace_back();
-    if (failed(planBody(loop, "body", total, guard, bindings)))
-      return failure();
-    loops[slot] = b.getDictionaryAttr({
-        b.getNamedAttr("path", b.getArrayAttr(path)),
-        b.getNamedAttr("index", b.getStringAttr(binder)),
-        b.getNamedAttr("count", b.getI64IntegerAttr(*count)),
-        b.getNamedAttr("bindings", b.getArrayAttr(bindings))});
-    return success();
+    return planBody(loop, "body", total);
   }
 
   LogicalResult planBody(const AstNode &parent, StringRef field,
-                         uint64_t parents, ArrayAttr guard,
-                         SmallVectorImpl<Attribute> &bindings) {
+                         uint64_t parents) {
     for (size_t j = 0; j < parent.array(field).size(); ++j) {
       auto stmt = parent.item(field, j);
       if (stmt.kind() == "Pass")
         continue;
       if (stmt.kind() == "For") {
-        if (failed(planLoop(stmt, parents, guard)))
+        if (failed(planLoop(stmt, parents)))
           return failure();
         continue;
       }
       if (stmt.kind() == "If") {
-        auto test = describe(stmt.child("test"));
-        auto guarded = [&](ArrayAttr predicate) {
-          return guard ? b.getArrayAttr({b.getStringAttr("And"), guard, predicate})
-                       : predicate;
-        };
-        auto inverse = b.getArrayAttr({b.getStringAttr("Not"), test});
-        if (failed(planBody(stmt, "body", parents, guarded(test), bindings)) ||
-            failed(planBody(stmt, "orelse", parents, guarded(inverse), bindings)))
+        if (failed(planBody(stmt, "body", parents)) ||
+            failed(planBody(stmt, "orelse", parents)))
           return failure();
         continue;
       }
@@ -463,7 +435,6 @@ class Importer::StaticGraphBuilder {
         return error(stmt) << "static construction expects direct assignments, "
                               "static if or for; declare ac.array outside the loop";
       auto target = stmt.item("targets", 0);
-      SmallVector<Attribute> targets;
       if (failed(forEachAssignmentLeaf(target, [&](const AstNode &leaf) -> LogicalResult {
             if (leaf.kind() != "Name" &&
                 !(leaf.kind() == "Subscript" &&
@@ -471,33 +442,26 @@ class Importer::StaticGraphBuilder {
               return error(leaf) << "static construction targets a name or ac.array element";
             if (leaf.kind() == "Name") {
               auto name = leaf.string("id");
-              if (indices.contains(name))
+              if (binders.contains(name))
                 return error(leaf) << "cannot reassign a static loop index";
               if (arrays.contains(name) || protectedName(name))
                 return error(leaf) << "static construction cannot rebind " << name;
             }
-            targets.push_back(describe(leaf));
             return success();
           })))
         return failure();
-      auto value = describe(stmt.child("value"));
-      if (guard)
-        value = b.getArrayAttr({b.getStringAttr("guard"), guard, value});
-      bindings.push_back(b.getDictionaryAttr({
-          b.getNamedAttr("targets", b.getArrayAttr(targets)),
-          b.getNamedAttr("value", value)}));
     }
     return success();
   }
 
 #include "PythonImportConstruction.inc"
 
-  // Update aliases only after the RHS was rewritten. This preserves both
-  // x = Child(x) and link = link + 1 across iterations and branch boundaries.
+  // Array-only modules can use closed aliases for scalar indices. A later
+  // hardware assignment invalidates the old alias at that statement.
   LogicalResult trackIntegers(const AstNode &stmt) {
     if (stmt.kind() != "Assign" || stmt.array("targets").size() != 1) {
       if (stmt.kind() == "If" || stmt.kind() == "For" || stmt.kind() == "While")
-        integers.clear();
+        environment.clear();
       return success();
     }
     auto target = stmt.item("targets", 0);
@@ -507,77 +471,17 @@ class Importer::StaticGraphBuilder {
       auto value = integer(rhs);
       if (failed(value))
         return failure();
-      integers[target.string("id")] = b.getStringAttr(value->getCanonicalValue());
+      environment[target.string("id")] = *value;
       return success();
     }
     return forEachAssignmentLeaf(target, [&](const AstNode &leaf) {
-      integers.erase(imp.assignmentRoot(leaf));
+      environment.erase(imp.assignmentRoot(leaf));
       return success();
     });
   }
 
-  LogicalResult expandBody(const AstNode &parent, StringRef field) {
-    for (size_t j = 0; j < parent.array(field).size(); ++j) {
-      auto stmt = parent.item(field, j);
-      if (stmt.kind() == "Pass")
-        continue;
-      if (stmt.kind() == "For") {
-        if (failed(expand(stmt)))
-          return failure();
-        continue;
-      }
-      if (stmt.kind() == "If") {
-        auto test = rewrite(stmt.child("test"));
-        if (failed(test))
-          return failure();
-        auto selected = condition(*test);
-        if (failed(selected) ||
-            failed(expandBody(stmt, *selected ? "body" : "orelse")))
-          return failure();
-        continue;
-      }
-      auto lowered = rewrite(stmt);
-      if (failed(lowered) || failed(trackIntegers(*lowered)))
-        return failure();
-      auto target = stmt.item("targets", 0);
-      if (target.kind() == "Name" &&
-          (imp.moduleCall(stmt.child("value")) || imp.queueCall(stmt.child("value")))) {
-        StringRef name = target.string("id");
-        auto ordinal = frames.back().getAs<IntegerAttr>("ordinal").getInt();
-        locals[name] = fresh(name, ordinal);
-        NamedAttrList fields(lowered->fields());
-        fields.set("targets", b.getArrayAttr({asName(target, locals[name]).value}));
-        *lowered = replace(*lowered, "Assign", fields.getDictionary(b.getContext()));
-      }
-      decl.graph->statements.push_back({*lowered, frames});
-    }
-    return success();
-  }
-
-  LogicalResult expand(const AstNode &loop) {
-    auto count = trips.lookup(loop.value);
-    auto binder = loop.child("target").string("id");
-    auto site = occurrence(b, decl.symbol, loop, {}).getAs<DictionaryAttr>("site");
-    for (uint64_t ordinal = 0; ordinal < count; ++ordinal) {
-      indices[binder] = b.getStringAttr(std::to_string(ordinal));
-      frames.push_back(b.getDictionaryAttr({
-          b.getNamedAttr("kind", b.getStringAttr("iteration")),
-          b.getNamedAttr("site", site),
-          b.getNamedAttr("ordinal", b.getI64IntegerAttr(ordinal)),
-          b.getNamedAttr("value", b.getDictionaryAttr({
-              b.getNamedAttr("kind", b.getStringAttr("integer")),
-              b.getNamedAttr("value", ac::MathIntAttr::get(
-                  b.getContext(), llvm::APSInt::getUnsigned(ordinal)))}))}));
-      if (failed(expandBody(loop, "body")))
-        return failure();
-      frames.pop_back();
-    }
-    indices.erase(binder);
-    return success();
-  }
-
-  // Inspect original syntax before allocating per-iteration objects. The
-  // same source walk also reserves names so internal bindings never collide.
+  // Inspect original syntax once before binding endpoints. Reserve names so
+  // internal bindings cannot collide with declarations later in the graph.
   LogicalResult inspect(const AstNode &node, bool &construction, bool nested = false) {
     uint64_t before = work.nodes;
     std::string reason;
@@ -655,39 +559,35 @@ public:
           failed(declare(stmt, stmt.child("value"))))
         return failure();
     }
-    llvm::DenseSet<unsigned> expansions;
+    llvm::DenseSet<unsigned> loopSites;
     for (position = 0; position < size; ++position) {
       auto stmt = decl.node.item("body", position);
       bool construction = false;
       if (failed(inspect(stmt, construction)))
         return failure();
       if (stmt.kind() == "For" && construction)
-        expansions.insert(position);
+        loopSites.insert(position);
     }
-    if (expansions.empty() && arrays.empty())
+    if (loopSites.empty() && arrays.empty())
       return success();
 
     decl.graph.emplace();
-    if (!expansions.empty() && std::getenv("PYC_STATIC_CONSTRUCTION"))
-      return construct(expansions);
+    if (!loopSites.empty())
+      return construct(loopSites);
+
+    // Ordinary array wiring stays scalar in both link modes.
     for (position = 0; position < size; ++position) {
       auto stmt = decl.node.item("body", position);
       if (stmt.kind() == "Assign" && arrayCall(stmt.child("value")))
         continue;
-      if (expansions.contains(position)) {
-        if (failed(planLoop(stmt, 1)) || failed(expand(stmt)))
-          return failure();
-        continue;
-      }
       auto result = rewrite(stmt);
       if (failed(result) || failed(trackIntegers(*result)))
         return failure();
-      decl.graph->statements.push_back({*result, {}});
+      decl.graph->statements.push_back(*result);
     }
     for (const auto &[name, use] : reads)
       if (!driven.contains(name.getValue()))
         return error(use) << "undriven ac.array element: " << name.getValue();
-    decl.graph->loops = b.getArrayAttr(loops);
     return success();
   }
 };

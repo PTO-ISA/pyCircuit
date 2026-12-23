@@ -1,6 +1,7 @@
 # Refine verified GFIR into the common final hardware graph.
 add_acir_library(GFIRToHWIR SOURCES
   LowerHardwareCDC.cpp
+  LowerConstruction.cpp
   LowerStructured.cpp
   LowerStructuredClocked.cpp
   SampledResetMasks.cpp

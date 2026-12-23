@@ -63,7 +63,7 @@ LogicalResult collectAccess(const AstNode &node, bool target,
   if (target) {
     auto &id = destinations[node.value];
     if (!id) {
-      id = fresh(name, destinations.size() - 1);
+      id = fresh(name, *index);
       graph.elementTypes.try_emplace(id.getValue(), array.type);
       site.outputs.push_back(id);
     }
@@ -217,24 +217,22 @@ LogicalResult templates(const AstNode &node, StringRef key) {
       site.expression = describe(stmt.child("value"));
       if (site.active.empty() || site.integer)
         continue;
-      auto lowered = rewrite(stmt);
+      auto lowered = rewrite(stmt, false, Rewrite::Template);
       if (failed(lowered))
         return failure();
-      decl.graph->statements.push_back({*lowered, {}});
+      decl.graph->statements.push_back(*lowered);
     }
   }
   return success();
 }
 
-LogicalResult construct(const llvm::DenseSet<unsigned> &expansions) {
-  compact = true;
+LogicalResult construct(const llvm::DenseSet<unsigned> &loopSites) {
   auto &graph = *decl.graph;
-  graph.loops = b.getArrayAttr({});
   for (position = 0; position < decl.node.array("body").size(); ++position) {
     auto stmt = decl.node.item("body", position);
     if (stmt.kind() == "Assign" && arrayCall(stmt.child("value")))
       continue;
-    if (expansions.contains(position)) {
+    if (loopSites.contains(position)) {
       graph.roots.push_back(stmt);
       if (failed(planLoop(stmt, 1)) || failed(visitLoop(stmt)) ||
           failed(templates(stmt, "body")))
@@ -245,7 +243,7 @@ LogicalResult construct(const llvm::DenseSet<unsigned> &expansions) {
       auto result = rewrite(stmt);
       if (failed(result))
         return failure();
-      graph.statements.push_back({*result, {}});
+      graph.statements.push_back(*result);
     }
   }
   for (auto &[key, read] : graph.accesses)

@@ -130,9 +130,7 @@ void ScheduledModule::work() {
     for (auto [i, entry] : llvm::enumerate(segments)) {
       h << "    void " << segment(i) << "(gfsim::SimFailureInfo&);\n";
       out << "void " << cls << "::" << segment(i) << "([[maybe_unused]] gfsim::SimFailureInfo& detail) {\n";
-      const WorkSegment *single = &entry;
-      scheduledCalls({&single, 1}, "detail",
-                     [&](const WorkSegment &s) { call(s, "detail"); });
+      call(entry, "detail");
       out << "}\n";
     }
     return;
@@ -144,10 +142,11 @@ void ScheduledModule::work() {
   out << "bool " << cls << "::CanXfer() const noexcept {\n"
       << "    return prepared && failure.phase == gfsim::SimFailurePhase::None;\n}\n"
       << "void " << cls << "::Work() {\n    Discard();\n";
-  std::vector<const WorkSegment *> entries;
-  for (const auto &step : plan.schedule.steps)
-    entries.push_back(&segments[step.rootSegment]);
-  scheduledCalls(entries, "failure", [&](const WorkSegment &s) { call(s, "failure"); });
+  if (def.construction)
+    indexedCalls([&](const WorkSegment &s) { call(s, "failure"); });
+  else
+    for (const auto &step : plan.schedule.steps)
+      call(segments[step.rootSegment], "failure");
   for (unsigned i = 0; i < signature(module.op).getNumResults(); ++i)
     out << "    try { output_" << i << " = read_output_" << i << "(); available_" << i
         << " = true; }\n    catch (pyc_model::Unavailable&) { available_" << i << " = false; }\n";
@@ -160,6 +159,10 @@ void ScheduledModule::lifecycle() {
   if (def.clocked) {
     for (const auto &q : def.clocked->fifos) {
       auto name = qname(q);
+      auto indexed = bindings.layout.indexedQueues.find(q.instance);
+      if (indexed != bindings.layout.indexedQueues.end())
+        collect += "    for (unsigned lane = 0; lane < " +
+                   std::to_string(indexed->second.count) + "; ++lane) {\n";
       if (q.rawOutput)
         collect += "    req_" + name + ".pop = " + rawPop(q) + ";\n";
       if (gfir::CallOp input = q.rawInput) {
@@ -171,6 +174,8 @@ void ScheduledModule::lifecycle() {
                    "    } catch (const pyc_model::Unavailable&) {}\n";
       }
       collect += "    valid &= req_" + name + ".prepare(queue_" + name + ");\n";
+      if (indexed != bindings.layout.indexedQueues.end())
+        collect += "    }\n";
     }
   }
   if (module.collectsQueues)
@@ -197,12 +202,14 @@ void ScheduledModule::lifecycle() {
 LogicalResult ScheduledModule::run() {
   const auto &cls = module.className;
   h << "#pragma once\n#include \"" << kSupportPath << "\"\n";
-  if (!bindings.layout.children.banks.empty() || !bindings.layout.queues.banks.empty())
+  if (def.construction)
     h << "#include <array>\n";
   out << "#include \"" << module.headerPath << "\"\n";
+  if (def.construction)
+    out << "#include <algorithm>\n#include <iterator>\n";
   llvm::DenseSet<unsigned> included;
   for (auto &instance : module.instances)
-    if (bindings.layout.children.banks.empty() || included.insert(instance.definition).second)
+    if (included.insert(instance.definition).second)
       h << "#include \"" << model.modules[instance.definition].headerPath << "\"\n";
   for (const auto &ref : bindings.references)
     if (model.modules[ref.definition].op != module.op)

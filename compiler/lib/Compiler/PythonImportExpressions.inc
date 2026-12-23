@@ -307,9 +307,13 @@ if (node.kind() == "Subscript") {
     if (failed(shape))
       return failure();
     auto slice = node.child("slice");
-    if (auto lows = slice.child("lower") ? slice.child("lower").value.getAs<ArrayAttr>("construction_values") : ArrayAttr()) {
-      auto highs = slice.child("upper") ? slice.child("upper").value.getAs<ArrayAttr>("construction_values") : ArrayAttr();
-      if (!highs || highs.size() != lows.size())
+    auto laneBounds = [&](StringRef name) {
+      auto bound = slice.child(name);
+      return bound ? bound.value.getAs<ArrayAttr>("construction_values") : ArrayAttr();
+    };
+    auto lows = laneBounds("lower"), highs = laneBounds("upper");
+    if (lows || highs) {
+      if (!lows || !highs || highs.size() != lows.size())
         return error() << "static construction requires fixed slice width";
       SmallVector<int32_t> offsets;
       uint64_t size = 0;

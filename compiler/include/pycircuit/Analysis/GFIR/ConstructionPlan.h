@@ -3,6 +3,7 @@
 
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/DenseMap.h"
+#include <optional>
 #include <vector>
 
 namespace acir::gfir {
@@ -19,6 +20,17 @@ struct ConstructionDomain {
 /// multiple uses of this same definition. Scalar broadcasts have no entry.
 struct ConstructionPlan {
   llvm::DenseMap<mlir::Operation *, ConstructionDomain> domains;
+
+  // Declaration order and source binding are resolved while evaluating
+  // the construction, before any scheduling or target naming decisions.
+  struct InstanceBinding {
+    mlir::Operation *declaration;
+    unsigned lane;
+    mlir::StringAttr source;
+    std::optional<uint64_t> element;
+  };
+  // One sequence per outer loop. Multi-result calls own one occurrence.
+  std::vector<std::vector<InstanceBinding>> instanceGroups;
 
   const ConstructionDomain *domain(mlir::Operation *op) const {
     auto it = domains.find(op);

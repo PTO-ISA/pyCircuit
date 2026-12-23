@@ -17,7 +17,8 @@ mlir::FailureOr<acir::target::EmitResult>
 emitGFIRToCpp(mlir::ModuleOp package, bool staticLoopReuse = true);
 
 // A diagnostic projection of the same verified plan used for emission.
-mlir::FailureOr<std::string> describeSchedule(mlir::ModuleOp package);
+mlir::FailureOr<std::string> describeSchedule(mlir::ModuleOp package,
+                                              bool staticLoopReuse = true);
 
 // The project in the JSON layout the Python reader unpacks: the fields every
 // output reports, then the behavioral ones (layout, root_cpp_name, the

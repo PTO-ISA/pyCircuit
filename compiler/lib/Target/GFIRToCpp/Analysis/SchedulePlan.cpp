@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Target/GFIRToCpp/Model/SchedulePlan.h"
+#include "Target/GFIRToCpp/Analysis/LoopFusion.h"
 #include "Target/GFIRToCpp/GFIRToCpp.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
@@ -60,7 +61,7 @@ void planStorage(const gfir::StructuredProgram &program, ArrayRef<unsigned> grou
 } // namespace
 
 FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program,
-                                          MergePolicy policy) {
+                                          MergePolicy policy, bool fuseLoops) {
   if (!program.transactions || !program.hierarchy || !program.dependencies) {
     gfir::RootOp root = program.root;
     return root.emitOpError("Work scheduling requires a bound dependency graph");
@@ -73,6 +74,11 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   plan.live.resize(program.definitions.size());
   plan.inputSlot.resize(program.definitions.size());
   for (auto [i, def] : llvm::enumerate(program.definitions)) {
+    if (def.construction && i != program.rootIndex) {
+      gfir::ModuleOp child = def.module;
+      return child.emitOpError("behavioral C++ supports static construction "
+                               "only in the root module");
+    }
     plan.live[i].resize(def.wires.size());
     auto &slots = plan.inputSlot[i];
     for (auto [id, wire] : llvm::enumerate(def.wires)) {
@@ -97,7 +103,8 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
       continue;
     auto &actual = occurrences[node.owner];
     plan.live[actual.definition][*node.field] = true;
-    auto &wire = program.definitions[actual.definition].wires[*node.field];
+    auto &def = program.definitions[actual.definition];
+    auto &wire = def.wires[*node.field];
     Value v = wire.endpoint.value;
     auto *op = v.getDefiningOp();
     if (!op && actual.parent) {
@@ -110,6 +117,13 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     }
     if (!op || wire.call || isa<gfir::ReadOp, ac::BitsConstantOp, ac::BitsConstant4Op,
                                 ac::ValueZeroOp, ac::StructCreateOp, ac::StructGetOp>(op))
+      continue;
+    // indexedChildField reads this projection directly from the child.
+    // Merging its siblings here would create a dependency on fields that
+    // may not exist until a later Rule, even though there is no shared slot.
+    if (auto read = dyn_cast<ac::StaticGetOp>(op);
+        read && read.getKind() == "select" && wire.dependencies.size() == 1 &&
+        def.wires[wire.dependencies.front()].call)
       continue;
     group[id] = producer.try_emplace({node.owner, v}, id).first->second;
     grouped |= group[id] != id;
@@ -135,6 +149,8 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   // one Work segment only within the same traversal and branch mask.
   std::vector<unsigned> batch(graph.nodes.size());
   if (graph.indexedGraph) {
+    if (fuseLoops)
+      fuseAdjacentLoops(plan.indexedGraph, plan.indexedSchedule);
     plan.nodeSteps.resize(graph.nodes.size());
     unsigned run = 0;
     for (auto &loop : plan.indexedSchedule.groups) {
@@ -257,14 +273,15 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   return plan;
 }
 
-FailureOr<std::string> describeSchedule(ModuleOp package) {
+FailureOr<std::string> describeSchedule(ModuleOp package, bool staticLoopReuse) {
   if (!package->hasAttr("gfir.hierarchy"))
     return package.emitOpError(
         "Work scheduling requires GFIR linked with --preserve-hierarchy");
   auto program = gfir::analyzeProgram(package, gfir::TableDemand::WholeRows);
   if (failed(program))
     return failure();
-  auto plan = buildSchedulePlan(*program);
+  auto plan = buildSchedulePlan(*program, MergePolicy::LinearChain,
+                                staticLoopReuse);
   if (failed(plan))
     return failure();
   auto edges = gfir::projectRuleEdges(*program);

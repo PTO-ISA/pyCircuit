@@ -677,7 +677,8 @@ FailureOr<SliceShape> Importer::resolveSlice(const AstNode &slice, Type base,
   auto evaluateInteger = [&](StringRef field,
                              StringRef label) -> FailureOr<llvm::APSInt> {
     AstNode value = slice.child(field);
-    auto expression = staticExpr(value, symbol);
+    auto expression = staticExpr(value, symbol, nullptr, /*recordSource=*/true,
+                                 /*sliceEndpoint=*/field != "step");
     if (failed(expression))
       return failure();
     auto evaluated = analysis.tryEvaluateStatic(*expression, {}, site);

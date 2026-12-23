@@ -34,7 +34,9 @@ FailureOr<const GeneratedFile *> only(const EmitResult &result,
 // view prints this text first and keeps no other angle include.
 llvm::StringRef systemIncludes() {
   static const llvm::StringRef text =
+      "#include <algorithm>\n"
       "#include <array>\n"
+      "#include <iterator>\n"
       "#include <gfsim/ObservationSlot.h>\n"
       "#include <gfsim/SimModule.h>\n"
       "#include <gfsim/SimSystem.h>\n"

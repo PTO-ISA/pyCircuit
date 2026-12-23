@@ -761,19 +761,28 @@ for row in range(2):
             data[lane] = Child(value)
 ```
 
-Source ACIR contains the expanded graph. With `--preserve-hierarchy`,
-Structured GFIR also carries the optional `ac.static_loops` templates and
-iteration origins in `ac.source_sites`. Each nested child and Queue records
-the sequence of enclosing iterations. Analyses and simulation use the
-expanded instances and SSA connections. Flattening drops the templates.
+Source ACIR and Structured GFIR retain construction loops as
+`static_for` regions. A `static_if` selects the active coordinates.
+The `static_bind` operations capture typed graph results shared by the
+coordinates of each assignment. A static connection uses `ac.static.get`
+with a producer and lane for each effective consumer. The compiler checks
+array drivers, bounds and the nested trip budget before publishing the
+graph. It materializes physical instances on a private copy at the GFIR
+to HWIR boundary. Hardware lowering still requires a default link.
 
-The behavioral C++ backend uses these origins to group independent storage
-of children and raw handshake Queues from the same construction site. It
-keeps instance paths, observation slots and the scheduled order. Identical
-adjacent groups can use a C++ loop. Sequences separated by a local computation
-can call a shared helper at their original positions. To compare the same
-preserved GFIR with per-instance emission, pass `--no-static-loop-reuse` to
-`pycircuit-emit design.gfir.mlir --input-stage gfir --target cpp`.
+For behavioral C++, link with `--preserve-hierarchy`. The current backend
+supports construction in the root module, including children with their
+own Rules and raw handshake Queues. It diagnoses nested module definitions
+that construct their own banks and unsupported indexed Method receivers.
+Schedule groups separate creation order from evaluation order. For example,
+the two rows above run backwards within each row. Complex recurrences
+without a proven traversal order are rejected.
+
+Use `--no-static-loop-reuse` with `pycircuit-emit` to disable optional
+fusion of adjacent groups. Both settings use the same indexed storage,
+required traversal order and Queue commit protocol. Legacy expanded
+packages remain readable. Their optional `ac.static_loops` metadata is
+not required for execution.
 
 ### Pure helper loops
 

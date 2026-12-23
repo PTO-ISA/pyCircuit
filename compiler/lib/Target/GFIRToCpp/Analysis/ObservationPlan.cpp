@@ -54,11 +54,11 @@ struct Planner {
     keyed.insert(index);
     ++nextOwnerKey;
     unsigned slot = base + module.ownSites;
-    for (const Instance &child : module.instances)
-      // Each component is encoded on its own, so two instance paths differ
-      // whenever the instances do, whatever their names hold.
+    module.forEachOccurrence([&](unsigned i, unsigned lane) {
+      const auto &child = module.instances[i];
       slot += walk(child.definition,
-                   instance + "/" + pathComponent(child.symbol), slot);
+                   instance + "/" + pathComponent(child.laneSymbol(lane)), slot);
+    });
     return slot - base;
   }
 };

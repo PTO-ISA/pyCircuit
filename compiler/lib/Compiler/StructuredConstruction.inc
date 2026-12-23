@@ -36,49 +36,93 @@ for (auto &[key, read] : construction.accesses) {
   op->setAttr("sources", b.getDenseI32ArrayAttr(sources));
   op->setAttr("indices", b.getDenseI32ArrayAttr(indices));
 }
-auto emitSite = [&](auto &&self, OpBuilder &dst, const AstNode &stmt) -> LogicalResult {
+// Keep construction integers in their own lexical SSA scope. Captured
+// hardware endpoints precede the named integer operands on a static_bind.
+// A branch joins the versions of the same variables on both paths.
+using Scope = llvm::MapVector<StringAttr, Value>;
+auto emitSite = [&](auto &&self, OpBuilder &dst, const AstNode &stmt,
+                    Scope &scope, bool root = false) -> LogicalResult {
   if (stmt.kind() == "Pass")
     return success();
   auto &site = construction.sites.find(stmt.value)->second;
   auto loc = location(stmt);
   bool loop = stmt.kind() == "For";
-  if (!loop && stmt.kind() != "If") {
-    SmallVector<Value> values;
+  bool binding = !loop && stmt.kind() != "If";
+  SmallVector<Value> values;
+  SmallVector<Attribute> names;
+  if (binding) {
     for (auto name : site.outputs) {
       auto value = moduleValues.lookup(name.getValue());
       if (!value)
         return mlir::emitError(loc) << "unbound construction template: " << name;
       values.push_back(value);
     }
-    createOp(dst, loc, "ac.source.static_bind", values, {},
-             {b.getNamedAttr("active", b.getDenseI32ArrayAttr(site.active)),
-              b.getNamedAttr("targets", site.targets),
-              b.getNamedAttr("expression", site.expression)});
+  }
+  if (loop) {
+    for (Attribute pair : site.carry) {
+      auto name = cast<StringAttr>(cast<ArrayAttr>(pair)[0]);
+      names.push_back(name);
+      if (!root) {
+        auto value = scope.lookup(name);
+        if (!value)
+          return mlir::emitError(loc) << "missing incoming construction integer " << name;
+        values.push_back(value);
+      }
+    }
+  } else {
+    for (auto [name, value] : scope) {
+      names.push_back(name);
+      values.push_back(value);
+    }
+  }
+  if (binding) {
+    SmallVector<Type> results;
+    if (site.integer)
+      results.push_back(b.getI64Type());
+    auto *op = createOp(dst, loc, "ac.source.static_bind", values, results,
+                        {b.getNamedAttr("active", b.getDenseI32ArrayAttr(site.active)),
+                         b.getNamedAttr("targets", site.targets),
+                         b.getNamedAttr("expression", site.expression),
+                         b.getNamedAttr("names", b.getArrayAttr(names))});
+    if (site.integer)
+      scope[cast<StringAttr>(cast<ArrayAttr>(site.targets[0])[1])] = op->getResult(0);
     return success();
   }
+  SmallVector<Type> types(values.size(), b.getI64Type());
   Operation *op = loop
-      ? createOp(dst, loc, "ac.source.static_for", {}, {},
+      ? createOp(dst, loc, "ac.source.static_for", values, types,
                  {b.getNamedAttr("index", stmt.child("target").get("id")),
                   b.getNamedAttr("count", b.getI64IntegerAttr(site.count)),
                   b.getNamedAttr("iter_args", site.carry)}, 1)
-      : createOp(dst, loc, "ac.source.static_if", {}, {},
-                 {b.getNamedAttr("condition", site.expression)}, 2);
+      : createOp(dst, loc, "ac.source.static_if", values, types,
+                 {b.getNamedAttr("condition", site.expression),
+                  b.getNamedAttr("names", b.getArrayAttr(names))}, 2);
   for (auto [i, region] : llvm::enumerate(op->getRegions())) {
     StringRef key = i ? "orelse" : "body";
     auto &block = region.emplaceBlock();
+    Scope local(scope);
+    if (loop) {
+      local[cast<StringAttr>(stmt.child("target").get("id"))] =
+          block.addArgument(b.getI64Type(), loc);
+      for (auto name : names)
+        local[cast<StringAttr>(name)] = block.addArgument(b.getI64Type(), loc);
+    }
     auto inner = OpBuilder::atBlockEnd(&block);
     for (size_t j = 0; j < stmt.array(key).size(); ++j)
-      if (failed(self(self, inner, stmt.item(key, j))))
+      if (failed(self(self, inner, stmt.item(key, j), local, false)))
         return failure();
-    SmallVector<Attribute> names;
-    if (loop)
-      for (auto pair : site.carry)
-        names.push_back(cast<ArrayAttr>(pair)[0]);
-    createOp(inner, loc, "ac.source.static_yield", {}, {},
+    SmallVector<Value> outputs;
+    for (auto name : names)
+      outputs.push_back(local.lookup(cast<StringAttr>(name)));
+    createOp(inner, loc, "ac.source.static_yield", outputs, {},
              {b.getNamedAttr("names", b.getArrayAttr(names))});
   }
+  for (auto [name, value] : llvm::zip(names, op->getResults()))
+    scope[cast<StringAttr>(name)] = value;
   return success();
 };
-for (const auto &site : construction.roots)
-  if (failed(emitSite(emitSite, at, site)))
+for (const auto &site : construction.roots) {
+  Scope scope;
+  if (failed(emitSite(emitSite, at, site, scope, true)))
     return failure();
+}

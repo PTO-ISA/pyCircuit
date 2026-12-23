@@ -237,11 +237,10 @@ LogicalResult planTypedModel(CppModel &model,
                              const ac::HardwareAnalysis &hardware) {
   auto &plan = *model.hierarchy;
   auto &program = plan.program;
-  auto schedule = buildSchedulePlan(program);
+  auto schedule = buildSchedulePlan(program, MergePolicy::LinearChain, model.staticLoopReuse);
   if (failed(schedule))
     return failure();
   plan.schedule = std::move(*schedule);
-  auto sources = indexLoopSources(model);
   plan.bindings.resize(model.modules.size());
   Registry registry{plan, hardware};
   for (auto [id, def] : llvm::enumerate(program.definitions)) {
@@ -267,7 +266,10 @@ LogicalResult planTypedModel(CppModel &model,
         if (failed(registry.add(fifo.element, op)))
           return failure();
     SmallVector<gfir::CallOp, 4> calls;
-    auto walk = op->walk([&](Operation *item) -> WalkResult {
+    auto walk = op->walk<WalkOrder::PreOrder>([&](Operation *item) -> WalkResult {
+      // Construction integers do not participate in hardware type allocation.
+      if (isa<gfir::StaticForOp>(item))
+        return WalkResult::skip();
       if (auto index = dyn_cast<ac::TableIndexOp>(item)) {
         auto shape = hardware.getShapeInfo(index.getShape(), {}, item);
         if (failed(shape))
@@ -316,8 +318,8 @@ LogicalResult planTypedModel(CppModel &model,
     });
     if (walk.wasInterrupted())
       return failure();
-    if (auto rows = sources.lookup(module.op))
-      planStaticStorage(model, index, def, rows);
+    if (def.construction)
+      planStaticStorage(model, index, def);
     if (failed(bindModule(model, index, def, calls)))
       return failure();
   }

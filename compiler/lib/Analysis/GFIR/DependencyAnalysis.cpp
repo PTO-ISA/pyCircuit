@@ -345,6 +345,21 @@ LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
     inherited[owner] = hierarchy.occurrences[parent].parent
         ? inherited[parent] : construction.domain(instance.declaration);
   }
+  // A scalar Method actual is not a broadcast value. Treating it as one
+  // would count N physical writers as a single transaction. References
+  // inside one constructed subtree inherit the same lane. Across different
+  // construction sites even equal extents cannot establish that binding.
+  for (auto [owner, instance] : llvm::enumerate(hierarchy.occurrences))
+    for (unsigned target : instance.references)
+      if (inherited[owner] != inherited[target]) {
+        InstanceOp declaration = instance.declaration;
+        return declaration.emitOpError(
+            "module reference crosses construction domains without a lane binding");
+      }
+  for (auto &[caller, receiver] : hierarchy.receivers)
+    if (inherited[caller.first] != inherited[receiver])
+      return caller.second->emitOpError(
+          "Method call crosses construction domains without a lane binding");
   auto &indexed = graph.indexedGraph.emplace();
   indexed.nodes.reserve(graph.nodes.size());
   for (auto [id, node] : llvm::enumerate(graph.nodes)) {

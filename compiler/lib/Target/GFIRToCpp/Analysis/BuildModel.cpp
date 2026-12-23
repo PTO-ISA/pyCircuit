@@ -211,8 +211,12 @@ LogicalResult Builder::analyzeRoot() {
     auto value = pin ? pin.getAs<StringAttr>("generated") : nullptr;
     return value && value.getValue() == name;
   };
-  if (!generated(clock, "pyc_clk") || !generated(reset, "pyc_rst") || !edge ||
-      edge.getValue() != "rising")
+  // A pure port module still participates in the same Step protocol. No
+  // storage or physical clock input is required to evaluate a combinational graph.
+  bool combinational = model.ports.has_value() && domains && domains.empty() &&
+                       !program.definitions[program.rootIndex].clocked;
+  if (!combinational && (!generated(clock, "pyc_clk") || !generated(reset, "pyc_rst") ||
+                         !edge || edge.getValue() != "rising"))
     return reject("a generated clock and reset sampled on a single rising "
                   "edge");
   if (op->getAttr("system_samples") || op->getAttr("ac.system_samples") ||
@@ -368,7 +372,7 @@ LogicalResult Builder::planModules() {
     Module &module = model.modules[id];
     module.subtreeSites = module.ownSites;
     for (auto &child : module.instances)
-      module.subtreeSites += model.modules[child.definition].subtreeSites;
+      module.subtreeSites += child.multiplicity() * model.modules[child.definition].subtreeSites;
   }
   return planObservations(model);
 }

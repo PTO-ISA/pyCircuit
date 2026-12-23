@@ -1,10 +1,11 @@
-"""Compile a forward-wired bank of stateful children and rebind from disk."""
+"""Read back construction graphs and count call sites independently of lanes."""
 
 import argparse
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -78,6 +79,35 @@ def link(folder, output, *options):
     return (folder / output / "design.gfir.mlir").read_text()
 
 
+def operations(text, mnemonic):
+    # Restrict matches to operations, excluding names in source-location tables.
+    return re.findall(
+        rf'^\s*(?:%[^\n=]+=\s*)?"?{re.escape(mnemonic)}"?(?=[\s(]).*$',
+        text,
+        re.MULTILINE,
+    )
+
+
+def check_bank(folder, ir, loops, children, queues=0):
+    acir = (folder / "unit/bank.acir").read_text()
+    for text, dialect in ((acir, "ac.source"), (ir, "gfir")):
+        assert len(operations(text, dialect + ".static_for")) == loops, folder
+        assert operations(text, dialect + ".static_bind"), folder
+        assert operations(text, "ac.static.get"), folder
+        if queues:
+            assert len(operations(text, dialect + ".static_if")) == 1, folder
+        calls = operations(text, dialect + ".instance")
+        for child, count in Counter(children).items():
+            matches = [c for c in calls if re.search(rf" of @bank\.{child}\b", c)]
+            assert len(matches) == count, (folder, child, matches)
+        # ACIR has a dedicated queue op. GFIR calls a native FIFO primitive.
+        if dialect == "ac.source":
+            assert len(calls) == len(children), calls
+            assert len(operations(text, "ac.source.queue")) == queues, folder
+        else:
+            assert len(calls) == len(children) + queues, calls
+
+
 for n in (2, 40):
     source = f"""import pycircuit as ac
 
@@ -96,27 +126,20 @@ def Split(value: ac.u8) -> tuple[ac.u8, ac.u8]:
     return value + 1, value
 
 @ac.module
-def Top(requests: ac.table[{n}, ac.u8]) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8]:
+def Top(requests: ac.table[{n}, ac.u8]) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8, ac.u8]:
     data = ac.array[ac.u8]({n})
     echo = ac.array[ac.u8]({n})
     saved = ac.array[ac.u8]({n})
     for i in range({n}):
         saved[i] = Accumulator(data[i])
         data[i], echo[i] = Split(requests[i])
-    return saved[0], saved[{n - 1}], echo[0], echo[{n - 1}]
+    return saved[0], saved[{n - 1}], echo[0], echo[{n - 1}], saved[{n // 2}]
 """
     work = compile_unit(str(n), source)
     ir = link(work, "linked", "--preserve-hierarchy")
-    for child in ("Accumulator", "Split"):
-        symbols = re.findall(rf"gfir\.instance @(\S+) of @bank\.{child}\b", ir)
-        assert len(symbols) == len(set(symbols)) == n, (child, symbols)
-    assert "ac.source_sites" in ir and 'kind = "iteration"' in ir, work
-    assert "ac.static_loops" in ir and f"count = {n} " in ir, work
-    assert '["index", ["name", "requests"], ["name", "i"]]' in ir, work
-    plain, changed = re.subn(r"ac\.static_loops = \[.*\], domains = ", "domains = ", ir)
-    assert changed == 1, work
-    (work / "no-template.mlir").write_text(plain)
-    assert "ac.static_loops" not in link(work, "default"), work
+    check_bank(work, ir, 1, ("Accumulator", "Split"))
+    default_ir = link(work, "default")
+    check_bank(work, default_ir, 1, ("Accumulator", "Split"))
 
 
 chain = compile_unit(
@@ -140,7 +163,8 @@ def Top(value: ac.u8) -> ac.u8:
 """,
 )
 graph = link(chain, "linked", "--preserve-hierarchy")
-assert graph.count(" of @bank.Add") == 3, chain
+# The empty loop cannot instantiate an additional Add.
+check_bank(chain, graph, 2, ("Add", "Add"))
 
 
 grid = compile_unit(
@@ -152,7 +176,10 @@ def Add(value: ac.u8) -> ac.u8:
     return value + 1
 
 @ac.module
-def Top(value: ac.u8) -> tuple[ac.u8, ac.u8]:
+def Top(value: ac.u8) -> tuple[
+    ac.u8, ac.u8, ac.u8, ac.u8, ac.u8, ac.u8,
+    ac.u1, ac.u1, ac.u1, ac.u1, ac.u8, ac.u8, ac.u8, ac.u8
+]:
     data = ac.array[ac.u8](6)
     ready = ac.array[ac.u1](4)
     valid = ac.array[ac.u1](4)
@@ -169,13 +196,103 @@ def Top(value: ac.u8) -> tuple[ac.u8, ac.u8]:
                 link_id = link_id + 1
             else:
                 data[lane] = Add(value)
-    return edges[0], edges[link_id - 1]
+    return (
+        data[0], data[1], data[2], data[3], data[4], data[5],
+        valid[0], valid[1], valid[2], valid[3],
+        edges[0], edges[1], edges[2], edges[link_id - 1],
+    )
 """,
 )
 grid_ir = link(grid, "linked", "--preserve-hierarchy")
-assert grid_ir.count(" of @bank.Add") == 6, grid
-assert grid_ir.count('kind = "iteration"') == 2 * (6 + 4), grid
-assert 'index = "row"' in grid_ir and 'index = "col"' in grid_ir, grid
+check_bank(grid, grid_ir, 2, ("Add", "Add"), queues=1)
+
+
+# Reading one field must not implicitly demand the entire record. The
+# sibling is gated independently for every child in the bank.
+fields = compile_unit(
+    "fields",
+    """import pycircuit as ac
+
+@ac.struct
+class Status:
+    available: ac.u1
+    data: ac.u8
+
+@ac.module
+def Child(enabled: ac.u1, value: ac.u8) -> Status:
+    @ac.rule(guard=lambda: enabled)
+    def sample() -> ac.u8:
+        return value
+
+    return Status(available=enabled, data=sample)
+
+@ac.module
+def Top(enable: ac.u2, value: ac.u8) -> tuple[ac.u1, ac.u1, ac.u8, ac.u8]:
+    statuses = ac.array[Status](2)
+    for i in range(2):
+        statuses[i] = Child(enable[i:i+1], value)
+    return statuses[0].available, statuses[1].available, statuses[0].data, statuses[1].data
+""",
+)
+check_bank(fields, link(fields, "linked", "--preserve-hierarchy"), 1, ("Child",))
+
+
+# First is constructed before Second, but its Rule cannot run until
+# Second has supplied the corresponding value. Site IDs follow construction.
+observations = compile_unit(
+    "observations",
+    """import pycircuit as ac
+
+@ac.module
+def Record(value: ac.u8) -> ac.u8:
+    @ac.rule
+    def capture() -> ac.u8:
+        ac.log("info", "saved", value)
+        return value
+
+    return capture
+
+@ac.module
+def First(value: ac.u8) -> tuple[ac.u8, ac.u8]:
+    @ac.rule
+    def consume() -> ac.u8:
+        result = value + 20
+        ac.log("info", "first", result)
+        return result
+
+    return consume, value
+
+@ac.module
+def Second(value: ac.u8) -> tuple[ac.u8, ac.u8]:
+    @ac.rule
+    def produce() -> ac.u8:
+        result = value + 10
+        ac.log("info", "second", result)
+        return result
+
+    return produce, value
+
+@ac.module
+def Top(requests: ac.table[2, ac.u8]) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8]:
+    saved = ac.array[ac.u8](2)
+    left = ac.array[ac.u8](2)
+    right = ac.array[ac.u8](2)
+    echo_left = ac.array[ac.u8](2)
+    echo_right = ac.array[ac.u8](2)
+    for i in range(2):
+        saved[i] = Record(requests[i])
+    for j in range(2):
+        left[j], echo_left[j] = First(right[j])
+        right[j], echo_right[j] = Second(saved[j])
+    return left[0], left[1], echo_left[1], echo_right[0]
+""",
+)
+check_bank(
+    observations,
+    link(observations, "linked", "--preserve-hierarchy"),
+    2,
+    ("Record", "First", "Second"),
+)
 
 
 def invalid(name, body, reason):
@@ -220,4 +337,24 @@ invalid(
     "type",
     "    other = ac.array[ac.u1](1)\n    other[0] = value\n    return value\n",
     "changes the hardware type",
+)
+
+# A varying value is legal as data or an offset, never as the configuration
+# of one shared hardware template. In particular, do not take max(depth).
+compile_unit(
+    "varying-depth",
+    """import pycircuit as ac
+
+@ac.module
+def Top(value: ac.u8) -> ac.u8:
+    ready = ac.array[ac.u1](2)
+    valid = ac.array[ac.u1](2)
+    data = ac.array[ac.u8](2)
+    for i in range(2):
+        ready[i], valid[i], data[i] = ac.queue[ac.u8](
+            value[0:1], value, value[1:2], depth=i + 2
+        )
+    return data[0]
+""",
+    "requires a uniform hardware parameter",
 )

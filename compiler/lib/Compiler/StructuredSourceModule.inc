@@ -114,8 +114,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (decl.systemSamples)
     moduleAttrs.push_back(
         b.getNamedAttr("system_samples", decl.systemSamples));
-  if (decl.graph && !decl.graph->loops.empty())
-    moduleAttrs.push_back(b.getNamedAttr("ac.static_loops", decl.graph->loops));
   Operation *module = createOp(
       b, decl.node.location(b.getContext(), source.path), "ac.source.module", {}, {},
       moduleAttrs, 1);
@@ -622,7 +620,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // occurrence. Unique Module, Queue and Memory results may be filled in
   // when the rest of the graph has been built.
   struct GraphBindings {
-    SmallVector<DictionaryAttr, 2> iterations;
     llvm::StringMap<Value> values;
     llvm::StringMap<Instance *> registers;
     SmallVector<std::string> forwardNames;
@@ -694,7 +691,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                   const llvm::StringMap<Value> &values)
       -> FailureOr<GraphBindings> {
     GraphBindings result;
-    llvm::append_range(result.iterations, activeSourceExpansion);
     llvm::StringSet<> namesUsed, directNames;
     for (const AstNode &actual : actuals)
       collectActualNames(collectActualNames, actual.value, namesUsed, &directNames);
@@ -992,23 +988,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<Value> results;
     size_t pending;
   };
-  // The expanded statement ordinal distinguishes iterations even if
-  // the original call site and all its arguments are identical.
+  // Each statement owns one call template, including forward declarations.
   llvm::DenseMap<size_t, PredeclaredModuleCall> predeclaredModuleCalls;
-  auto iterationFor = [&](size_t ordinal) -> ArrayRef<DictionaryAttr> {
-    if (!decl.graph)
-      return {};
-    return decl.graph->statements[ordinal].iterations;
-  };
-  // A deferred call can be reached from a different loop, even a different
-  // nesting depth. Its source occurrence belongs to the full producer path.
-  auto enterIteration = [&](ArrayRef<DictionaryAttr> iterations) {
-    auto saved = std::move(activeSourceExpansion);
-    activeSourceExpansion.assign(iterations.begin(), iterations.end());
-    return llvm::scope_exit([&, saved = std::move(saved)]() mutable {
-      activeSourceExpansion = std::move(saved);
-    });
-  };
   auto completeGraphNames = [&](ArrayRef<StringRef> names, const AstNode &site,
                                 llvm::StringMap<Value> &values)
       -> LogicalResult {
@@ -1047,7 +1028,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // The source site owns one allocation. Its results can have uses now,
         // but its actuals must be bound where the declaration is authored.
         size_t pending = pendingModuleInputs.size();
-        auto producer = enterIteration(iterationFor(provider->second));
         auto outputs = structuredModuleCall(call, values, instances, bindingName,
                                             /*deferPins=*/true);
         if (failed(outputs))
@@ -4041,7 +4021,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   bool moduleReturned = false;
   // Elaborate static construction in source order.
   for (size_t i = 0; i < decl.graphSize(); ++i) {
-    auto iteration = enterIteration(iterationFor(i));
     AstNode statement = decl.graphStatement(i);
     if (staticReferenceAssignments.contains(namespaceSite(statement)))
       continue;
@@ -4378,7 +4357,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!entry.second.ports->bound)
       return entry.second.ports->op->emitOpError("structural Module requires one complete pin binding");
   for (PendingModuleInputs &pending : pendingModuleInputs) {
-    auto iteration = enterIteration(pending.bindings.iterations);
     if (failed(bindForwardResults(pending.evaluation, pending.bindings)))
       return failure();
     auto pins = lowerModuleCallInputs(pending.actuals, pending.signature,
@@ -4395,7 +4373,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         b.getDenseI32ArrayAttr({1, static_cast<int32_t>(pins->inputs.size())}));
   }
   for (PendingQueueSides &pending : pendingQueueSides) {
-    auto iteration = enterIteration(pending.bindings.iterations);
     if (failed(bindForwardResults(pending.queue, pending.bindings)))
       return failure();
     SmallVector<Value> operands;

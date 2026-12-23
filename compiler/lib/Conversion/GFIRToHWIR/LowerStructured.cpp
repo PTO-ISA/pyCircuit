@@ -1,6 +1,7 @@
 // GFIR retains module instances and typed call bindings. This
 // refinement turns those bindings into the common hardware graph directly.
 #include "pycircuit/Conversion/GFIRToHWIR.h"
+#include "LowerConstruction.h"
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
 #include "Dialect/ACIR/HardwareSourceCheckPreflight.h"
@@ -564,6 +565,11 @@ materializeStructuredHardware(mlir::ModuleOp package,
     return package.emitOpError(
         "hierarchy GFIR keeps module references that hardware lowering does not "
         "read; link again without --preserve-hierarchy");
+  auto constructed = materializeConstruction(package, linkBudget);
+  if (failed(constructed))
+    return failure();
+  if (*constructed)
+    package = **constructed;
   auto program = gfir::analyzeStructured(package);
   if (failed(program))
     return failure();

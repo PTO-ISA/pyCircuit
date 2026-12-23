@@ -1,6 +1,5 @@
 #include "PythonImportRecords.h"
 #include "pycircuit/Analysis/Common/Construction.h"
-#include <cstdlib>
 #include "ExecutionProjection.h"
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
@@ -70,16 +69,11 @@ struct Port {
 };
 enum class ReturnShape { Mapping, Struct, Tuple, None };
 enum class SourceIndexAdmission { Proved, Deferred };
-// The captured AST is immutable. Only modules with static construction get
-// an expanded view, shared by graph inference and Source ACIR emission.
+// The captured AST is immutable. Inference and emission share one typed
+// statement per active construction site, independent of the trip count.
 struct StaticModuleGraph {
-  struct Statement {
-    AstNode node;
-    SmallVector<DictionaryAttr, 2> iterations;
-  };
-  SmallVector<Statement, 0> statements;
+  SmallVector<AstNode, 0> statements;
   llvm::StringMap<Type> elementTypes;
-  ArrayAttr loops;
   struct Driver {
     StringAttr name;
     int32_t lane;
@@ -126,7 +120,7 @@ struct ModuleDecl {
     return graph ? graph->statements.size() : node.array("body").size();
   }
   AstNode graphStatement(size_t i) const {
-    return graph ? graph->statements[i].node : node.item("body", i);
+    return graph ? graph->statements[i] : node.item("body", i);
   }
 };
 enum class NestedRulePhase { Future, Data, Declared };
@@ -876,7 +870,8 @@ private:
   FailureOr<ac::StaticExprAttr> staticExpr(const AstNode &node,
                                            FlatSymbolRefAttr owner,
                                            const llvm::StringMap<Value> *locals = nullptr,
-                                           bool recordSource = true);
+                                           bool recordSource = true,
+                                           bool sliceEndpoint = false);
   FailureOr<SliceShape> resolveSlice(const AstNode &slice, Type base,
                                      FlatSymbolRefAttr owner);
   bool concatCall(const AstNode &node) const;
@@ -2335,7 +2330,13 @@ LogicalResult Importer::stageEnums() {
 
 FailureOr<ac::StaticExprAttr>
 Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
-                     const llvm::StringMap<Value> *locals, bool recordSource) {
+                     const llvm::StringMap<Value> *locals, bool recordSource,
+                     bool sliceEndpoint) {
+  // The representative maximum is for type inference only. A shared
+  // hardware template cannot silently specialize all lanes to that value.
+  if (!sliceEndpoint && node && node.value.get("construction_values"))
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "static construction requires a uniform hardware parameter";
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};

@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mlir {
@@ -50,8 +51,21 @@ struct Rule {
 // One owned instance. Borrowed references are resolved by the binding plan.
 struct Instance {
   std::string symbol, member;
+  // Set for array storage only. The indexed member expression is used in Work.
+  std::string bankName;
   unsigned definition = 0;
   mlir::Operation *declaration = nullptr;
+  // One entry per effective coordinate, independent of the Work schedule.
+  std::vector<unsigned> coordinates;
+  std::vector<std::string> laneNames;
+  unsigned multiplicity() const { return coordinates.empty() ? 1 : coordinates.size(); }
+  std::string laneSymbol(unsigned lane) const {
+    if (coordinates.empty())
+      return symbol;
+    if (lane < laneNames.size() && !laneNames[lane].empty())
+      return laneNames[lane];
+    return symbol + "[" + std::to_string(coordinates[lane]) + "]";
+  }
 };
 
 struct Module {
@@ -64,6 +78,19 @@ struct Module {
   llvm::SmallVector<Rule, 0> rules;
   llvm::SmallVector<Instance, 0> instances;
   llvm::StringMap<unsigned> instanceByName;
+  // Observations follow construction order, independently of the array
+  // layout of children or the permutation chosen by the scheduler.
+  std::vector<std::pair<unsigned, unsigned>> instanceOrder;
+  template <typename Fn> void forEachOccurrence(Fn visit) const {
+    if (!instanceOrder.empty()) {
+      for (auto [i, lane] : instanceOrder)
+        visit(i, lane);
+      return;
+    }
+    for (unsigned i = 0; i < instances.size(); ++i)
+      for (unsigned lane = 0; lane < instances[i].multiplicity(); ++lane)
+        visit(i, lane);
+  }
   // Observation slots this module's own Rules reach, and those of the whole
   // instance tree below it.
   unsigned ownSites = 0, subtreeSites = 0;

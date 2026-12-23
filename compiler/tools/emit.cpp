@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
     if (!package || failed(mlir::verify(*package)))
       return 1;
     if (format == "schedule") {
-      auto plan = acir::gfir_to_cpp::describeSchedule(*package);
+      auto plan = acir::gfir_to_cpp::describeSchedule(*package, staticLoopReuse);
       if (failed(plan))
         return 1;
       llvm::outs() << *plan;
