@@ -1,7 +1,22 @@
-"""Single-node WSE-Lite. One producer and one consumer share a local SRAM."""
+"""Autonomous in-order WSE node with a point-to-point Tile link."""
 
 # ruff: noqa: F823, N802 -- captured state and WSE instruction names.
 import pycircuit as ac
+from wse.kernel import (
+    ADD,
+    BNE,
+    HALT,
+    JMP,
+    LOAD,
+    MOV,
+    MUL,
+    STORE,
+    SUBSCRIBE,
+    WAIT,
+    WAIT_ANY,
+    WRITE_NOTIFY,
+    fetch,
+)
 
 
 @ac.struct
@@ -10,6 +25,19 @@ class Tile:
     data: ac.bits[128]
     length: ac.u5
     counter: ac.u2
+
+
+@ac.module
+def Link():
+    fifo = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
+
+    @ac.method
+    def send(packet: Tile) -> None:
+        fifo.push(packet)
+
+    @ac.method
+    def receive() -> Tile:
+        return fifo.pop()
 
 
 @ac.struct
@@ -23,11 +51,19 @@ def reached(slot: Subscription, counts: ac.table[4, ac.u32]) -> ac.u1:
     return slot.active & (counts[slot.counter] >= slot.target)
 
 
-# ndf: implements=WSE-SPEC-001,WSE-SPEC-002
+# ndf: implements=WSE-SPEC-001,WSE-SPEC-002,WSE-SPEC-003
 @ac.module
-def Node():
+def Node(
+    image: ac.u1, tx: Link, rx: Link
+) -> tuple[ac.u5, ac.table[8, ac.bits[128]], ac.table[4, ac.u32]]:
+    pc: ac.u5 = 0
+    regs: ac.table[8, ac.bits[128]] = 0
+    elapsed: ac.u8 = 0
+    inst = fetch(image, pc)
+    value = regs[inst.reg]
+
     sram = ac.sync_mem[ac.u32](depth=131072)
-    writes = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
+    sends = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
     tile: Tile = Tile()
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
@@ -40,30 +76,37 @@ def Node():
         size: ac.u20 = length
         end = end + size
         assert end <= 524288, "Tile exceeds SRAM"
-        writes.push(Tile(dst=dst, data=y, length=length, counter=notify))
+        sends.push(Tile(dst=dst, data=y, length=length, counter=notify))
 
-    # SHA commits the final word and the completion in the same transaction.
+    @ac.rule
+    def transmit() -> None:
+        tx.send(sends.pop())
+
+    # Core stores take the single write port. Otherwise SHA drains one word.
     @ac.rule
     def writeback() -> None:
-        if tile.length == 0:
-            tile = writes.pop()
-        mask: ac.u4 = 15
-        if tile.length == 1:
-            mask = 1
-        elif tile.length == 2:
-            mask = 3
-        elif tile.length == 3:
-            mask = 7
-        sram.write(tile.dst[2:19], tile.data[0:32], mask=mask)
-        if tile.length > 4:
-            tile.dst = tile.dst + 4
-            tile.data = tile.data >> 32
-            tile.length = tile.length - 4
+        if inst.op == STORE:
+            sram.write(inst.addr[2:19], value[0:32])
         else:
-            c = tile.counter
-            assert counts[c] != 0xFFFFFFFF, "counter overflow"
-            counts[c] = counts[c] + 1
-            tile.length = 0
+            if tile.length == 0:
+                tile = rx.receive()
+            mask: ac.u4 = 15
+            if tile.length == 1:
+                mask = 1
+            elif tile.length == 2:
+                mask = 3
+            elif tile.length == 3:
+                mask = 7
+            sram.write(tile.dst[2:19], tile.data[0:32], mask=mask)
+            if tile.length > 4:
+                tile.dst = tile.dst + 4
+                tile.data = tile.data >> 32
+                tile.length = tile.length - 4
+            else:
+                c = tile.counter
+                assert counts[c] != 0xFFFFFFFF, "counter overflow"
+                counts[c] = counts[c] + 1
+                tile.length = 0
 
     # Monotonic counts keep a reached SPR ready until the consumer takes it.
     ready = ac.concat(
@@ -76,25 +119,59 @@ def Node():
     @ac.method
     def Subscribe(C: ac.u2, expval: ac.u32, notify: ac.u2) -> None:
         assert slots[notify].active == 0, "SPR in use"
+        armed: ac.u1 = 0
         for i in range(4):
-            assert ~(slots[i].active & ~ready[i] & (slots[i].counter == C)), "C armed"
+            armed = armed | (slots[i].active & ~ready[i] & (slots[i].counter == C))
+        assert ~armed, "C armed"
         slots[notify] = Subscription(active=1, counter=C, target=expval)
 
     @ac.method(guard=lambda spr: ready[spr])
     def Wait(spr: ac.u2) -> None:
-        slots[spr].active = 0
+        slots[spr] = Subscription()
 
     @ac.method(guard=lambda mask: (ready & mask) != 0)
     def WaitAny(mask: ac.u4) -> ac.u2:
         winner, valid = ac.priority_encode(ready & mask, order="low")
-        slots[winner].active = 0
+        slots[winner] = Subscription()
         return winner
 
-    @ac.method
-    def ReadRequest(addr: ac.u19) -> None:
-        assert addr[0:2] == 0, "unaligned read"
-        sram.request(addr[2:19])
+    @ac.rule(guard=lambda: inst.op != HALT)
+    def execute() -> None:
+        op = inst.op
+        next_pc = pc + 1
+        if op == MOV:
+            regs[inst.reg] = inst.imm
+        elif (op == ADD) | (op == MUL):
+            assert inst.latency > 0
+            elapsed = elapsed + 1
+            if elapsed < inst.latency:
+                next_pc = pc
+            else:
+                elapsed = 0
+                regs[inst.reg] = value + inst.imm if op == ADD else value * inst.imm
+        elif op == LOAD:
+            assert inst.addr[0:2] == 0
+            if elapsed == 0:
+                sram.request(inst.addr[2:19])
+                elapsed = 1
+                next_pc = pc
+            else:
+                loaded: ac.bits[128] = sram.result()
+                regs[inst.reg] = loaded
+                elapsed = 0
+        elif op == STORE:
+            assert inst.addr[0:2] == 0
+        elif op == SUBSCRIBE:
+            Subscribe(inst.counter, value[0:32], inst.spr)
+        elif op == WAIT:
+            Wait(inst.spr)
+        elif op == WAIT_ANY:
+            winner: ac.bits[128] = WaitAny(inst.mask)
+            regs[inst.reg] = winner
+        elif op == WRITE_NOTIFY:
+            WriteNotify(inst.addr, value, inst.length, inst.counter)
+        elif (op == JMP) | ((op == BNE) & (value != inst.imm)):
+            next_pc = inst.target
+        pc = next_pc
 
-    @ac.method
-    def ReadResult() -> ac.u32:
-        return sram.result()
+    return pc, regs, counts
