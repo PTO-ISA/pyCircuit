@@ -22,6 +22,8 @@ class Instruction:
     op: ac.u4
     reg: ac.u3
     imm: ac.bits[128]
+    x: ac.u1
+    y: ac.u1
     addr: ac.u19
     length: ac.u5
     counter: ac.u2
@@ -36,7 +38,9 @@ def producer(pc: ac.u5) -> Instruction:
         case 0:
             inst = Instruction(op=MOV, reg=0, imm=0xAABBCCDD)
         case 1:
-            inst = Instruction(op=WRITE_NOTIFY, reg=0, addr=4, length=4, counter=0)
+            inst = Instruction(
+                op=WRITE_NOTIFY, x=1, y=1, reg=0, addr=4, length=4, counter=0
+            )
         case 2:
             inst = Instruction(op=MOV, reg=1, imm=0xDEADBEEF000000000000FFEE00000000)
         case 3:
@@ -45,9 +49,13 @@ def producer(pc: ac.u5) -> Instruction:
         case 4:
             inst = Instruction(op=ADD, reg=1, imm=1, latency=3)
         case 5:
-            inst = Instruction(op=WRITE_NOTIFY, reg=1, addr=0, length=6, counter=1)
+            inst = Instruction(
+                op=WRITE_NOTIFY, x=1, y=1, reg=1, addr=0, length=6, counter=1
+            )
         case 6:
-            inst = Instruction(op=WRITE_NOTIFY, reg=1, addr=8, length=16, counter=1)
+            inst = Instruction(
+                op=WRITE_NOTIFY, x=1, y=1, reg=1, addr=8, length=16, counter=1
+            )
         case 7:
             inst = Instruction(op=SUBSCRIBE, reg=2, counter=2, spr=0)
         case 8:
@@ -86,7 +94,9 @@ def consumer(pc: ac.u5) -> Instruction:
         case 6:
             inst = Instruction(op=ADD, reg=1, imm=100, latency=3)
         case 7:
-            inst = Instruction(op=WRITE_NOTIFY, reg=1, addr=524284, length=4, counter=2)
+            inst = Instruction(
+                op=WRITE_NOTIFY, x=0, y=0, reg=1, addr=524284, length=4, counter=2
+            )
         case 8:
             inst = Instruction(op=ADD, reg=0, imm=2)
         case 9:

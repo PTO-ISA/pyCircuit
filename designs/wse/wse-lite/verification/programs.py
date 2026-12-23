@@ -1,4 +1,4 @@
-"""Check independent results from explicit programs on one prebuilt WSE pair."""
+"""Check independent results from explicit programs on one prebuilt 2×2 WSE mesh."""
 
 import json
 import struct
@@ -18,7 +18,7 @@ def run(program, *, timeout=False):
             path = Path(directory) / "program.json"
             path.write_text(json.dumps(program), encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, "driver/run.py", str(path), "--max-cycles", "40"],
+            [sys.executable, "driver/run.py", str(path), "--max-cycles", "96"],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -44,9 +44,48 @@ def check_copy(result, values, sender=0):
     tail = int.from_bytes(struct.pack("<4f", *values[4:]), "little")
     check_core(result, sender, 4, [tail] + [0] * 7, [0] * 4)
     check_core(result, 1 - sender, 11, words, [0, 2, 0, 0])
-    # FIFO stages delay first SHA write to cycle 3; Tile commits end at 6/10.
-    # WAIT commits at 11, reads span 12..27, HALT is observed at 28 (29 ticks).
-    assert (result["load_cycles"], result["execution_cycles"]) == (12, 29), result
+    # Local slot 3, horizontal slot 4, writes 5..12, WAIT 13, reads 14..29.
+    assert (result["load_cycles"], result["execution_cycles"]) == (12, 31), result
+
+
+# ndf: verifies=WSE-VER-004
+def verify_mesh():
+    result = run(ROOT / "examples/mesh.json")
+    check_core(result, 0, 2, [42] + [0] * 7, [0] * 4)
+    check_core(result, 1, 0, [0] * 8, [0] * 4)
+    check_core(result, 2, 2, [99] + [0] * 7, [0] * 4)
+    check_core(result, 3, 5, [2, 42, 99] + [0] * 5, [0, 2, 0, 0])
+    # 0 → 1 → 3 uses slots 3, 4, 5. The last write is at 6, WAIT at 7.
+    assert result["execution_cycles"] == 13
+
+    # Both streams use 1 → 3. Eight 16-byte Tiles outrun the one-word SHA.
+    cores = {"2": [{"op": "HALT"}]}
+    for sender in (0, 1):
+        code = []
+        for i in range(4 * sender, 4 * sender + 4):
+            code.append({"op": "MOV", "reg": 0, "imm": i + 1})
+            code.append(
+                {
+                    "op": "WRITE_NOTIFY",
+                    "reg": 0,
+                    "x": 1,
+                    "y": 1,
+                    "addr": i * 16,
+                    "length": 16,
+                    "counter": 2,
+                }
+            )
+        cores[str(sender)] = [*code, {"op": "HALT"}]
+    cores["3"] = [
+        {"op": "MOV", "reg": 0, "imm": 8},
+        {"op": "SUBSCRIBE", "counter": 2, "reg": 0, "spr": 0},
+        {"op": "WAIT", "spr": 0},
+        *({"op": "LOAD", "reg": i, "addr": i * 16} for i in range(8)),
+        {"op": "HALT"},
+    ]
+    result = run({"cores": cores})
+    check_core(result, 3, 11, list(range(1, 9)), [0, 0, 8, 0])
+    check_core(result, 1, 8, [8] + [0] * 7, [0] * 4)
 
 
 # ndf: verifies=WSE-VER-002,WSE-VER-003
@@ -87,7 +126,10 @@ def verify_programs():
     unreachable = json.loads(example.read_text())
     unreachable["cores"]["1"][0]["imm"] = 3
     run(unreachable, timeout=True)
-    print("PASS: copy, reverse WAIT_ANY, arithmetic/control, and WAIT timeout")
+    verify_mesh()
+    print(
+        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, XY and shared link"
+    )
 
 
 if __name__ == "__main__":
