@@ -2,18 +2,21 @@
   "cores": {
     "0": [
       {"op": "MOV", "reg": 0, "imm": 42},
-      {"op": "WRITE_NOTIFY", "x": 1, "y": 1, "addr": 64, "reg": 0, "length": 4, "counter": 1},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "addr": 64, "reg": 0, "length": 4, "counter": 1},
       {"op": "HALT"}
     ],
-    "1": [
-      {"op": "HALT"}
-    ],
-    "2": [
+    "1": [{"op": "HALT"}],
+    "2": [{"op": "HALT"}],
+    "3": [{"op": "HALT"}],
+    "4": [{"op": "HALT"}],
+    "5": [{"op": "HALT"}],
+    "6": [
       {"op": "MOV", "reg": 0, "imm": 99},
-      {"op": "WRITE_NOTIFY", "x": 1, "y": 1, "addr": 68, "reg": 0, "length": 4, "counter": 1},
+      {"op": "WRITE_NOTIFY", "x": 2, "y": 2, "addr": 68, "reg": 0, "length": 4, "counter": 1},
       {"op": "HALT"}
     ],
-    "3": [
+    "7": [{"op": "HALT"}],
+    "8": [
       {"op": "MOV", "reg": 0, "imm": 2},
       {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
       {"op": "WAIT", "spr": 3},

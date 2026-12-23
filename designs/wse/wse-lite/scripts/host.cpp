@@ -8,7 +8,7 @@
 
 namespace {
 using gfsim::Bits;
-using wse::node::ProgramWord;
+using wse::model::node::ProgramWord;
 
 ProgramWord readWord(unsigned pc) {
   std::uint64_t op, reg, lo, hi, x, y, addr, size, counter, spr, mask, target,
@@ -18,12 +18,12 @@ ProgramWord readWord(unsigned pc) {
     throw std::runtime_error("incomplete program word");
   return {Bits<1>(1),
           Bits<5>(pc),
-          {Bits<4>(op), Bits<3>(reg), Bits<128>{lo, hi}, Bits<1>(x), Bits<1>(y),
+          {Bits<4>(op), Bits<3>(reg), Bits<128>{lo, hi}, Bits<2>(x), Bits<2>(y),
            Bits<19>(addr), Bits<5>(size), Bits<2>(counter), Bits<2>(spr),
            Bits<4>(mask), Bits<5>(target), Bits<8>(latency)}};
 }
 
-void report(const wse::node::NodeState &node) {
+void report(const wse::model::node::NodeState &node) {
   std::cout << node.pc.value() << ' ' << node.halted.value();
   for (const auto &count : node.counts.elements)
     std::cout << ' ' << count.value();
@@ -45,11 +45,16 @@ int main() try {
   dut.system().Build();
   dut.system().Reset();
 
-  auto tick = [&](const std::array<ProgramWord, 4> &words) {
-    pins.a = decltype(pins.a)::known(words[0]);
-    pins.b = decltype(pins.b)::known(words[1]);
-    pins.c = decltype(pins.c)::known(words[2]);
-    pins.d = decltype(pins.d)::known(words[3]);
+  auto tick = [&](const std::array<ProgramWord, 9> &words) {
+    pins.p0 = decltype(pins.p0)::known(words[0]);
+    pins.p1 = decltype(pins.p1)::known(words[1]);
+    pins.p2 = decltype(pins.p2)::known(words[2]);
+    pins.p3 = decltype(pins.p3)::known(words[3]);
+    pins.p4 = decltype(pins.p4)::known(words[4]);
+    pins.p5 = decltype(pins.p5)::known(words[5]);
+    pins.p6 = decltype(pins.p6)::known(words[6]);
+    pins.p7 = decltype(pins.p7)::known(words[7]);
+    pins.p8 = decltype(pins.p8)::known(words[8]);
     for (bool high : {false, true}) {
       pins.pyc_7079635f636c6b = level(high);
       dut.drive(pins);
@@ -63,14 +68,18 @@ int main() try {
   tick({});
   pins.pyc_7079635f727374 = level(false);
   for (unsigned pc = 0; pc < rows; ++pc) {
-    tick({readWord(pc), readWord(pc), readWord(pc), readWord(pc)});
+    std::array<ProgramWord, 9> words;
+    for (auto &word : words)
+      word = readWord(pc);
+    tick(words);
   }
 
   // Work observes committed state at the beginning of this cycle.
   for (unsigned cycle = 0; cycle < limit; ++cycle) {
     auto out = tick({});
     const std::array nodes{&out.result_0, &out.result_1, &out.result_2,
-                           &out.result_3};
+                           &out.result_3, &out.result_4, &out.result_5,
+                           &out.result_6, &out.result_7, &out.result_8};
     bool done = true;
     for (auto node : nodes) {
       if (!node->isFullyKnown())

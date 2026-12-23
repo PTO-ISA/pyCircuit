@@ -1,4 +1,4 @@
-"""Check independent results from explicit programs on one prebuilt 2×2 WSE mesh."""
+"""Check independent results from explicit programs on one prebuilt 3×3 WSE mesh."""
 
 import json
 import struct
@@ -18,7 +18,7 @@ def run(program, *, timeout=False):
             path = Path(directory) / "program.json"
             path.write_text(json.dumps(program), encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, "driver/run.py", str(path), "--max-cycles", "96"],
+            [sys.executable, "scripts/run.py", str(path), "--max-cycles", "96"],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -44,45 +44,67 @@ def check_copy(result, values, sender=0):
     tail = int.from_bytes(struct.pack("<4f", *values[4:]), "little")
     check_core(result, sender, 4, [tail] + [0] * 7, [0] * 4)
     check_core(result, 1 - sender, 11, words, [0, 2, 0, 0])
-    # Local slot 3, horizontal slot 4, writes 5..12, WAIT 13, reads 14..29.
-    assert (result["load_cycles"], result["execution_cycles"]) == (12, 31), result
+    # Inject at 5 and 10. West input runs at 9 and 14, east one cycle earlier.
+    assert (result["load_cycles"], result["execution_cycles"]) == (
+        12,
+        37 - sender,
+    ), result
+
+
+def send_tile(index, counter):
+    return {
+        "op": "WRITE_NOTIFY",
+        "x": 1,
+        "y": 1,
+        "reg": 0,
+        "addr": index * 16,
+        "length": 16,
+        "counter": counter,
+    }
+
+
+def receive_tiles(count, counter):
+    return [
+        {"op": "MOV", "reg": 0, "imm": count},
+        {"op": "SUBSCRIBE", "counter": counter, "reg": 0, "spr": 0},
+        {"op": "WAIT", "spr": 0},
+        *({"op": "LOAD", "reg": i, "addr": i * 16} for i in range(count)),
+        {"op": "HALT"},
+    ]
 
 
 # ndf: verifies=WSE-VER-004
 def verify_mesh():
-    result = run(ROOT / "examples/mesh.json")
+    result = run(ROOT / "workloads/mesh.json")
     check_core(result, 0, 2, [42] + [0] * 7, [0] * 4)
-    check_core(result, 1, 0, [0] * 8, [0] * 4)
-    check_core(result, 2, 2, [99] + [0] * 7, [0] * 4)
-    check_core(result, 3, 5, [2, 42, 99] + [0] * 5, [0, 2, 0, 0])
-    # 0 → 1 → 3 uses slots 3, 4, 5. The last write is at 6, WAIT at 7.
-    assert result["execution_cycles"] == 13
+    check_core(result, 6, 2, [99] + [0] * 7, [0] * 4)
+    check_core(result, 8, 5, [2, 42, 99] + [0] * 5, [0, 2, 0, 0])
+    for idle in (1, 2, 3, 4, 5, 7):
+        check_core(result, idle, 0, [0] * 8, [0] * 4)
+    # 0 → 1 → 2 → 5 → 8 uses slots 5, 9, 14, 16, 21. WAIT commits at 23.
+    assert result["execution_cycles"] == 29
 
-    # Both streams use 1 → 3. Eight 16-byte Tiles outrun the one-word SHA.
+    # All four neighbors inject at once. Each input of the center must progress.
+    cores = {str(i): [{"op": "HALT"}] for i in range(9)}
+    for i, sender in enumerate((1, 7, 5, 3)):
+        cores[str(sender)] = [
+            {"op": "MOV", "reg": 0, "imm": sender},
+            send_tile(i, 0),
+            {"op": "HALT"},
+        ]
+    cores["4"] = receive_tiles(4, 0)
+    result = run({"cores": cores})
+    check_core(result, 4, 7, [1, 7, 5, 3] + [0] * 4, [4, 0, 0, 0])
+
+    # The legacy 2×2 input maps to nodes 0, 1, 3, 4. Both streams use 1 → 4.
     cores = {"2": [{"op": "HALT"}]}
     for sender in (0, 1):
         code = []
         for i in range(4 * sender, 4 * sender + 4):
             code.append({"op": "MOV", "reg": 0, "imm": i + 1})
-            code.append(
-                {
-                    "op": "WRITE_NOTIFY",
-                    "reg": 0,
-                    "x": 1,
-                    "y": 1,
-                    "addr": i * 16,
-                    "length": 16,
-                    "counter": 2,
-                }
-            )
+            code.append(send_tile(i, 2))
         cores[str(sender)] = [*code, {"op": "HALT"}]
-    cores["3"] = [
-        {"op": "MOV", "reg": 0, "imm": 8},
-        {"op": "SUBSCRIBE", "counter": 2, "reg": 0, "spr": 0},
-        {"op": "WAIT", "spr": 0},
-        *({"op": "LOAD", "reg": i, "addr": i * 16} for i in range(8)),
-        {"op": "HALT"},
-    ]
+    cores["3"] = receive_tiles(8, 2)
     result = run({"cores": cores})
     check_core(result, 3, 11, list(range(1, 9)), [0, 0, 8, 0])
     check_core(result, 1, 8, [8] + [0] * 7, [0] * 4)
@@ -90,7 +112,7 @@ def verify_mesh():
 
 # ndf: verifies=WSE-VER-002,WSE-VER-003
 def verify_programs():
-    example = ROOT / "examples/copy.json"
+    example = ROOT / "workloads/copy.json"
     values = [1, -2.5, 3.25, 4, 5, 6, 7, -8]
     check_copy(run(example), values)
 
@@ -128,7 +150,7 @@ def verify_programs():
     run(unreachable, timeout=True)
     verify_mesh()
     print(
-        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, XY and shared link"
+        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, center contention and shared link"
     )
 
 
