@@ -1,7 +1,7 @@
 // Emit source-owned modules from verified final HWIR. Publication is
 // transactional in the Python driver; this transport writes nothing before
 // complete success. An experimental route hands structured GFIR to the
-// Target/GFIRToCpp backend, which reports the Work schedule.
+// Target/GFIRToCpp backend, which emits split-file C++.
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
@@ -113,22 +113,43 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
-      (inputStage == "gfir" && (target != "cpp" || format != "schedule"))) {
+      (inputStage == "gfir" && target != "cpp")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
                     "       pycircuit-emit GFIR.mlir --input-stage gfir "
-                    "--target cpp --format schedule\n";
+                    "--target cpp [--format json|source|schedule]\n";
     return 2;
   }
-  // Inspect a verified schedule without generating a simulation.
+  // Split-file C++ straight from verified structured GFIR. The tool reads
+  // the package and picks the output format; the backend builds the project
+  // and Common encodes it. Nothing is written before the whole output
+  // exists, and a failure never reaches the final HWIR branch below.
   if (inputStage == "gfir") {
     auto package = parseSourceFile<ModuleOp>(argv[1], &context);
     if (!package || failed(mlir::verify(*package)))
       return 1;
-    auto plan = acir::gfir_to_cpp::describeSchedule(*package);
-    if (failed(plan))
+    if (format == "schedule") {
+      auto plan = acir::gfir_to_cpp::describeSchedule(*package);
+      if (failed(plan))
+        return 1;
+      llvm::outs() << *plan;
+      return 0;
+    }
+    auto result = acir::gfir_to_cpp::emitGFIRToCpp(*package);
+    if (failed(result))
       return 1;
-    llvm::outs() << *plan;
+    if (format == "source") {
+      auto text = acir::gfir_to_cpp::renderGFIRCppSource(*result);
+      if (failed(text))
+        return 1;
+      llvm::outs() << *text;
+      return 0;
+    }
+    auto payload = acir::gfir_to_cpp::buildGFIRCppJson(*result);
+    if (failed(payload))
+      return 1;
+    acir::target::writeEmitJson(llvm::json::Value(std::move(*payload)),
+                                llvm::outs());
     return 0;
   }
   bool physical = rtlMode == "physical";

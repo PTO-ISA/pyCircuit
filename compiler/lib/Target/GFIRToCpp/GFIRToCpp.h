@@ -9,6 +9,13 @@
 
 namespace acir::gfir_to_cpp {
 
+// Validates a hierarchy-preserving GFIR package against the subset this backend
+// translates, builds its behavioral model and generates the split-file C++
+// project. An operation outside the subset is diagnosed at its own location
+// and stops the emission.
+mlir::FailureOr<acir::target::EmitResult>
+emitGFIRToCpp(mlir::ModuleOp package);
+
 // A diagnostic projection of the same verified plan used for emission.
 mlir::FailureOr<std::string> describeSchedule(mlir::ModuleOp package);
 

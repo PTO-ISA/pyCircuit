@@ -1,0 +1,11 @@
+# The same portless counter logs its old value once per committed cycle.
+# Only the root kind changes between the generated and external drivers.
+# RUN: sed 's/kind "system"/kind "module"/' %inputs/structured-cpp-split/hello_counter.mlir > %t.module.mlir
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+# RUN: %pycircuit_emit %inputs/structured-cpp-split/hello_counter.mlir --input-stage gfir --target cpp > %t.system.json
+# RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.system --cycles 2 --json %t.system.json > %t.events
+# RUN: %python %inputs/structured_cpp_events.py %t.events --cycles 2 --instances root --at 0:integer=0 --at 1:integer=1
+# RUN: %pycircuit_emit %t.module.mlir --input-stage gfir --target cpp > %t.module.json
+# RUN: %python %inputs/unpack_bundle.py %t.module.json %t.module
+# RUN: %cxx -std=c++20 -O2 -Wall -Wextra -Werror -isystem %include -I%t.module %inputs/structured-root-observations.cpp @%t.module/sources.rsp "$RTLIB" -pthread -o %t.driver
+# RUN: %t.driver

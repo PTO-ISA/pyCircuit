@@ -264,6 +264,86 @@ shared pre-state bit, including conditions on individual writes. It
 conservatively rejects unresolved overlaps. Declaration order gives no
 priority. A later guard can disqualify all effects of a transaction.
 
+### Scheduled C++ directly from structured GFIR
+
+Use the native tools to link with preserved hierarchy and emit a project.
+For both System and Module roots, start from the same Source ACIR units.
+
+```sh
+pycircuit-link --body UNIT.acir --header UNIT.interface.acir --top TOP \
+  --preserve-hierarchy --output GFIR_DIR
+pycircuit-emit GFIR_DIR/design.gfir.mlir --input-stage gfir --target cpp > behavioral.json
+```
+
+A default link may have already rewritten Method boundaries and bindings.
+Relink the original units with `--preserve-hierarchy` for behavioral C++.
+Adding a marker to an existing package cannot restore those facts. The
+default link still feeds hardware lowering. The public Python driver
+continues to publish final HWIR targets.
+
+`Target/Common` provides names, source metadata, file registration and JSON
+helpers. `Target/GFIRToCpp` projects the verified schedule into a pair of
+`.hpp` and `.cpp` files per definition. One support header carries shared
+types and the observation interface. The JSON groups files by source owner
+and lists implementations in `compile_order`, children before parents,
+followed by the system adapter. The Python publisher and
+`tests/compiler/lit/CodeGen/Inputs/unpack_bundle.py` accept these groups
+as well as legacy pairs. The unpacker writes `sources.rsp` for compilation.
+`--format source` concatenates the same model into one translation unit.
+The driver stays separate. The System driver accepts `--cycles`, `--events`
+and `--workers 1`.
+
+A Rule can invoke a Method through a statically
+bound module reference. The generated Work passes references and private
+candidate slots to the callee. A read in the same transaction can see an
+earlier write. Other Rules see the state at the start of the cycle. A failed
+guard suppresses that Rule's results, observations and writes together.
+Xfer visits each owning instance once and commits only written slots of
+admitted Rules. Aliases own no storage.
+
+All modules use the same Work plan, including scalar designs without Queues.
+The owning module keeps a typed `SimQueue` ring. Each transaction stages its
+payload and pop credit. Final enable publishes credit to subsequent Rules.
+After the last segment, collection prepares every Queue once, including
+idle delayed queues. A failed check discards the entire evaluation. Only
+Xfer changes the visible heads, delay and committed state. The first
+implementation supports a single clock, two-state data, assertions and
+non-repeating Rule logs with scalar payloads up to 64 bits. Native memories
+and writable Method formals in the scheduled emitter are unsupported.
+
+Both root kinds use the same generated session, root adapter, observation
+slots and commit checks. A closed System uses the generated command-line
+driver. A Module supplies `pycircuit_system.hpp` for an external C++ driver.
+Its `pyc_dut::Inputs` contains only business inputs. The generated GFIR
+clock and reset describe a single domain and have no input wires here.
+
+1. Construct `pyc_dut dut`, call `dut.system().Build()` once and check for
+   the `Built` state, then call `dut.system().Reset()` to initialize cycle zero.
+2. Call `dut.drive(inputs)` and `dut.system().Step()` once per cycle. On
+   `SimStepResult::Running`, `dut.sample()` returns the outputs computed
+   from the cycle's inputs and pre-commit state. An unavailable Rule result
+   yields an unknown output wire. Unknown input bits fail evaluation.
+3. To inspect outputs before committing, use `Evaluate()`, `sample()` and
+   `Commit()` in place of `Step()`. Check both results. A pending evaluation
+   freezes the inputs. `Discard()` cancels it without advancing time or
+   publishing events. Only a successful commit publishes the new sample
+   and the log records in `dut.observations().Events()`. `dut.metadata()`
+   identifies the observation sites.
+4. Use `ResetCycle()` between steps for a synchronous reset that consumes
+   one cycle and invalidates the last output sample. `Reset()` restarts
+   the run at cycle zero. Neither operation runs the normal Rule bodies.
+
+Same-cycle Rule results impose dependencies even when their values come
+from committed state and no Queue is present. Inspect the schedule to
+check producer-before-consumer order across instance boundaries.
+
+Module names and namespaces use the shared identifier rules. The backend
+checks conflicts with generated members and header macros after spelling the
+C++ identifiers. A Rule name that would be a macro on its own is safe when
+the generated C++ only uses it with a prefix. The split-file tests exercise
+project layout, independent header compilation, arithmetic, name collisions,
+cycle events and consistency with the single translation unit.
+
 ## Historical routed compiler notes
 
 This section records the retired compiler and its legacy diagnostic options.

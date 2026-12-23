@@ -1,5 +1,20 @@
+# The GFIR to C++ backend joins the emitter library like the other backends.
+# Model/ holds private headers only.
 target_sources(ACIRCodegen PRIVATE
   Emit/EmitProject.cpp
+  GFIRToCpp.cpp
+  Analysis/BuildModel.cpp
+  Analysis/ObservationPlan.cpp
   Analysis/WorkPartition.cpp
   Analysis/SchedulePlan.cpp
+  Analysis/TypedPlan.cpp
+  Emit/EmitScheduled.cpp
+  Emit/EmitComputation.cpp
+  Emit/EmitRegion.cpp
+  Emit/EmitValues.cpp
+  Emit/EmitPorts.cpp
+  Emit/EmitSystem.cpp
+  Emit/EmitBundle.cpp
+  Support/CppSupport.cpp
+  Support/RuntimeSupport.cpp
 )

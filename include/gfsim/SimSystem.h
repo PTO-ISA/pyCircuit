@@ -80,31 +80,50 @@ public:
   }
 
   SimStepResult Step() {
-    if (state_ == SimSystemState::Failed)
-      return SimStepResult::Failed;
-    if (state_ != SimSystemState::Ready)
-      return SimStepResult::InvalidState;
+    const auto status = Evaluate();
+    return status == SimStepResult::Running ? Commit() : status;
+  }
 
-    bool hasWork = false;
-    for (const SimModule *module : roots_)
-      hasWork |= module->HasWork();
-    if (!hasWork)
-      return SimStepResult::Quiescent;
-
-    // Time belongs to the system and observation records, not module Work.
-    if (cycle_ == std::numeric_limits<std::uint64_t>::max()) {
+  // A successful evaluation freezes one set of proposals. Only Commit may
+  // publish them. A second evaluation must not overwrite a pending sample.
+  SimStepResult Evaluate() {
+    const auto status = canStartCycle(/*reset=*/false);
+    if (status != SimStepResult::Running)
+      return status;
+    try {
+      for (SimModule *module : roots_)
+        module->Work();
+    } catch (...) {
       fail(SimFailurePhase::Evaluate);
       return SimStepResult::Failed;
     }
+    pending_ = true;
+    return SimStepResult::Running;
+  }
 
-    try {
-      Work();
-    } catch (...) {
-      failureInfo_ = DescribeFailure(SimFailurePhase::Evaluate);
-      state_ = SimSystemState::Failed;
-    }
+  bool HasPendingStep() const noexcept { return pending_; }
 
-    return Xfer() ? SimStepResult::Running : SimStepResult::Failed;
+  SimStepResult Commit() noexcept {
+    if (state_ == SimSystemState::Failed)
+      return SimStepResult::Failed;
+    if (!pending_)
+      return SimStepResult::InvalidState;
+    return Xfer();
+  }
+
+  void Discard() noexcept {
+    if (pending_)
+      discardAll();
+  }
+
+  // A synchronous reset advances time even when every root is idle.
+  // Unlike Reset(), it is subject to the normal whole-system commit checks.
+  SimStepResult ResetCycle() noexcept {
+    const auto status = canStartCycle(/*reset=*/true);
+    if (status != SimStepResult::Running)
+      return status;
+    stageReset();
+    return Xfer();
   }
 
   // Both callbacks receive the zero-based sample index. Sample observes the
@@ -113,7 +132,7 @@ public:
   SimWindowResult Replay(std::size_t samples, Drive &&drive, Sample &&sample) {
     if (state_ == SimSystemState::Failed)
       return {0, SimStepResult::Failed};
-    if (state_ != SimSystemState::Ready)
+    if (state_ != SimSystemState::Ready || pending_)
       return {0, SimStepResult::InvalidState};
 
     for (std::size_t index = 0; index < samples; ++index) {
@@ -131,9 +150,7 @@ public:
         !(state_ == SimSystemState::Failed && buildCompleted_))
       return;
 
-    discardAll();
-    for (SimModule *module : roots_)
-      module->Reset();
+    stageReset();
     for (SimModule *module : roots_)
       module->Xfer();
     if (observations_)
@@ -174,16 +191,32 @@ protected:
   }
 
 private:
-  void Work() {
-    for (SimModule *module : roots_)
-      module->Work();
+  SimStepResult canStartCycle(bool reset) noexcept {
+    if (state_ == SimSystemState::Failed)
+      return SimStepResult::Failed;
+    if (state_ != SimSystemState::Ready || pending_)
+      return SimStepResult::InvalidState;
+    if (!reset) {
+      bool hasWork = false;
+      for (const SimModule *module : roots_)
+        hasWork |= module->HasWork();
+      if (!hasWork)
+        return SimStepResult::Quiescent;
+    }
+    if (cycle_ == std::numeric_limits<std::uint64_t>::max()) {
+      fail(SimFailurePhase::Evaluate);
+      return SimStepResult::Failed;
+    }
+    return SimStepResult::Running;
   }
 
-  bool Xfer() noexcept {
-    if (state_ == SimSystemState::Failed) {
-      discardAll();
-      return false;
-    }
+  void stageReset() noexcept {
+    discardAll();
+    for (SimModule *module : roots_)
+      module->Reset();
+  }
+
+  SimStepResult Xfer() noexcept {
     // Check the complete system before any root or nested child commits state.
     bool accepted = Precheck();
     for (const SimModule *module : roots_)
@@ -191,20 +224,20 @@ private:
     if (observations_)
       accepted &= observations_->Precommit(cycle_);
     if (!accepted) {
-      discardAll();
-      failureInfo_ = DescribeFailure(SimFailurePhase::Check);
-      state_ = SimSystemState::Failed;
-      return false;
+      fail(SimFailurePhase::Check);
+      return SimStepResult::Failed;
     }
     for (SimModule *module : roots_)
       module->Xfer();
     ++cycle_;
     if (observations_)
       observations_->Xfer(cycle_);
-    return true;
+    pending_ = false;
+    return SimStepResult::Running;
   }
 
   void discardAll() noexcept {
+    pending_ = false;
     for (SimModule *module : roots_)
       module->DiscardNext();
     if (observations_)
@@ -212,8 +245,8 @@ private:
   }
 
   void fail(SimFailurePhase phase) noexcept {
-    discardAll();
     failureInfo_ = DescribeFailure(phase);
+    discardAll();
     state_ = SimSystemState::Failed;
   }
 
@@ -222,6 +255,7 @@ private:
   SimSystemState state_ = SimSystemState::PreBuild;
   std::uint64_t cycle_ = 0;
   bool buildCompleted_ = false;
+  bool pending_ = false;
   SimFailureInfo failureInfo_;
 };
 

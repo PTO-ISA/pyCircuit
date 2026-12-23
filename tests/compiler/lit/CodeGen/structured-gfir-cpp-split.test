@@ -1,0 +1,96 @@
+// Hierarchy-preserving GFIR counters use the same scheduled emitter as
+// transactional designs. Both the split project and single-file source
+// must build, report the same events, and advance once per cycle.
+
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/hello_counter.mlir --gfir-verify -o %t.hello.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/hello_counter.mlir --input-stage gfir --target cpp > %t.hello.json
+// RUN: %python %inputs/unpack_bundle.py %t.hello.json %t.hello
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/hello_counter.mlir --input-stage gfir --target cpp > %t.hello.again.json
+// RUN: cmp %t.hello.json %t.hello.again.json
+
+// Refuse an external definition of a macro that would replace the
+// generated class name. Other names, e.g. a Rule called UINT8_MAX, are
+// safe when the emitted identifier has a prefix (see the naming cases).
+// RUN: echo '#include "sources/example_hello_counter/hello_counter/HelloCounter.hpp"' > %t.hello/guard.cpp
+// RUN: not %cxx -std=c++20 -DHelloCounter=1 -I%t.hello -isystem %include -fsyntax-only %t.hello/guard.cpp 2> %t.hello/guard.err
+// RUN: FileCheck --check-prefix=GUARD %s < %t.hello/guard.err
+// GUARD: 'HelloCounter' is a macro
+
+// The model library holds two compile units, the definition and the root
+// adapter. The driver is compiled on its own.
+// RUN: wc -l < %t.hello/sources.rsp > %t.hello/units
+// RUN: FileCheck --check-prefix=HELLO-UNITS %s < %t.hello/units
+// HELLO-UNITS: {{^2$}}
+// RUN: FileCheck --check-prefix=HELLO-RSP %s < %t.hello/sources.rsp
+// HELLO-RSP-DAG: {{/HelloCounter\.cpp$}}
+// HELLO-RSP-DAG: {{/system\.cpp$}}
+
+// The root adapter drives the same Work / Xfer interface as an external
+// driver. The model implementation lives in its own translation unit.
+// RUN: FileCheck --check-prefix=MODEL %s < %t.hello/sources/example_hello_counter/hello_counter/HelloCounter.cpp
+// MODEL-DAG: void HelloCounter::Work(
+// MODEL-DAG: void HelloCounter::Xfer(
+// RUN: FileCheck --check-prefix=SYSTEM %s < %t.hello/system.cpp
+// SYSTEM-DAG: model_.Work();
+// SYSTEM-DAG: model_.Xfer();
+
+// Every generated header compiles on its own.
+// RUN: %python %inputs/structured_cpp_headers.py %cxx %include %t.hello
+
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %cxx -std=c++20 -O2 -I%include -I%t.hello @%t.hello/sources.rsp %t.hello/simulation_main.cpp "$RTLIB" -pthread -o %t.hello.exe
+// The model writes its events to standard output: the runtime refuses to
+// overwrite an events file, and lit keeps %t when a test runs again.
+// RUN: %t.hello.exe --cycles 5 --events - > %t.hello.events
+// One event in every cycle, published by the commit of the same cycle.
+// RUN: %python %inputs/structured_cpp_events.py %t.hello.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+
+// The eight-bit counter wraps inside its own state.
+// RUN: %t.hello.exe --cycles 260 --events - > %t.hello.events260
+// RUN: %python %inputs/structured_cpp_events.py %t.hello.events260 --cycles 260 --kinds integer --at 254:integer=254 --at 255:integer=255 --at 256:integer=0 --at 257:integer=1 --at 258:integer=2 --at 259:integer=3
+
+// The combined view must compile without access to the split headers.
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/hello_counter.mlir --input-stage gfir --target cpp --format source > %t.hello.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.hello --cycles 5 --single %t.hello.single.cpp > %t.hello.single.events
+// RUN: cmp %t.hello.events %t.hello.single.events
+// The same executable runs again in the same directory.
+// RUN: %t.hello.exe --cycles 5 --events - > %t.hello.events.again
+// RUN: cmp %t.hello.events %t.hello.events.again
+
+// hier_counter: a parent that owns two instances of one definition. The
+// definition is emitted once; both instances are members of the parent.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/hier_counter.mlir --gfir-verify -o %t.hier.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/hier_counter.mlir --input-stage gfir --target cpp > %t.hier.json
+// RUN: %python %inputs/unpack_bundle.py %t.hier.json %t.hier
+// RUN: find %t.hier/sources -type f | FileCheck --check-prefix=HIER-TREE %s
+// HIER-TREE-DAG: {{/Counter\.hpp$}}
+// HIER-TREE-DAG: {{/Counter\.cpp$}}
+// HIER-TREE-DAG: {{/HierCounter\.hpp$}}
+// HIER-TREE-DAG: {{/HierCounter\.cpp$}}
+// RUN: find %t.hier/sources -type f | wc -l > %t.hier/files
+// RUN: FileCheck --check-prefix=HIER-FILES %s < %t.hier/files
+// HIER-FILES: {{^4$}}
+// RUN: wc -l < %t.hier/sources.rsp > %t.hier/units
+// RUN: FileCheck --check-prefix=HIER-UNITS %s < %t.hier/units
+// HIER-UNITS: {{^3$}}
+// RUN: FileCheck --check-prefix=HIER-RSP %s < %t.hier/sources.rsp
+// HIER-RSP-DAG: {{/Counter\.cpp$}}
+// HIER-RSP-DAG: {{/HierCounter\.cpp$}}
+// HIER-RSP-DAG: {{/system\.cpp$}}
+
+// Calls to both children must survive the shared definition.
+// RUN: FileCheck --check-prefix=PARENT %s < %t.hier/sources/example_hier_counter/hier_counter/HierCounter.cpp
+// PARENT-DAG: child_fast.Work(
+// PARENT-DAG: child_slow.Work(
+// PARENT-DAG: child_fast.Xfer(
+// PARENT-DAG: child_slow.Xfer(
+
+// RUN: %python %inputs/structured_cpp_headers.py %cxx %include %t.hier
+// RUN: %cxx -std=c++20 -O2 -I%include -I%t.hier @%t.hier/sources.rsp %t.hier/simulation_main.cpp "$RTLIB" -pthread -o %t.hier.exe
+// RUN: %t.hier.exe --cycles 4 --events - > %t.hier.events
+// The two instances advance together from their own initial values.
+// RUN: %python %inputs/structured_cpp_events.py %t.hier.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/hier_counter.mlir --input-stage gfir --target cpp --format source > %t.hier.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.hier --cycles 4 --single %t.hier.single.cpp > %t.hier.single.events
+// RUN: cmp %t.hier.events %t.hier.single.events

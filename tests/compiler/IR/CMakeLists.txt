@@ -193,6 +193,7 @@ add_gfsim_test(ACIRRegRuntimeTests "${_runtime_tests}/RegRuntimeTest.cpp"
   "${_runtime_tests}/TypedMemoryTest.cpp")
 add_gfsim_test(ACIRCollectionRuntimeTests "${_runtime_tests}/CollectionRuntimeTest.cpp")
 add_gfsim_test(ACIRFifoRuntimeTests "${_runtime_tests}/FifoRuntimeTest.cpp")
+add_gfsim_test(ACIRSimQueueRuntimeTests "${_runtime_tests}/SimQueueRuntimeTest.cpp")
 add_gfsim_test(ACIRFifoSingleEdgeRuntimeTests
   "${_runtime_tests}/FifoSingleEdgeRuntimeTest.cpp")
 target_compile_definitions(ACIRFifoSingleEdgeRuntimeTests PRIVATE

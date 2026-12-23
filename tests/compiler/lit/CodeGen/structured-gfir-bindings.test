@@ -1,0 +1,7 @@
+// Check original parameter ordinals and reaching versions across Method calls
+// using both serialized packages and Python inputs. Simulate accepted designs.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %python %inputs/structured_gfir_bindings.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit --cxx %cxx --include %include --runtime "$RTLIB" > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: BINDINGS PASS

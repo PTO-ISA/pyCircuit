@@ -1,0 +1,38 @@
+// All 27 arithmetic and comparison results are checked against explicit
+// two's complement expectations. The scheduled backend uses gfsim::Bits.
+
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/all_operations.mlir --gfir-verify -o %t.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/all_operations.mlir --input-stage gfir --target cpp > %t.json
+// RUN: %python %inputs/unpack_bundle.py %t.json %t
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/all_operations.mlir --input-stage gfir --target cpp > %t.again.json
+// RUN: cmp %t.json %t.again.json
+
+// Check word boundaries independently of the eight-bit design.
+// RUN: %cxx -std=c++20 -Wall -Wextra -Wpedantic -Wshadow -Werror -fsyntax-only -isystem %include -I%t %inputs/structured_cpp_support_selfcheck.cpp
+
+// The model builds with warnings as errors, each header on its own, and
+// runs. One record per cycle, the 27 results in order. For a cycle whose
+// count is k, with the base 240 read as -16 when it is signed:
+//   not 15   add k+1   sub 240-k   mul 3k   div 80   rem 0   and 48   or 255   xor 15
+//   shl 0 (0xF00 cut to eight bits)   lshr 15   ashr 255 (-16 >> 4 is -1)
+//   eq f  ne t  ult t  ule t  ugt f  uge f        k against 240, unsigned
+//   slt t  sle t  sgt f  sge f                     -16 against k, signed
+//   select k+1 (the false arm)   concat 4080 = 0xFF0   trunc 240   zext 0   sext 255
+// RUN: %python %inputs/structured_cpp_headers.py %cxx %include %t
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %cxx -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -isystem %include -I%t @%t/sources.rsp %t/simulation_main.cpp "$RTLIB" -pthread -o %t.exe
+// RUN: %t.exe --cycles 3 --events - > %t.events
+// RUN: %python %inputs/structured_cpp_events.py %t.events --cycles 3 --kinds integer,bool --at 0:integer=15,integer=1,integer=240,integer=0,integer=80,integer=0,integer=48,integer=255,integer=15,integer=0,integer=15,integer=255,bool=false,bool=true,bool=true,bool=true,bool=false,bool=false,bool=true,bool=true,bool=false,bool=false,integer=1,integer=4080,integer=240,integer=0,integer=255 --at 1:integer=15,integer=2,integer=239,integer=3,integer=80,integer=0,integer=48,integer=255,integer=15,integer=0,integer=15,integer=255,bool=false,bool=true,bool=true,bool=true,bool=false,bool=false,bool=true,bool=true,bool=false,bool=false,integer=2,integer=4080,integer=240,integer=0,integer=255 --at 2:integer=15,integer=3,integer=238,integer=6,integer=80,integer=0,integer=48,integer=255,integer=15,integer=0,integer=15,integer=255,bool=false,bool=true,bool=true,bool=true,bool=false,bool=false,bool=true,bool=true,bool=false,bool=false,integer=3,integer=4080,integer=240,integer=0,integer=255
+
+// The checker compares every value with its JSON type. The same expectations
+// refuse the log with its ten bools turned into the numbers 0 and 1, and the
+// log with its integers turned into numbers.
+// RUN: sed -e 's/"value":true/"value":1/g' -e 's/"value":false/"value":0/g' %t.events > %t.events.numbers-for-bools
+// RUN: not %python %inputs/structured_cpp_events.py %t.events.numbers-for-bools --cycles 3 --kinds integer,bool --at 0:integer=15,integer=1,integer=240,integer=0,integer=80,integer=0,integer=48,integer=255,integer=15,integer=0,integer=15,integer=255,bool=false,bool=true,bool=true,bool=true,bool=false,bool=false,bool=true,bool=true,bool=false,bool=false,integer=1,integer=4080,integer=240,integer=0,integer=255
+// RUN: sed 's/"value":"\([0-9]*\)"/"value":\1/g' %t.events > %t.events.numbers-for-integers
+// RUN: not %python %inputs/structured_cpp_events.py %t.events.numbers-for-integers --cycles 3 --kinds integer,bool --at 0:integer=15,integer=1,integer=240,integer=0,integer=80,integer=0,integer=48,integer=255,integer=15,integer=0,integer=15,integer=255,bool=false,bool=true,bool=true,bool=true,bool=false,bool=false,bool=true,bool=true,bool=false,bool=false,integer=1,integer=4080,integer=240,integer=0,integer=255
+
+// The single-file view holds the same support header and gives the same log.
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/all_operations.mlir --input-stage gfir --target cpp --format source > %t.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t --cycles 3 --single %t.single.cpp > %t.single.events
+// RUN: cmp %t.events %t.single.events

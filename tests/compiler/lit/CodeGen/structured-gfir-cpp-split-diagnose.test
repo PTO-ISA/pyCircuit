@@ -1,0 +1,102 @@
+// A valid ordinary GFIR package remains usable by other consumers. Direct
+// C++ emission needs the hierarchy gathered by the preserving link.
+// RUN: sed 's/gfir.hierarchy = 1 : i64, //' %inputs/structured-cpp-split/hello_counter.mlir > %t.ordinary.mlir
+// RUN: %pycircuit_opt %t.ordinary.mlir --gfir-verify -o %t.ordinary.verify.mlir
+// RUN: not %pycircuit_emit %t.ordinary.mlir --input-stage gfir --target cpp 2> %t.ordinary.err > %t.ordinary.out
+// RUN: cmp %t.ordinary.out /dev/null
+// RUN: FileCheck --check-prefix=LINK %s < %t.ordinary.err
+// LINK: --preserve-hierarchy
+
+// Verify receiver paths and observation value ordinals before emission.
+// RUN: not %pycircuit_opt %inputs/structured-cpp-split/nested.mlir --gfir-verify -o %t.nested.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/nested.mlir --input-stage gfir --target cpp 2> %t.nested.err > %t.nested.out
+// RUN: cmp %t.nested.out /dev/null
+// RUN: FileCheck --check-prefix=RECEIVER %s < %t.nested.err
+// RUN: not %pycircuit_opt %inputs/structured-cpp-split/nested_control.mlir --gfir-verify -o %t.nested_control.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/nested_control.mlir --input-stage gfir --target cpp 2> %t.nested_control.err > %t.nested_control.out
+// RUN: cmp %t.nested_control.out /dev/null
+// RUN: FileCheck --check-prefix=RECEIVER %s < %t.nested_control.err
+// RECEIVER: error: 'gfir.call' op {{.*}}receiver path
+// RUN: not %pycircuit_opt %inputs/structured-cpp-split/bad_ordinal.mlir --gfir-verify -o %t.bad_ordinal.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/bad_ordinal.mlir --input-stage gfir --target cpp 2> %t.bad_ordinal.err > %t.bad_ordinal.out
+// RUN: cmp %t.bad_ordinal.out /dev/null
+// RUN: FileCheck --check-prefix=ORDINAL %s < %t.bad_ordinal.err
+// ORDINAL: error: 'gfir.effect' op {{.*}}observation items
+
+// A generated class or namespace still exposes its spelling directly to
+// the preprocessor. A parent namespace may not replace the standard one.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/module_macro.mlir --gfir-verify -o %t.module_macro.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/module_macro.mlir --input-stage gfir --target cpp 2> %t.module_macro.err > %t.module_macro.out
+// RUN: cmp %t.module_macro.out /dev/null
+// RUN: FileCheck --check-prefix=MACRO %s < %t.module_macro.err
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/module_eof.mlir --gfir-verify -o %t.module_eof.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/module_eof.mlir --input-stage gfir --target cpp 2> %t.module_eof.err > %t.module_eof.out
+// RUN: cmp %t.module_eof.out /dev/null
+// RUN: FileCheck --check-prefix=MACRO %s < %t.module_eof.err
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_macro.mlir --gfir-verify -o %t.package_macro.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/package_macro.mlir --input-stage gfir --target cpp 2> %t.package_macro.err > %t.package_macro.out
+// RUN: cmp %t.package_macro.out /dev/null
+// RUN: FileCheck --check-prefix=MACRO %s < %t.package_macro.err
+// MACRO: error: 'gfir.module' op {{.*}}macro
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_std.mlir --gfir-verify -o %t.package_std.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/package_std.mlir --input-stage gfir --target cpp 2> %t.package_std.err > %t.package_std.out
+// RUN: cmp %t.package_std.out /dev/null
+// RUN: FileCheck --check-prefix=NAMESPACE %s < %t.package_std.err
+// NAMESPACE: error: 'gfir.module' op {{.*}}namespace
+
+// A class cannot have a non-constructor member function of the same name.
+// RUN: sed 's/HelloCounter/Bind/g' %inputs/structured-cpp-split/hello_counter.mlir > %t.collision.mlir
+// RUN: %pycircuit_opt %t.collision.mlir --gfir-verify -o %t.collision.verify.mlir
+// RUN: not %pycircuit_emit %t.collision.mlir --input-stage gfir --target cpp 2> %t.collision.err > %t.collision.out
+// RUN: cmp %t.collision.out /dev/null
+// RUN: FileCheck --check-prefix=COLLISION %s < %t.collision.err
+// COLLISION: error: 'gfir.module' op {{.*}}generated member
+
+// The source location of an event requires non-negative path indices.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/negative_path.mlir --gfir-verify -o %t.negative_path.verify.mlir
+// RUN: not %pycircuit_emit %inputs/structured-cpp-split/negative_path.mlir --input-stage gfir --target cpp 2> %t.negative_path.err > %t.negative_path.out
+// RUN: cmp %t.negative_path.out /dev/null
+// RUN: FileCheck --check-prefix=PATH %s < %t.negative_path.err
+// PATH: error: 'gfir.effect' op {{.*}}source path
+
+// Source names that acquire a distinct C++ spelling are legal. Exercise
+// them through the generated model so a preprocessor collision is visible.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_macro.mlir --input-stage gfir --target cpp > %t.rule_macro.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule_macro --cycles 3 --json %t.rule_macro.json > %t.rule_macro.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule_macro.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_ptrdiff.mlir --input-stage gfir --target cpp > %t.rule_ptrdiff.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule_ptrdiff --cycles 3 --json %t.rule_ptrdiff.json > %t.rule_ptrdiff.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule_ptrdiff.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_errno.mlir --input-stage gfir --target cpp > %t.rule_errno.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule_errno --cycles 3 --json %t.rule_errno.json > %t.rule_errno.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule_errno.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/state_macro.mlir --input-stage gfir --target cpp > %t.state_macro.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.state_macro --cycles 3 --json %t.state_macro.json > %t.state_macro.events
+// RUN: %python %inputs/structured_cpp_events.py %t.state_macro.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/module_next.mlir --input-stage gfir --target cpp > %t.module_next.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.module_next --cycles 3 --json %t.module_next.json > %t.module_next.events
+// RUN: %python %inputs/structured_cpp_events.py %t.module_next.events --cycles 3 --instances root --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_next.mlir --input-stage gfir --target cpp > %t.rule_next.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule_next --cycles 3 --json %t.rule_next.json > %t.rule_next.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule_next.events --cycles 3 --instances root --empty
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_named_class.mlir --input-stage gfir --target cpp > %t.rule_named_class.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule_named_class --cycles 3 --json %t.rule_named_class.json > %t.rule_named_class.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule_named_class.events --cycles 3 --instances root --empty
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/method_macro.mlir --input-stage gfir --target cpp > %t.method_macro.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.method_macro --cycles 3 --json %t.method_macro.json > %t.method_macro.events
+// RUN: %python %inputs/structured_cpp_events.py %t.method_macro.events --cycles 3 --instances root --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2
+
+// A default-domain binding is equivalent to implicit inheritance.
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/explicit_domain.mlir --input-stage gfir --target cpp > %t.explicit_domain.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.explicit_domain --cycles 3 --json %t.explicit_domain.json > %t.explicit_domain.events
+// RUN: %python %inputs/structured_cpp_events.py %t.explicit_domain.events --cycles 3 --instances root --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2
+
+// A root with no Rules still advances on the requested cycle budget.
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/emptyroot.mlir --input-stage gfir --target cpp > %t.emptyroot.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.emptyroot --cycles 3 --json %t.emptyroot.json > %t.emptyroot.events
+// RUN: wc -l < %t.emptyroot.events | FileCheck --check-prefix=COUNT %s
+// COUNT: {{^1$}}
+// RUN: FileCheck --check-prefix=RESULT %s < %t.emptyroot.events
+// RESULT: "status":"TERMINATED","epoch_time":"3"
+// RESULT-SAME: "error":null

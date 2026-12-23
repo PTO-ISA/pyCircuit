@@ -1,0 +1,10 @@
+// Exercise the production Pipeline hierarchy and two alternate queue settings.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %python %inputs/structured_queue_run.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit --cxx %cxx --runtime "$RTLIB" > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: pipeline request=12 committed=12 events=28 status=TERMINATED
+// CHECK-NEXT: pipeline request=22 committed=21 events=46 status=FAILED
+// CHECK-NEXT: PROBE admissions, old heads, c6 discard and retry, reset
+// CHECK-NEXT: local request=10 committed=10 events=22 status=TERMINATED
+// CHECK-NEXT: delayed request=10 committed=10 events=22 status=TERMINATED

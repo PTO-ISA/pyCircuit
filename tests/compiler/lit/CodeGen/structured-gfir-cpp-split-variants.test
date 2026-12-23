@@ -1,0 +1,271 @@
+// Verify, build and run preserved GFIR with warnings as errors. The
+// expectations below are derived from the input, including the order
+// of observations and argument bindings across module instances.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+
+// A log that carries no value still publishes one event in every cycle.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/emptylog.mlir --gfir-verify -o %t.emptylog.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/emptylog.mlir --input-stage gfir --target cpp > %t.emptylog.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.emptylog --cycles 5 --json %t.emptylog.json > %t.emptylog.events
+// RUN: %python %inputs/structured_cpp_events.py %t.emptylog.events --cycles 5 --empty
+
+// One-bit observations retain the JSON boolean type.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/bitlog.mlir --gfir-verify -o %t.bitlog.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/bitlog.mlir --input-stage gfir --target cpp > %t.bitlog.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.bitlog --cycles 5 --json %t.bitlog.json > %t.bitlog.events
+// RUN: %python %inputs/structured_cpp_events.py %t.bitlog.events --cycles 5 --kinds bool --at 0:bool=false --at 1:bool=true --at 2:bool=false --at 3:bool=true --at 4:bool=false
+
+// One event with a one-bit and an eight-bit value: each keeps its own kind.
+// The flag adds one every cycle and wraps, the counter counts.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/mixed.mlir --gfir-verify -o %t.mixed.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/mixed.mlir --input-stage gfir --target cpp > %t.mixed.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.mixed --cycles 5 --json %t.mixed.json > %t.mixed.events
+// RUN: %python %inputs/structured_cpp_events.py %t.mixed.events --cycles 5 --kinds bool,integer --at 0:bool=false,integer=0 --at 1:bool=true,integer=1 --at 2:bool=false,integer=2 --at 3:bool=true,integer=3 --at 4:bool=false,integer=4
+
+// A read-only child has no Rule to advance its initial value.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/readonly.mlir --gfir-verify -o %t.readonly.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/readonly.mlir --input-stage gfir --target cpp > %t.readonly.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.readonly --cycles 5 --json %t.readonly.json > %t.readonly.events
+// RUN: %python %inputs/structured_cpp_events.py %t.readonly.events --cycles 5 --kinds integer --every integer=0,integer=0
+
+// A definition the root never instantiates is emitted as completely as the
+// rest and belongs to the library.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/unused.mlir --gfir-verify -o %t.unused.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/unused.mlir --input-stage gfir --target cpp > %t.unused.json
+// RUN: %python %inputs/unpack_bundle.py %t.unused.json %t.unused
+// RUN: find %t.unused/sources -type f | FileCheck --check-prefix=UNUSED-TREE %s
+// UNUSED-TREE-DAG: {{/Counter\.(hpp|cpp)$}}
+// UNUSED-TREE-DAG: {{/HierCounter\.(hpp|cpp)$}}
+// UNUSED-TREE-DAG: {{/Unused\.(hpp|cpp)$}}
+// RUN: find %t.unused/sources -type f | wc -l > %t.unused/files
+// RUN: FileCheck --check-prefix=UNUSED-FILES %s < %t.unused/files
+// UNUSED-FILES: {{^6$}}
+// RUN: FileCheck --check-prefix=UNUSED-LIB %s < %t.unused/sources.rsp
+// UNUSED-LIB-DAG: {{/Unused\.cpp$}}
+// UNUSED-LIB-DAG: {{/Counter\.cpp$}}
+// UNUSED-LIB-DAG: {{/HierCounter\.cpp$}}
+// UNUSED-LIB-DAG: {{/system\.cpp$}}
+// RUN: wc -l < %t.unused/sources.rsp > %t.unused/units
+// RUN: FileCheck --check-prefix=UNUSED-UNITS %s < %t.unused/units
+// UNUSED-UNITS: {{^4$}}
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.unused --cycles 4 --json %t.unused.json > %t.unused.events
+// RUN: %python %inputs/structured_cpp_events.py %t.unused.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// A Rule named n must not conflict with generator parameters.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/rule_n.mlir --gfir-verify -o %t.rule-n.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_n.mlir --input-stage gfir --target cpp > %t.rule-n.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rule-n --cycles 5 --json %t.rule-n.json > %t.rule-n.events
+// RUN: %python %inputs/structured_cpp_events.py %t.rule-n.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+
+// A trailing underscore on a Rule name cannot shadow state.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/rule_underscore.mlir --gfir-verify -o %t.underscore.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_underscore.mlir --input-stage gfir --target cpp > %t.underscore.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.underscore --cycles 5 --json %t.underscore.json > %t.underscore.events
+// RUN: %python %inputs/structured_cpp_events.py %t.underscore.events --cycles 5 --empty
+
+// The package order does not decide the C++ order: with the parent listed
+// before the child, the split build and the concatenated view both run.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/reverse.mlir --gfir-verify -o %t.reverse.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/reverse.mlir --input-stage gfir --target cpp > %t.reverse.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.reverse --cycles 4 --json %t.reverse.json > %t.reverse.events
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/reverse.mlir --input-stage gfir --target cpp --format source > %t.reverse.single.cpp
+// In the view the child's definition still comes first.
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.reverse --cycles 4 --single %t.reverse.single.cpp > %t.reverse.single.events
+// RUN: cmp %t.reverse.events %t.reverse.single.events
+// RUN: %python %inputs/structured_cpp_events.py %t.reverse.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// A module and its package may have the same name.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/same_name.mlir --gfir-verify -o %t.same.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/same_name.mlir --input-stage gfir --target cpp > %t.same.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.same --cycles 4 --json %t.same.json > %t.same.events
+// RUN: %python %inputs/structured_cpp_events.py %t.same.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// The package System must coexist with the root adapter.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_System.mlir --gfir-verify -o %t.pkg.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_System.mlir --input-stage gfir --target cpp > %t.pkg.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.pkg --cycles 5 --json %t.pkg.json > %t.pkg.events
+// RUN: %python %inputs/structured_cpp_events.py %t.pkg.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_System.mlir --input-stage gfir --target cpp --format source > %t.pkg.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.pkg --cycles 5 --single %t.pkg.single.cpp > %t.pkg.single.events
+// RUN: cmp %t.pkg.events %t.pkg.single.events
+
+// A class called std must not hide the C++ standard namespace.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/module_std.mlir --gfir-verify -o %t.std.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/module_std.mlir --input-stage gfir --target cpp > %t.std.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.std --cycles 5 --json %t.std.json > %t.std.events
+// RUN: %python %inputs/structured_cpp_events.py %t.std.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/module_std.mlir --input-stage gfir --target cpp --format source > %t.std.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.std --cycles 5 --single %t.std.single.cpp > %t.std.single.events
+// RUN: cmp %t.std.events %t.std.single.events
+
+// A design without observations emits exactly one result record.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/quiet.mlir --gfir-verify -o %t.quiet.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/quiet.mlir --input-stage gfir --target cpp > %t.quiet.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.quiet --cycles 5 --json %t.quiet.json > %t.quiet.events
+// RUN: wc -l < %t.quiet.events > %t.quiet.records
+// RUN: FileCheck --check-prefix=QUIET %s < %t.quiet.records
+// QUIET: {{^1$}}
+// RUN: FileCheck --check-prefix=QUIET-RESULT %s < %t.quiet.events
+// QUIET-RESULT: {{"kind":"result","status":"TERMINATED","epoch_time":"5"}}
+// QUIET-RESULT-SAME: "error":null
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/quiet.mlir --input-stage gfir --target cpp --format source > %t.quiet.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.quiet --cycles 5 --single %t.quiet.single.cpp > %t.quiet.single.events
+// RUN: cmp %t.quiet.events %t.quiet.single.events
+
+// A package named like a function of the C library. The Runtime's headers
+// declare that function at global scope, so the top-level namespace takes the
+// encoding of every other unusable name; the files keep the package's path.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_lower_system.mlir --gfir-verify -o %t.lower.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_lower_system.mlir --input-stage gfir --target cpp > %t.lower.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.lower --cycles 5 --json %t.lower.json > %t.lower.events
+// RUN: %python %inputs/structured_cpp_events.py %t.lower.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_lower_system.mlir --input-stage gfir --target cpp --format source > %t.lower.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.lower --cycles 5 --single %t.lower.single.cpp > %t.lower.single.events
+// RUN: cmp %t.lower.events %t.lower.single.events
+
+// Unused reads, arithmetic and pure calls must not change visible state
+// or introduce compilation warnings.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/unused_read.mlir --gfir-verify -o %t.read.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/unused_read.mlir --input-stage gfir --target cpp > %t.read.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.read --cycles 5 --json %t.read.json > %t.read.events
+// RUN: %python %inputs/structured_cpp_events.py %t.read.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/unused_add.mlir --gfir-verify -o %t.extra.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/unused_add.mlir --input-stage gfir --target cpp > %t.extra.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.extra --cycles 5 --json %t.extra.json > %t.extra.events
+// RUN: cmp %t.read.events %t.extra.events
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/unused_call.mlir --gfir-verify -o %t.ignored.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/unused_call.mlir --input-stage gfir --target cpp > %t.ignored.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.ignored --cycles 4 --json %t.ignored.json > %t.ignored.events
+// RUN: %python %inputs/structured_cpp_events.py %t.ignored.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// Keep the position of a Method formal even if the body ignores it.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/unused_method_arg.mlir --gfir-verify -o %t.formal.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/unused_method_arg.mlir --input-stage gfir --target cpp > %t.formal.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.formal --cycles 4 --json %t.formal.json > %t.formal.events
+// RUN: %python %inputs/structured_cpp_events.py %t.formal.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// Keep path separators distinct from literal slashes and null bytes.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/path_slash.mlir --gfir-verify -o %t.slash.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/path_slash.mlir --input-stage gfir --target cpp > %t.slash.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.slash --cycles 3 --json %t.slash.json > %t.slash.events
+// RUN: %python %inputs/structured_cpp_events.py %t.slash.events --cycles 3 --instances root/x/y,root/x%2Fy --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/path_slash.mlir --input-stage gfir --target cpp --format source > %t.slash.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.slash --cycles 3 --single %t.slash.single.cpp > %t.slash.single.events
+// RUN: cmp %t.slash.events %t.slash.single.events
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/path_nul.mlir --gfir-verify -o %t.nul.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/path_nul.mlir --input-stage gfir --target cpp > %t.nul.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.nul --cycles 3 --json %t.nul.json > %t.nul.events
+// RUN: %python %inputs/structured_cpp_events.py %t.nul.events --cycles 3 --instances root/x,root/x%00y --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/path_left.mlir --gfir-verify -o %t.left.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/path_left.mlir --input-stage gfir --target cpp > %t.left.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.left --cycles 3 --json %t.left.json > %t.left.events
+// RUN: %python %inputs/structured_cpp_events.py %t.left.events --cycles 3 --instances root/x/y,root/left --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2
+
+// Package names may coincide with C library types.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_uint8_t.mlir --gfir-verify -o %t.uint8.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_uint8_t.mlir --input-stage gfir --target cpp > %t.uint8.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.uint8 --cycles 5 --json %t.uint8.json > %t.uint8.events
+// RUN: %python %inputs/structured_cpp_events.py %t.uint8.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/package_FILE.mlir --gfir-verify -o %t.file.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/package_FILE.mlir --input-stage gfir --target cpp > %t.file.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.file --cycles 5 --json %t.file.json > %t.file.events
+// RUN: %python %inputs/structured_cpp_events.py %t.file.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+
+// A module class and a nested namespace may share a source spelling.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/class_namespace.mlir --gfir-verify -o %t.scope.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/class_namespace.mlir --input-stage gfir --target cpp > %t.scope.json
+// RUN: %python %inputs/unpack_bundle.py %t.scope.json %t.scope
+// RUN: find %t.scope/sources -type f | FileCheck --check-prefix=SCOPE-TREE %s
+// SCOPE-TREE-DAG: {{/hier_counter/__init__/Counter\.hpp$}}
+// SCOPE-TREE-DAG: {{/hier_counter/Counter/HierCounter\.(hpp|cpp)$}}
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.scope --cycles 4 --json %t.scope.json > %t.scope.events
+// RUN: %python %inputs/structured_cpp_events.py %t.scope.events --cycles 4 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2 --at 3:integer=3,integer=3
+
+// A trailing backslash must not continue a C++ line.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/rule_escape.mlir --gfir-verify -o %t.escape.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/rule_escape.mlir --input-stage gfir --target cpp > %t.escape.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.escape --cycles 5 --json %t.escape.json > %t.escape.events
+// RUN: %python %inputs/structured_cpp_events.py %t.escape.events --cycles 5 --kinds integer --at 0:integer=0 --at 1:integer=1 --at 2:integer=2 --at 3:integer=3 --at 4:integer=4
+
+// The compile order crosses two source groups. The leaf precedes the
+// middle, then the root. The leaf counts and the middle answers 7.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/multi_source.mlir --gfir-verify -o %t.order.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/multi_source.mlir --input-stage gfir --target cpp > %t.order.json
+// RUN: FileCheck --check-prefix=ORDER-JSON %s < %t.order.json
+// ORDER-JSON: "compile_order": [
+// ORDER-JSON-NEXT: {{sources/example_hier_counter/hier_counter/Counter\.cpp"}},
+// ORDER-JSON-NEXT: {{sources/example_hier_counter/mid/Middle\.cpp"}},
+// ORDER-JSON-NEXT: {{sources/example_hier_counter/hier_counter/HierCounter\.cpp"}},
+// ORDER-JSON-NEXT: {{"system\.cpp"$}}
+// RUN: %python %inputs/unpack_bundle.py %t.order.json %t.order
+// RUN: FileCheck --check-prefix=ORDER-RSP %s < %t.order/sources.rsp
+// ORDER-RSP: {{/Counter\.cpp$}}
+// ORDER-RSP-NEXT: {{/Middle\.cpp$}}
+// ORDER-RSP-NEXT: {{/HierCounter\.cpp$}}
+// ORDER-RSP-NEXT: {{/system\.cpp$}}
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.order --cycles 3 --json %t.order.json > %t.order.events
+// RUN: %python %inputs/structured_cpp_events.py %t.order.events --cycles 3 --kinds integer --every integer=7,integer=0 --at 1:integer=7,integer=1 --at 2:integer=7,integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/multi_source.mlir --input-stage gfir --target cpp --format source > %t.order.single.cpp
+// RUN: FileCheck --check-prefix=ORDER-VIEW %s < %t.order.single.cpp
+// ORDER-VIEW: struct Counter
+// ORDER-VIEW: struct Middle
+// ORDER-VIEW: struct HierCounter
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.order --cycles 3 --single %t.order.single.cpp > %t.order.single.events
+// RUN: cmp %t.order.events %t.order.single.events
+
+// The first Rule logs the old value and its own update. The second
+// still reads the old value. Each cycle publishes three records.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/two_rules.mlir --gfir-verify -o %t.rules.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/two_rules.mlir --input-stage gfir --target cpp > %t.rules.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.rules --cycles 3 --json %t.rules.json > %t.rules.events
+// The records of a cycle are separated by ';', which the shell reads as the
+// end of a command: each --at is quoted, and the whole of it reaches the
+// check. Unquoted, the shell cut the line at each ';': the check saw one
+// record a cycle and reported the rest, two commands named --at were not
+// found, and the last assignment returned the 0 the test took for a pass.
+// RUN: %python %inputs/structured_cpp_events.py %t.rules.events --cycles 3 --kinds integer --at '0:integer=0;integer=1;integer=0' --at '1:integer=1;integer=2;integer=1' --at '2:integer=2;integer=3;integer=2'
+// The check compares every value: with the last one changed it names the
+// record and exits with 1.
+// RUN: sed -e '9s/"value":"2"/"value":"111"/' %t.rules.events > %t.rules.last.events
+// RUN: not %python %inputs/structured_cpp_events.py %t.rules.last.events --cycles 3 --kinds integer --at '0:integer=0;integer=1;integer=0' --at '1:integer=1;integer=2;integer=1' --at '2:integer=2;integer=3;integer=2' > %t.rules.last.out 2>&1
+// RUN: FileCheck --check-prefix=RULES-LAST %s < %t.rules.last.out
+// RULES-LAST: MISMATCH record 2 of cycle 2 holds
+// RULES-LAST-SAME: '111']], expected
+// RULES-LAST-NEXT: 9 of 9 records checked, 1 problems
+
+// Two Method formals in declaration order, with both or either unused.
+// Each caller passes 1 then 3. Compare both split and single-file views.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/formals_both.mlir --gfir-verify -o %t.fboth.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_both.mlir --input-stage gfir --target cpp > %t.fboth.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fboth --cycles 3 --json %t.fboth.json > %t.fboth.events
+// RUN: %python %inputs/structured_cpp_events.py %t.fboth.events --cycles 3 --kinds integer --at 0:integer=4,integer=4 --at 1:integer=5,integer=5 --at 2:integer=6,integer=6
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_both.mlir --input-stage gfir --target cpp --format source > %t.fboth.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fboth --cycles 3 --single %t.fboth.single.cpp > %t.fboth.single.events
+// RUN: cmp %t.fboth.events %t.fboth.single.events
+
+// Only the second formal is read.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/formals_second.mlir --gfir-verify -o %t.fsecond.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_second.mlir --input-stage gfir --target cpp > %t.fsecond.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fsecond --cycles 3 --json %t.fsecond.json > %t.fsecond.events
+// RUN: %python %inputs/structured_cpp_events.py %t.fsecond.events --cycles 3 --kinds integer --at 0:integer=3,integer=3 --at 1:integer=3,integer=3 --at 2:integer=3,integer=3
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_second.mlir --input-stage gfir --target cpp --format source > %t.fsecond.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fsecond --cycles 3 --single %t.fsecond.single.cpp > %t.fsecond.single.events
+// RUN: cmp %t.fsecond.events %t.fsecond.single.events
+
+// Only the first formal is read.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/formals_first.mlir --gfir-verify -o %t.ffirst.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_first.mlir --input-stage gfir --target cpp > %t.ffirst.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.ffirst --cycles 3 --json %t.ffirst.json > %t.ffirst.events
+// RUN: %python %inputs/structured_cpp_events.py %t.ffirst.events --cycles 3 --kinds integer --at 0:integer=1,integer=1 --at 1:integer=1,integer=1 --at 2:integer=1,integer=1
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_first.mlir --input-stage gfir --target cpp --format source > %t.ffirst.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.ffirst --cycles 3 --single %t.ffirst.single.cpp > %t.ffirst.single.events
+// RUN: cmp %t.ffirst.events %t.ffirst.single.events
+
+// Neither formal is read: the Method returns the count alone.
+// RUN: %pycircuit_opt %inputs/structured-cpp-split/formals_neither.mlir --gfir-verify -o %t.fneither.verify.mlir
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_neither.mlir --input-stage gfir --target cpp > %t.fneither.json
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fneither --cycles 3 --json %t.fneither.json > %t.fneither.events
+// RUN: %python %inputs/structured_cpp_events.py %t.fneither.events --cycles 3 --kinds integer --at 0:integer=0,integer=0 --at 1:integer=1,integer=1 --at 2:integer=2,integer=2
+// RUN: %pycircuit_emit %inputs/structured-cpp-split/formals_neither.mlir --input-stage gfir --target cpp --format source > %t.fneither.single.cpp
+// RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir %t.fneither --cycles 3 --single %t.fneither.single.cpp > %t.fneither.single.events
+// RUN: cmp %t.fneither.events %t.fneither.single.events

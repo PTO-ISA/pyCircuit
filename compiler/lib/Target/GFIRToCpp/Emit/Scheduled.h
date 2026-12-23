@@ -1,0 +1,62 @@
+#ifndef PYCIRCUIT_GFIRTOCPP_SCHEDULED_H
+#define PYCIRCUIT_GFIRTOCPP_SCHEDULED_H
+
+#include "Target/GFIRToCpp/Emit/EmitValues.h"
+#include "Target/GFIRToCpp/Support/CppSupport.h"
+#include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/raw_ostream.h"
+
+namespace acir::gfir_to_cpp {
+
+inline std::string nameOf(mlir::Operation *op) {
+  return identifier(mlir::SymbolTable::getSymbolName(op).getValue());
+}
+
+inline mlir::FunctionType signature(mlir::Operation *op) {
+  return mlir::cast<mlir::FunctionType>(
+      op->getAttrOfType<mlir::TypeAttr>("function_type").getValue());
+}
+
+// Shared by the split-file class writer and its region writer. No ordering
+// decisions are made while spelling the functions.
+struct ScheduledModule {
+  const CppModel &model;
+  const Module &module;
+  const TypedPlan &plan;
+  const ModuleBindings &bindings;
+  const gfir::StructuredDefinition &def;
+  const std::vector<WorkSegment> &segments;
+  bool root;
+  ModuleFiles files;
+  llvm::raw_string_ostream h, out;
+  llvm::DenseMap<mlir::Value, std::string> graph;
+  std::vector<std::string> fields;
+  llvm::DenseMap<mlir::Value, std::string> compute;
+  std::string clear, reset, commit, collect, init;
+
+  ScheduledModule(const CppModel &model, unsigned index);
+  mlir::LogicalResult run();
+  mlir::LogicalResult declarations();
+  mlir::LogicalResult graphValues();
+  mlir::LogicalResult initializers();
+  std::string assemble(mlir::Type type, llvm::ArrayRef<unsigned> ids) const;
+  mlir::LogicalResult expression(mlir::OpResult result);
+  void evaluate(const Evaluation &action);
+  mlir::LogicalResult body(mlir::Operation *callable, const Rule *rule);
+  void work();
+  void lifecycle();
+  std::string resultType(mlir::Operation *op) const;
+  std::string segment(unsigned index) const;
+  std::string rawPop(const gfir::StructuredFifo &fifo) const;
+  std::string rawReady(const gfir::StructuredFifo &fifo) const;
+  std::string qname(const gfir::StructuredFifo &fifo) const {
+    gfir::InstanceOp instance = fifo.instance;
+    return nameOf(instance);
+  }
+  const std::string &get(mlir::Value value) const { return graph.at(value); }
+};
+
+} // namespace acir::gfir_to_cpp
+#endif
