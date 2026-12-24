@@ -107,6 +107,6 @@ python3 scripts/run.py workloads/copy.json
 - 每个 Router 的 `rotate` 按本地、北、南、东、西的顺序每拍切换输入。`transfer` 先匹配 X，再匹配 Y，两者都相符才送给本地 SHA。
   输入未到达、输出忙或已满时，本拍不转发，下一拍照常轮转。单个输入每五拍有一次机会。
 - 每条单向 Link 在发送时为 Tile 预留一个 FIFO 槽，按 `ceil(length / 64)` 拍独占链路。已完成的前一块仍可取走。
-- `writeback` 从接收 FIFO 取 Tile，每拍最多写一行 1024 B，最后一行提交时递增本地计数。
+- `LocalSRAM.writeback` 优先处理 STORE，空闲时调用 SHA 从接收 FIFO 取 Tile 或继续写入跨行数据。每拍最多写一行 1024 B，最后一行提交时 SHA 递增本地计数。
 
 运行 `bash scripts/test.sh` 会构建 Mesh、执行 JSON 负载回归，再独立检查[链路时序](../scripts/bench.py)。

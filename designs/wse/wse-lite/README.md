@@ -1,7 +1,7 @@
 # WSE-Lite 3×3 Mesh
 
 [Mesh](model/mesh.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
-节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每核有 100 MiB 同步 SRAM，行宽为 1024 B。
+节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每个节点有 100 MiB 同步 SRAM，行宽为 1024 B。
 
 ```text
 0 (0,0) ⇄ 1 (1,0) ⇄ 2 (2,0)
@@ -20,7 +20,7 @@
 | --- | --- |
 | [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json) |
 | [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
-| [model/](model/) | [指令定义](model/isa.py)、[Node](model/node.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
+| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回](model/sha.py)、[SSA 订阅](model/ssa.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
 | [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
 
 ## 快速运行
