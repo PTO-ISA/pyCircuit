@@ -52,10 +52,10 @@ def Node(
         west_out,
     )
 
-    sha, counts = SHA(rx)
-    ssa = SSA(counts)
-    # The store request is a combinational output of Core wired back to SRAM.
+    # Core supplies the current subscribe and store requests combinationally.
+    ssa = SSA()
+    sha, counts = SHA(rx, sub, ssa)  # noqa: F821
     sram = LocalSRAM(program.loading, store, sha)  # noqa: F821
-    core, store = Core(program, tx, ssa, sram)
+    core, store, sub = Core(program, tx, sha, sram, ssa)
 
     return NodeState(pc=core.pc, halted=core.halted, regs=core.regs, counts=counts)

@@ -81,8 +81,8 @@ python3 scripts/run.py workloads/copy.json
 | LOAD、STORE | reg, addr | 本地 32 位同步读占两拍，写低 32 位占一拍 |
 | WRITE_NOTIFY | reg 或 src, x, y, addr, length, counter | 从寄存器低字节或本地 SRAM 地址 src 读取 length 字节，目的端完整写回后递增 counter |
 | SUBSCRIBE | counter, reg, spr | 用寄存器低 32 位作累计阈值，订阅本地计数器 |
-| WAIT | spr | 等到指定槽就绪并消费该订阅，计数保留 |
-| WAIT_ANY | mask, reg | 消费掩码中最低编号的就绪槽，把编号写入寄存器 |
+| WAIT | spr | 等待本节点指定的 SPR 就绪，消费事件并保留计数 |
+| WAIT_ANY | mask, reg | 消费掩码中最低编号的就绪 SPR，把编号写入寄存器 |
 | BNE | reg, imm, target | 寄存器值与立即数不等时跳转到本核 target |
 | JMP | target | 无条件跳转到本核 target |
 | HALT | 无 | 停止本核取指 |
@@ -92,7 +92,7 @@ python3 scripts/run.py workloads/copy.json
   超出容量的行读回零，写入忽略。WriteNotify 仍按 Tile 计数。
 - `WRITE_NOTIFY` 使用 `reg` 时长度为 1 到 16 字节，使用 `src` 时为 1 到 1024 字节。两者只填一个。
   发送队列有空间时，寄存器发送占一拍，SRAM 发送占三拍，源跨行时占四拍。程序应保持源数据稳定直至读取完成。
-- `counter` 和 `spr` 各为 0 到 3。`mask` 为 1 到 15，第 i 位选择 SPR i。每个槽同时只保存一个订阅，同一计数器最多有一个尚未达标的订阅。
+- `counter` 和 `spr` 各为 0 到 3。`mask` 为 1 到 15，第 i 位选择 SPR i。每个 SPR 在事件被消费后才能复用，同一计数器最多有一个尚未达标的订阅。
 - 全部核停机即结束采样。需要保证对端数据已可见时，在接收程序中写出订阅和等待。驱动不会等待在途数据排空。
 - 执行上限默认 10000 拍，可用 `--max-cycles 100` 修改。超时会报告九个 PC 并以非零状态退出。
 

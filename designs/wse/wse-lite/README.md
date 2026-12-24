@@ -12,7 +12,7 @@
 ```
 
 所有 Router 都有本地、北、南、东、西五组收发端口。节点间共有 24 条单向链路，边界上没有邻居的端口连接空闲 Link。
-每跳按 Tile 的有效长度占用链路 1 到 16 拍。接收端按行写回，最后一行提交时通知本地计数器。
+每跳按 Tile 的有效长度占用链路 1 到 16 拍。接收端按行写回。SHA 在最后一行提交时更新本地计数器，达到目标后通知 SSA。
 
 ## 目录
 
@@ -20,7 +20,7 @@
 | --- | --- |
 | [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json) |
 | [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
-| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回](model/sha.py)、[SSA 订阅](model/ssa.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
+| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回与订阅](model/sha.py)、[SSA 与 SPR 事件寄存器](model/ssa.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
 | [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
 
 ## 快速运行
