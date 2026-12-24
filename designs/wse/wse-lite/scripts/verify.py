@@ -132,6 +132,38 @@ def verify_programs():
     cores["1"][0]["imm"] = "0x4080000040500000c0200000c1100000"
     check_copy(run(reverse), [-9, *values[1:]], sender=1)
 
+    # Subscribe on the first Tile's writeback (cycle 10), then reuse SPR3.
+    # Both late subscriptions are due. The second Tile must not notify again.
+    pending = json.loads(example.read_text())
+    pending["cores"]["1"] = [
+        {"op": "ADD", "reg": 0, "imm": 1, "latency": 10},
+        {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
+        {"op": "WAIT", "spr": 3},
+        {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
+        {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 1},
+        {"op": "WAIT_ANY", "mask": 10, "reg": 1},
+        {"op": "WAIT_ANY", "mask": 10, "reg": 2},
+        {"op": "HALT"},
+    ]
+    assert run(pending)["cores"]["1"]["regs"][1:3] == [1, 3]
+    pending["cores"]["1"].insert(-1, {"op": "WAIT_ANY", "mask": 10, "reg": 3})
+    run(pending, timeout=True)
+
+    # Cycle 15 consumes SPR3 while the second Tile notifies SPR1.
+    # The new event must remain available to the next instruction.
+    overlap = json.loads(example.read_text())
+    overlap["cores"]["0"][3]["counter"] = 2
+    overlap["cores"]["1"] = [
+        {"op": "MOV", "reg": 0, "imm": 1},
+        {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 3},
+        {"op": "SUBSCRIBE", "counter": 2, "reg": 0, "spr": 1},
+        {"op": "ADD", "reg": 0, "imm": 1, "latency": 12},
+        {"op": "WAIT_ANY", "mask": 10, "reg": 1},
+        {"op": "WAIT_ANY", "mask": 10, "reg": 2},
+        {"op": "HALT"},
+    ]
+    assert run(overlap)["cores"]["1"]["regs"][1:3] == [3, 1]
+
     arithmetic = [
         {"op": "MOV", "reg": 0, "imm": 0},
         {"op": "MOV", "reg": 1, "imm": 0},
@@ -159,7 +191,7 @@ def verify_programs():
     run(unreachable, timeout=True)
     verify_mesh()
     print(
-        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, center contention, shared link and variable-length SRAM transfers"
+        "PASS: copy, reverse WAIT_ANY, SPR reuse and consumption, arithmetic/control, WAIT timeout, four hops, center contention, shared link and variable-length SRAM transfers"
     )
 
 

@@ -21,6 +21,7 @@ from wse.model.isa import (
     row_space,
 )
 from wse.model.router import LocalFIFO, Tile
+from wse.model.sha import SHA, SubscribeRequest, Subscription
 from wse.model.sram import LocalSRAM, Store
 from wse.model.ssa import SSA
 
@@ -34,8 +35,8 @@ class CoreState:
 
 @ac.module
 def Core(
-    program: ProgramWord, tx: LocalFIFO, ssa: SSA, sram: LocalSRAM
-) -> tuple[CoreState, Store]:
+    program: ProgramWord, tx: LocalFIFO, sha: SHA, sram: LocalSRAM, ssa: SSA
+) -> tuple[CoreState, Store, SubscribeRequest]:
     # Instruction memory. The host loads one instruction per cycle before execution.
     code: ac.table[32, Instruction] = 0
 
@@ -96,7 +97,7 @@ def Core(
             done = 1
         return done
 
-    # A blocked wait holds this Rule while LocalSRAM can still write back.
+    # A blocked wait keeps the PC on the same instruction.
     @ac.rule(guard=lambda: ~program.loading & (inst.op != HALT))
     def execute() -> None:
         op = inst.op
@@ -125,12 +126,19 @@ def Core(
         elif op == STORE:
             assert inst.addr[0:2] == 0
         elif op == SUBSCRIBE:
-            ssa.Subscribe(inst.counter, value[0:32], inst.spr)
-        elif op == WAIT:
-            ssa.Wait(inst.spr)
-        elif op == WAIT_ANY:
-            winner: ac.bits[128] = ssa.WaitAny(inst.mask)
-            regs[inst.reg] = winner
+            already_ready = sha.Subscribe()
+            ssa.Reserve(inst.spr, already_ready)
+        elif (op == WAIT) | (op == WAIT_ANY):
+            one: ac.u4 = 1
+            mask = inst.mask if op == WAIT_ANY else one << inst.spr
+            winner, valid = ac.priority_encode(ssa.Ready() & mask, order="low")
+            if valid:
+                ssa.Consume(winner)
+                if op == WAIT_ANY:
+                    result: ac.bits[128] = winner
+                    regs[inst.reg] = result
+            else:
+                next_pc = pc
         elif op == WRITE_NOTIFY:
             done = WriteNotify()
             if ~done:
@@ -141,4 +149,9 @@ def Core(
 
     state = CoreState(pc=pc, halted=~program.loading & (inst.op == HALT), regs=regs)
     store = Store(enabled=inst.op == STORE, addr=inst.addr, data=value[0:32])
-    return state, store
+    sub = SubscribeRequest(
+        enabled=inst.op == SUBSCRIBE,
+        counter=inst.counter,
+        slot=Subscription(target=value[0:32], spr=inst.spr),
+    )
+    return state, store, sub

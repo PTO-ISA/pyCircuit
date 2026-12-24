@@ -8,8 +8,8 @@
 每个 [Node](../model/node.py) 有独立的 PC、寄存器、100 MiB 同步 SRAM 和四个 32 位累积计数器。
 WriteNotify 在本地 TX 队列接收数据后返回。目的节点用 RX FIFO 缓冲远端写入。[LocalSRAM](../model/sram.py) 优先处理本地 STORE，写端口空闲时才向 [SHA](../model/sha.py) 取数并生成字节掩码。
 每次写入携带 1 至 1024 字节。每跳按 64 B/cycle 传输，LocalSRAM 每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。
-[SSA](../model/ssa.py) 按四个 SPR 保存订阅。由于计数禁止回绕，`active && Cnt[C] >= expval`
-可以持续表示就绪状态，直到等待指令消费该项。当前实现省去了独立的完成脉冲和就绪寄存器。
+[SHA](../model/sha.py)（Sync Home Agent）按计数器编号 C 保存累计计数、订阅阈值和目标 SPR 编号。
+[SSA](../model/ssa.py)（Sync Subscribe Agent）管理本节点的四个 SPR，接收 SHA 通知并保留完成事件，供 [Core](../model/core.py) 等待和消费。
 路由器先沿 X 再沿 Y 转发，只有目的节点接收并计数。具体时序和验证边界见[Mesh 规格](spec.md)。
 
 ## 接口与完成条件
@@ -20,53 +20,38 @@ WriteNotify 在本地 TX 队列接收数据后返回。目的节点用 RX FIFO �
 
 | 指令 | 执行方 | 语义 |
 | --- | --- | --- |
-| `Subscribe(C, expval=n*q, notify=SPR)` | 消费者 | 在 SSA 登记计数器、目标阈值和通知目标。登记后可以继续执行无关指令。 |
+| `Subscribe(C, expval=n*q, notify=SPR)` | 消费者 | 在 SHA 的 C 表项登记阈值和 SPR 编号，同时在 SSA 预留该 SPR。 |
 | `WriteNotify(dst, y, len(y), notify=C)` | 生产者 | 向远端目的地址 `dst` 写入数据块 `y`。整块写入对消费者可见后，目的核 SHA 将 `Cnt[C]` 加一。 |
 | `Wait(SPR)` | 消费者 | 等待指定 SPR 就绪，消费该完成事件后继续执行。 |
-| `WaitAny(SPRs)` | 消费者 | 等待集合中任一 SPR 就绪。首版建议返回选中的 SPR 编号，只消费该事件。 |
+| `WaitAny(SPRs)` | 消费者 | 等待掩码内任一 SPR 就绪，返回编号最小的就绪 SPR，只消费该事件。 |
 
 `C` 是消费者 SHA 中的计数器编号，`Cnt[C]` 是其累积值。`q` 是每轮预期完成的
 `WriteNotify` 次数，`n` 是从 1 开始的软件轮次。一次写入即使拆成多个 Flit，
 也只在整块写回后计数一次。`len(y)` 决定传输长度，不参与计数。
 
-SSA 读取 SHA 已提交的计数。当 `Cnt[C] >= expval` 时，有效订阅指定的 SPR 就绪。
-消费者即使稍后才执行等待指令，也能观察到完成事件。等待成功后，消费者可以读取对应数据。
-消费事件只清除 SPR 的就绪状态，累积计数不随轮次清零。
+## 通知与等待
 
-## 可选的事件驱动实现（未采用）
+Core 在同一条指令中调用 `sha.Subscribe()` 和 `ssa.Reserve(inst.spr, already_ready)`，两步原子提交。每个 C 同时最多有一个未达标的目标，每个 SPR 在等待成功前只能分配一次。
 
-支持连续提交多次 `WriteNotify`，无需同拍完成多次写回或更新多个计数器。
-先采用单端口 SHA 串行处理，保留每次写入的独立完成语义。
+- **先订阅**时，SHA 在 Tile 最后一行写回时将 `Cnt[C]` 加一。计数每次只增加一且不能回绕，因此新值等于目标时恰好通知一次。
+- **先写回**时，若 `Cnt[C] >= expval`，SHA 返回已达标，SSA 在预留该 SPR 时直接将其标为就绪。
+- **同拍订阅和写回**时，Subscribe 检查拍初的计数，写回逻辑使用当拍的新订阅检查加一后的计数。若这次写回恰好达到阈值，下一拍就能消费该事件。
 
-```mermaid
-flowchart LR
-    P[生产者 WriteNotify] --> M[Mesh NoC]
-    subgraph Consumer[消费者核]
-        F[接收 FIFO] --> SHA
-        SHA -->|写入 Tile| SRAM
-        SRAM -->|写回可见| SHA
-        S[Subscribe] --> SSA
-        SSA -->|登记 C 和阈值| SHA
-        SHA -->|通知 C 完成| SSA
-        SSA -->|置位| SPR
-        SPR --> W[Wait / WaitAny]
-    end
-    M --> F
-```
+SHA 写回达标时调用 `ssa.Notify(index)`。Core 只在 Wait 和 WaitAny 中读取 `ssa.Ready()`。WaitAny 的 `mask` 来自核内指令，指定允许消费的事件。即使 Core 因 TX FIFO 满而暂停执行，SSA 仍能接收并保留通知。
 
-| 单元 | 建议保存的状态 | 职责 |
+### 每个 SPR 如何记录一次完成
+
+同一个 SPR 在消费之前不能再次分配，因此只需记录请求和完成是否匹配。
+
+| 操作 | Core 更新的状态 | SHA 写回更新的状态 |
 | --- | --- | --- |
-| SHA | 每个 C 的 `Cnt`、`expval`、`armed` | 接收 Tile、写回 SRAM、累加计数、比较阈值并发出一次完成通知 |
-| SSA | 有效订阅的 `C → SPR` 映射 | 登记订阅，向 SHA 提交阈值，收到完成通知后置位 SPR 并释放映射 |
-| SPR | 每个寄存器一个 `ready` 位 | 保持完成事件，直到 Wait 或 WaitAny 消费 |
+| `Reserve` | 置位 `reserved`。若仍需等待，翻转 `requested` | 无 |
+| `Notify` | 无 | 翻转 `completed` |
+| `Consume` | 清除 `reserved` | 无 |
 
-首版建议每个 C 同时只绑定一个有效订阅，每个 SPR 在前一次事件消费后才复用。
-SSA 保存逻辑订阅，将阈值交给 SHA 做比较。实现时需要处理三个时序问题。
+一个 SPR 在已分配且 `requested == completed` 时就绪。以初始值均为 0 的 SPR3 为例，订阅后请求位变成 1，完成位仍为 0。SHA 通知后两位都为 1。消费时只需解除占用，下一轮两位依次翻回 0。每个状态只有一个写入者，订阅和通知同拍发生也不会覆盖对方。
 
-1. **接收拥塞**。接收 FIFO 满时向上游施加反压。SHA 逐次处理写回，同一个 C 的两次完成各加一。
-2. **订阅与写回相遇**。先建立 SSA 映射，再让 SHA 接受阈值。SHA 串行处理登记和计数更新，
-   两种操作都检查阈值。无论谁先执行，都应恰好产生一次完成通知。SSA 接收通知后，SHA 解除该订阅并保留计数。
-3. **多个 SPR 同时就绪**。首版可让 WaitAny 选择编号最小的就绪 SPR。其他就绪位保持不变，供后续等待消费。
+Wait 和 WaitAny 没有命中时保持 PC。命中时 Core 调用 `ssa.Consume(winner)` 释放选中的 SPR，其他完成事件和累积计数保持不变。
 
 ## 跨轮正确性与待确认问题
 

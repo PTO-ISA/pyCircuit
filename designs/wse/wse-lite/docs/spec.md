@@ -42,21 +42,27 @@
 ```text
 ┌────────────────────────────── Node ─────────────────────────────┐
 │                                                                 │
-│  ┌─────────── Core ───────────┐          ┌─────── SSA ───────┐  │
+│  ┌─────────── Core ───────────┐          ┌─────── SHA ───────┐  │
 │  │                            │          │                   │  │
 │  │  Instruction Memory ×32    │Subscribe │  Subscription ×4  │  │
-│  │  PC / RegFile / ALU        │◄────────►│  SPR0 ... SPR3    │  │
-│  │  Branch / LOAD / STORE     │   Wait   │  Ready Mask       │  │
-│  │  WriteNotify               │ WaitAny  │                   │  │
-│  │                            │          │                   │  │
-│  └────┬──────────┬────────┬───┘          └─────────▲─────────┘  │
-│       │          ↕ Read   │ STORE                  │ counts     │
-│       │          │        ▼                        │            │
-│       │    ┌───── LocalSRAM ──────┐      ┌─────── SHA ───────┐  │
+│  │  PC / RegFile / ALU        │─────────►│  Target / SPR     │  │
+│  │  Branch / LOAD / STORE     │          │  Counter ×4       │  │
+│  │  WriteNotify               │          │                   │  │
+│  │  Wait / WaitAny            │          │                   │  │
+│  └────┬──────────┬────────┬──┬┘          │                   │  │
+│       │          │        │  │ Reserve   │                   │  │
+│       │          │        │  │ Ready     │                   │  │
+│       │          │        │  │ Consume   │                   │  │
+│       │          │        │  ↕           │                   │  │
+│       │          │        │ ┌─ SSA ─┐    │                   │  │
+│       │          │        │ │SPR ×4 │◄───│ Notify(index)     │  │
+│       │          │        │ └───────┘    │                   │  │
+│       │          ↕ Read   ▼ STORE        │                   │  │
+│       │    ┌───── LocalSRAM ──────┐      │                   │  │
 │       │    │                      │ Tile │                   │  │
 │       │    │  1R    Write Arbiter │◄─────│  Tile / Tail      │  │
 │       │    │  │          │        │      │                   │  │
-│       │    │  ▼          ▼        │      │  Counter ×4       │  │
+│       │    │  ▼          ▼        │      │  Writeback        │  │
 │       │    │ 100 MiB · 1024 B/row │      │                   │  │
 │       │    │                      │      │                   │  │
 │       │    └──────────────────────┘      └───────────────────┘  │
@@ -74,24 +80,24 @@
                              Mesh NoC
 ```
 
-[`Node`](../model/node.py) 只负责连接各个模块。下面四行对应图中的 Core、LocalSRAM、SHA 和 SSA。
+[`Node`](../model/node.py) 只负责连接各个模块。Core 分别向 SHA 和 LocalSRAM 提供订阅请求和写请求。Core 和 SHA 访问同一个 SSA 实例。
 
 ```python
-sha, counts = SHA(rx)
-ssa = SSA(counts)
+ssa = SSA()
+sha, counts = SHA(rx, sub, ssa)
 sram = LocalSRAM(program.loading, store, sha)
-core, store = Core(program, tx, ssa, sram)
+core, store, sub = Core(program, tx, sha, sram, ssa)
 ```
 
-`sha` 是模块实例，`counts` 是它输出的计数表。Core 的 `store` 输出直接连到 LocalSRAM，携带写使能、地址和 32 位数据。pyCircuit 允许模块参数引用后面一行的模块输出，这条连接不增加寄存器或延迟。
+`sha` 是模块实例，`counts` 是它输出的计数表。`sub` 使 SHA 在写回当拍就能看到新订阅。`store` 携带写使能、地址和 32 位数据。pyCircuit 允许模块参数引用后面一行的模块输出，这条连接不增加寄存器或延迟。
 
 | 模块 | 保存的状态 | 主要职责 |
 |---|---|---|
 | [Mesh](../model/mesh.py) / [Node](../model/node.py) | 无独立状态 | Mesh 连接节点和链路，Node 连接节点内部模块 |
-| [Core](../model/core.py) | 指令存储、PC、寄存器、多拍指令进度和发送数据快照 | 取指、执行、发起读写和 WriteNotify |
+| [Core](../model/core.py) | 指令存储、PC、通用寄存器、多拍指令进度和发送数据快照 | 取指执行、访存、发送和消费 SPR 事件 |
 | [LocalSRAM](../model/sram.py) | SRAM 数据 | 同步读取、写端口仲裁、数据对齐和字节掩码 |
-| [SHA](../model/sha.py) | 累积计数、跨行 Tile 未写完的部分 | 从 RX FIFO 取数，在最后一行写入时递增计数 |
-| [SSA](../model/ssa.py) | 四个订阅槽 | 根据已提交的计数判断就绪，处理 Subscribe、Wait 和 WaitAny |
+| [SHA](../model/sha.py)（Sync Home Agent） | 按 C 索引的计数和订阅、跨行 Tile 的剩余部分 | 登记订阅，在最后一行写入时递增计数并检查该 C 的目标 |
+| [SSA](../model/ssa.py)（Sync Subscribe Agent） | 四个 SPR 的占用、请求和完成位 | 接收 SHA 通知，保留事件直到 Core 消费 |
 | [Router](../model/router.py) | 轮转指针 | 选择输入，按 XY 路由转发 |
 | Link（[链路实现](../model/router.py)） | FIFO、槽位索引和传输倒计时 | 模拟单向链路的带宽和反压 |
 | [LocalFIFO](../model/router.py) | Tile 队列 | 分别作为本地 TX 和 RX 缓冲 |
@@ -130,7 +136,7 @@ STORE 优先。它占用写端口时，SHA 暂停取数，保留跨行 Tile 的�
 | SRAM | 100 MiB |
 | SRAM 行宽 | 1024 B |
 | Counter | 4 × 32 bit |
-| SPR | 4 个订阅槽 |
+| SPR | 每个节点 4 个事件 |
 | TX / RX FIFO | 各 2 个 Tile |
 | 最大 Tile | 1024 B |
 
@@ -210,9 +216,9 @@ Link 以完整 Tile 为单位传输。发送时预留一个 FIFO 槽，链路占
  │        ▼         │              └─────────────┬──────────────┘
  │   WriteNotify    │                            ↕
  │    notify=C1     │                   ┌─────────────────┐
- └────────┬─────────┘                   │ SSA  C1 >= 2 ?  │
+ └────────┬─────────┘                   │ SSA.Notify(3)   │
           ▼                             └────────▲────────┘
-     ┌─────────┐                                 │ counts
+     ┌─────────┐                                 │ C1 == 2
      │ TX FIFO │                    ┌────────────┴───────────────┐
      └────┬────┘                    │   SHA          LocalSRAM   │
           │                         │   C1++         Last write  │
@@ -224,35 +230,13 @@ Link 以完整 Tile 为单位传输。发送时预留一个 FIFO 槽，链路占
           └───────────── Mesh NoC ───────────► Router
 ```
 
-一块 Tile 可能跨两行。最后一行写入和 SHA 的 `Cnt[C]` 加一在同一拍提交。下一拍，SSA 用已提交的计数判断订阅是否就绪。
+一块 Tile 可能跨两行。SHA 在最后一行写入时将 `Cnt[C]` 加一，只检查该 C 的订阅。上例中，C1 从 1 增至 2 时，SHA 调用 `ssa.Notify(3)`。下一拍 Core 就能通过 Wait 消费 SPR3。
 
-下图中，SPR3 订阅了 C1。第二块 Tile 写回后，C1 达到目标值 2，Wait 可以继续执行。
-
-```text
-         SHA                         SSA
-   ┌─────────────┐      ┌──────────────────────────┐
-   │ Counter     │      │ SPR   Active   C   Target│
-   ├─────────────┤      ├──────────────────────────┤
-   │ C0 = 0      │      │  0      0      -     -   │
-   │ C1 = 2      │──┐   │  1      0      -     -   │
-   │ C2 = 0      │  │   │  2      0      -     -   │
-   │ C3 = 0      │  └──►│  3      1      1     2   │
-   └─────────────┘      └─────────────┬────────────┘
-                                      │
-                                  2 >= 2
-                                      │
-                                      ▼
-                                Wait(SPR3)
-                                      │
-                                      ▼
-                                Next Instruction
-```
-
-SSA 用组合逻辑计算 `active && Cnt[C] >= target`。即使数据先到、订阅后登记，已经达到的阈值也能被观察到。
+如果计数已经达标，SSA 在分配 SPR 时直接将它标为就绪。如果订阅和写回同拍到达，SHA 使用新订阅判断本次写回是否达标。具体时序见[通知与等待](notifications.md#通知与等待)。
 
 - `Subscribe` 需要一个空闲 SPR。同一个 C 同时最多有一个尚未达到阈值的订阅。
-- `Wait(SPR)` 等待指定槽就绪，成功后释放该槽。累积计数保持不变。
-- `WaitAny(mask)` 从掩码选中的就绪槽中取编号最小的 SPR，将编号写入目标寄存器，仅释放这个槽。
+- `Wait(SPR)` 等待指定位就绪，成功后清除该位。累积计数保持不变。
+- `WaitAny(mask)` 从掩码选中的就绪位中取编号最小的 SPR，将编号写入目标寄存器，仅清除该位。
 
 例如，SPR1 和 SPR3 都已就绪，连续执行两次 `WaitAny(0b1010)` 会依次得到 1 和 3。
 
@@ -327,7 +311,7 @@ Node 0 发出的 65 B Tile 从地址 2044 开始写入 Node 8。第一行只剩 
   Core 8        ─────────────── WAIT ───────────────► Resume
 ```
 
-第 108 拍末，最后 61 B 和第五次计数一起提交。第 109 拍，Wait 观察到 `C1 == 5`，消费 SPR3，下一拍进入 LOAD。以地址 2108 开始的 32 位字只更新最低字节，原有的 `0xAABBCCDD` 变为 `0xAABBCC44`。
+第 108 拍末，最后 61 B 和第五次计数一起提交。SHA 在提交时通知 SSA 将 SPR3 标为就绪。第 109 拍，Core 执行 Wait 消费该事件，下一拍进入 LOAD。以地址 2108 开始的 32 位字只更新最低字节，原有的 `0xAABBCCDD` 变为 `0xAABBCC44`。
 
 该负载装载 14 拍、执行 127 拍。[回归用例](../scripts/verify.py) 将目的地址和相关的 STORE、LOAD 一起后移 4 B 后，整块落在同一行，执行时间缩短到 126 拍。
 
