@@ -1,4 +1,8 @@
-"""Autonomous in-order WSE node with its own mesh router."""
+"""WSE node with an in-order Core, SHA writeback and SSA subscriptions.
+
+These three functions share one Node module. The XY Router and its local
+FIFOs are child modules. See the node diagram in docs/spec.md.
+"""
 
 # ruff: noqa: F823, N802 -- captured state and WSE instruction names.
 import pycircuit as ac
@@ -22,17 +26,6 @@ from wse.model.router import Link, LocalFIFO, Router, Tile
 
 
 @ac.struct
-class Subscription:
-    active: ac.u1
-    counter: ac.u2
-    target: ac.u32
-
-
-def reached(slot: Subscription, counts: ac.table[4, ac.u32]) -> ac.u1:
-    return slot.active & (counts[slot.counter] >= slot.target)
-
-
-@ac.struct
 class ProgramWord:
     loading: ac.u1
     address: ac.u5
@@ -45,6 +38,17 @@ class NodeState:
     halted: ac.u1
     regs: ac.table[8, ac.bits[128]]
     counts: ac.table[4, ac.u32]
+
+
+@ac.struct
+class Subscription:
+    active: ac.u1
+    counter: ac.u2
+    target: ac.u32
+
+
+def reached(slot: Subscription, counts: ac.table[4, ac.u32]) -> ac.u1:
+    return slot.active & (counts[slot.counter] >= slot.target)
 
 
 def bit_offset(offset: ac.u11) -> ac.u14:
@@ -73,6 +77,7 @@ def Node(
     west_in: Link,
     west_out: Link,
 ) -> NodeState:
+    # Mesh interface. The Router can forward Tiles while the Core waits or halts.
     tx = LocalFIFO()
     rx = LocalFIFO()
     Router(
@@ -91,23 +96,27 @@ def Node(
         west_out,
     )
 
+    # Instruction memory. The host loads one instruction per cycle before execution.
     code: ac.table[32, Instruction] = 0
+
+    @ac.rule(guard=lambda: program.loading)
+    def load_program() -> None:
+        code[program.address] = program.instruction
+
+    # Core fetch and register file. The PC selects the instruction until it retires.
     pc: ac.u5 = 0
     regs: ac.table[8, ac.bits[128]] = 0
     elapsed: ac.u8 = 0
     inst = code[pc]
     value = regs[inst.reg]
 
-    # One 1024-byte row per access, 100 MiB per node.
+    # Shared SRAM. LOAD and WriteNotify share the read port. STORE and SHA
+    # share the write port. Each access addresses one 1024-byte row.
     sram = ac.sync_mem[ac.bits[8192]](depth=SRAM_BYTES >> 10)
-    payload: ac.bits[8192] = 0
-    tile: Tile = Tile(x=0, y=0, dst=0, data=0, length=0, counter=0)
-    counts: ac.table[4, ac.u32] = 0
-    slots: ac.table[4, Subscription] = Subscription()
 
-    @ac.rule(guard=lambda: program.loading)
-    def load_program() -> None:
-        code[program.address] = program.instruction
+    # WriteNotify. Keep the SRAM snapshot across TX stalls. A register source
+    # can go straight to the TX FIFO. Enqueue completes the local instruction.
+    payload: ac.bits[8192] = 0
 
     @ac.method
     def WriteNotify() -> ac.u1:
@@ -116,7 +125,6 @@ def Node(
         length = inst.length
         assert (length > 0) & (length <= 1024), "invalid Tile length"
         assert dst[0:2] == 0, "unaligned Tile destination"
-        # Save sync read responses before attempting a potentially blocked send.
         space = row_space(src[0:10])
         done: ac.u1 = 0
         if inst.from_sram & (elapsed == 0):
@@ -152,7 +160,11 @@ def Node(
             done = 1
         return done
 
-    # A STORE takes priority. SHA retains only the part crossing a row boundary.
+    # SHA receive and writeback. Keep the uncommitted tail of a cross-row Tile.
+    # STORE takes the write port for one cycle without advancing the RX FIFO or tail.
+    tile: Tile = Tile(x=0, y=0, dst=0, data=0, length=0, counter=0)
+    counts: ac.table[4, ac.u32] = 0
+
     @ac.rule(guard=lambda: ~program.loading)
     def writeback() -> None:
         if inst.op == STORE:
@@ -176,12 +188,15 @@ def Node(
                 tile.data = tile.data >> bit_offset(space)
                 tile.length = tile.length - space
             else:
+                # The last row and its completion count commit together.
                 c = tile.counter
                 assert counts[c] != 0xFFFFFFFF, "counter overflow"
                 counts[c] = counts[c] + 1
                 tile.length = 0
 
-    # Monotonic counts keep a reached SPR ready until the consumer takes it.
+    # SSA subscriptions. Each SPR indexes one slot. Readiness follows the
+    # committed SHA counts until Wait or WaitAny consumes the subscription.
+    slots: ac.table[4, Subscription] = Subscription()
     ready = ac.concat(
         reached(slots[3], counts),
         reached(slots[2], counts),
@@ -208,6 +223,7 @@ def Node(
         slots[winner] = Subscription()
         return winner
 
+    # Core execution. A blocked wait holds this Rule while SHA can still write back.
     @ac.rule(guard=lambda: ~program.loading & (inst.op != HALT))
     def execute() -> None:
         op = inst.op
