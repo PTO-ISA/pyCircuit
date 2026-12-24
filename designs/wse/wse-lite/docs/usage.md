@@ -5,7 +5,7 @@
 ## 运行九核示例
 
 运行 JSON 负载时，每次启动都会复位。运行阶段只需要 Python 标准库和已构建的
-`.pycircuit_out/mesh/wse-mesh`。
+`.pycircuit_out/mesh_3x3/wse-mesh`。
 
 ```bash
 python3 scripts/run.py workloads/mesh.json

@@ -6,8 +6,8 @@ import pycircuit as ac
 
 @ac.struct
 class Tile:
-    x: ac.u2
-    y: ac.u2
+    x: ac.u3
+    y: ac.u3
     dst: ac.u27
     data: ac.bits[8192]
     length: ac.u11
@@ -63,8 +63,8 @@ def Link():
 @ac.module
 def Router(
     loading: ac.u1,
-    x: ac.u2,
-    y: ac.u2,
+    x: ac.u3,
+    y: ac.u3,
     local_in: LocalFIFO,
     local_out: LocalFIFO,
     north_in: Link,

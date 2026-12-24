@@ -22,8 +22,8 @@ class NodeState:
 @ac.module
 def Node(
     program: ProgramWord,
-    x: ac.u2,
-    y: ac.u2,
+    x: ac.u3,
+    y: ac.u3,
     north_in: Link,
     north_out: Link,
     south_in: Link,

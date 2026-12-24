@@ -1,0 +1,324 @@
+{
+  "cores": {
+    "0": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 7, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "1": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 6, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "2": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 5, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "3": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 4, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "4": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 3, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "5": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 2, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "6": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 1, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "7": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 0, "y": 4, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "8": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 7, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "9": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 6, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "10": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 5, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "11": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 4, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "12": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 3, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "13": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 2, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "14": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 1, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "15": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 0, "y": 3, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "16": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 7, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "17": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 6, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "18": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 5, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "19": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 4, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "20": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 3, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "21": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 2, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "22": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 1, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "23": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 0, "y": 2, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "24": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 7, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "25": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 6, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "26": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 5, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "27": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 4, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "28": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 3, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "29": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 2, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "30": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 1, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "31": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 0, "y": 1, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "32": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 7, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "33": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 6, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "34": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 5, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "35": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 4, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "36": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 3, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "37": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 2, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "38": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 1, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ],
+    "39": [
+      {"op": "ADD", "reg": 1, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 1, "spr": 0},
+      {"op": "WRITE_NOTIFY", "src": 0, "x": 0, "y": 0, "addr": 1024, "length": 1024, "counter": 1},
+      {"op": "WAIT", "spr": 0},
+      {"op": "BNE", "reg": 1, "imm": 50, "target": 0},
+      {"op": "HALT"}
+    ]
+  }
+}

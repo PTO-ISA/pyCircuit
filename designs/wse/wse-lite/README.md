@@ -1,6 +1,6 @@
-# WSE-Lite 3×3 Mesh
+# WSE-Lite Mesh
 
-[Mesh](model/mesh.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
+默认的 [3×3 Mesh](model/mesh_3x3.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
 节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每个节点有 100 MiB 同步 SRAM，行宽为 1024 B。
 
 ```text
@@ -20,7 +20,7 @@
 | --- | --- |
 | [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json) |
 | [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
-| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回与订阅](model/sha.py)、[SSA 与 SPR 事件寄存器](model/ssa.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh.py) |
+| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回与订阅](model/sha.py)、[SSA 与 SPR 事件寄存器](model/ssa.py)、[Router 与 Link](model/router.py)、[Mesh](model/mesh_3x3.py) |
 | [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
 
 ## 快速运行
@@ -38,6 +38,15 @@ python3 scripts/run.py workloads/mesh.json
 
 仿真器为九个节点共分配 900 MiB SRAM。两份 JSON 共用同一仿真器。修改 JSON 后可直接重新运行。
 九核示例中，核 0、3、6 向核 8 发送五个 Tile。核 8 等到 C1 达到 5 后读回数据，R1、R2 分别为 42 和 99。
+
+## 5×8 Mesh
+
+[5×8 模型](model/mesh_5x8.py) 按 `8 * y + x` 编号。[40 核负载](workloads/mesh_5x8.json) 中，核 i 每轮向核 `39 - i` 发送一个 1 KiB SRAM Tile，等待对端写回，共 50 轮。
+
+```bash
+bash scripts/build.sh mesh_5x8
+python3 scripts/run.py workloads/mesh_5x8.json
+```
 
 ## 验证
 

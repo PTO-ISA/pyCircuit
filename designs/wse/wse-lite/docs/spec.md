@@ -93,7 +93,7 @@ core, store, sub = Core(program, tx, sha, sram, ssa)
 
 | 模块 | 保存的状态 | 主要职责 |
 |---|---|---|
-| [Mesh](../model/mesh.py) / [Node](../model/node.py) | 无独立状态 | Mesh 连接节点和链路，Node 连接节点内部模块 |
+| [Mesh](../model/mesh_3x3.py) / [Node](../model/node.py) | 无独立状态 | Mesh 连接节点和链路，Node 连接节点内部模块 |
 | [Core](../model/core.py) | 指令存储、PC、通用寄存器、多拍指令进度和发送数据快照 | 取指执行、访存、发送和消费 SPR 事件 |
 | [LocalSRAM](../model/sram.py) | SRAM 数据 | 同步读取、写端口仲裁、数据对齐和字节掩码 |
 | [SHA](../model/sha.py)（Sync Home Agent） | 按 C 索引的计数和订阅、跨行 Tile 的剩余部分 | 登记订阅，在最后一行写入时递增计数并检查该 C 的目标 |
