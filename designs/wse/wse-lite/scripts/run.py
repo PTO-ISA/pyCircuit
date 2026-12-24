@@ -21,6 +21,7 @@ OPS = {
     "WRITE_NOTIFY": (9, ("reg", "x", "y", "addr", "length", "counter")),
     "BNE": (10, ("reg", "imm", "target")),
     "JMP": (11, ("target",)),
+    "BSP": (12, ("slot",)),
 }
 # Exclusive limits for the operands accepted by the JSON loader.
 LIMITS = {
@@ -36,6 +37,7 @@ LIMITS = {
     "mask": 16,
     "target": 32,
     "latency": 256,
+    "slot": 8,
 }
 
 
@@ -78,12 +80,12 @@ def word(inst, size, limits):
     return (
         f"{code} {args['reg']} {lo} {hi} {args['x']} {args['y']} {args['addr']} {args['length']} "
         f"{args['counter']} {args['spr']} {args['mask']} {args['target']} {args['latency']}"
-        f" {int('src' in inst)} {args['src']}"
+        f" {int('src' in inst)} {args['src']} {args['slot']}"
     )
 
 
 # ndf: implements=WSE-SPEC-004
-def program(core, instructions, pair, limits):
+def program(core, instructions, pair, limits, groups):
     if not isinstance(instructions, list) or not 1 <= len(instructions) <= 32:
         raise ValueError(f"core {core} needs 1..32 instructions")
     if instructions[-1] != {"op": "HALT"}:
@@ -94,7 +96,10 @@ def program(core, instructions, pair, limits):
                 if "x" in inst or "y" in inst:
                     raise ValueError("use a mesh program for explicit destinations")
                 inst = {**inst, "x": 1 - core, "y": 0}
-            yield word(inst, len(instructions), limits)
+            encoded = word(inst, len(instructions), limits)
+            if inst["op"] == "BSP" and not (groups & (1 << inst["slot"])):
+                raise ValueError("core is not a member of the requested BSP slot")
+            yield encoded
         except ValueError as exc:
             raise ValueError(f"core {core} PC {pc}: {exc}") from exc
 
@@ -111,12 +116,34 @@ def state(line):
     }
 
 
+def bsp_memberships(config, nodes, count):
+    """Translate logical program IDs into one slot mask per physical node."""
+    if not isinstance(config, dict):
+        raise ValueError("expected a bsp_groups object")
+    masks = [0] * count
+    slots = {str(i) for i in range(LIMITS["slot"])}
+    for key, members in config.items():
+        if key not in slots:
+            raise ValueError("BSP slot must be 0..7")
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"BSP slot {key} requires a nonempty list of cores")
+        bit = 1 << int(key)
+        for core in members:
+            if type(core) is not int or not 0 <= core < len(nodes):
+                raise ValueError(f"invalid core in BSP slot {key}")
+            node = nodes[core]
+            if masks[node] & bit:
+                raise ValueError(f"duplicate core {core} in BSP slot {key}")
+            masks[node] |= bit
+    return masks
+
+
 # ndf: implements=WSE-SPEC-006
 def run(path, sim, limit):
     doc = json.loads(path.read_text())
-    if not isinstance(doc, dict) or doc.keys() != {"cores"}:
-        raise ValueError("expected a cores object")
-    cores = doc["cores"]
+    if not isinstance(doc, dict) or doc.keys() - {"cores", "bsp_groups"}:
+        raise ValueError("expected cores and optional bsp_groups")
+    cores = doc.get("cores")
     # Older 2×2 programs occupy the upper-left square, preserving coordinates.
     if (
         not isinstance(cores, dict)
@@ -136,10 +163,14 @@ def run(path, sim, limit):
     limits = dict(LIMITS, x=8, y=5) if large else LIMITS
     halt = word({"op": "HALT"}, 1, limits)
     streams = [()] * (40 if large else 9)
+    groups = bsp_memberships(doc.get("bsp_groups", {}), nodes, len(streams))
     for core, node in enumerate(nodes):
-        streams[node] = program(core, cores[str(core)], len(cores) == 2, limits)
+        streams[node] = program(
+            core, cores[str(core)], len(cores) == 2, limits, groups[node]
+        )
     rows = list(zip_longest(*streams, fillvalue=halt))
-    data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
+    data = f"{len(rows)} {limit}\n" + " ".join(map(str, groups)) + "\n"
+    data += "".join(" ".join(row) + "\n" for row in rows)
     result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
     if result.returncode:
         raise SystemExit(1)

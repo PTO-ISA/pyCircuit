@@ -2,9 +2,11 @@
 
 # ruff: noqa: F823, N802 -- captured state and WSE instruction names.
 import pycircuit as ac
+from wse.model.bsp import BspRequest, slot_bit
 from wse.model.isa import (
     ADD,
     BNE,
+    BSP,
     HALT,
     JMP,
     LOAD,
@@ -35,14 +37,21 @@ class CoreState:
 
 @ac.module
 def Core(
-    program: ProgramWord, tx: LocalFIFO, sha: SHA, sram: LocalSRAM, ssa: SSA
-) -> tuple[CoreState, Store, SubscribeRequest]:
+    program: ProgramWord,
+    tx: LocalFIFO,
+    sha: SHA,
+    sram: LocalSRAM,
+    ssa: SSA,
+    bsp_start: ac.u8,
+) -> tuple[CoreState, Store, SubscribeRequest, BspRequest]:
     # Instruction memory. The host loads one instruction per cycle before execution.
     code: ac.table[32, Instruction] = 0
+    groups: ac.u8 = 0
 
     @ac.rule(guard=lambda: program.loading)
     def load_program() -> None:
         code[program.address] = program.instruction
+        groups = program.groups
 
     # Core fetch and register file. The PC selects the instruction until it retires.
     pc: ac.u5 = 0
@@ -50,6 +59,8 @@ def Core(
     elapsed: ac.u8 = 0
     inst = code[pc]
     value = regs[inst.reg]
+    # A blocked BSP keeps the same arrival asserted until its slot starts.
+    arrival = slot_bit(inst.slot) if ~program.loading & (inst.op == BSP) else 0
 
     # WriteNotify. Keep the SRAM snapshot across TX stalls. A register source
     # can go straight to the TX FIFO. Enqueue completes the local instruction.
@@ -139,6 +150,10 @@ def Core(
                     regs[inst.reg] = result
             else:
                 next_pc = pc
+        elif op == BSP:
+            assert (arrival & groups) != 0, "not a member of this BSP group"
+            if (arrival & bsp_start) == 0:
+                next_pc = pc
         elif op == WRITE_NOTIFY:
             done = WriteNotify()
             if ~done:
@@ -154,4 +169,4 @@ def Core(
         counter=inst.counter,
         slot=Subscription(target=value[0:32], spr=inst.spr),
     )
-    return state, store, sub
+    return state, store, sub, BspRequest(groups=groups, ready=arrival)

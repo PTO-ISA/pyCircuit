@@ -4,7 +4,8 @@
 
 ## 1. WSE-Lite 整体架构
 
-当前是一个 **3×3 Mesh，9 个独立计算节点，24 条单向物理链路**。
+默认的 **3×3 Mesh 有 9 个独立计算节点和 24 条单向物理链路**，节点编号为 `3 * y + x`。
+[5×8 Mesh](../model/mesh_5x8.py) 有 40 个节点，编号为 `8 * y + x`，X 范围为 0 到 7，Y 范围为 0 到 4。两种 Mesh 使用相同的节点架构和 BSP 语义。
 
 ```text
              WSE-Lite
@@ -86,15 +87,17 @@
 ssa = SSA()
 sha, counts = SHA(rx, sub, ssa)
 sram = LocalSRAM(program.loading, store, sha)
-core, store, sub = Core(program, tx, sha, sram, ssa)
+core, store, sub, bsp = Core(program, tx, sha, sram, ssa, bsp_start)
 ```
 
 `sha` 是模块实例，`counts` 是它输出的计数表。`sub` 使 SHA 在写回当拍就能看到新订阅。`store` 携带写使能、地址和 32 位数据。pyCircuit 允许模块参数引用后面一行的模块输出，这条连接不增加寄存器或延迟。
+Core 保存 BSP 成员配置 `groups`，按已提交 PC 生成 `ready`，并在 `execute` 中等待放行。Node 将节点状态和 `bsp` 作为两个独立输出连接到 Mesh。Mesh 汇总全部 9 个或 40 个节点的逐槽请求，交给共享的 BspSync。
 
 | 模块 | 保存的状态 | 主要职责 |
 |---|---|---|
 | [Mesh](../model/mesh_3x3.py) / [Node](../model/node.py) | 无独立状态 | Mesh 连接节点和链路，Node 连接节点内部模块 |
-| [Core](../model/core.py) | 指令存储、PC、通用寄存器、多拍指令进度和发送数据快照 | 取指执行、访存、发送和消费 SPR 事件 |
+| [Core](../model/core.py) | 指令存储、PC、通用寄存器、多拍指令进度、发送数据快照和 BSP 成员配置 | 取指执行、访存、发送、消费 SPR 事件和 BSP 报到 |
+| [BspSync](../model/bsp.py) | 八个槽的放行状态 | 接收 Mesh 汇总的成员和就绪信息，广播逐槽放行信号 |
 | [LocalSRAM](../model/sram.py) | SRAM 数据 | 同步读取、写端口仲裁、数据对齐和字节掩码 |
 | [SHA](../model/sha.py)（Sync Home Agent） | 按 C 索引的计数和订阅、跨行 Tile 的剩余部分 | 登记订阅，在最后一行写入时递增计数并检查该 C 的目标 |
 | [SSA](../model/ssa.py)（Sync Subscribe Agent） | 四个 SPR 的占用、请求和完成位 | 接收 SHA 通知，保留事件直到 Core 消费 |
@@ -240,6 +243,16 @@ Link 以完整 Tile 为单位传输。发送时预留一个 FIFO 槽，链路占
 
 例如，SPR1 和 SPR3 都已就绪，连续执行两次 `WaitAny(0b1010)` 会依次得到 1 和 3。
 
+### BSP 组同步
+
+一个 Mesh 构成一个同步域，共有八个独立槽。运行时 JSON 的 `bsp_groups` 为每个槽指定成员，配置随程序装载，执行期间固定。一个核可以加入多个组。复位清除放行状态，装载期间关闭报到。Core 的已提交 PC 指向 `BSP` 时，保持所选槽的 `ready` 和 PC，收到该槽的 `start` 后前进。HALT 保持未报到状态。
+
+Mesh 先按行合并每个槽的请求，再汇总全网。只有槽内至少有一个成员且所有成员均已报到时，BspSync 才放行。两级汇总均为组合逻辑。模型假设某槽在执行拍 t 首次到齐，所有成员在 t+1 同拍收到持续一拍的 `start` 并推进 PC。放行拍保留的 `ready` 归属当前轮，下一条指令最早在 t+2 执行，可以再次使用同一槽。不同槽可以同时放行。
+
+BSP 等待期间，Router 和 SRAM 写回继续推进，SHA 和 SSA 仍可更新计数器和 SPR。BSP 本身只对齐程序进度。接收程序通过 Subscribe 和 Wait 确认数据已写回。本模型省略配置开销，覆盖单个同步域。
+
+[独立时序检查](../scripts/bench.py)覆盖连续两轮、不同槽同时放行和成员跨组会合。[运行时检查](../scripts/verify.py)覆盖逻辑核映射、交替迟到、缺席成员超时和等待期间的网络写回。[BSP 负载](../workloads/bsp.json)中，核 8 在两轮会合后读回 42，C1 为 1。
+
 ## 5. 多节点通信实例
 
 以当前 [mesh.json](../workloads/mesh.json) 为例，三个生产者向同一个消费者发送五个 Tile。
@@ -360,6 +373,8 @@ Node 0 发出的 65 B Tile 从地址 2044 开始写入 Node 8。第一行只剩 
 
 [Python Driver](../scripts/run.py) 读取 JSON，[C++ Host](../scripts/host.cpp) 装载程序、推进仿真并采样。自主取指、指令执行、网络传输、SRAM 写回和订阅等待都由 pyCircuit 模型完成。更换 JSON 负载无需重新编译硬件模型。
 
+`cores` 使用连续逻辑核号。九核输入按 `3 * y + x` 映射，四核输入按原 2×2 坐标映射到物理节点 0、1、3、4，双核输入映射到节点 0、1。四十核输入按 `8 * y + x` 映射。`bsp_groups` 使用相同的逻辑核号，每个槽的成员列表非空且无重复。驱动在装载前校验槽号、成员和 BSP 指令的组归属。完整字段见[输入格式](usage.md#输入格式)。
+
 ### 仿真结束条件
 
-某个 Core 停机后，节点仍可转发和接收 Tile。Host 采样到九个 Core 全部 HALT 时立即返回结果，不额外等待网络排空。需要确认远端写入完成的负载，应让消费者在 HALT 前执行相应的等待指令。
+某个 Core 停机后，节点仍可转发和接收 Tile。Host 采样到所选 Mesh 的全部 Core HALT 时立即返回结果，不额外等待网络排空。需要确认远端写入完成的负载，应让消费者在 HALT 前执行相应的等待指令。

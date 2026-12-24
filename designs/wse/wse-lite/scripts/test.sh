@@ -5,7 +5,7 @@ root="$(cd ../../.. && pwd)"
 bash scripts/build.sh
 python3 scripts/verify.py
 
-# Standalone Link timing check, independent of the node programs.
+# Standalone Link and BSP checks, independent of the node programs.
 out="${WSE_BUILD_DIR:-$root/.pycircuit_out/wse-lite-link}"
 sdk="${PYC_TOOLCHAIN_ROOT:-$root/.pycircuit_out/install}"
 cmake -S . -B "$out" -G Ninja -Dpycircuit_DIR="$sdk/share/pycircuit/cmake"

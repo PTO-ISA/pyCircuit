@@ -10,18 +10,19 @@ namespace {
 using gfsim::Bits;
 using wse::model::isa::ProgramWord;
 
-ProgramWord readWord(unsigned pc) {
+ProgramWord readWord(unsigned pc, unsigned groups) {
   std::uint64_t op, reg, lo, hi, x, y, addr, size, counter, spr, mask, target,
-      latency, fromSram, src;
+      latency, fromSram, src, slot;
   if (!(std::cin >> op >> reg >> lo >> hi >> x >> y >> addr >> size >>
-        counter >> spr >> mask >> target >> latency >> fromSram >> src))
+        counter >> spr >> mask >> target >> latency >> fromSram >> src >> slot))
     throw std::runtime_error("incomplete program word");
   return {Bits<1>(1),
           Bits<5>(pc),
           {Bits<4>(op), Bits<3>(reg), Bits<128>{lo, hi}, Bits<3>(x), Bits<3>(y),
            Bits<27>(addr), Bits<11>(size), Bits<2>(counter), Bits<2>(spr),
            Bits<4>(mask), Bits<5>(target), Bits<8>(latency), Bits<1>(fromSram),
-           Bits<27>(src)}};
+           Bits<27>(src), Bits<3>(slot)},
+          Bits<8>(groups)};
 }
 
 void report(const wse::model::node::NodeState &node) {
@@ -58,9 +59,15 @@ int main() try {
       &pins.p39,
 #endif
   };
+  std::array<unsigned, programs.size()> groups{};
+  for (auto &mask : groups)
+    if (!(std::cin >> mask) || mask > 255)
+      throw std::runtime_error("invalid BSP membership");
+
   auto tick = [&](int pc = -1) {
-    for (auto port : programs)
-      *port = decltype(pins.p0)::known(pc < 0 ? ProgramWord{} : readWord(pc));
+    for (unsigned i = 0; i < programs.size(); ++i)
+      *programs[i] = decltype(pins.p0)::known(
+          pc < 0 ? ProgramWord{} : readWord(pc, groups[i]));
     for (bool high : {false, true}) {
       pins.pyc_7079635f636c6b = level(high);
       dut.drive(pins);
@@ -111,6 +118,15 @@ int main() try {
       for (auto node : nodes)
         std::cerr << ' ' << node->value().pc.value();
       std::cerr << '\n';
+      unsigned waiting = 0;
+      for (auto node : nodes)
+        waiting |= node->value().bsp_ready.value();
+      for (unsigned i = 0; i < nodes.size(); ++i) {
+        unsigned missing = waiting & groups[i] & ~nodes[i]->value().bsp_ready.value();
+        for (unsigned slot = 0; slot < 8; ++slot)
+          if (missing & (1u << slot))
+            std::cerr << "BSP slot " << slot << " waiting for mesh node " << i << '\n';
+      }
     }
   }
   return 1;

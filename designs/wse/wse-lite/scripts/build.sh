@@ -9,7 +9,7 @@ mkdir -p "$out"
 
 units=()
 imports=()
-for name in isa router ssa sha sram core node "$mesh"; do
+for name in isa router ssa sha sram bsp core node "$mesh"; do
   "$compiler" compile -c "$root/model/$name.py" --source-root "$root" --package-prefix wse \
     "${imports[@]}" -o "$out/$name" --replace
   units+=("$out/$name")

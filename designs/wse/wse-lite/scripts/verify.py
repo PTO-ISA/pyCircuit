@@ -1,5 +1,6 @@
-"""Check independent results from explicit programs on one prebuilt 3×3 WSE mesh."""
+"""Check independent results from explicit programs on prebuilt WSE meshes."""
 
+import argparse
 import json
 import struct
 import subprocess
@@ -25,7 +26,7 @@ def run(program, *, timeout=False):
             timeout=60,
         )
     if timeout:
-        assert result.returncode != 0, "unreachable WAIT unexpectedly halted"
+        assert result.returncode != 0, "waiting program unexpectedly halted"
         assert "timeout" in result.stderr.lower(), result.stderr
         return None
     assert result.returncode == 0, result.stdout + result.stderr
@@ -119,6 +120,75 @@ def verify_mesh():
     check_core(result, 1, 8, [8] + [0] * 7, [0] * 4)
 
 
+def verify_bsp():
+    # Logical core 2 occupies physical node 3 in a four-core program. The
+    # nonmembers may halt; only the configured group participates in BSP.
+    program = {
+        "bsp_groups": {"7": [0, 2]},
+        "cores": {
+            "0": [
+                {"op": "BSP", "slot": 7},
+                {"op": "ADD", "reg": 0, "imm": 7, "latency": 3},
+                {"op": "BSP", "slot": 7},
+                {"op": "HALT"},
+            ],
+            "1": [{"op": "HALT"}],
+            "2": [
+                {"op": "MOV", "reg": 1, "imm": 13},
+                {"op": "MOV", "reg": 2, "imm": 17},
+                {"op": "BSP", "slot": 7},
+                {"op": "BSP", "slot": 7},
+                {"op": "HALT"},
+            ],
+            "3": [{"op": "HALT"}],
+        },
+    }
+    result = run(program)
+    check_core(result, 0, 3, [7] + [0] * 7, [0] * 4)
+    check_core(result, 2, 4, [0, 13, 17] + [0] * 5, [0] * 4)
+    for idle in (1, 3):
+        check_core(result, idle, 0, [0] * 8, [0] * 4)
+    # Core 2 arrives at 2; both leave the first BSP at 3. Core 0 adds at
+    # 4..6 and arrives at 7; both leave round two at 8 and observe HALT at 9.
+    assert (result["load_cycles"], result["execution_cycles"]) == (5, 10), result
+
+    # Core 0 waits in BSP while the Tile traverses 0→1→2→5→8. Router
+    # transfers occur at 5, 9, 14, 16 and 21; writeback is at 22, WAIT at 23.
+    # Core 8 arrives at BSP at 24; both leave at 25. Core 0 adds at 26..29,
+    # then arrives at 30; both leave round two at 31. LOAD takes 32..33,
+    # followed by HALT at 34. BSP itself never supplies the writeback wait.
+    result = run(ROOT / "workloads/bsp.json")
+    check_core(result, 0, 5, [42, 7] + [0] * 6, [0] * 4)
+    check_core(result, 8, 6, [1, 42] + [0] * 6, [0, 1, 0, 0])
+    for idle in range(1, 8):
+        check_core(result, idle, 0, [0] * 8, [0] * 4)
+    assert (result["load_cycles"], result["execution_cycles"]) == (7, 35), result
+
+    # Halting does not count as arrival for a configured member.
+    program["cores"]["2"] = [{"op": "HALT"}]
+    run(program, timeout=True)
+
+
+def verify_bsp_5x8():
+    cores = {
+        str(i): [{"op": "BSP", "slot": 7}, {"op": "BSP", "slot": 7}, {"op": "HALT"}]
+        for i in range(40)
+    }
+    cores["39"].insert(0, {"op": "ADD", "reg": 0, "imm": 39, "latency": 5})
+    cores["0"].insert(1, {"op": "ADD", "reg": 0, "imm": 7, "latency": 7})
+    result = run({"cores": cores, "bsp_groups": {"7": list(range(40))}})
+    for core in range(40):
+        pc = 3 if core in (0, 39) else 2
+        value = 7 if core == 0 else 39 if core == 39 else 0
+        check_core(result, core, pc, [value] + [0] * 7, [0] * 4)
+    # Core 39 adds at 0..4 and arrives at 5; all 40 leave at 6. Core 0
+    # adds at 7..13 and arrives at 14; all leave at 15 and observe HALT at 16.
+    assert (result["load_cycles"], result["execution_cycles"]) == (4, 17), result
+    print(
+        "PASS: 40-core BSP fan-in and consecutive rounds with alternating late members"
+    )
+
+
 # ndf: verifies=WSE-VER-002,WSE-VER-003
 def verify_programs():
     example = ROOT / "workloads/copy.json"
@@ -190,10 +260,21 @@ def verify_programs():
     unreachable["cores"]["1"][0]["imm"] = 3
     run(unreachable, timeout=True)
     verify_mesh()
+    verify_bsp()
     print(
-        "PASS: copy, reverse WAIT_ANY, SPR reuse and consumption, arithmetic/control, WAIT timeout, four hops, center contention, shared link and variable-length SRAM transfers"
+        "PASS: copy, reverse WAIT_ANY, SPR reuse and consumption, arithmetic/control, WAIT timeout, four hops, center contention, shared link, variable-length SRAM transfers and BSP rounds/groups/network progress/timeout"
     )
 
 
 if __name__ == "__main__":
-    verify_programs()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--mesh-5x8",
+        action="store_true",
+        help="run the BSP case on the prebuilt 5×8 mesh",
+    )
+    options = parser.parse_args()
+    if options.mesh_5x8:
+        verify_bsp_5x8()
+    else:
+        verify_programs()

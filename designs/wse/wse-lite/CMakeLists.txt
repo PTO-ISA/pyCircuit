@@ -8,4 +8,4 @@ pycircuit_add_example(wse_lite
   TOP wse.scripts.bench.Exercise
   ENTRY_SOURCE bench
   CYCLES 22
-  SOURCES model/router.py scripts/bench.py)
+  SOURCES model/router.py model/bsp.py scripts/bench.py)
