@@ -1,4 +1,6 @@
-下面按照当前 pyCircuit 实际实现的 WSE-Lite 模型来画，从整机架构到单个 Tile 的传输和同步过程。
+# WSE-Lite 模型规格
+
+从整张 Mesh 开始，沿着一块 Tile 的传输路径，看生产者如何发送、消费者如何写回并唤醒等待指令。
 
 ## 1. WSE-Lite 整体架构
 
@@ -35,57 +37,90 @@
 
 ## 2. 单个 Node 内部架构
 
-这是整个模型的核心。
+同一个 Node 可以同时作为生产者和消费者。Core 执行 WriteNotify，SHA 和 LocalSRAM 一起完成接收写回。
 
 ```text
-┌────────────────────── Node ──────────────────────┐
-│                                                  │
-│   ┌───────────────┐       ┌──────────────────┐   │
-│   │ Instruction   │       │       SSA        │   │
-│   │ Memory        │       │                  │   │
-│   │ 32 entries    │       │ Subscription ×4  │   │
-│   └───────┬───────┘       │ SPR0 ~ SPR3      │   │
-│           │ Fetch         └───────▲──────────┘   │
-│           ▼                       │              │
-│   ┌───────────────────┐           │              │
-│   │       Core        │◄──────────┤              │
-│   │                   │ Subscribe │              │
-│   │ PC / ALU / Branch │ Wait      │              │
-│   │                   │ WaitAny   │              │
-│   │ RegFile 8 × 128b  │           │              │
-│   └─────┬────────┬────┘           │              │
-│         │        │                │              │
-│         │        ▼                │              │
-│         │  ┌──────────────┐  ┌────┴───────────┐  │
-│         │  │    SRAM      │  │      SHA       │  │
-│         │  │              │◄─┤                │  │
-│         │  │   100 MiB    │  │ Counter ×4     │  │
-│         │  │ 1024 B/row   │  │ Tile Writeback │  │
-│         │  └──────┬───────┘  └────▲───────────┘  │
-│         │         │               │              │
-│         ▼         ▼               │              │
-│      ┌──────────────┐      ┌──────┴───────┐      │
-│      │ WriteNotify  │      │   RX FIFO    │      │
-│      └──────┬───────┘      │   Depth 2    │      │
-│             ▼              └──────▲───────┘      │
-│      ┌──────────────┐             │              │
-│      │   TX FIFO    │             │              │
-│      │   Depth 2    │             │              │
-│      └──────┬───────┘             │              │
-│             ▼                     │              │
-│      ┌──────┴─────────────────────┴───────┐      │
-│      │             XY Router              │      │
-│      └────────────────┬───────────────────┘      │
-└───────────────────────┼──────────────────────────┘
-                        │
-                    Mesh NoC
+┌────────────────────────────── Node ─────────────────────────────┐
+│                                                                 │
+│  ┌─────────── Core ───────────┐          ┌─────── SSA ───────┐  │
+│  │                            │          │                   │  │
+│  │  Instruction Memory ×32    │Subscribe │  Subscription ×4  │  │
+│  │  PC / RegFile / ALU        │◄────────►│  SPR0 ... SPR3    │  │
+│  │  Branch / LOAD / STORE     │   Wait   │  Ready Mask       │  │
+│  │  WriteNotify               │ WaitAny  │                   │  │
+│  │                            │          │                   │  │
+│  └────┬──────────┬────────┬───┘          └─────────▲─────────┘  │
+│       │          ↕ Read   │ STORE                  │ counts     │
+│       │          │        ▼                        │            │
+│       │    ┌───── LocalSRAM ──────┐      ┌─────── SHA ───────┐  │
+│       │    │                      │ Tile │                   │  │
+│       │    │  1R    Write Arbiter │◄─────│  Tile / Tail      │  │
+│       │    │  │          │        │      │                   │  │
+│       │    │  ▼          ▼        │      │  Counter ×4       │  │
+│       │    │ 100 MiB · 1024 B/row │      │                   │  │
+│       │    │                      │      │                   │  │
+│       │    └──────────────────────┘      └───────────────────┘  │
+│       │                                            ▲            │
+│       ▼                                            │            │
+│  ┌── TX FIFO ───┐                           ┌── RX FIFO ───┐    │
+│  │   2 Tiles    │                           │   2 Tiles    │    │
+│  └────┬─────────┘                           └──────────────┘    │
+│       ▼                                            ▲            │
+│  ┌──────────────────────── XY Router ──────────────┴─────────┐  │
+│  │                                                           │  │
+│  └─────────────────────────────┬─────────────────────────────┘  │
+└────────────────────────────────┼────────────────────────────────┘
+                                 ↕
+                             Mesh NoC
 ```
 
-[`Node`](../model/node.py) 分别实例化 [`Core`](../model/core.py) 和 [`LocalSRAM`](../model/sram.py)。Core 负责取指和执行，LOAD 与 WriteNotify 共用 SRAM 读端口。
+[`Node`](../model/node.py) 只负责连接各个模块。下面四行对应图中的 Core、LocalSRAM、SHA 和 SSA。
 
-LocalSRAM 的 `writeback` Rule 仲裁写端口。执行 STORE 时，LocalSRAM 优先写入 Core 给出的 32 位数据，SHA 暂停从 RX FIFO 取数，并保留跨行 Tile 尚未写入的部分。其余执行周期，LocalSRAM 调用 [`SHA.writeback()`](../model/sha.py) 取得待写入的 Tile 数据，每拍最多写一行。即使 Core 在等待或已停机，写回仍可继续。
+```python
+sha, counts = SHA(rx)
+ssa = SSA(counts)
+sram = LocalSRAM(program.loading, store, sha)
+core, store = Core(program, tx, ssa, sram)
+```
 
-SHA 从 RX FIFO 接收 Tile，保存跨行时尚未写入的部分，并在最后一行写入时递增计数。[`SSA`](../model/ssa.py) 直接读取 SHA 已提交的计数，管理四个订阅槽，供 Core 调用 `Subscribe`、`Wait` 和 `WaitAny`。
+`sha` 是模块实例，`counts` 是它输出的计数表。Core 的 `store` 输出直接连到 LocalSRAM，携带写使能、地址和 32 位数据。pyCircuit 允许模块参数引用后面一行的模块输出，这条连接不增加寄存器或延迟。
+
+| 模块 | 保存的状态 | 主要职责 |
+|---|---|---|
+| [Mesh](../model/mesh.py) / [Node](../model/node.py) | 无独立状态 | Mesh 连接节点和链路，Node 连接节点内部模块 |
+| [Core](../model/core.py) | 指令存储、PC、寄存器、多拍指令进度和发送数据快照 | 取指、执行、发起读写和 WriteNotify |
+| [LocalSRAM](../model/sram.py) | SRAM 数据 | 同步读取、写端口仲裁、数据对齐和字节掩码 |
+| [SHA](../model/sha.py) | 累积计数、跨行 Tile 未写完的部分 | 从 RX FIFO 取数，在最后一行写入时递增计数 |
+| [SSA](../model/ssa.py) | 四个订阅槽 | 根据已提交的计数判断就绪，处理 Subscribe、Wait 和 WaitAny |
+| [Router](../model/router.py) | 轮转指针 | 选择输入，按 XY 路由转发 |
+| Link（[链路实现](../model/router.py)） | FIFO、槽位索引和传输倒计时 | 模拟单向链路的带宽和反压 |
+| [LocalFIFO](../model/router.py) | Tile 队列 | 分别作为本地 TX 和 RX 缓冲 |
+
+### SRAM 读写端口
+
+LOAD 和以 SRAM 为源的 WriteNotify 共用一个同步读端口。本地 STORE 和远端 Tile 共用一个写端口，由 LocalSRAM 的 `writeback` Rule 每拍选择写入来源。
+
+```text
+                 Core STORE?
+                      │
+           Yes ┌──────┴──────┐ No
+               ▼             ▼
+        ┌────────────┐  ┌─────────────────┐
+        │ 32-bit word│  │ SHA.writeback() │
+        └──────┬─────┘  │ RX FIFO or tail │
+               │        └────────┬────────┘
+               └────────┬────────┘
+                        ▼
+             ┌─────────────────────┐
+             │ Row / Data / Mask   │
+             └──────────┬──────────┘
+                        ▼
+                   SRAM Write
+```
+
+STORE 优先。它占用写端口时，SHA 暂停取数，保留跨行 Tile 的剩余部分。其余周期，SHA 优先续写剩余数据，再从 RX FIFO 取下一块。RX FIFO 直接缓冲远端写入。Core 阻塞在 Wait 或已经 HALT 时，写回仍可继续。
+
+### 每个节点的资源
 
 | 资源 | 当前配置 |
 |---|---|
@@ -123,7 +158,7 @@ SHA 从 RX FIFO 接收 Tile，保存跨行时尚未写入的部分，并在最�
                        └───────────┘
 ```
 
-当前 Router 每拍轮转选择一个输入端口。
+Router 每拍只选择一个输入端口。如果选中的输入为空、目标输出忙或队列已满，Router 跳过本拍的转发，下一拍照常轮转。每个输入每五拍有一次转发机会。
 
 ```text
  Local → North → South → East → West
@@ -160,43 +195,38 @@ Tile Size        Link Occupancy
 1024 B           ████████████████ 16 cycles
 ```
 
-当前模型直接传输完整 Tile，通过倒计时模拟带宽，每跳完成后才能继续转发。
+Link 以完整 Tile 为单位传输。发送时预留一个 FIFO 槽，链路占用 `ceil(length / 64)` 拍，发送当拍计入其中。当前 Tile 传完后才能继续转发。若队首还有上一块已传完的 Tile，下游仍可取走它。
 
 ## 4. 生产者与消费者之间的通信
 
-这是四个核心接口对应的数据流和控制流。
+以消费者等待两块 Tile 为例。生产者每次将一块 Tile 送入本地 TX FIFO，WriteNotify 就可以返回。消费者要等到两块 Tile 都写入本地 SRAM，才能通过 Wait。
 
 ```text
-        Producer                          Consumer
-  ┌──────────────────┐             ┌──────────────────────┐
-  │                  │             │                      │
-  │     Compute      │             │      Subscribe       │
-  │        │         │             │     (C1, 2, SPR3)    │
-  │        ▼         │             │           │          │
-  │   Reg / SRAM     │             │           ▼          │
-  │        │         │             │     ┌──────────┐     │
-  │        ▼         │             │     │   SSA    │     │
-  │   WriteNotify    │             │     │   SPR3   │     │
-  │     notify=C1    │             │     └────▲─────┘     │
-  │        │         │             │          │           │
-  │        ▼         │             │      Cnt >= 2        │
-  │     TX FIFO      │             │          │           │
-  │        │         │             │     ┌────┴─────┐     │
-  │        ▼         │             │     │   SHA    │     │
-  │      Router      │             │     │  C1++    │     │
-  └────────┬─────────┘             │     └────▲─────┘     │
-           │                       │          │           │
-           │                       │     SRAM Write       │
-           │                       │          ▲           │
-           │                       │       RX FIFO        │
-           │                       │          ▲           │
-           │                       │        Router        │
-           │                       └──────────▲───────────┘
-           │                                  │
-           └──────────── Mesh NoC ────────────┘
+       Producer                              Consumer
+ ┌──────────────────┐              ┌────────────────────────────┐
+ │       Core       │              │            Core            │
+ │    Reg / SRAM    │              │   Subscribe(C1, 2, SPR3)   │
+ │        │         │              │         Wait(SPR3)         │
+ │        ▼         │              └─────────────┬──────────────┘
+ │   WriteNotify    │                            ↕
+ │    notify=C1     │                   ┌─────────────────┐
+ └────────┬─────────┘                   │ SSA  C1 >= 2 ?  │
+          ▼                             └────────▲────────┘
+     ┌─────────┐                                 │ counts
+     │ TX FIFO │                    ┌────────────┴───────────────┐
+     └────┬────┘                    │   SHA          LocalSRAM   │
+          │                         │   C1++         Last write  │
+          ▼                         │      └── same commit ──┘   │
+       Router                       └────────────▲───────────────┘
+          │                                      │
+          │                                   RX FIFO
+          │                                      ▲
+          └───────────── Mesh NoC ───────────► Router
 ```
 
-消费者的订阅和计数状态可以简化为：
+一块 Tile 可能跨两行。最后一行写入和 SHA 的 `Cnt[C]` 加一在同一拍提交。下一拍，SSA 用已提交的计数判断订阅是否就绪。
+
+下图中，SPR3 订阅了 C1。第二块 Tile 写回后，C1 达到目标值 2，Wait 可以继续执行。
 
 ```text
          SHA                         SSA
@@ -204,9 +234,9 @@ Tile Size        Link Occupancy
    │ Counter     │      │ SPR   Active   C   Target│
    ├─────────────┤      ├──────────────────────────┤
    │ C0 = 0      │      │  0      0      -     -   │
-   │ C1 = 2      │─────►│  1      0      -     -   │
-   │ C2 = 0      │      │  2      0      -     -   │
-   │ C3 = 0      │      │  3      1      1     2   │
+   │ C1 = 2      │──┐   │  1      0      -     -   │
+   │ C2 = 0      │  │   │  2      0      -     -   │
+   │ C3 = 0      │  └──►│  3      1      1     2   │
    └─────────────┘      └─────────────┬────────────┘
                                       │
                                   2 >= 2
@@ -218,11 +248,17 @@ Tile Size        Link Occupancy
                                 Next Instruction
 ```
 
-当前实现通过组合逻辑计算订阅是否就绪，满足条件后 Wait 可以继续执行，无需额外的通知脉冲。
+SSA 用组合逻辑计算 `active && Cnt[C] >= target`。即使数据先到、订阅后登记，已经达到的阈值也能被观察到。
+
+- `Subscribe` 需要一个空闲 SPR。同一个 C 同时最多有一个尚未达到阈值的订阅。
+- `Wait(SPR)` 等待指定槽就绪，成功后释放该槽。累积计数保持不变。
+- `WaitAny(mask)` 从掩码选中的就绪槽中取编号最小的 SPR，将编号写入目标寄存器，仅释放这个槽。
+
+例如，SPR1 和 SPR3 都已就绪，连续执行两次 `WaitAny(0b1010)` 会依次得到 1 和 3。
 
 ## 5. 多节点通信实例
 
-以当前 [mesh.json](designs/wse/wse-lite/workloads/mesh.json) 为例，三个生产者向同一个消费者发送五个 Tile。
+以当前 [mesh.json](../workloads/mesh.json) 为例，三个生产者向同一个消费者发送五个 Tile。
 
 ```text
    Producer
@@ -246,13 +282,13 @@ Tile Size        Link Occupancy
    └─────┘      └─────┘      ╚═════╝
                                │
                             Consumer
-                         Subscribe(C1,5)
+                         Subscribe(C1,5,SPR3)
                             Wait(SPR3)
 ```
 
 其中 `5 → 8` 是两个生产者共享的链路，可以观察带宽竞争和反压。
 
-Node 8 的完成过程：
+Node 8 每写完一块 Tile，C1 就加一。第五块写回后，SPR3 就绪。
 
 ```text
  5 个 Tile 写回
@@ -268,7 +304,32 @@ Node 8 的完成过程：
                                        Resolved
 ```
 
-当前这个负载的模拟结果是装载 14 拍、执行 127 拍。
+### 最后一块 Tile 如何跨行写回
+
+Node 0 发出的 65 B Tile 从地址 2044 开始写入 Node 8。第一行只剩 4 B，余下 61 B 在下一拍写入第二行。
+
+```text
+                Row 1          Row 2
+           2044      2048                 2108
+             │         │                    │
+             ▼         ▼                    ▼
+  ───────────┬─────────┬─────────────────────┬────
+             │   4 B   │        61 B         │
+  ───────────┴─────────┴─────────────────────┴────
+             └─────────── 65 B ──────────────┘
+
+  Cycle          106         107         108         109
+                  │           │           │           │
+  RX FIFO       Arrive        │           │           │
+  SRAM                      4 B         61 B          │
+  C1 at commit    4           4           5           5
+  SPR3          Waiting     Waiting     Waiting     Ready
+  Core 8        ─────────────── WAIT ───────────────► Resume
+```
+
+第 108 拍末，最后 61 B 和第五次计数一起提交。第 109 拍，Wait 观察到 `C1 == 5`，消费 SPR3，下一拍进入 LOAD。以地址 2108 开始的 32 位字只更新最低字节，原有的 `0xAABBCCDD` 变为 `0xAABBCC44`。
+
+该负载装载 14 拍、执行 127 拍。[回归用例](../scripts/verify.py) 将目的地址和相关的 STORE、LOAD 一起后移 4 B 后，整块落在同一行，执行时间缩短到 126 拍。
 
 ## 6. 整个仿真系统的软件结构
 
@@ -313,4 +374,8 @@ Node 8 的完成过程：
           └───────────────────────┘
 ```
 
-**目前模型的核心特点是程序与硬件分离。** Driver 负责装载程序、推进仿真和采样结果。自主取指、指令执行、网络传输、带宽竞争、SRAM 写回、订阅和唤醒均由 pyCircuit 模型负责。更换 JSON 负载无需重新编译硬件模型。
+[Python Driver](../scripts/run.py) 读取 JSON，[C++ Host](../scripts/host.cpp) 装载程序、推进仿真并采样。自主取指、指令执行、网络传输、SRAM 写回和订阅等待都由 pyCircuit 模型完成。更换 JSON 负载无需重新编译硬件模型。
+
+### 仿真结束条件
+
+某个 Core 停机后，节点仍可转发和接收 Tile。Host 采样到九个 Core 全部 HALT 时立即返回结果，不额外等待网络排空。需要确认远端写入完成的负载，应让消费者在 HALT 前执行相应的等待指令。
