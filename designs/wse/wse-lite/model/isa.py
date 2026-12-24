@@ -24,8 +24,8 @@ class Instruction:
     op: ac.u4
     reg: ac.u3
     imm: ac.bits[128]
-    x: ac.u2
-    y: ac.u2
+    x: ac.u3
+    y: ac.u3
     addr: ac.u27
     length: ac.u11
     counter: ac.u2

@@ -1,4 +1,4 @@
-"""Load a 3×3 mesh or a smaller program into one WSE-Lite simulator."""
+"""Run a WSE-Lite program on the 3×3 or 5×8 mesh."""
 
 import argparse
 import json
@@ -39,7 +39,7 @@ LIMITS = {
 }
 
 
-def word(inst, size):
+def word(inst, size, limits):
     op = inst.get("op") if isinstance(inst, dict) else None
     if not isinstance(op, str) or op not in OPS:
         raise ValueError("expected an instruction with a known op")
@@ -52,7 +52,7 @@ def word(inst, size):
     if inst.keys() != {"op", *fields}:
         raise ValueError(f"{op} expects {', '.join(fields) or 'no operands'}")
     args = {}
-    for name, limit in LIMITS.items():
+    for name, limit in limits.items():
         value = inst.get(name, 0)
         if name == "imm" and isinstance(value, str):
             value = int(value, 0)
@@ -83,7 +83,7 @@ def word(inst, size):
 
 
 # ndf: implements=WSE-SPEC-004
-def program(core, instructions, pair):
+def program(core, instructions, pair, limits):
     if not isinstance(instructions, list) or not 1 <= len(instructions) <= 32:
         raise ValueError(f"core {core} needs 1..32 instructions")
     if instructions[-1] != {"op": "HALT"}:
@@ -94,7 +94,7 @@ def program(core, instructions, pair):
                 if "x" in inst or "y" in inst:
                     raise ValueError("use a mesh program for explicit destinations")
                 inst = {**inst, "x": 1 - core, "y": 0}
-            yield word(inst, len(instructions))
+            yield word(inst, len(instructions), limits)
         except ValueError as exc:
             raise ValueError(f"core {core} PC {pc}: {exc}") from exc
 
@@ -120,17 +120,24 @@ def run(path, sim, limit):
     # Older 2×2 programs occupy the upper-left square, preserving coordinates.
     if (
         not isinstance(cores, dict)
-        or len(cores) not in (2, 4, 9)
+        or len(cores) not in (2, 4, 9, 40)
         or set(cores) != {str(i) for i in range(len(cores))}
     ):
-        raise ValueError("supply cores 0..8, 0..3 or 0..1")
+        raise ValueError("supply cores 0..39, 0..8, 0..3 or 0..1")
+    large = len(cores) == 40
+    if sim is None:
+        mesh = "mesh_5x8" if large else "mesh_3x3"
+        sim = ROOT / ".pycircuit_out" / mesh / "wse-mesh"
+    if limit is None:
+        limit = 60000 if large else 10000
     nodes = (0, 1, 3, 4) if len(cores) == 4 else range(len(cores))
     if not 1 <= limit < 1 << 32:
         raise ValueError("invalid cycle limit")
-    halt = word({"op": "HALT"}, 1)
-    streams = [()] * 9
+    limits = dict(LIMITS, x=8, y=5) if large else LIMITS
+    halt = word({"op": "HALT"}, 1, limits)
+    streams = [()] * (40 if large else 9)
     for core, node in enumerate(nodes):
-        streams[node] = program(core, cores[str(core)], len(cores) == 2)
+        streams[node] = program(core, cores[str(core)], len(cores) == 2, limits)
     rows = list(zip_longest(*streams, fillvalue=halt))
     data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
     result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
@@ -147,10 +154,8 @@ def run(path, sim, limit):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
-    parser.add_argument(
-        "--sim", type=Path, default=ROOT / ".pycircuit_out/mesh/wse-mesh"
-    )
-    parser.add_argument("--max-cycles", type=int, default=10000)
+    parser.add_argument("--sim", type=Path)
+    parser.add_argument("--max-cycles", type=int)
     options = parser.parse_args()
     try:
         result = run(options.program, options.sim, options.max_cycles)
