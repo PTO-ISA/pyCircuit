@@ -2,7 +2,8 @@
 
 # ruff: noqa: N802 -- WSE module names.
 import pycircuit as ac
-from wse.model.node import Node, NodeState, ProgramWord
+from wse.model.isa import ProgramWord
+from wse.model.node import Node, NodeState
 from wse.model.router import Link
 
 

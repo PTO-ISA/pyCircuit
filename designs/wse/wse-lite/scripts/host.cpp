@@ -8,7 +8,7 @@
 
 namespace {
 using gfsim::Bits;
-using wse::model::node::ProgramWord;
+using wse::model::isa::ProgramWord;
 
 ProgramWord readWord(unsigned pc) {
   std::uint64_t op, reg, lo, hi, x, y, addr, size, counter, spr, mask, target,

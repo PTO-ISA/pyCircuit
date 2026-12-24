@@ -6,9 +6,9 @@
 ## 当前实现范围
 
 每个 [Node](../model/node.py) 有独立的 PC、寄存器、100 MiB 同步 SRAM 和四个 32 位累积计数器。
-WriteNotify 在本地 TX 队列接收数据后返回。目的节点的接收和 SHA 写回共用一条自主 Rule。
-每次写入携带 1 至 1024 字节。每跳按 64 B/cycle 传输，SHA 每拍最多写一行 1024 B，最后一行写入与计数递增同拍生效。
-SSA 按四个 SPR 保存订阅。由于计数禁止回绕，`active && Cnt[C] >= expval`
+WriteNotify 在本地 TX 队列接收数据后返回。目的节点用 RX FIFO 缓冲远端写入。[LocalSRAM](../model/sram.py) 优先处理本地 STORE，写端口空闲时才向 [SHA](../model/sha.py) 取数并生成字节掩码。
+每次写入携带 1 至 1024 字节。每跳按 64 B/cycle 传输，LocalSRAM 每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。
+[SSA](../model/ssa.py) 按四个 SPR 保存订阅。由于计数禁止回绕，`active && Cnt[C] >= expval`
 可以持续表示就绪状态，直到等待指令消费该项。当前实现省去了独立的完成脉冲和就绪寄存器。
 路由器先沿 X 再沿 Y 转发，只有目的节点接收并计数。具体时序和验证边界见[Mesh 规格](spec.md)。
 
@@ -29,7 +29,7 @@ SSA 按四个 SPR 保存订阅。由于计数禁止回绕，`active && Cnt[C] >=
 `WriteNotify` 次数，`n` 是从 1 开始的软件轮次。一次写入即使拆成多个 Flit，
 也只在整块写回后计数一次。`len(y)` 决定传输长度，不参与计数。
 
-SHA 在 `Cnt[C] >= expval` 时通知 SSA，SSA 使订阅指定的 SPR 就绪。
+SSA 读取 SHA 已提交的计数。当 `Cnt[C] >= expval` 时，有效订阅指定的 SPR 就绪。
 消费者即使稍后才执行等待指令，也能观察到完成事件。等待成功后，消费者可以读取对应数据。
 消费事件只清除 SPR 的就绪状态，累积计数不随轮次清零。
 

@@ -81,7 +81,11 @@
                     Mesh NoC
 ```
 
-图中按功能划分单元。目前 Core、SSA、SHA 的行为都在 `Node` Module 内实现，Router 和 Link 是独立 Module。
+[`Node`](../model/node.py) 分别实例化 [`Core`](../model/core.py) 和 [`LocalSRAM`](../model/sram.py)。Core 负责取指和执行，LOAD 与 WriteNotify 共用 SRAM 读端口。
+
+LocalSRAM 的 `writeback` Rule 仲裁写端口。执行 STORE 时，LocalSRAM 优先写入 Core 给出的 32 位数据，SHA 暂停从 RX FIFO 取数，并保留跨行 Tile 尚未写入的部分。其余执行周期，LocalSRAM 调用 [`SHA.writeback()`](../model/sha.py) 取得待写入的 Tile 数据，每拍最多写一行。即使 Core 在等待或已停机，写回仍可继续。
+
+SHA 从 RX FIFO 接收 Tile，保存跨行时尚未写入的部分，并在最后一行写入时递增计数。[`SSA`](../model/ssa.py) 直接读取 SHA 已提交的计数，管理四个订阅槽，供 Core 调用 `Subscribe`、`Wait` 和 `WaitAny`。
 
 | 资源 | 当前配置 |
 |---|---|

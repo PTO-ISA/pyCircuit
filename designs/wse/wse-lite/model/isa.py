@@ -1,4 +1,4 @@
-"""WSE opcodes, instruction layout for the programmable mesh."""
+"""WSE instructions and SRAM addressing for the programmable mesh."""
 
 import pycircuit as ac
 
@@ -35,3 +35,21 @@ class Instruction:
     latency: ac.u8 = 1
     from_sram: ac.u1
     src: ac.u27
+
+
+@ac.struct
+class ProgramWord:
+    loading: ac.u1
+    address: ac.u5
+    instruction: Instruction
+
+
+def bit_offset(offset: ac.u11) -> ac.u14:
+    wide: ac.u14 = offset
+    return wide << 3
+
+
+def row_space(offset: ac.u10) -> ac.u11:
+    size: ac.u11 = 1024
+    used: ac.u11 = offset
+    return size - used
