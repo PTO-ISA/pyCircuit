@@ -40,8 +40,20 @@ LogicalResult ScheduledModule::declarations() {
   for (const auto &[formal, actual] : bindings.links)
     init += "    " + formal + " = " + actual + ";\n";
   emitChildren();
-  if (def.clocked)
+  if (def.clocked) {
     emitQueues();
+    for (const auto &memory : def.clocked->memories) {
+      auto name = memoryName(memory);
+      auto slots = plan.memorySlots.lookup(memory.instance);
+      h << "    gfsim::SimMemory<" << plan.type(memory.element) << ", "
+        << memory.depth << ", " << slots.requesters << ", " << slots.writers
+        << "> " << name << ";\n";
+      clear += "    " + name + ".discard();\n";
+      reset += "    " + name + ".reset();\n";
+      // Even an idle committed cycle ages a live read response.
+      commit += "    " + name + ".commit();\n";
+    }
+  }
   for (Operation &op : module.op->getRegion(0).front()) {
     if (auto var = dyn_cast<gfir::VarOp>(op)) {
       if (history)

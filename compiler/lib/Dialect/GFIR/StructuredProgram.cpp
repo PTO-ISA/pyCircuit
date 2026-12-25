@@ -1201,12 +1201,16 @@ LogicalResult Analyzer::bindOrderedMethods(StructuredDefinition &definition,
         auto receiver = call.getReceiverAttr();
         if (!receiver || calls.contains(call))
           continue;
-        if (hierarchy &&
-            receiver.getNestedReferences().empty() &&
-            llvm::any_of(local.fifos, [&](StructuredFifo &fifo) {
-              return fifo.instance.getSymNameAttr() == receiver.getRootReference();
-            }))
-          continue; // FIFO signatures and directions are checked in verifyBody.
+        if (hierarchy && receiver.getNestedReferences().empty()) {
+          auto name = receiver.getRootReference();
+          if (llvm::any_of(local.fifos, [&](StructuredFifo &fifo) {
+                return fifo.instance.getSymNameAttr() == name;
+              }) ||
+              llvm::any_of(local.memories, [&](StructuredMemory &mem) {
+                return mem.isTransactionalSync() && mem.instance.getSymNameAttr() == name;
+              }))
+            continue; // Native signatures are checked in verifyBody.
+        }
         return call.emitOpError("bound Methods cannot share a Rule with native resource calls");
       }
   }

@@ -103,6 +103,7 @@ private:
   LogicalResult visit(Frame &frame, ArrayRef<Operation *> ops, Path path,
                       unsigned depth, bool inLoop);
   LogicalResult indexWrites(unsigned index);
+  LogicalResult indexResourceAccesses();
 };
 
 static Literal inverted(Literal value) { return {value.atom, !value.positive}; }
@@ -222,7 +223,8 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
     return success();
   }
   if (auto mem = plan.transactionMemoryCalls.find(op); mem != plan.transactionMemoryCalls.end()) {
-    record(Kind::Memory, op, frame, path, plan.memories[mem->second.memory].instance);
+    record(Kind::Memory, op, frame, path, plan.memories[mem->second.memory].instance)
+        .mayRepeat = inLoop;
     return success();
   }
   Frame next;
@@ -467,6 +469,39 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
   return success();
 }
 
+LogicalResult AnalysisSession::indexResourceAccesses() {
+  if (result.resources.empty())
+    return success();
+  budget.setPhase("binding resource conditions");
+  auto &conditions = result.conditions;
+  for (auto [index, tx] : llvm::enumerate(result.transactions)) {
+    // A guard in an arm can only constrain accesses whose path implies
+    // that arm. Include guards reached after the access in a nested Method.
+    llvm::DenseMap<Path, SmallVector<Literal, 1>> guards;
+    for (auto &item : tx.effects)
+      if (item.kind == Kind::Guard && item.path && !item.mayRepeat)
+        guards[item.path].push_back(*item.predicate);
+    for (auto [step, item] : llvm::enumerate(tx.effects)) {
+      if (item.kind != Kind::Queue && item.kind != Kind::Memory)
+        continue;
+      if (failed(budget.debit(1 + conditions.term(item.path).length, item.site)))
+        return failure();
+      Path effective = tx.required;
+      for (Path id = item.path; id; id = conditions.term(id).parent) {
+        effective = conditions.require(effective, conditions.term(id).literal);
+        if (auto found = guards.find(id); found != guards.end()) {
+          if (failed(budget.debit(found->second.size(), item.site)))
+            return failure();
+          for (auto literal : found->second)
+            effective = conditions.require(effective, literal);
+        }
+      }
+      result.resourceAccesses.push_back({unsigned(index), unsigned(step), effective});
+    }
+  }
+  return success();
+}
+
 LogicalResult AnalysisSession::run() {
   budget.setPhase("binding hierarchy transactions");
   for (auto &def : program.definitions)
@@ -506,6 +541,8 @@ LogicalResult AnalysisSession::run() {
       budget.setPhase("binding hierarchy transactions");
     }
   }
+  if (failed(indexResourceAccesses()))
+    return failure();
   program.transactions.emplace(std::move(result));
   return success();
 }

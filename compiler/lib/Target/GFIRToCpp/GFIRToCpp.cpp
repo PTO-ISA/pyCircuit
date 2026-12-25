@@ -19,9 +19,6 @@ emitGFIRToCpp(mlir::ModuleOp package, bool staticLoopReuse) {
   if (!program->hierarchy || !program->transactions || !program->dependencies)
     return package.emitOpError(
         "behavioral C++ requires a bound execution plan");
-  for (const auto &def : program->definitions)
-    if (def.clocked && !def.clocked->memories.empty())
-      return package.emitOpError("behavioral C++ does not support native memories");
   auto model = buildCppModel(hardware, *program, staticLoopReuse);
   if (mlir::failed(model))
     return mlir::failure();

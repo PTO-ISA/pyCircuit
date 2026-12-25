@@ -84,10 +84,18 @@ struct StateAccesses {
   std::vector<WriteSite> writes;
 };
 
+/// Resource accesses share the enclosing Rule's explicit guard and branch
+/// conditions. Availability or a later choice of winner cannot prove exclusion.
+struct BoundResourceAccess {
+  unsigned transaction, step;
+  analysis::Conditions::Id condition;
+};
+
 struct TransactionAnalysis {
   std::vector<CallableSummary> summaries;
   std::vector<BoundTransaction> transactions;
   std::vector<ResourceKey> resources;
+  std::vector<BoundResourceAccess> resourceAccesses;
   using IndexKey = std::pair<unsigned, mlir::Operation *>;
   llvm::DenseMap<IndexKey, StateAccesses> states;
   analysis::Conditions conditions;

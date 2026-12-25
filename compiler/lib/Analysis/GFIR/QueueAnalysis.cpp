@@ -10,7 +10,6 @@ namespace {
 
 using Kind = StructuredFifoAccess;
 using Budget = ac::detail::SourceCheckBudget;
-using Path = analysis::Conditions::Id;
 
 std::string name(const StructuredHierarchy &hierarchy, unsigned owner, Operation *op) {
   return hierarchy.describe("root", owner) + "." + SymbolTable::getSymbolName(op).str();
@@ -102,41 +101,19 @@ LogicalResult QueueSession::collect() {
   }
   if (result.queues.empty())
     return success();
-  auto &conditions = analysis.conditions;
-  for (auto [index, tx] : llvm::enumerate(transactions)) {
-    // A guard in an arm can only constrain accesses whose path implies
-    // that arm. A common interned prefix proves this cheaply, including
-    // guards reached after the access through a nested Method.
-    llvm::DenseMap<Path, SmallVector<analysis::Literal, 1>> guards;
-    for (auto &item : tx.effects)
-      if (item.kind == BoundEffect::Guard && item.path && !item.mayRepeat)
-        guards[item.path].push_back(*item.predicate);
-    for (auto [step, item] : llvm::enumerate(tx.effects)) {
-      if (item.kind != BoundEffect::Queue)
-        continue;
-      auto key = result.queueIds.find({item.ownerOccurrence, item.target});
-      if (key == result.queueIds.end())
-        return item.site->emitOpError("missing actual Queue binding");
-      auto &q = result.queues[key->second];
-      Kind kind = definition(item.ownerOccurrence).clocked->fifoCalls.lookup(item.site).access;
-      if (failed(budget.debit(1 + conditions.term(item.path).length, item.site)))
-        return failure();
-      Path effective = tx.required;
-      for (Path id = item.path; id; id = conditions.term(id).parent) {
-        effective = conditions.require(effective, conditions.term(id).literal);
-        if (auto found = guards.find(id); found != guards.end()) {
-          if (failed(budget.debit(found->second.size(), item.site)))
-            return failure();
-          for (auto literal : found->second)
-            effective = conditions.require(effective, literal);
-        }
-      }
-      auto &list = kind == Kind::In ? q.pushes : kind == Kind::Out ? q.pops : q.peeks;
-      list.push_back(result.accesses.size());
-      result.accesses.push_back({key->second, unsigned(index), unsigned(step), kind,
-                                 effective, item.mayRepeat,
-                                 {QueueAdmission::HeadValid, {}, {}, false}});
-    }
+  for (auto [index, step, condition] : analysis.resourceAccesses) {
+    auto &item = transactions[index].effects[step];
+    if (item.kind != BoundEffect::Queue)
+      continue;
+    auto key = result.queueIds.find({item.ownerOccurrence, item.target});
+    if (key == result.queueIds.end())
+      return item.site->emitOpError("missing actual Queue binding");
+    auto &q = result.queues[key->second];
+    Kind kind = definition(item.ownerOccurrence).clocked->fifoCalls.lookup(item.site).access;
+    auto &list = kind == Kind::In ? q.pushes : kind == Kind::Out ? q.pops : q.peeks;
+    list.push_back(result.accesses.size());
+    result.accesses.push_back({key->second, index, step, kind, condition, item.mayRepeat,
+                               {QueueAdmission::HeadValid, {}, {}, false}});
   }
   return success();
 }

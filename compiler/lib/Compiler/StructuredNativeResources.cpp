@@ -60,7 +60,8 @@ FailureOr<StringRef> fifoInterface(ac::SourceCallOp call, bool preserve) {
   return native;
 }
 
-FailureOr<StringRef> memoryInterface(ac::SourceCallOp call, ac::SourceMemoryOp memory) {
+FailureOr<StringRef> memoryInterface(ac::SourceCallOp call, ac::SourceMemoryOp memory,
+                                     bool preserve) {
   auto interface = call.getInterfaceAttr();
   if (!interface)
     return call.emitOpError("memory access requires an interface");
@@ -71,10 +72,11 @@ FailureOr<StringRef> memoryInterface(ac::SourceCallOp call, ac::SourceMemoryOp m
       return call.emitOpError("raw Memory requires its Module graph pin binding");
     return name;
   }
-  if (!call->getParentOfType<ac::SourceRuleOp>())
+  auto kind = memory.getKind();
+  if (!call->getParentOfType<ac::SourceRuleOp>() &&
+      !(preserve && kind == "sync_mem" && call->getParentOfType<ac::SourceMethodOp>()))
     return call.emitOpError("transaction Memory access requires a Rule body");
   auto port = call.getPortAttr();
-  auto kind = memory.getKind();
   if (kind == "byte_mem") {
     if (name == "read" || name == "write")
       return name;
@@ -228,8 +230,9 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResourceCall(
   auto memory = dyn_cast<ac::SourceMemoryOp>(resource);
   if (!queue && !memory)
     return call.emitOpError("expected a statically resolved Queue or Memory receiver");
-  auto interface = queue ? fifoInterface(call, package->hasAttr("gfir.hierarchy"))
-                         : memoryInterface(call, memory);
+  bool preserve = package->hasAttr("gfir.hierarchy");
+  auto interface = queue ? fifoInterface(call, preserve)
+                         : memoryInterface(call, memory, preserve);
   if (failed(interface))
     return failure();
   auto name = queue ? queue.getSymNameAttr() : memory.getSymNameAttr();

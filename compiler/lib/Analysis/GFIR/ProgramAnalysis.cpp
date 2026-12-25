@@ -40,10 +40,11 @@ mlir::FailureOr<StructuredProgram> analyzeProgram(ac::HardwareAnalysis &hardware
     return mlir::failure();
 
   // Closed packages have no instance-bound Rule plan. For preserved
-  // hierarchies, Queue accesses belong to the already bound transactions.
+  // hierarchies, native accesses belong to the already bound transactions.
   if (program->hierarchy &&
       (mlir::failed(analyzeTransactions(*program, budget)) ||
        mlir::failed(analyzeQueues(*program, budget)) ||
+       mlir::failed(analyzeMemories(*program, budget)) ||
        mlir::failed(analyzeDependencies(*program, budget, demand))))
     return mlir::failure();
   return program;

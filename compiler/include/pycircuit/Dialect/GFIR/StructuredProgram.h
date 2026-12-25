@@ -2,6 +2,7 @@
 #define PYCIRCUIT_DIALECT_GFIR_STRUCTUREDPROGRAM_H
 
 #include "pycircuit/Analysis/GFIR/Dependencies.h"
+#include "pycircuit/Analysis/GFIR/Memories.h"
 #include "pycircuit/Analysis/GFIR/Queues.h"
 #include "pycircuit/Analysis/GFIR/TableAnalysis.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -40,13 +41,12 @@ struct StructuredFifo {
   bool localPopCredit = false;
 };
 
-enum class StructuredMemoryAccess { Request, Result, Write, Read };
-
+/// Relative to the declaring Module. A shared Method can be invoked by
+/// several Rules, so only a bound MemoryAccess identifies its transaction.
 struct StructuredMemoryUse {
   unsigned memory;
   StructuredMemoryAccess access;
   unsigned port;
-  unsigned rule;
 };
 
 struct StructuredMemory {
@@ -60,6 +60,7 @@ struct StructuredMemory {
   bool transactional = false;
 
   bool asynchronous() const { return kind == "byte_mem"; }
+  bool isTransactionalSync() const { return transactional && kind == "sync_mem"; }
   unsigned readPorts() const { return kind == "sync_mem_dp" ? 2 : 1; }
   unsigned writeOffset() const { return asynchronous() ? 1 : 2 * readPorts(); }
 };
@@ -386,6 +387,7 @@ struct StructuredProgram {
   std::optional<StructuredHierarchy> hierarchy;
   std::optional<TransactionAnalysis> transactions;
   std::optional<QueueAnalysis> queueAnalysis;
+  std::optional<MemoryAnalysis> memoryAnalysis;
   std::optional<ProgramDependencies> dependencies;
   TableAnalysis tables;
   llvm::SmallVector<StructuredDefinition, 0> definitions;

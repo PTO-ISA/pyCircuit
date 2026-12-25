@@ -151,7 +151,9 @@ private:
   LogicalResult bindFifo(CallOp call, std::optional<unsigned> rule,
                         FifoPaths *paths = nullptr);
   LogicalResult bindRawMemory(CallOp call, unsigned index);
-  LogicalResult bindTransactionMemory(CallOp call, unsigned index, unsigned rule);
+  LogicalResult bindTransactionMemory(CallOp call, unsigned index);
+  bool hierarchyResource(CallOp call) const;
+  LogicalResult bindResource(CallOp call, BodyUses &uses, std::optional<unsigned> rule);
   LogicalResult verifyBody(Operation *owner, Block &block, BodyUses &uses,
                            std::optional<unsigned> rule);
   LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site,
@@ -264,8 +266,7 @@ LogicalResult ClockedAnalyzer::bindRawMemory(CallOp call, unsigned index) {
   return success();
 }
 
-LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index,
-                                                    unsigned rule) {
+LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index) {
   auto &memory = plan.memories[index];
   if (!memory.transactional || !call.getInterfaceAttr())
     return call.emitOpError("Rule Memory access requires a transaction declaration");
@@ -315,7 +316,7 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
         !bits(2, memory.maskWidth))
       return call.emitOpError("Memory write requires (address, element, mask) -> ()");
   }
-  plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port, rule});
+  plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port});
   return success();
 }
 
@@ -520,6 +521,37 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   return success();
 }
 
+bool ClockedAnalyzer::hierarchyResource(CallOp call) const {
+  auto receiver = call.getReceiverAttr();
+  if (!hierarchy || !receiver || !receiver.getNestedReferences().empty())
+    return false;
+  auto name = receiver.getRootReference().getValue();
+  auto it = memories.find(name);
+  return fifos.contains(name) ||
+         (it != memories.end() && plan.memories[it->second].isTransactionalSync());
+}
+
+LogicalResult ClockedAnalyzer::bindResource(CallOp call, BodyUses &uses,
+                                            std::optional<unsigned> rule) {
+  if (call.getBindingsAttr())
+    return call.emitOpError("writable formals require an ordinary Method receiver");
+  if (!rule && !hierarchyResource(call))
+    return call.emitOpError("native resource access is limited to a Rule in this profile");
+  auto memory = memories.find(call.getReceiverAttr().getRootReference().getValue());
+  if (memory == memories.end()) {
+    if (failed(bindFifo(call, rule, &uses.fifoPaths)))
+      return failure();
+    // Direct Rule FIFO requirements are counted separately.
+    if (!rule)
+      ++uses.sampledControls;
+  } else {
+    if (failed(bindTransactionMemory(call, memory->second)))
+      return failure();
+    uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
+  }
+  return success();
+}
+
 LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
                                          BodyUses &uses,
                                          std::optional<unsigned> rule) {
@@ -544,12 +576,11 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
   for (Operation &op : block) {
     if (inLoop) {
       auto call = dyn_cast<CallOp>(op);
-      // In hierarchy mode a native Queue request inherits the enclosing
-      // iteration count. Check port multiplicity on the bound transaction.
-      bool queue = hierarchy && call && call.getReceiverAttr() &&
-                   fifos.contains(call.getReceiverAttr().getRootReference().getValue());
+      // Hierarchical resources inherit the enclosing iteration count.
+      // Check port multiplicity on the bound transaction.
       if (isa<GuardOp>(op) ||
-          (call && !queue && (call.getReceiverAttr() || call.getRefReceiverAttr())))
+          (call && !hierarchyResource(call) &&
+           (call.getReceiverAttr() || call.getRefReceiverAttr())))
         return op.emitOpError("fixed-range body requires local Method calls");
     }
     if (isLoop && isa<YieldOp>(op))
@@ -632,15 +663,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           uses.sampledControls =
               Budget::add(uses.sampledControls, (*callee)->boundChecks);
           uses.nestedDepth = std::max(uses.nestedDepth, (*callee)->depth);
-        } else {
-          auto receiver = call.getReceiverAttr();
-          if (!receiver || !fifos.contains(receiver.getRootReference().getValue()))
-            return call.emitOpError("native resource access is limited to a Rule in this profile");
-          if (call.getBindingsAttr())
-            return call.emitOpError("writable formals require an ordinary Method receiver");
-          if (failed(bindFifo(call, std::nullopt, &fifoPaths)))
-            return failure();
-          ++uses.sampledControls;
+        } else if (failed(bindResource(call, uses, std::nullopt))) {
+          return failure();
         }
       } else if (auto child = plan.childMethodCalls.find(call);
           child != plan.childMethodCalls.end()) {
@@ -675,19 +699,8 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
             ? "module reference call must be bound to a Method of the formal's target"
             : "cross-instance Method calls inside a Method body are not supported");
       } else if (call.getReceiverAttr()) {
-        if (call.getBindingsAttr())
-          return call.emitOpError("writable formals require an ordinary Method receiver");
-        if (!rule)
-          return call.emitOpError("native resource access is limited to a Rule in this profile");
-        auto memory = memories.find(call.getReceiverAttr().getRootReference().getValue());
-        if (memory != memories.end()) {
-          if (failed(bindTransactionMemory(call, memory->second, *rule)))
-            return failure();
-          uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
-        } else {
-          if (failed(bindFifo(call, rule, &fifoPaths)))
-            return failure();
-        }
+        if (failed(bindResource(call, uses, rule)))
+          return failure();
       } else if (failed(bindMethod(call, uses))) {
         return failure();
       }

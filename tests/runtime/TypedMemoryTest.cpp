@@ -1,4 +1,5 @@
 #include "gfsim/byte_mem.h"
+#include "gfsim/sim_memory.h"
 #include "gfsim/sync_mem.h"
 #include "gtest/gtest.h"
 
@@ -173,6 +174,43 @@ TEST(TypedMemoryTest, StructPayloadStrobesUseDeclaredPackedLayout) {
   EXPECT_EQ(mem.rdata.value().byte, replacement.byte);
   EXPECT_EQ(mem.peekEntry(2).tag, replacement.tag);
   EXPECT_EQ(mem.peekEntry(2).byte, replacement.byte);
+}
+
+TEST(TypedMemoryTest, BehavioralMemoryPublishesOnlyAcceptedPorts) {
+  using gfsim::Bits;
+  gfsim::SimMemory<MemoryPayload, 3, 2, 2> mem;
+  const Bits<2> row{1}, outside{3};
+  const MemoryPayload data{Bits<5>{27}, Bits<8>{0xa5}};
+  bool keep = false, blocked = false;
+  mem.write(keep, row, data, Bits<2>{3});
+  mem.write(blocked, row, {}, Bits<2>{3});
+  keep = true;
+  mem.commit();
+  mem.request(keep, row);
+  mem.request(blocked, outside);
+  mem.write(keep, row, {}, Bits<2>{2});
+  mem.commit();
+  ASSERT_TRUE(mem.available());
+  EXPECT_EQ(mem.result().tag, data.tag);
+  EXPECT_EQ(mem.result().byte, data.byte);
+
+  mem.write(keep, row, {}, Bits<2>{3});
+  mem.reset();
+  EXPECT_FALSE(mem.available());
+  mem.request(keep, row);
+  mem.commit();
+  EXPECT_EQ(mem.result().tag, Bits<5>{0});
+  EXPECT_EQ(mem.result().byte, data.byte);
+  mem.commit();
+  mem.request(keep, outside);
+  mem.discard();
+  EXPECT_TRUE(mem.available());
+  mem.commit();
+  EXPECT_FALSE(mem.available());
+  mem.request(keep, outside);
+  mem.commit();
+  ASSERT_TRUE(mem.available());
+  EXPECT_EQ(mem.result().byte, Bits<8>{0});
 }
 
 }

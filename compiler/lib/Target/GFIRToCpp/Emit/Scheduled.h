@@ -14,6 +14,10 @@ inline std::string nameOf(mlir::Operation *op) {
   return identifier(mlir::SymbolTable::getSymbolName(op).getValue());
 }
 
+inline std::string memoryName(const gfir::StructuredMemory &memory) {
+  return "mem_" + nameOf(memory.instance);
+}
+
 inline mlir::FunctionType signature(mlir::Operation *op) {
   return mlir::cast<mlir::FunctionType>(
       op->getAttrOfType<mlir::TypeAttr>("function_type").getValue());

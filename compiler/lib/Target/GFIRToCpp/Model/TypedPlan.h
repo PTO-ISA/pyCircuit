@@ -52,6 +52,8 @@ struct TypedPlan {
   llvm::DenseSet<mlir::Value> wholeStructs;
   std::vector<ModuleBindings> bindings; // GFIR definition index.
   llvm::DenseMap<mlir::Operation *, unsigned> writers;
+  struct MemorySlots { unsigned requesters = 0, writers = 0; };
+  llvm::DenseMap<mlir::Operation *, MemorySlots> memorySlots;
   struct Credit { bool earlier = false, external = false; };
   llvm::DenseMap<mlir::Operation *, Credit> pushCredit;
   llvm::DenseMap<mlir::Type, TypeId> ids;

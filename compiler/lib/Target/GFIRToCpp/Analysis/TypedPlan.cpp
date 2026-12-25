@@ -203,6 +203,7 @@ LogicalResult bindModule(CppModel &model, unsigned index,
     if (!def.clocked)
       return call.emitOpError("unsupported module graph interface");
     if (!def.clocked->fifoCalls.contains(call) &&
+        !def.clocked->transactionMemoryCalls.contains(call) &&
         failed(bindMethod(model, index, *def.clocked, call)))
       return failure();
   }
@@ -270,10 +271,21 @@ LogicalResult planTypedModel(CppModel &model,
             {"ref_" + identifier(name), found->second});
       }
     module.collectsQueues = def.clocked && !def.clocked->fifos.empty();
-    if (def.clocked)
+    if (def.clocked) {
       for (auto &fifo : def.clocked->fifos)
         if (failed(registry.add(fifo.element, op)))
           return failure();
+      for (const auto &memory : def.clocked->memories) {
+        if (!memory.isTransactionalSync() ||
+            !isa<ac::BitsType, ac::StructType, ac::EnumType>(memory.element))
+          return memory.instance->emitOpError(
+              "behavioral C++ requires transactional sync_mem with a Bits, Struct or Enum payload");
+        if (!program.memoryAnalysis)
+          return memory.instance->emitOpError("missing bound Memory analysis");
+        if (failed(registry.add(memory.element, memory.instance)))
+          return failure();
+      }
+    }
     SmallVector<gfir::CallOp, 4> calls;
     auto walk = op->walk<WalkOrder::PreOrder>([&](Operation *item) -> WalkResult {
       // Construction integers do not participate in hardware type allocation.
@@ -338,6 +350,21 @@ LogicalResult planTypedModel(CppModel &model,
     auto &capacity = plan.writers[key.second];
     capacity = std::max(capacity, unsigned(state.writers.size()));
   }
+  if (const auto &memories = program.memoryAnalysis) {
+    // Repeated calls through aliases or exclusive branches share the outer
+    // Rule's fire flag and need only one candidate per physical port.
+    auto countOwners = [&](ArrayRef<unsigned> accesses) {
+      llvm::SmallDenseSet<unsigned, 4> owners;
+      for (unsigned id : accesses)
+        owners.insert(memories->accesses[id].transaction);
+      return static_cast<unsigned>(owners.size());
+    };
+    for (const auto &memory : memories->memories) {
+      auto &slots = plan.memorySlots[memory.resource.declaration];
+      slots.requesters = std::max(slots.requesters, countOwners(memory.requests));
+      slots.writers = std::max(slots.writers, countOwners(memory.writes));
+    }
+  }
   if (program.queueAnalysis) {
     auto &queues = *program.queueAnalysis;
     // A Method body may be reached in several contexts. Include a credit
@@ -366,6 +393,8 @@ LogicalResult planTypedModel(CppModel &model,
 std::string typedSupport(const TypedPlan &plan) {
   std::string text;
   llvm::raw_string_ostream out(text);
+  if (!plan.memorySlots.empty())
+    out << "#include <gfsim/sim_memory.h>\n";
   out << R"cpp(
 #include <gfsim/rule_frame.h>
 #include <gfsim/state_table.h>

@@ -120,6 +120,30 @@ void RegionWriter::pure(Value result, std::string expr) {
 
 LogicalResult RegionWriter::call(gfir::CallOp op) {
   auto &clocked = *owner.def.clocked;
+  if (auto it = clocked.transactionMemoryCalls.find(op);
+      it != clocked.transactionMemoryCalls.end()) {
+    const auto &use = it->second;
+    auto memory = memoryName(clocked.memories[use.memory]);
+    using K = gfir::StructuredMemoryAccess;
+    switch (use.access) {
+    case K::Request:
+      out << pad << memory << ".request(tx.fire, " << get(op->getOperand(0)) << ");\n";
+      break;
+    case K::Result:
+      // Check at the call site, including unused results. A request in the
+      // current transaction cannot supply this committed snapshot.
+      reject("!" + memory + ".available()");
+      bind(op->getResult(0), memory + ".result()");
+      break;
+    case K::Write:
+      out << pad << memory << ".write(tx.fire, " << get(op->getOperand(0)) << ", "
+          << get(op->getOperand(1)) << ", " << get(op->getOperand(2)) << ");\n";
+      break;
+    case K::Read:
+      return op.emitOpError("asynchronous Memory read in synchronous model");
+    }
+    return success();
+  }
   if (auto it = clocked.fifoCalls.find(op); it != clocked.fifoCalls.end()) {
     auto &q = clocked.fifos[it->second.fifo];
     auto key = owner.qname(q);

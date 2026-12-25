@@ -317,8 +317,21 @@ After the last segment, collection prepares every Queue once, including
 idle delayed queues. A failed check discards the entire evaluation. Only
 Xfer changes the visible heads, delay and committed state. The first
 implementation supports a single clock, two-state data, assertions and
-non-repeating Rule logs with scalar payloads up to 64 bits. Native memories
-and writable Method formals in the scheduled emitter are unsupported.
+non-repeating Rule logs with scalar payloads up to 64 bits.
+
+Transactional `sync_mem` has one request port and one masked write port.
+Rules and Methods may access it through the owning instance. Hierarchy
+analysis must prove that two operations on the same port are exclusive,
+even when both occur in one Rule. Multiple `result()` calls can share the
+committed response. A reached call without a response blocks its outer
+Rule, including earlier proposals through other instances.
+
+At Xfer, each `SimMemory` samples the requested row before applying the
+accepted byte write. The response is visible to the next Work and expires
+at the second consecutive idle Xfer. Discard preserves the response age.
+Reset invalidates the response and retains storage. The scheduled emitter
+does not yet support raw Memory pins, `sync_mem_dp`, asynchronous `byte_mem`
+or writable Method formals.
 
 Both root kinds use the same generated session, root adapter, observation
 slots and commit checks. A closed System uses the generated command-line

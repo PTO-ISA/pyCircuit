@@ -33,6 +33,7 @@ install(FILES
   "${PROJECT_SOURCE_DIR}/include/gfsim/sampled_clock.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/fifo.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/sim_queue.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/sim_memory.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/rule_frame.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/state_table.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/SimObj.h"
