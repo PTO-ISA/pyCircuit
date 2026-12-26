@@ -1,4 +1,5 @@
 #include "HardwareSourceChecks.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "HardwarePhysicalEvents.h"
 #include "ACIRSourceContracts.h"
 #include "HardwareSampledAdmission.h"
@@ -58,16 +59,20 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
     pending.push_back({value, FieldPath(path.begin(), path.end())});
     return success();
   };
-  auto results = [&](Operation *operation) -> LogicalResult {
-    for (Value result : operation->getResults()) {
-      auto paths =
-          analysis.getFieldPaths(result.getType(), bindings, operation, debit);
-      if (failed(paths))
+  auto pushLeaves = [&](Value result, Operation *site) -> LogicalResult {
+    auto leaves = analysis.getLogicalLeaves(result.getType(), bindings, site, debit);
+    if (failed(leaves))
+      return failure();
+    // push charges each visited path and any copies retained by this walk.
+    for (const auto &path : (*leaves)->paths)
+      if (failed(push(result, path, site)))
         return failure();
-      for (const auto &path : *paths)
-        if (failed(push(result, path, operation)))
-          return failure();
-    }
+    return success();
+  };
+  auto results = [&](Operation *operation) -> LogicalResult {
+    for (Value result : operation->getResults())
+      if (failed(pushLeaves(result, operation)))
+        return failure();
     return success();
   };
   auto scan = definition.walk([&](Operation *operation) {
@@ -137,13 +142,8 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
       }
       if (unchanged)
         continue;
-      auto paths =
-          analysis.getFieldPaths(result.getType(), bindings, branch, debit);
-      if (failed(paths))
+      if (failed(pushLeaves(result, branch)))
         return failure();
-      for (const auto &path : *paths)
-        if (failed(push(result, path, branch)))
-          return failure();
     }
     return success();
   };
@@ -160,16 +160,19 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
     if (found == edges.end()) {
       SmallVector<ResultEdges, 0> described;
       for (Value result : operation->getResults()) {
-        auto paths = analysis.getFieldPaths(result.getType(), bindings,
-                                            operation, debit);
-        if (failed(paths))
+        auto leaves = analysis.getLogicalLeaves(result.getType(), bindings,
+                                                operation, debit);
+        if (failed(leaves))
           return failure();
-        for (const auto &path : *paths) {
+        for (const auto &path : (*leaves)->paths) {
+          if (failed(debit(Budget::add(1, path.size()), operation)))
+            return failure();
           auto dependencies =
               analysis.getDependencies(result, path, bindings, debit);
           if (failed(dependencies))
             return failure();
-          uint64_t storage = sizeof(ResultEdges);
+          uint64_t storage = Budget::add(
+              sizeof(ResultEdges), Budget::multiply(path.size(), sizeof(StringAttr)));
           for (const auto &endpoint : *dependencies)
             storage = Budget::add(
                 storage, Budget::add(sizeof(WireEndpoint),
@@ -259,19 +262,24 @@ LogicalResult verifyObserverUses(const HardwareAnalysis &analysis,
         for (Region &region : user->getRegions())
           for (Block &block : region)
             for (BlockArgument argument : block.getArguments()) {
-              auto paths = analysis.getFieldPaths(argument.getType(), bindings,
-                                                  user, debit);
-              if (failed(paths))
+              auto leaves = analysis.getLogicalLeaves(argument.getType(), bindings,
+                                                       user, debit);
+              if (failed(leaves))
                 return failure();
-              for (const auto &path : *paths) {
+              for (const auto &path : (*leaves)->paths) {
+                if (failed(debit(Budget::add(1, path.size()), user)))
+                  return failure();
                 auto dependencies =
                     analysis.getDependencies(argument, path, bindings, debit);
                 if (failed(dependencies))
                   return failure();
-                for (const auto &dependency : *dependencies)
+                for (const auto &dependency : *dependencies) {
+                  if (failed(debit(Budget::add(1, dependency.path.size()), user)))
+                    return failure();
                   if (dependency == endpoint &&
                       failed(push(argument, path, user)))
                     return failure();
+                }
               }
             }
         continue;
@@ -1115,41 +1123,32 @@ FailureOr<HardwareBindings> resolveHardwareEntryBindings(
   if (!root)
     return system.emitOpError()
            << "system entry must resolve to module definition";
-  HardwareBindings bindings;
-  bindings.owner = root;
-  auto parameters = entry.getAs<ArrayAttr>("parameters");
-  auto types = entry.getAs<ArrayAttr>("type_arguments");
-  if (!parameters)
-    parameters = ArrayAttr::get(package.getContext(), {});
-  if (!types)
-    types = ArrayAttr::get(package.getContext(), {});
-  if (types.size() != root.getTypeParameters().size() ||
-      parameters.size() > root.getParameters().size())
-    return system.emitOpError() << "system entry parameter arity mismatch";
-  for (auto [name, type] : llvm::zip(root.getTypeParameters(), types)) {
-    auto attr = dyn_cast<TypeAttr>(type);
-    if (!attr)
-      return system.emitOpError() << "system type argument must be TypeAttr";
-    bindings.types[cast<StringAttr>(name).getValue()] = attr.getValue();
-    if (failed(analysis.getPackedWidth(attr.getValue(), {}, system)))
+  const analysis::ParameterList formals{root.getParameters(),
+                                        root.getTypeParameters()};
+  const analysis::ParameterList actuals{entry.getAs<ArrayAttr>("parameters"),
+                                        entry.getAs<ArrayAttr>("type_arguments")};
+  auto checkType = [&](Type type) -> FailureOr<Type> {
+    if (failed(analysis.getPackedWidth(type, {}, system)))
       return failure();
-  }
-  for (auto [index, raw] : llvm::enumerate(root.getParameters())) {
-    auto formal = cast<DictionaryAttr>(raw);
-    auto expr = index < parameters.size()
-                    ? dyn_cast<StaticExprAttr>(parameters[index])
-                    : formal.getAs<StaticExprAttr>("default");
+    return type;
+  };
+  auto bindInteger = [&](analysis::IntegerArgument arg) -> FailureOr<Attribute> {
+    auto expr = dyn_cast<StaticExprAttr>(arg.value);
     if (!expr)
-      return system.emitOpError() << "missing root integer parameter";
-    auto value = analysis.evaluateStatic(expr, bindings, system);
+      return system.emitOpError("missing root integer parameter");
+    auto value = analysis.evaluateStatic(expr, arg.scope, system);
     if (failed(value))
       return failure();
     if (!isa<MathIntAttr>(*value))
-      return system.emitOpError()
-             << "root integer parameter requires math integer";
-    bindings.integers[formal.getAs<StringAttr>("name").getValue()] = *value;
-  }
-  return bindings;
+      return system.emitOpError("root integer parameter requires math integer");
+    return *value;
+  };
+  return analysis::bindParameters(
+      root, formals, actuals, /*parent=*/nullptr,
+      [&] { return system.emitOpError(); }, bindInteger, checkType,
+      {.arity = "system entry parameter arity mismatch",
+       .invalidType = "system type argument must be TypeAttr",
+       .missingInteger = "missing root integer parameter"});
 }
 } // namespace detail
 

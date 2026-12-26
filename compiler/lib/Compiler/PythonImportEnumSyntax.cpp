@@ -39,6 +39,7 @@ MarkerKind classifyImportedMarker(StringRef module, StringRef remoteName) {
       .Case("struct", MarkerKind::Struct)
       .Case("bits", MarkerKind::Bits)
       .Case("table", MarkerKind::Table)
+      .Case("array", MarkerKind::Array)
       .Case("queue", MarkerKind::Queue)
       .Case("concat", MarkerKind::Concat)
       .Case("four_state", MarkerKind::FourState)

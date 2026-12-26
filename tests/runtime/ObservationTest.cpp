@@ -376,6 +376,58 @@ TEST(ObservationTest, EventBatchIsPerEpochAndFailureKeepsLastCommittedBatch) {
   EXPECT_EQ(slots.Events()[0], lastCommittedBatch);
 }
 
+TEST(ObservationTest, DiscardAndSynchronousResetNeverPublishStaleEvents) {
+  using gfsim::SimStepResult;
+  const std::array descriptors{
+      descriptor(0, 1, 1, 1, gfsim::ObservationKind::Event)};
+  gfsim::ObservationSlots slots;
+  ASSERT_TRUE(slots.Configure(descriptors, 1));
+  ObservationSystem system(slots);
+  SlotModule first("first", slots, {{0, gfsim::SlotValue::Unsigned(5)}});
+  SlotModule second("second", slots, {}, 11);
+  ASSERT_TRUE(system.AttachObservations(slots));
+  first.system = second.system = &system;
+  ASSERT_TRUE(system.AddModule(first));
+  ASSERT_TRUE(system.AddModule(second));
+  system.Build();
+  system.Reset();
+  ASSERT_EQ(system.Evaluate(), SimStepResult::Running);
+  EXPECT_TRUE(slots.Events().empty());
+  system.Discard();
+  // The same site must be available again within this epoch.
+  ASSERT_TRUE(slots.Stage(0, gfsim::SlotValue::Unsigned(99), true, true, 0));
+  ASSERT_EQ(system.ResetCycle(), SimStepResult::Running);
+  EXPECT_TRUE(slots.Events().empty());
+  EXPECT_EQ(first.workCalls, 1u);
+  EXPECT_EQ(system.cycle(), 1u);
+
+  ASSERT_EQ(system.Step(), SimStepResult::Running);
+  ASSERT_EQ(slots.Events().size(), 1u);
+  EXPECT_EQ(slots.Events()[0].epoch, 2u);
+  ASSERT_EQ(system.ResetCycle(), SimStepResult::Running);
+  EXPECT_EQ(system.cycle(), 3u);
+  EXPECT_EQ(first.value(), 3);
+  EXPECT_EQ(second.value(), 11);
+  EXPECT_EQ(first.workCalls, 2u);
+  EXPECT_TRUE(slots.Events().empty());
+
+  ASSERT_EQ(system.Step(), SimStepResult::Running);
+  system.allowPrecommit = false;
+  EXPECT_EQ(system.ResetCycle(), SimStepResult::Failed);
+  EXPECT_EQ(system.cycle(), 4u);
+  EXPECT_EQ(first.value(), 7);
+  EXPECT_EQ(second.value(), 7);
+  ASSERT_EQ(slots.Events().size(), 1u);
+  EXPECT_EQ(slots.Events()[0].epoch, 4u);
+
+  system.Reset();
+  ASSERT_EQ(system.Evaluate(), SimStepResult::Running);
+  system.Reset();
+  EXPECT_FALSE(system.HasPendingStep());
+  EXPECT_EQ(system.cycle(), 0u);
+  EXPECT_TRUE(slots.Events().empty());
+}
+
 TEST(ObservationTest, PrecommitFailureDiscardsEventsAndGauges) {
   const std::array descriptors{
       descriptor(0, 1, 1, 1, gfsim::ObservationKind::Event),

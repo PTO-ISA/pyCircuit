@@ -1,0 +1,10 @@
+// RUN: %python %inputs/structured_gfir_struct_update.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: ACCEPT nested update and original version
+// CHECK-NEXT: ACCEPT live inner version
+// CHECK-NEXT: ACCEPT distinct source version
+// CHECK-NEXT: REJECT missing
+// CHECK-NEXT: REJECT type
+// CHECK-NEXT: REJECT empty
+// CHECK-NEXT: ACCEPT closed GFIR through HWIR

@@ -23,7 +23,7 @@ StringRef Importer::memoryKind(const AstNode &call) const {
              : StringRef();
 }
 llvm::StringMap<unsigned>
-Importer::sourceNameWrites(const AstNode &module) const {
+Importer::sourceNameWrites(const ModuleDecl &module) const {
   llvm::StringMap<unsigned> result;
   auto target = [&](auto &&self, const AstNode &node) -> void {
     if (auto root = assignmentRoot(node); !root.empty())
@@ -55,13 +55,13 @@ Importer::sourceNameWrites(const AstNode &module) const {
             self(self, node.item(name, i));
     }
   };
-  for (size_t i = 0; i < module.array("body").size(); ++i)
-    walk(walk, module.item("body", i));
+  for (size_t i = 0; i < module.graphSize(); ++i)
+    walk(walk, module.graphStatement(i));
   return result;
 }
 LogicalResult Importer::prepareMemoryBindings() {
   for (auto &decl : modules) {
-    auto writes = sourceNameWrites(decl.node);
+    auto writes = sourceNameWrites(decl);
     llvm::DenseMap<DictionaryAttr, AstNode> assignments;
     for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
       auto statement = decl.node.item("body", i);
@@ -144,8 +144,11 @@ LogicalResult Importer::prepareMemoryBindings() {
         auto payloadBits = dyn_cast<ac::BitsType>(*payload);
         // Transaction Memory geometry is checked again for each linked
         // specialization. A generic payload carries its declared width.
-        if (!named || !payloadBits || payloadBits.getLiteralWidth() ||
-            analysis.isStaticEvaluable(payloadBits.getWidth(), {})) {
+        auto deferred = hasSymbolicBitsWidth(
+            analysis, named ? payloadBits : ac::BitsType(), body->getOperation());
+        if (failed(deferred))
+          return failure();
+        if (!*deferred) {
           auto width =
               analysis.getPackedWidth(*payload, {}, body->getOperation());
           if (failed(width))
@@ -191,12 +194,18 @@ LogicalResult Importer::prepareMemoryBindings() {
             plan.depth == 1 ? 1 : llvm::Log2_64(plan.depth - 1) + 1;
         auto *declaration =
             analysis.lookupDefinition(builtin.symbol.getValue());
-        ac::HardwareBindings bindings;
-        bindings.owner = declaration;
-        bindings.types["T"] = *payload;
-        bindings.integers["ADDR_WIDTH"] = ac::MathIntAttr::get(
-            b.getContext(), llvm::APSInt::getUnsigned(addressWidth));
-        bindings.integers["DEPTH"] = integer;
+        auto arguments = b.getDictionaryAttr({
+            b.getNamedAttr("T", TypeAttr::get(*payload)),
+            b.getNamedAttr("ADDR_WIDTH", ac::MathIntAttr::get(
+                b.getContext(), llvm::APSInt::getUnsigned(addressWidth))),
+            b.getNamedAttr("DEPTH", integer)});
+        auto formals = analysis::ParameterList::declarations(
+            builtin.declaration->getAttrDictionary());
+        auto bindings = analysis::bindParameters(
+            declaration, formals, arguments, /*parent=*/nullptr, diagnostic,
+            [](analysis::IntegerArgument arg) { return arg.value; });
+        if (failed(bindings))
+          return failure();
         auto signature = builtin.declaration.getFunctionType();
         auto inputNames = builtin.declaration.getInputNames();
         if (inputNames.size() < 2 ||
@@ -205,7 +214,7 @@ LogicalResult Importer::prepareMemoryBindings() {
           return diagnostic() << "canonical memory signature lacks physical "
                                  "domain positions";
         for (size_t i = 2; i < signature.getNumInputs(); ++i) {
-          auto type = analysis.resolveType(signature.getInput(i), bindings,
+          auto type = analysis.resolveType(signature.getInput(i), *bindings,
                                            body->getOperation());
           if (failed(type))
             return failure();
@@ -218,7 +227,7 @@ LogicalResult Importer::prepareMemoryBindings() {
         // sidebands remain compiler-owned and do not change source arity.
         for (auto [index, type] : llvm::enumerate(signature.getResults())) {
           auto resolved =
-              analysis.resolveType(type, bindings, body->getOperation());
+              analysis.resolveType(type, *bindings, body->getOperation());
           if (failed(resolved))
             return failure();
           plan.resultTypes.push_back(*resolved);

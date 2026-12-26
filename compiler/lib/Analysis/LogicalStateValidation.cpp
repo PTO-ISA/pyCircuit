@@ -11,6 +11,7 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include <functional>
+#include <optional>
 
 using namespace mlir;
 
@@ -100,8 +101,9 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
         [&](Attribute attribute, unsigned depth) -> LogicalResult {
       if (depth > 128) return state->emitOpError() << "initializer expression depth exceeded";
       if (auto expression = dyn_cast<StaticExprAttr>(attribute)) {
-        if (analysis.isStaticEvaluable(expression, bindings))
-          return success(succeeded(analysis.evaluateStatic(expression, bindings, operation)));
+        auto value = analysis.tryEvaluateStatic(expression, bindings, operation);
+        if (failed(value)) return failure();
+        if (value->isResolved()) return success();
         return checkAttribute(expression.getTree(), depth + 1);
       }
       if (auto array = dyn_cast<ArrayAttr>(attribute))
@@ -116,9 +118,10 @@ LogicalResult staticInitializer(const HardwareAnalysis &analysis, Value initial,
     for (NamedAttribute attr : operation->getAttrs())
       if (failed(checkAttribute(attr.getValue(), 0))) return failure();
     auto nonnegative = [&](Attribute expression, StringRef description) -> LogicalResult {
-      if (!analysis.isStaticEvaluable(expression, bindings)) return success();
-      auto value = analysis.evaluateStatic(expression, bindings, operation);
-      auto integer = succeeded(value) ? dyn_cast<MathIntAttr>(*value) : MathIntAttr();
+      auto value = analysis.tryEvaluateStatic(expression, bindings, operation);
+      if (failed(value)) return failure();
+      if (!value->isResolved()) return success();
+      auto integer = dyn_cast<MathIntAttr>(value->value);
       if (!integer || llvm::APSInt(integer.getCanonicalValue()).isNegative())
         return operation->emitOpError() << description << " requires a nonnegative Integer";
       return success();
@@ -269,17 +272,17 @@ LogicalResult verifyLogicalStateDeclarationBinding(
   if (failed(verifyLogicalStateStructure(operation)))
     return failure();
   auto owner = cast<ModuleOp>(operation->getParentOp());
-  HardwareAnalysis owned(operation->getParentOfType<mlir::ModuleOp>());
-  const HardwareAnalysis &analysis = shared ? *shared : owned;
-  HardwareBindings ownedBindings = stateOwnerScope(operation);
-  const HardwareBindings &bindings =
-      sharedBindings ? *sharedBindings : ownedBindings;
+  auto package = operation->getParentOfType<mlir::ModuleOp>();
+  std::optional<HardwareAnalysis> owned;
+  std::optional<HardwareBindings> ownedBindings;
+  const auto &analysis = shared ? *shared : owned.emplace(package);
+  const auto &bindings =
+      sharedBindings ? *sharedBindings : ownedBindings.emplace(stateOwnerScope(operation));
   if (failed(declarationBoundChecks(operation, state.getStateClock(),
                                     state.getStateReset(),
                                     state.getStateInitial(), state.getStateQ(),
                                     owner, analysis, bindings)))
     return failure();
-  auto package = operation->getParentOfType<mlir::ModuleOp>();
   auto stage = package ? package->getAttrOfType<StringAttr>("ac.stage")
                        : StringAttr();
   if (stage && stage.getValue() == "routed") {
@@ -333,11 +336,11 @@ LogicalResult verifyLogicalStateUpdateBinding(
                                   update.getStateCandidate().getType()))
     return operation->emitOpError()
            << "candidate must exactly match the state payload type";
-  HardwareAnalysis owned(package);
-  const HardwareAnalysis &analysis = shared ? *shared : owned;
-  HardwareBindings ownedBindings = stateOwnerScope(operation);
-  const HardwareBindings &bindings =
-      sharedBindings ? *sharedBindings : ownedBindings;
+  std::optional<HardwareAnalysis> owned;
+  std::optional<HardwareBindings> ownedBindings;
+  const auto &analysis = shared ? *shared : owned.emplace(package);
+  const auto &bindings =
+      sharedBindings ? *sharedBindings : ownedBindings.emplace(stateOwnerScope(operation));
   return stateControlPredicate(analysis, update.getStateWriteIntent(),
                                bindings, operation, "state update intent");
 }

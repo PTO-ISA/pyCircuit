@@ -134,7 +134,8 @@ class AvailabilityProof {
     }
     return key;
   }
-  std::string attributeKey(Attribute attr, unsigned depth = 0) {
+  std::string attributeKey(Attribute attr, unsigned depth = 0,
+                           bool evaluate = true) {
     Operation *site = analysis.getPackage();
     if (!charge(8, site)) return "invalid";
     if (depth > 128) {
@@ -142,21 +143,20 @@ class AvailabilityProof {
       return "invalid";
     }
     if (auto expression = dyn_cast<StaticExprAttr>(attr)) {
-      // Bound and prepay the evaluator's complete input before invoking it.
-      // The temporary key is private and carries no semantic authority.
-      (void)attributeKey(expression.getTree(), depth + 1);
+      // Prepay the syntax without evaluating children of untaken branches.
+      auto syntax = attributeKey(expression.getTree(), depth + 1, false);
       if (invalid) return "invalid";
-      if (!analysis.isStaticEvaluable(expression, {}))
-        return "static:" + attributeKey(expression.getTree(), depth + 1);
-      auto evaluated = analysis.evaluateStatic(expression, {}, site);
+      if (!evaluate) return "static:" + syntax;
+      auto evaluated = analysis.tryEvaluateStatic(expression, {}, site);
       if (failed(evaluated)) { invalid = true; return "invalid"; }
-      return attributeKey(*evaluated, depth + 1);
+      if (!evaluated->isResolved()) return "static:" + syntax;
+      return attributeKey(evaluated->value, depth + 1);
     }
     if (auto array = dyn_cast<ArrayAttr>(attr)) {
       if (!charge(8 + array.size(), site)) return "invalid";
       std::string key = "array";
       for (Attribute element : array) {
-        auto nested = attributeKey(element, depth + 1);
+        auto nested = attributeKey(element, depth + 1, evaluate);
         if (invalid || !charge(32 + nested.size(), site)) return "invalid";
         appendKeyPart(key, nested);
       }
@@ -169,7 +169,7 @@ class AvailabilityProof {
         StringRef name = element.getName().strref();
         if (name == "origin" || name == "location") continue;
         if (!charge(32 + name.size(), site)) return "invalid";
-        auto nested = attributeKey(element.getValue(), depth + 1);
+        auto nested = attributeKey(element.getValue(), depth + 1, evaluate);
         if (invalid || !charge(32 + nested.size(), site)) return "invalid";
         appendKeyPart(key, name);
         appendKeyPart(key, nested);
@@ -216,7 +216,9 @@ class AvailabilityProof {
     if (auto bits = dyn_cast<BitsType>(type)) {
       auto logical = attributeKey(bits.getWidthSpec());
       if (invalid) return "invalid";
-      if (!analysis.isStaticEvaluable(bits.getWidthSpec(), {}))
+      auto known = analysis.areStaticsResolved(bits.getWidthSpec(), {}, site);
+      if (failed(known)) { invalid = true; return "invalid"; }
+      if (!*known)
         return "bits-template:" + logical;
       auto width = analysis.getPackedWidth(type, {}, site);
       if (failed(width)) { invalid = true; return "invalid"; }
@@ -231,7 +233,9 @@ class AvailabilityProof {
     if (!charge(16 + 32 * uint64_t(type.getShape().size()), site)) return "invalid";
     auto logical = attributeKey(type.getShape());
     if (invalid) return "invalid";
-    if (!analysis.isStaticEvaluable(type.getShape(), {})) return "template:" + logical;
+    auto known = analysis.areStaticsResolved(type.getShape(), {}, site);
+    if (failed(known)) { invalid = true; return "invalid"; }
+    if (!*known) return "template:" + logical;
     auto shape = analysis.getTableShape(type, {}, site);
     if (failed(shape)) { invalid = true; return "invalid"; }
     std::string key;
@@ -292,20 +296,17 @@ class AvailabilityProof {
     rowFrame->raw.try_emplace(value, result);
     return result;
   }
-  // Enumerate declaration paths, without asking for scalar widths or an
-  // occurrence's Table geometry. Only Table-free element trees use this path.
-  bool elementLeaves(Type type, FieldPath &path, SmallVector<FieldPath> &leaves,
-                     DenseSet<Type> &visiting, Operation *site, unsigned depth = 0) {
-    if (!charge(16 + path.size(), site)) return false;
+  // Validate the proof's stricter domain before asking for logical leaves.
+  // Logical paths also cover nested Tables and have no row-proof depth limit.
+  bool checkRowElement(Type type, DenseSet<Type> &visiting, Operation *site,
+                       unsigned depth = 0) {
+    if (!charge(16, site)) return false;
     if (depth >= 128) {
       reject(site, "Table availability element depth exceeds 128");
       return false;
     }
-    if (isa<BitsType, EnumType>(type)) {
-      if (!charge(32 + path.size(), site)) return false;
-      leaves.push_back(path);
+    if (isa<BitsType, EnumType>(type))
       return true;
-    }
     auto structure = dyn_cast<StructType>(type);
     if (!structure || !visiting.insert(type).second) {
       reject(site, "Table availability requires acyclic Table-free elements");
@@ -319,14 +320,24 @@ class AvailabilityProof {
     }
     for (Attribute raw : declaration.getFields()) {
       auto field = cast<DictionaryAttr>(raw);
-      if (!charge(16 + path.size(), site)) return false;
-      path.push_back(field.getAs<StringAttr>("name"));
-      bool valid = elementLeaves(field.getAs<TypeAttr>("type").getValue(), path,
-                                 leaves, visiting, site, depth + 1);
-      path.pop_back();
-      if (!valid) return false;
+      if (!checkRowElement(field.getAs<TypeAttr>("type").getValue(), visiting,
+                           site, depth + 1))
+        return false;
     }
     return true;
+  }
+  // Missing projections are unknown to the speculative proofs. The required
+  // availability query diagnoses them. A budget failure always invalidates both.
+  FailureOr<Value> structOperand(StructCreateOp create, StringAttr name) {
+    auto declaration = analysis.lookupStruct(create.getResult().getType());
+    auto field = analysis.lookupField(declaration, name, create, debit);
+    if (failed(field)) {
+      invalid = true;
+      return failure();
+    }
+    if (!*field || (*field)->ordinal >= create.getValues().size())
+      return Value();
+    return create.getValues()[(*field)->ordinal];
   }
   FailureOr<KnownGuard> knownGuard(Value value, ArrayRef<StringAttr> path = {}) {
     Operation *site = value.getParentBlock()->getParentOp();
@@ -363,28 +374,23 @@ class AvailabilityProof {
       llvm::append_range(nested, path);
       result = knownGuard(get.getValue(), nested);
     } else if (auto create = value.getDefiningOp<StructCreateOp>(); create && !path.empty()) {
-      auto declaration = analysis.lookupStruct(create.getResult().getType());
-      for (auto [i, raw] : llvm::enumerate(declaration.getFields())) {
-        if (!charge(4, create)) return failure();
-        if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == path.front()) {
-          result = knownGuard(create.getValues()[i], path.drop_front());
-          break;
-        }
-      }
+      auto input = structOperand(create, path.front());
+      if (failed(input)) return failure();
+      if (*input) result = knownGuard(*input, path.drop_front());
     } else if (path.empty()) {
       if (auto bits = value.getDefiningOp<BitsConstantOp>()) {
         // Prepay the complete expression before asking the existing static
         // evaluator. An unbound expression proves nothing; evaluation errors
         // must remain proof failures rather than an unknown Boolean.
         if (auto expression = dyn_cast<StaticExprAttr>(bits.getValue()))
-          (void)attributeKey(expression.getTree());
+          (void)attributeKey(expression.getTree(), 0, false);
         else
           (void)attributeKey(bits.getValue());
         if (invalid) return failure();
-        if (analysis.isStaticEvaluable(bits.getValue(), {})) {
-          auto evaluated = analysis.evaluateStatic(bits.getValue(), {}, bits);
-          if (failed(evaluated)) { invalid = true; return failure(); }
-          auto integer = dyn_cast<MathIntAttr>(*evaluated);
+        auto evaluated = analysis.tryEvaluateStatic(bits.getValue(), {}, bits);
+        if (failed(evaluated)) { invalid = true; return failure(); }
+        if (evaluated->isResolved()) {
+          auto integer = dyn_cast<MathIntAttr>(evaluated->value);
           if (!integer) {
             reject(bits, "constant guard proof requires an Integer value");
             return failure();
@@ -473,12 +479,9 @@ class AvailabilityProof {
     if (auto view = dyn_cast<TableViewOp>(op))
       return uniformAvailability(view.getInput(), path);
     if (auto create = dyn_cast<StructCreateOp>(op); create && !path.empty()) {
-      auto declaration = analysis.lookupStruct(create.getResult().getType());
-      for (auto [i, raw] : llvm::enumerate(declaration.getFields())) {
-        if (!charge(4, create)) return failure();
-        if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == path.front())
-          return uniformAvailability(create.getValues()[i], path.drop_front());
-      }
+      auto input = structOperand(create, path.front());
+      if (failed(input)) return failure();
+      if (*input) return uniformAvailability(*input, path.drop_front());
       return Uniform();
     }
     if (isa<StructCreateOp, TableCreateOp>(op)) {
@@ -547,15 +550,16 @@ class AvailabilityProof {
     auto uniform = uniformAvailability(merge.getNext(), path);
     if (failed(uniform)) return 0;
     if (*uniform) return **uniform;
-    SmallVector<FieldPath> leaves;
-    FieldPath prefix;
+    auto element = cast<TableType>(merge.getBase().getType()).getElementType();
     DenseSet<Type> visiting;
-    if (!elementLeaves(cast<TableType>(merge.getBase().getType()).getElementType(), prefix,
-                       leaves, visiting, merge)) return 0;
+    if (!checkRowElement(element, visiting, merge)) return 0;
+    auto leaves = analysis.getLogicalLeaves(element, {}, merge, debit);
+    if (failed(leaves)) { invalid = true; return 0; }
     SmallVector<Expr> fields;
     Expr guardAvailable = availability(merge.getGuards().front());
     Expr guard = formula(merge.getGuards().front());
-    for (const auto &leaf : leaves) {
+    for (const auto &leaf : (*leaves)->paths) {
+      if (!charge(1 + leaf.size(), merge)) return 0;
       if (path.size() > leaf.size() ||
           !std::equal(path.begin(), path.end(), leaf.begin())) continue;
       if (!charge(8, merge)) return 0;
@@ -912,8 +916,11 @@ class AvailabilityProof {
       uint64_t ordinal;
       auto number = constant(get.getIndex());
       auto type = cast<TableType>(get.getInput().getType());
-      if (StringRef(*number).getAsInteger(10, ordinal) ||
-          !analysis.isStaticEvaluable(type.getShape(), {}))
+      FailureOr<bool> resolved = false;
+      if (!StringRef(*number).getAsInteger(10, ordinal))
+        resolved = analysis.areStaticsResolved(type.getShape(), {}, get);
+      if (failed(resolved)) { invalid = true; return 0; }
+      if (!*resolved)
         result = scalar(value);
       else {
         // Only an actual, in-range constant row can replace this raw payload
@@ -1191,16 +1198,13 @@ class AvailabilityProof {
       llvm::append_range(nested, path);
       return availability(get.getValue(), nested);
     }
-    if (auto create = dyn_cast<StructCreateOp>(op)) {
-      if (!path.empty()) {
-        auto declaration = analysis.lookupStruct(create.getResult().getType());
-        for (auto [i, raw] : llvm::enumerate(declaration.getFields()))
-          if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
-              path.front())
-            return availability(create.getValues()[i], path.drop_front());
+    if (auto create = dyn_cast<StructCreateOp>(op); create && !path.empty()) {
+      auto input = structOperand(create, path.front());
+      if (failed(input)) return 0;
+      if (!*input)
         return reject(create,
                       "availability projection names an unknown Struct field");
-      }
+      return availability(*input, path.drop_front());
     }
     if (auto selectOp = dyn_cast<BitsSelectOp>(op))
       return all({availability(selectOp.getCondition()),
@@ -1231,14 +1235,16 @@ class AvailabilityProof {
         if (*uniform) return **uniform;
         return wholeRows(value, true, path);
       }
-      auto leaves = analysis.getFieldPaths(merge.getBase().getType(), {}, merge, debit);
+      auto leaves = analysis.getLogicalLeaves(merge.getBase().getType(), {}, merge, debit);
       if (failed(leaves)) { invalid = true; return 0; }
       SmallVector<Expr> fields;
-      for (const auto &leaf : *leaves) {
+      for (const auto &leaf : (*leaves)->paths) {
+        if (!charge(1 + leaf.size(), merge)) return 0;
         if (path.size() > leaf.size() || !std::equal(path.begin(), path.end(), leaf.begin())) continue;
         Expr available = availability(merge.getBase(), leaf);
         for (auto [i, raw] : llvm::enumerate(merge.getPaths())) {
           auto suffix = cast<ArrayAttr>(raw);
+          if (!charge(1 + suffix.size(), merge)) return 0;
           if (suffix.size() > leaf.size() || !std::equal(suffix.begin(), suffix.end(), leaf.begin())) continue;
           available = all({availability(merge.getGuards()[i]),
               select(formula(merge.getGuards()[i]),
@@ -1506,7 +1512,7 @@ class AvailabilityUses {
     if (backward.insert(&use).second)
       pending.push_back(&use);
   }
-  bool constantCompanionRead(TableGetOp get) {
+  FailureOr<bool> constantCompanionRead(TableGetOp get) {
     // This is the exact scalar transport emitted when selecting one row of a
     // Boolean companion. The index and membership result are never private
     // availability transports, and a dynamic index must not acquire one here.
@@ -1515,10 +1521,13 @@ class AvailabilityUses {
     auto bit = table ? dyn_cast<BitsType>(table.getElementType()) : BitsType();
     auto index = get.getIndex().getDefiningOp<BitsConstantOp>();
     auto indexType = dyn_cast<BitsType>(get.getIndex().getType());
-    if (!bit || !index || !indexType ||
-        !analysis.isStaticEvaluable(bit.getWidthSpec(), {}) ||
-        !analysis.isStaticEvaluable(indexType.getWidthSpec(), {}) ||
-        !analysis.isStaticEvaluable(table.getShape(), {})) return false;
+    if (!bit || !index || !indexType) return false;
+    const Attribute inputs[] = {bit.getWidthSpec(), indexType.getWidthSpec(),
+                                table.getShape()};
+    for (Attribute input : inputs) {
+      auto known = analysis.areStaticsResolved(input, {}, get);
+      if (failed(known) || !*known) return known;
+    }
     auto integer = directBitsConstantInteger(index.getValue());
     uint64_t ordinal;
     if (!integer || integer.getCanonicalValue().getAsInteger(10, ordinal))
@@ -1526,8 +1535,8 @@ class AvailabilityUses {
     auto width = analysis.getPackedWidth(bit, {}, get);
     auto indexWidth = analysis.getPackedWidth(indexType, {}, get);
     auto size = analysis.getTableSize(table, {}, get);
-    if (failed(width) || failed(indexWidth) || failed(size) || !*size ||
-        *width != 1 || ordinal >= *size ||
+    if (failed(width) || failed(indexWidth) || failed(size)) return failure();
+    if (!*size || *width != 1 || ordinal >= *size ||
         get->getResult(0).getType() != bit ||
         get->getResult(1).getType() != bit) return false;
     uint64_t expectedWidth =
@@ -1569,10 +1578,10 @@ class AvailabilityUses {
         allowed = allUsers(map->getResult(use.getOperandNumber()));
     } else if (auto map = dyn_cast<TableMapOp>(owner)) {
       allowed = allUsers(map.getBody().front().getArgument(use.getOperandNumber() + 1));
-    } else if (auto get = dyn_cast<TableGetOp>(owner))
-      allowed = use.getOperandNumber() == 0 && constantCompanionRead(get) &&
-                allUsers(get->getResult(0));
-    else if (isa<BitsBinaryOp, BitsSelectOp, TableCreateOp, TableSplatOp,
+    } else if (auto get = dyn_cast<TableGetOp>(owner)) {
+      // Only a proven constant read puts operand zero in the backward set.
+      allowed = use.getOperandNumber() == 0 && allUsers(get->getResult(0));
+    } else if (isa<BitsBinaryOp, BitsSelectOp, TableCreateOp, TableSplatOp,
                    TableViewOp>(owner))
       allowed = llvm::all_of(owner->getResults(),
                              [&](Value value) { return allUsers(value); });
@@ -1637,8 +1646,10 @@ public:
         add(op->getOpOperand(1));
         add(op->getOpOperand(2));
       } else if (auto get = dyn_cast<TableGetOp>(producer);
-                 get && value == get->getResult(0) && constantCompanionRead(get)) {
-        add(get->getOpOperand(0));
+                 get && value == get->getResult(0)) {
+        auto constant = constantCompanionRead(get);
+        if (failed(constant)) return failure();
+        if (*constant) add(get->getOpOperand(0));
       } else if (auto fold = dyn_cast<TableFoldOp>(producer); fold && fold.getKind() == "and") {
         add(fold->getOpOperand(0));
       } else if (auto map = dyn_cast<TableMapOp>(producer)) {

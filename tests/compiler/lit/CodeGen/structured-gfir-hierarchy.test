@@ -1,0 +1,123 @@
+// GFSIM stage 2A: a hierarchy link keeps module references and Method
+// boundaries, and the package binds again from disk alone. The driver links
+// the same Source ACIR units in the default mode and with
+// --preserve-hierarchy, reads both packages back with the native tools,
+// refuses edited copies and source programs, and prints one line per finding.
+// The native tools are called directly, so the default Python link route is
+// not part of this test.
+// RUN: %python %inputs/structured_gfir_hierarchy.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit --scratch %t.dir > %t.report
+// RUN: FileCheck --check-prefix=REPORT --input-file=%t.report %s
+
+// SiblingAtomic keeps five definitions. Writer and Reader take the two
+// borrowed instances as reference formals; each instance of the root binds
+// its formals to the root's own counter and ledger, so both borrow the same
+// two instances. The Rule bodies call the original Methods.
+// RUN: FileCheck --check-prefix=ATOMIC --input-file=%t.dir/sibling_atomic/hierarchy/design.gfir.mlir %s
+// RUN: FileCheck --check-prefix=NOHANDLE --input-file=%t.dir/sibling_atomic/hierarchy/design.gfir.mlir %s
+
+// The same checks do not hold for the default link of the same units: it
+// publishes one definition and no reference fields.
+// RUN: not FileCheck --check-prefix=ATOMIC --input-file=%t.dir/sibling_atomic/default/design.gfir.mlir %s
+
+// SiblingAliases keeps four definitions. Relay forwards its formal to its
+// Stepper instance; the root binds Relay's formal to its shared counter.
+// RUN: FileCheck --check-prefix=ALIASES --input-file=%t.dir/sibling_aliases/hierarchy/design.gfir.mlir %s
+
+// A reference-bearing module may also return data: the root reads the
+// Rule result of its Reader instance through the ordinary graph call.
+// RUN: FileCheck --check-prefix=TRANSITIVE --input-file=%t.dir/sibling_transitive/hierarchy/design.gfir.mlir %s
+
+// REPORT: CASE sibling_aliases default_modules=1 hierarchy_modules=4 cpp=split-files
+// REPORT: CASE sibling_atomic default_modules=1 hierarchy_modules=5 cpp=split-files
+// REPORT: CASE hello_counter default_modules=1 hierarchy_modules=1 cpp=split-files
+// REPORT: CASE sibling_calls default_modules=1 hierarchy_modules=4 cpp=split-files
+// REPORT: CASE sibling_transitive default_modules=1 hierarchy_modules=4 cpp=split-files
+// A design without references keeps its text: the flag is the only difference.
+// REPORT: CASE hello_counter text identical to the default link except the flag
+
+// Edited copies of the package are verified as files. The first diagnostic
+// names the binding fact that the edit broke.
+// REPORT: NEG no-flag: {{.*}}'gfir.module' op ref_formals requires the gfir.hierarchy package flag
+// REPORT: NEG unknown-version: {{.*}}unsupported GFIR hierarchy version; expected gfir.hierarchy = 1 : i64
+// REPORT: NEG missing-instance: {{.*}}'gfir.instance' op reference actual must name an instance or formal that accepts the callee formal's definition
+// REPORT: NEG wrong-type: {{.*}}'gfir.instance' op reference actual must name an instance or formal that accepts the callee formal's definition
+// REPORT: NEG self-reference: {{.*}}'gfir.instance' op an instance cannot be its own module reference
+// REPORT: NEG missing-actuals: {{.*}}'gfir.instance' op reference actuals must cover exactly the callee's reference formals
+// REPORT: NEG unknown-formal: {{.*}}'gfir.call' op module reference call must name a reference formal of this module
+// REPORT: NEG no-such-method: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+// REPORT: NEG root-formals: {{.*}}'gfir.module' op structured root has unbound module reference formals
+// REPORT: NEG duplicate-formal: {{.*}}'gfir.module' op reference formal names must differ from each other and from every port name
+// REPORT: NEG graph-reference-call: {{.*}}'gfir.call' op a module reference call is an ordered Method call without a local receiver
+// REPORT: NEG missing-forward: {{.*}}'gfir.instance' op reference actual must name an instance or formal that accepts the callee formal's definition
+// A cycle of reference bindings names the instances it runs through.
+// REPORT: NEG reference-cycle: {{.*}}'gfir.instance' op reference bindings form a cycle: root.shared -> root.Relay -> root.shared
+// REPORT: NEG accepting-cycle: {{.*}}'gfir.instance' op reference bindings form a cycle: root.shared -> root.independent -> root.shared
+// REPORT: NEG borrowed-writer: {{.*}}'gfir.write' op conflicting writes to root.shared.count
+// Check the receiver and interface even in a Method that is never called.
+// REPORT: NEG method-unknown-formal: {{.*}}'gfir.call' op module reference call must name a reference formal of this module
+// REPORT: NEG method-unknown-interface: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+// REPORT: NEG method-unknown-receiver: {{.*}}'gfir.call' op call receiver must name an instance of this module
+// The other two entry points that read a package run the same binding check.
+// REPORT: NEG no-such-method verify-only: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+// REPORT: NEG no-such-method emit: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+// REPORT: NEG method-unknown-interface verify-only: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+// REPORT: NEG method-unknown-interface emit: {{.*}}'gfir.call' op interface must resolve to a Method on the actual receiver
+
+// An explicit empty reference list and an absent one bind the same nothing:
+// every spelling is read by all three entry points, and the reprint keeps it.
+// REPORT: ACCEPT empty-formals: read as a file, as a reprint and as a directory; identical C++ bundle
+// REPORT: ACCEPT empty-actuals: read as a file, as a reprint and as a directory; identical C++ bundle
+// REPORT: ACCEPT empty-both: read as a file, as a reprint and as a directory; identical C++ bundle
+
+// Source programs. The link is where a reference selected at run time is
+// refused, and a design whose borrowed write collides with the receiver's own
+// Rule is not published at all.
+// REPORT: SOURCE runtime-select: hierarchy link refused and published nothing: {{.*}}a module reference must stay a static formal or instance
+// REPORT: SOURCE writer-conflict: hierarchy link refused and published nothing: {{.*}}'gfir.write' op conflicting writes to
+// REPORT: SOURCE root-formals: hierarchy link refused and published nothing: {{.*}}'ac.source.module' op structured root has unbound instance parameters
+// REPORT: SOURCE integer-target: hierarchy link refused and published nothing: {{.*}}'ac.source.module' op structured v1 does not admit integer module parameters
+// REPORT: SOURCE stored-reference: refused by the front-end: {{.*}}ports require bool or Annotated[int, range(1 << WIDTH)]
+// REPORT: SOURCE rebound-reference: refused by the front-end: {{.*}}Rule local cannot rebind a captured input
+// Both ownership paths keep the inner read and accept a fresh readback.
+// REPORT: SOURCE method-borrowed: preserved peek -> ref(@other).read, C++ emitted nested call
+// REPORT: SOURCE method-borrowed: default link exit 0 published diagnostic=<none>
+// REPORT: SOURCE method-owned: preserved inspect -> @child.read, C++ emitted nested call
+// REPORT: SOURCE method-owned: default link exit 0 published diagnostic=<none>
+// REPORT: OPTION --preserve-hierarchy refuses --verify-only and --target final
+
+// ATOMIC: gfir.hierarchy = 1 : i64
+// ATOMIC: gfir.module @example_sibling_atomic.sibling_atomic.Counter() -> () attributes
+// ATOMIC: gfir.method @increment() -> ()
+// ATOMIC: gfir.method @record(%{{[a-z0-9]+}}: !ac.bits<1>) -> ()
+// ATOMIC: gfir.module @example_sibling_atomic.sibling_atomic.Writer(%{{[a-z0-9]+}}: !ac.bits<1>) -> () attributes
+// ATOMIC-SAME: input_names = ["allow"], output_names = [], ref_formals = [{name = "counter", target = @example_sibling_atomic.sibling_atomic.Counter}, {name = "ledger", target = @example_sibling_atomic.sibling_atomic.Ledger}]
+// ATOMIC: gfir.call ref(@counter)["increment"]() : () -> ()
+// ATOMIC: gfir.call ref(@ledger)["record"](%{{[a-z0-9]+}}) : (!ac.bits<1>) -> ()
+// ATOMIC: gfir.module @example_sibling_atomic.sibling_atomic.Reader() -> () attributes
+// ATOMIC: gfir.call ref(@counter)["read"]() : () -> !ac.bits<8>
+// ATOMIC: gfir.instance @Writer of @example_sibling_atomic.sibling_atomic.Writer {ref_actuals = [{formal = "counter", kind = "local_instance", symbol = @counter}, {formal = "ledger", kind = "local_instance", symbol = @ledger}]}
+// ATOMIC-NEXT: gfir.call @Writer(%{{[0-9]+}}) : (!ac.bits<1>) -> ()
+// ATOMIC: gfir.instance @Reader of @example_sibling_atomic.sibling_atomic.Reader {ref_actuals = [{formal = "counter", kind = "local_instance", symbol = @counter}, {formal = "ledger", kind = "local_instance", symbol = @ledger}]}
+// ATOMIC: gfir.root @example_sibling_atomic.bench.SiblingAtomic kind "system"
+
+// No Source ACIR handle type and no closure symbol survives the link.
+// NOHANDLE-NOT: module_ref
+// NOHANDLE-NOT: __acir_instance
+// NOHANDLE: gfir.root @example_sibling_atomic.bench.SiblingAtomic kind "system"
+
+// ALIASES: gfir.hierarchy = 1 : i64
+// ALIASES: gfir.rule @step_twice() -> () {
+// ALIASES-NEXT: %{{[0-9]+}} = gfir.call ref(@counter)["increment"]() : () -> !ac.bits<8>
+// ALIASES-NEXT: %{{[0-9]+}} = gfir.call ref(@counter)["increment"]() : () -> !ac.bits<8>
+// ALIASES-NEXT: %{{[0-9]+}} = gfir.call ref(@counter)["read"]() : () -> !ac.bits<8>
+// ALIASES: gfir.module @example_sibling_aliases.sibling_aliases.Relay() -> () attributes
+// ALIASES-SAME: ref_formals = [{name = "counter", target = @example_sibling_aliases.sibling_aliases.Counter}]
+// ALIASES-NEXT: gfir.instance @Stepper of @example_sibling_aliases.sibling_aliases.Stepper {ref_actuals = [{formal = "counter", kind = "forwarded_formal", symbol = @counter}]}
+// ALIASES-NEXT: gfir.call @Stepper() : () -> ()
+// ALIASES: gfir.instance @Relay of @example_sibling_aliases.sibling_aliases.Relay {ref_actuals = [{formal = "counter", kind = "local_instance", symbol = @shared}]}
+// ALIASES: gfir.root @example_sibling_aliases.bench.SiblingAliases kind "system"
+
+// TRANSITIVE: gfir.module @example_sibling_transitive.sibling_transitive.Reader() -> (!ac.bits<8>) attributes
+// TRANSITIVE-SAME: output_names = ["result"], ref_formals = [{name = "counter", target = @example_sibling_transitive.sibling_transitive.Counter}]
+// TRANSITIVE: gfir.instance @value of @example_sibling_transitive.sibling_transitive.Reader {ref_actuals = [{formal = "counter", kind = "local_instance", symbol = @counter}]}
+// TRANSITIVE-NEXT: %{{[0-9]+}} = gfir.call @value() : () -> !ac.bits<8>

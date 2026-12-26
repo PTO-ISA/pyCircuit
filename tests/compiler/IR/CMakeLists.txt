@@ -71,6 +71,13 @@ target_link_libraries(ACIRCoreStandaloneTests PRIVATE
 add_test(NAME ACIRCoreStandaloneTests COMMAND ACIRCoreStandaloneTests)
 set_tests_properties(ACIRCoreStandaloneTests PROPERTIES LABELS "api;gate;nightly")
 
+# Common must link without operation verifiers, staged analysis or a backend.
+add_executable(AnalysisCommonStandaloneTests ParameterBindingTest.cpp)
+target_link_libraries(AnalysisCommonStandaloneTests PRIVATE
+  "$<LINK_LIBRARY:WHOLE_ARCHIVE,PycircuitAnalysisCommon>" GTest::gtest_main)
+add_test(NAME AnalysisCommonStandaloneTests COMMAND AnalysisCommonStandaloneTests)
+set_tests_properties(AnalysisCommonStandaloneTests PROPERTIES LABELS "api;gate;nightly")
+
 # Final package validation must remain independent of GFIR and codegen.
 add_executable(HWIRValidationStandaloneTests LayerProbesTest.cpp)
 target_compile_definitions(HWIRValidationStandaloneTests PRIVATE
@@ -155,7 +162,10 @@ add_acir_api_test(ACIREnumHardwareAnalysisTests EnumHardwareAnalysisTest.cpp
 target_link_libraries(ACIREnumHardwareAnalysisTests PRIVATE ACIRAnalysis)
 add_acir_api_test(ACIRFinalSourceUnitsTests FinalSourceUnitsTest.cpp)
 target_link_libraries(ACIRFinalSourceUnitsTests PRIVATE ACIRAnalysis)
-add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp)
+add_acir_api_test(ACIRIndexedScheduleTests IndexedGraphTest.cpp IndexedScheduleTest.cpp LoopFusionTest.cpp)
+target_link_libraries(ACIRIndexedScheduleTests PRIVATE GFIRStructured ACIRCodegen)
+add_acir_api_test(ACIRSourceStaticEvaluationTests SourceStaticEvaluationTest.cpp
+    StaticExpressionTest.cpp ConstructionTest.cpp)
 add_acir_api_test(ACIRSourceIdentifierTests SourceIdentifierTest.cpp SourceIdentifierOracleTest.cpp
   SourceIdentityContractsTest.cpp)
 target_link_libraries(ACIRSourceIdentifierTests PRIVATE Threads::Threads)
@@ -193,6 +203,8 @@ add_gfsim_test(ACIRRegRuntimeTests "${_runtime_tests}/RegRuntimeTest.cpp"
   "${_runtime_tests}/TypedMemoryTest.cpp")
 add_gfsim_test(ACIRCollectionRuntimeTests "${_runtime_tests}/CollectionRuntimeTest.cpp")
 add_gfsim_test(ACIRFifoRuntimeTests "${_runtime_tests}/FifoRuntimeTest.cpp")
+add_gfsim_test(ACIRSimQueueRuntimeTests "${_runtime_tests}/SimQueueRuntimeTest.cpp")
+add_gfsim_test(ACIRStateTableRuntimeTests "${_runtime_tests}/StateTableRuntimeTest.cpp")
 add_gfsim_test(ACIRFifoSingleEdgeRuntimeTests
   "${_runtime_tests}/FifoSingleEdgeRuntimeTest.cpp")
 target_compile_definitions(ACIRFifoSingleEdgeRuntimeTests PRIVATE
@@ -234,8 +246,8 @@ string(CONCAT _lit_gate_filter
   "|CodeGen/structured-gfir-(window-replay|system-replay-profiles)\\.test"
   "|CodeGen/(output-preservation|two-leaves|constant-field-planes|work-function-outline|bits-case-equality|sampled-admission)\\.test"
   "|CodeGen/structured-gfir-(rob|table-map"
-  "|availability|recover-row-write|observed-replay|sample-reuse|table-record-projection|held-low|shared-evaluation)\\.test"
-  "|CodeGen/structured-gfir-(known-pure|compact-history|history-cursor)\\.mlir)")
+  "|availability|recover-row-write|sample-reuse|table-record-projection|shared-evaluation)\\.test"
+  "|CodeGen/structured-gfir-(compact-history|history-cursor|record-publication)\\.mlir)")
 add_test(NAME ACIRLitGateTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv
   --filter "${_lit_gate_filter}" "${_lit_binary}")
 add_test(NAME ACIRLitNightlyTests COMMAND "${LLVM_EXTERNAL_LIT}" -sv
@@ -253,7 +265,7 @@ add_custom_target(check-pycircuit
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   DEPENDS pycircuit-opt pycircuit-emit pycircuit-source-unit pycircuit-link
     pycircuit-test-field-dependencies
-    ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
+    ACIRIndexedScheduleTests ACIRSourceValueSemanticsTests ACIRSourceStaticEvaluationTests ACIRSourceIdentifierTests
     ACIRExactIntegerLoweringTests
     ACIRFixedUnsignedDivRemLoweringTests
     ACIRSourceContractsTests ACIRTransactionEffectsTests
@@ -265,7 +277,7 @@ add_custom_target(check-pycircuit
     ACIRWorkExecutorTests
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
-    HWIRValidationStandaloneTests
+    AnalysisCommonStandaloneTests HWIRValidationStandaloneTests
     ACIRAdmissionContractsTests ACIRAvailabilityContractsTests
     ACIRQueueContractsTests ACIRPrimitiveContractsTests
     ACIRClockContractsTests ACIRWidthContractsTests

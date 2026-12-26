@@ -499,9 +499,9 @@ Runtime Boolean/Integer divisors and differing fixed widths are not implicitly
 converted. Register initializers, ordinary Integer aliases, singleton intervals
 and unresolved parameter defaults do not establish a static divisor; an
 explicitly fixed-bit register or value may instead use the runtime operation.
-Runtime mathematical Integer division/remainder and wholly static source `//`/`%`
-expressions remain unsupported; the common mathematical evaluator's separate
-floor/modulo and zero-error semantics are unchanged. The PR's iterative
+Runtime mathematical Integer division/remainder remains unsupported.
+Static `//` and `%` on closed Integers are available within
+[Module construction loops](#static-module-construction). The PR's iterative
 ready/valid divider is a separate module integration, not an alternative timing
 interpretation of these ordinary expressions.
 
@@ -697,8 +697,92 @@ reduction does not implement a nonassociative prefix scan.
 
 ## Bounded source loops
 
-Pure helpers and typed Rule/Method bodies have distinct admission boundaries.
-Both compute within one Work evaluation; neither introduces a clock cycle.
+Module construction, pure computation and typed Rule/Method bodies have
+distinct admission boundaries. The loop itself adds no clock cycle.
+
+### Static Module construction
+
+Use `ac.array[T](N)` in a Module body to name a fixed set of connections.
+Each element has the declared port type `T`. The declaration creates no
+storage. Use a Table for a hardware value with run-time indexing.
+
+```python
+@ac.module
+def Top(requests: ac.table[4, ac.u8]) -> tuple[ac.u8, ac.u8]:
+    data = ac.array[ac.u8](4)
+    echo = ac.array[ac.u8](4)
+    totals = ac.array[ac.u8](4)
+    for i in range(4):
+        totals[i] = Accumulator(data[i])
+        data[i], echo[i] = Split(requests[i])
+    return totals[0], echo[3]
+```
+
+Here `Accumulator` has a single u8 output and `Split` has two u8 outputs.
+The compiler creates four independent instances of each child. The later
+call to `Split` supplies the input of the corresponding `Accumulator`.
+The actual connections determine combinational dependencies and scheduling.
+
+- Declare the collection before using any element. Bind a whole element once.
+  Every element read needs a driver. Unused elements may remain unbound.
+  Forward references follow the direct Module result rules below.
+- Lengths, indices and the single argument to the builtin `range` must be
+  nonnegative Integers known during construction. Closed constants and
+  expressions such as `i + 1` are supported. Out-of-bounds indices reject.
+- Start a construction loop directly in the Module body. Multiple successive
+  and nested loops are allowed. Each loop needs a fresh index and a fixed
+  bound independent of enclosing indices. Zero trips create no children.
+  The compiler checks the nested trip product against the expansion budget.
+- A direct assignment binds a name or an element. A flat tuple can bind
+  independent outputs, including ready, valid and data from a handshake
+  Queue. Inside a loop, closed Integer aliases such as `lane = row * 8 + col`
+  can supply array indices, slice bounds and call arguments. Rebinding an
+  alias to a hardware value removes its eligibility for static indexing.
+- An `if` inside the loop can select a boundary at construction time using
+  Boolean constants, Integer comparisons or combinations with `and`, `or`
+  and `not`. Only the selected arm creates instances or binds elements.
+  Run-time inputs cannot select a branch that constructs hardware.
+- Each occurrence of a Module call creates a child, including a call inside
+  an expression. A local can carry a result to the next iteration, for
+  example `x = Child(x)`. Collections hold values. They cannot serve as
+  run-time collections of instance or Queue handles inside a Rule or Method.
+
+For example, each of these two rows contains three children. The final
+child reads the Module input, and its two predecessors read their neighbor.
+
+```python
+data = ac.array[ac.u8](6)
+for row in range(2):
+    for col in range(3):
+        lane = row * 3 + col
+        if col + 1 < 3:
+            data[lane] = Child(data[lane + 1])
+        else:
+            data[lane] = Child(value)
+```
+
+Source ACIR and Structured GFIR retain construction loops as
+`static_for` regions. A `static_if` selects the active coordinates.
+The `static_bind` operations capture typed graph results shared by the
+coordinates of each assignment. A static connection uses `ac.static.get`
+with a producer and lane for each effective consumer. The compiler checks
+array drivers, bounds and the nested trip budget before publishing the
+graph. It materializes physical instances on a private copy at the GFIR
+to HWIR boundary. Hardware lowering still requires a default link.
+
+For behavioral C++, link with `--preserve-hierarchy`. The current backend
+supports construction in the root module, including children with their
+own Rules and raw handshake Queues. It diagnoses nested module definitions
+that construct their own banks and unsupported indexed Method receivers.
+Schedule groups separate creation order from evaluation order. For example,
+the two rows above run backwards within each row. Complex recurrences
+without a proven traversal order are rejected.
+
+Use `--no-static-loop-reuse` with `pycircuit-emit` to disable optional
+fusion of adjacent groups. Both settings use the same indexed storage,
+required traversal order and Queue commit protocol. Legacy expanded
+packages remain readable. Their optional `ac.static_loops` metadata is
+not required for execution.
 
 ### Pure helper loops
 
@@ -1184,7 +1268,8 @@ state, timing or scheduling semantics.
 
 Tuple arity must be fixed and match both return and unpacking; `tuple[T]` uses
 `return (value,)` and `value, = Child(...)`. Unpacking requires one flat Tuple of
-distinct ordinary Names. Starred, list, nested, field and index targets, scalar
+distinct names or [static connection elements](#static-module-construction).
+Starred, list, nested, field and other index targets, scalar
 use of a tuple-return call as an ordinary payload, nested/variadic tuple
 annotations, and writes into persistent or protected bindings reject. Ordinary
 local rebinding is preserved.

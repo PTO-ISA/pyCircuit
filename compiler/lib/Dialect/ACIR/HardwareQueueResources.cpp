@@ -95,7 +95,7 @@ bool same(const HardwareIdentityEndpoint &a, const HardwareIdentityEndpoint &b) 
   return a.value == b.value && a.scope.root == b.scope.root &&
          a.scope.path == b.scope.path &&
          sameHardwareBindings(a.scope.rootBindings, b.scope.rootBindings) &&
-         areEquivalentHardwareTypes(a.resolvedType, b.resolvedType);
+         a.resolvedType == b.resolvedType;
 }
 LogicalResult exact(DictionaryAttr row, ArrayRef<StringRef> fields,
                     Operation *site) {
@@ -614,7 +614,7 @@ private:
       auto actual = analysis.resolveType(result.data.getType(), bindings, module);
       auto expected = analysis.resolveType(target->queue.getInputs()[3].getType(),
                                            target->bindings, module);
-      if (failed(actual) || failed(expected) || !areEquivalentHardwareTypes(*actual, *expected))
+      if (failed(actual) || failed(expected) || *actual != *expected)
         return module->emitOpError() << "queue proposal payload type differs from actual allocation";
     }
     if (!(push ? target->unboundPush : target->unboundPop))
@@ -740,10 +740,8 @@ private:
       auto falseValue = normal(merge->getOperand(0), selected.scope);
       if (failed(predicate) || failed(trueValue) || failed(falseValue) ||
           !same(*predicate, condition) || !same(*trueValue, whenTrue) ||
-          !areEquivalentHardwareTypes(selected.resolvedType,
-                                      trueValue->resolvedType) ||
-          !areEquivalentHardwareTypes(selected.resolvedType,
-                                      falseValue->resolvedType))
+          selected.resolvedType != trueValue->resolvedType ||
+          selected.resolvedType != falseValue->resolvedType)
         return module->emitOpError() << "queue compact payload selection differs from proposal route";
       if (failed(allow(merge, 0)) || failed(allow(merge, 1, false, RouteEnable)) ||
           failed(allow(merge, 2))) return failure();

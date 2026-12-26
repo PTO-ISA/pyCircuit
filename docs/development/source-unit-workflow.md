@@ -91,50 +91,13 @@ The [compiler pipeline](../architecture/compiler-pipeline.md#ir-stages-and-libra
 maps ACIR, GFIR and final HWIR to their libraries.
 Public `gfir` and `final` targets select GFIR and HWIR respectively.
 
-## Emit behavioral C++ from GFIR
+## Emit C++ and Verilog from verified HWIR
 
-Use the verified `design.gfir.mlir` from a closed `pycircuit link --target gfir`
-package with the native emitter:
-
-```sh
-pycircuit-emit GFIR_DIR/design.gfir.mlir --input-stage gfir --target cpp > behavioral.json
-```
-
-The bundle uses the installed GFSIM Runtime and exposes the generated DUT or
-System interface. The behavioral profile supports FIFO and transactional
-Memory ports with one Rule per direction or port, and state with one writing
-Rule. It diagnoses explicit storage and clock primitives, functional-step
-execution, and indexed writes to nested row fields at this boundary.
-
-Set the generated DUT worker count with `pyc_dut(workers)` or the generated
-System's `--workers`. The emitter batches independent sibling preparations
-with frozen inputs and disjoint instance storage. Workers join before checks
-and commit. Faults retain the serial preparation order. With one worker or
-insufficient independent work, preparation runs on the calling thread.
-
-Pure outputs of the same clocked call can share computations over committed
-state when their input bindings match. A FIFO can consume a prepared Struct
-directly when all fields come from one owned snapshot. Each accepting FIFO
-still takes its own copy before commit.
-
-For eligible combinational roots, `--cpp-entry known-pure` emits a native
-scalar evaluation entry. The ordinary interface can also use native scalar
-and Table evaluation when its inputs are known, with four-state evaluation
-for other inputs. The emitter can reuse the verified indexed-row recovery
-and committed-field projection passes on its working package.
-
-Behavioral replay supports two optional interfaces. For eligible FIFO graphs,
-the generated DUT exposes `runClockWindow` for a sequence of drive rows.
-It previews a validated window of work and still steps each sample through
-System checks and commit. `--cpp-entry observed-replay` exposes
-`pyc_dut::ObservedReplay` for a closed four-state Module without source
-observations. The driver selects output projections and sample indices, and
-failed samples leave their record slots untouched.
-
-The behavioral emitter can invoke the existing GFIR history
-compaction on its working package and uses the native history layout where
-applicable. The explicit `gfir-compact-history-state` and
-`gfir-project-fields` passes provide inspectable GFIR for independent use.
+For a saved GFIR package, use `pycircuit link --from-gfir` as shown above to
+produce the final HWIR file. Pass that file to `pycircuit emit` for either
+target. The public driver accepts final HWIR only. The independent
+`gfir-compact-history-state` and `gfir-project-fields` passes remain available
+for inspecting GFIR transformations.
 
 The C++ and Verilog representations differ, but element order, field identity,
 four-state value/known/Z information and clock/commit behavior must agree. For
@@ -228,6 +191,192 @@ use that operation's checked region and field-sensitive emission. TableMatch
 retains its scalar predicate boundary until equivalent target support is
 implemented and independently verified. Backend failures must not become a
 fallback implementation or a second semantic path.
+
+### Experimental: link that keeps module references
+
+`pycircuit-link --preserve-hierarchy` links the same Source ACIR units into a
+package that keeps every selected definition, the Method bodies and the order
+of the calls in them. A module then borrows an instance through a reference
+formal (`ref_formals`: a name and the one definition it accepts) instead of
+receiving a handle; the formal is not part of the function type. Each
+`gfir.instance` binds the formals of its callee in `ref_actuals`, either to an
+instance the same module declares (`local_instance`) or to a formal of that
+module (`forwarded_formal`). A Rule body calls a borrowed instance with
+`gfir.call ref(@formal)["method"]`. The references are bound from the root
+down through the instances it owns, so two formals that an occurrence binds
+to one instance name that instance. A cycle of references is refused by the
+path of the instances it runs through.
+
+The package carries `gfir.hierarchy = 1 : i64`. The link re-reads it from its
+own text before publishing it, and `--verify-only --design`, `--gfir-verify`
+and the emitter run the same binding check on the file. The option cannot be
+combined with `--verify-only` or `--target final`. Hardware lowering refuses a
+package with the flag. Link again without the option to use it. The front-end
+refuses a reference stored as state. The link refuses a reference selected at
+run time or passed as data, and a reference whose target takes integer
+parameters. An empty `ref_formals` or `ref_actuals` list binds nothing,
+as an absent one does.
+The hierarchy link checks writes on instances reachable from the selected
+root. An unrelated module in the same input units is still subject to source
+and declaration checks, but its writers do not take part in this design.
+Selecting that module as the root checks its writes in GFIR. The default
+hardware link retains its additional write checks for unselected modules.
+
+A Method can capture graph values of its own Module in both its guard and
+body. In `gfir.method @send(%data: !byte)[%b = %busy : !bit] -> ()`, only
+`%data` is a call argument. The link preserves the binding from the local
+argument `%b` to the receiver's `%busy`. A call through a module reference
+uses the actual instance bound to that reference. The scheduler orders the
+captured computation before the calling Rule, including for nested calls.
+Captures read the scheduled graph value. Ordered state reads in the same
+Method still observe earlier writes in the transaction. A guard applies
+only when control reaches the call.
+
+Use `pycircuit-opt design.gfir.mlir --gfir-print-transactions -o /dev/null`
+to inspect a verified hierarchy package. The report on standard error groups
+ordered accesses by the outer Rule and resolves Method calls through both
+owned and borrowed instances. Local Queue requests retain their actual owner
+and direction. The report does not evaluate a queue schedule.
+
+Use the native tool to inspect the serial Work plan of a hierarchy package.
+
+```sh
+pycircuit-emit design.gfir.mlir --input-stage gfir --target cpp --format schedule
+```
+
+The verifier binds each Queue access to an actual instance and the calling
+Rule. It requires a proof of exclusion for competing requests on the same
+physical port. A downstream-pop push can use an earlier pop in that Rule
+or a different Rule's accepted pop. The latter introduces an unconditional
+consumer-to-producer ordering edge, even on a conditional path. A cycle
+is diagnosed before emission. Local occupancy only uses space at cycle
+start. The report shows the potential requests and their conditions.
+Actual requests depend on the executed path and final Rule enable.
+
+The C++ backend groups linear chains within one instance. Every instance of
+the same definition uses the finest required segment boundaries. Each
+printed work group is executed once, in order, with collection of requests
+after the final group. Multiple reasons for an edge count as one neighbor.
+
+The hierarchy analysis binds ordinary arguments in declaration order,
+skipping writable formals supplied by bindings. Trailing index operands
+belong to those bindings. Each branch starts with the same incoming state
+versions. A read with a single preceding write names its step as
+`candidate=N`. A read after paths with different versions meet reports
+`candidate=merged`. This marks an unresolved dependency, not a chosen
+writer. A captured state predicate identifies its owning instance and state.
+
+Two writes through aliases in one Rule share one transaction. Different
+Rules may write the same scalar if their write conditions are provably
+exclusive. The hierarchy verifier recognizes opposite polarities of a
+shared pre-state bit, including conditions on individual writes. It
+conservatively rejects unresolved overlaps. Declaration order gives no
+priority. A later guard can disqualify all effects of a transaction.
+
+### Scheduled C++ directly from structured GFIR
+
+Use the native tools to link with preserved hierarchy and emit a project.
+For both System and Module roots, start from the same Source ACIR units.
+
+```sh
+pycircuit-link --body UNIT.acir --header UNIT.interface.acir --top TOP \
+  --preserve-hierarchy --output GFIR_DIR
+pycircuit-emit GFIR_DIR/design.gfir.mlir --input-stage gfir --target cpp > behavioral.json
+```
+
+A default link may have already rewritten Method boundaries and bindings.
+Relink the original units with `--preserve-hierarchy` for behavioral C++.
+Adding a marker to an existing package cannot restore those facts. The
+default link still feeds hardware lowering. The public Python driver
+continues to publish final HWIR targets.
+
+`Target/Common` provides names, source metadata, file registration and JSON
+helpers. `Target/GFIRToCpp` projects the verified schedule into a pair of
+`.hpp` and `.cpp` files per definition. One support header carries shared
+types and the observation interface. The JSON groups files by source owner
+and lists implementations in `compile_order`, children before parents,
+followed by the system adapter. The Python publisher and
+`tests/compiler/lit/CodeGen/Inputs/unpack_bundle.py` accept these groups
+as well as legacy pairs. The unpacker writes `sources.rsp` for compilation.
+`--format source` concatenates the same model into one translation unit.
+The driver stays separate. The System driver accepts `--cycles`, `--events`
+and `--workers 1`.
+
+A Rule can invoke a Method through a statically
+bound module reference. The generated Work passes references and private
+candidate slots to the callee. A read in the same transaction can see an
+earlier write. Other Rules see the state at the start of the cycle. A failed
+guard suppresses that Rule's results, observations and writes together.
+Xfer visits each owning instance once and commits only written slots of
+admitted Rules. Aliases own no storage.
+
+All modules use the same Work plan, including scalar designs without Queues.
+The owning module keeps a typed `SimQueue` ring. Each transaction stages its
+payload and pop credit. Final enable publishes credit to subsequent Rules.
+After the last segment, collection prepares every Queue once, including
+idle delayed queues. A failed check discards the entire evaluation. Only
+Xfer changes the visible heads, delay and committed state. The first
+implementation supports a single clock, two-state data, assertions and
+non-repeating Rule logs with scalar payloads up to 64 bits.
+
+Transactional `sync_mem` has one request port and one masked write port.
+Rules and Methods may access it through the owning instance. Hierarchy
+analysis must prove that two operations on the same port are exclusive,
+even when both occur in one Rule. Multiple `result()` calls can share the
+committed response. A reached call without a response blocks its outer
+Rule, including earlier proposals through other instances.
+
+At Xfer, each `SimMemory` samples the requested row before applying the
+accepted byte write. The response is visible to the next Work and expires
+at the second consecutive idle Xfer. Discard preserves the response age.
+Reset invalidates the response and retains storage. The scheduled emitter
+does not yet support raw Memory pins, `sync_mem_dp`, asynchronous `byte_mem`
+or writable Method formals.
+
+Both root kinds use the same generated session, root adapter, observation
+slots and commit checks. A closed System uses the generated command-line
+driver. A Module supplies `pycircuit_system.hpp` for an external C++ driver.
+Its `pyc_dut::Inputs` contains only business inputs. The generated GFIR
+clock and reset describe a single domain and have no input wires here.
+
+1. Construct `pyc_dut dut`, call `dut.system().Build()` once and check for
+   the `Built` state, then call `dut.system().Reset()` to initialize cycle zero.
+2. Call `dut.drive(inputs)` and `dut.system().Step()` once per cycle. On
+   `SimStepResult::Running`, `dut.sample()` returns the outputs computed
+   from the cycle's inputs and pre-commit state. An unavailable Rule result
+   yields an unknown output wire. Unknown input bits fail evaluation.
+3. To inspect outputs before committing, use `Evaluate()`, `sample()` and
+   `Commit()` in place of `Step()`. Check both results. A pending evaluation
+   freezes the inputs. `Discard()` cancels it without advancing time or
+   publishing events. Only a successful commit publishes the new sample
+   and the log records in `dut.observations().Events()`. `dut.metadata()`
+   identifies the observation sites.
+4. Use `ResetCycle()` between steps for a synchronous reset that consumes
+   one cycle and invalidates the last output sample. `Reset()` restarts
+   the run at cycle zero. Neither operation runs the normal Rule bodies.
+
+The scheduled path interns concrete Bits, named Enums, Structs and rank-one
+Tables, including nested element types. Preserved ordered updates can use
+`gfir.struct.update` to name a field path while keeping the old SSA value.
+The shared analysis verifies the pair `gfir.table_kind` and
+`gfir.table_pattern` when present. Use `--gfir-classify-tables` in
+`pycircuit-opt` to regenerate the pair after changing a producer.
+Views can remap a row index directly. A proven history shift uses a single
+ring. Other state Tables keep per-Rule pending updates on the owning instance.
+An earlier SSA snapshot excludes later edits, even within the same Rule.
+Writes from separate Rules must be provably exclusive or disjoint. Unknown
+aliasing on the same field is diagnosed before scheduling.
+
+Same-cycle Rule results impose dependencies even when their values come
+from committed state and no Queue is present. Inspect the schedule to
+check producer-before-consumer order across instance boundaries.
+
+Module names and namespaces use the shared identifier rules. The backend
+checks conflicts with generated members and header macros after spelling the
+C++ identifiers. A Rule name that would be a macro on its own is safe when
+the generated C++ only uses it with a prefix. The split-file tests exercise
+project layout, independent header compilation, arithmetic, name collisions,
+cycle events and consistency with the single translation unit.
 
 ## Historical routed compiler notes
 

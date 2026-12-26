@@ -512,10 +512,11 @@ private:
       return false;
     HardwareBindings bindings;
     bindings.owner = declaration;
-    if (!hardware.isStaticEvaluable(bits.getWidthSpec(), bindings))
+    auto resolved = hardware.resolveType(bits, bindings, declaration);
+    if (failed(resolved))
       return false;
-    auto width = hardware.getPackedWidth(type, bindings, declaration);
-    return succeeded(width) && *width == 1;
+    auto width = cast<BitsType>(*resolved).getLiteralWidth();
+    return width && width.getCanonicalValue() == "1";
   }
   FailureOr<uint64_t> ordinal(Attribute raw, uint64_t size) {
     auto number = dyn_cast_or_null<IntegerAttr>(raw);
@@ -849,19 +850,18 @@ private:
         }
         if (failed(nominal.verifyInvariantsImpl()) || failed(nominal.verify()))
           return failure();
-        Type field;
-        for (Attribute rawField : nominal.getFields()) {
-          if (!budget.charge())
-            return failure();
-          auto item = cast<DictionaryAttr>(rawField);
-          if (item.getAs<StringAttr>("name") == name)
-            field = item.getAs<TypeAttr>("type").getValue();
-        }
-        if (!field) {
+        auto field = hardware.lookupField(
+            nominal, name, declaration, [&](uint64_t work, Operation *) {
+              return success(budget.charge(work));
+            });
+        if (failed(field))
+          return failure();
+        if (!*field) {
           (void)error("field selector does not name a nominal field");
           return failure();
         }
-        auto resolvedField = hardware.resolveType(field, bindings, declaration);
+        auto resolvedField =
+            hardware.resolveType((*field)->declaredType, bindings, declaration);
         if (failed(resolvedField))
           return failure();
         current = *resolvedField;

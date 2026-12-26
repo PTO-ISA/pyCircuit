@@ -52,7 +52,6 @@ public:
   llvm::ArrayRef<SourcePendingWritePair> pendingPairs() const {
     return pending;
   }
-  uint64_t spentWork() const { return work; }
   mlir::FailureOr<const SourceRuleCallPlan *> lookup(
       const AstNode &module, const AstNode &call,
       llvm::function_ref<bool(uint64_t)> charge) const;

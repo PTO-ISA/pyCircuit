@@ -3,9 +3,8 @@
 // RUN: %pycircuit_opt %s --gfir-verify -o %t.raw.gfir
 // RUN: %pycircuit_opt %t.raw.gfir --gfir-compact-history-state --gfir-verify -o %t.compact.gfir
 // RUN: %FileCheck %s --check-prefix=COMPACT --input-file=%t.compact.gfir
-// RUN: %pycircuit_emit %t.raw.gfir --input-stage gfir --target cpp > %t.behavior.json
 // RUN: for mode in raw compact; do %pycircuit_opt %t.$mode.gfir --gfir-to-hwir --ac-verify-hardware -o %t.$mode.hwir || exit; %pycircuit_emit %t.$mode.hwir --target cpp > %t.$mode.json || exit; done
-// RUN: for mode in behavior raw compact; do %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode && %cxx -std=c++20 -pthread -I%include -I%t.$mode %inputs/structured-gfir-compact-history.cpp @%t.$mode/sources.rsp -o %t.$mode.exe && %t.$mode.exe || exit; done
+// RUN: for mode in raw compact; do %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode && %cxx -std=c++20 -pthread -I%include -I%t.$mode %inputs/structured-gfir-compact-history.cpp @%t.$mode/sources.rsp -o %t.$mode.exe && %t.$mode.exe || exit; done
 
 // The middle lane is only used by the shift. The packed rotation needs no
 // scalar lookup of that lane.

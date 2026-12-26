@@ -4,6 +4,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
@@ -14,14 +15,12 @@ namespace {
 
 using ProjectionPath = SmallVector<Operation *, 3>;
 
-bool isStaticRow(ac::TableGetOp lookup, ac::HardwareAnalysis &analysis,
-                 bool committedStateOnly) {
+bool isStaticRow(ac::TableGetOp lookup, ac::HardwareAnalysis &analysis) {
   auto table = cast<ac::TableType>(lookup.getInput().getType());
   if (table.getShape().size() != 1)
     return false;
   auto constant = lookup.getIndex().getDefiningOp<ac::BitsConstantOp>();
-  auto literal = committedStateOnly ? ac::BitsConstant4Op{}
-                                   : lookup.getIndex().getDefiningOp<ac::BitsConstant4Op>();
+  auto literal = lookup.getIndex().getDefiningOp<ac::BitsConstant4Op>();
   if (!constant && !literal)
     return false;
   auto width = analysis.getPackedWidth(lookup.getIndex().getType(), {}, lookup);
@@ -46,22 +45,19 @@ Value constructedField(Value value, ac::StructGetOp projection,
   if (!create)
     return {};
   auto record = analysis.lookupStruct(create.getResult().getType());
-  for (auto [index, field] : llvm::enumerate(record.getFields())) {
-    if (cast<DictionaryAttr>(field).getAs<StringAttr>("name") !=
-        projection.getFieldAttr())
-      continue;
-    Value source = create.getValues()[index];
-    if (ac::areEquivalentHardwareTypes(source.getType(),
-                                       projection.getResult().getType()))
-      return source;
-    break;
-  }
+  auto field = analysis.lookupField(record, projection.getFieldAttr(), projection);
+  if (failed(field) || !*field || (*field)->ordinal >= create.getValues().size())
+    return {};
+  Value source = create.getValues()[(*field)->ordinal];
+  if (ac::areEquivalentHardwareTypes(source.getType(),
+                                     projection.getResult().getType()))
+    return source;
   return {};
 }
 
 void collectProjections(Value value, Block *graph, ProjectionPath &projection,
                         SmallVectorImpl<ProjectionPath> &result,
-                        ac::HardwareAnalysis &analysis, bool committedStateOnly) {
+                        ac::HardwareAnalysis &analysis) {
   for (Operation *user : value.getUsers()) {
     if (user->getBlock() != graph || user->use_empty())
       continue;
@@ -71,11 +67,10 @@ void collectProjections(Value value, Block *graph, ProjectionPath &projection,
       if (isa<ac::BitsType, ac::EnumType>(member.getType()))
         result.push_back(projection);
       else
-        collectProjections(member, graph, projection, result, analysis,
-                           committedStateOnly);
+        collectProjections(member, graph, projection, result, analysis);
       projection.pop_back();
     } else if (auto lookup = dyn_cast<ac::TableGetOp>(user)) {
-      if (lookup.getInput() != value || !isStaticRow(lookup, analysis, committedStateOnly))
+      if (lookup.getInput() != value || !isStaticRow(lookup, analysis))
         continue;
       projection.push_back(user);
       result.push_back(projection);
@@ -117,8 +112,8 @@ Operation *projectOp(OpBuilder &builder, Operation *original, ValueRange operand
 
 } // namespace
 
-bool projectStructuredFields(mlir::ModuleOp package, const StructuredProgram &program,
-                             bool committedStateOnly) {
+bool projectStructuredFields(mlir::ModuleOp package,
+                             const StructuredProgram &program) {
   ac::HardwareAnalysis analysis(package);
   llvm::StringMap<SmallVector<CallOp>> calls;
   for (const auto &definition : program.definitions) {
@@ -136,12 +131,8 @@ bool projectStructuredFields(mlir::ModuleOp package, const StructuredProgram &pr
   }
 
   bool changed = false;
-  // Follow new forwarding projections from callers to callees. Automatic
-  // emission keeps the committed-state path and its existing traversal.
-  const auto &definitions = program.definitions;
-  for (size_t ordinal = 0; ordinal < definitions.size(); ++ordinal) {
-    const auto &definition = definitions[
-        committedStateOnly ? ordinal : definitions.size() - ordinal - 1];
+  // Follow new forwarding projections from callers to callees.
+  for (const auto &definition : llvm::reverse(program.definitions)) {
     auto module = definition.module;
     if (module == program.definitions[program.rootIndex].module)
       continue;
@@ -168,14 +159,12 @@ bool projectStructuredFields(mlir::ModuleOp package, const StructuredProgram &pr
     // Find demands before changing any call signature or removing its users.
     for (CallOp caller : callers->second) {
       for (auto [port, input] : llvm::enumerate(yield.getValues())) {
-        if (!isa<ac::StructType, ac::TableType>(input.getType()) ||
-            (committedStateOnly &&
-             (!input.getDefiningOp<ReadOp>() || !isa<ac::StructType>(input.getType()))))
+        if (!isa<ac::StructType, ac::TableType>(input.getType()))
           continue;
         ProjectionPath projection;
         SmallVector<ProjectionPath> paths;
         collectProjections(caller->getResult(port), caller->getBlock(), projection,
-                           paths, analysis, committedStateOnly);
+                           paths, analysis);
         for (const auto &path : paths) {
           OpBuilder builder(yield);
           Value current = input;

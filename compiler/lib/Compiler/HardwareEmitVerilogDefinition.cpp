@@ -902,41 +902,35 @@ public:
       };
       ac::HardwareBindings bindings;
       bindings.owner = definition;
-      auto leaves = context.analysis.getFieldPaths(merge.getBase().getType(),
-                                                   bindings, op);
+      auto root = context.analysis.getFieldTree(merge.getBase().getType(),
+                                                bindings, op);
+      if (failed(root))
+        return failure();
+      auto leaves = (*root)->getLeaves(op);
       if (failed(leaves))
         return failure();
       // Empty-path whole-Table merge selects the complete packed value.
       // Dependency paths descend Table element records, but RTL Tables are
       // packed vectors. Preserve such a field as one complete packed value.
-      SmallVector<ac::FieldPath> packedPaths;
-      for (auto path : *leaves) {
-        Type type = merge.getBase().getType();
+      SmallVector<ArrayRef<StringAttr>> packedPaths;
+      for (const auto &leaf : (*leaves)->paths) {
+        ArrayRef<StringAttr> path(leaf);
+        auto *node = *root;
         for (size_t i = 0; i < path.size(); ++i) {
-          auto resolved = context.analysis.resolveType(type, bindings, op);
-          if (failed(resolved))
-            return failure();
-          if (isa<ac::TableType>(*resolved)) {
-            path.resize(i);
+          if (isa<ac::TableType>(node->type)) {
+            path = path.take_front(i);
             break;
           }
-          auto record = dyn_cast<ac::StructType>(*resolved);
-          auto declaration =
-              record ? context.analysis.lookupStruct(record) : ac::StructOp();
-          if (!declaration)
+          if (!isa<ac::StructType>(node->type))
             return op->emitOpError() << "RTL merge has unresolved field path";
-          auto fields = declaration.getFields();
-          auto found = llvm::find_if(fields, [&](Attribute raw) {
-            return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
-                   path[i];
-          });
-          if (found == fields.end())
+          auto *step = node->find(path[i]);
+          if (!step)
             return op->emitOpError() << "RTL merge has unknown field path";
-          type =
-              cast<DictionaryAttr>(*found).getAs<TypeAttr>("type").getValue();
+          node = step->child;
         }
-        if (!llvm::is_contained(packedPaths, path))
-          packedPaths.push_back(std::move(path));
+        // Logical leaves of one Table are contiguous in declaration order.
+        if (packedPaths.empty() || packedPaths.back() != path)
+          packedPaths.push_back(path);
       }
       std::string enables = "1'b0";
       for (auto [j, raw] : llvm::enumerate(merge.getPaths())) {

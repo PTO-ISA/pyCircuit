@@ -1,6 +1,6 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
   auto package = mlir::parseSourceFile<mlir::ModuleOp>(argv[1], &context);
   if (!package)
     return 1;
-  auto plan = acir::gfir::analyzeStructured(*package);
+  auto plan = acir::gfir::analyzeProgram(*package);
   if (mlir::failed(plan))
     return 1;
 

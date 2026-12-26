@@ -471,25 +471,21 @@ private:
                                 : ac::StructOp();
       if (!declaration)
         return site->emitOpError() << "field plan projects non-struct payload";
-      bool after = false;
-      Type selected;
-      for (auto raw : declaration.getFields()) {
-        auto field = cast<DictionaryAttr>(raw);
-        auto ft = field.getAs<TypeAttr>("type").getValue();
-        if (after) {
-          auto w = width(ft, s, site);
-          if (failed(w))
-            return failure();
-          result.baseOffset += " + (" + *w + ")";
-        }
-        if (field.getAs<StringAttr>("name") == name) {
-          selected = ft;
-          after = true;
-        }
-      }
-      if (!selected)
+      auto selected = ctx.analysis.lookupField(declaration, name, site);
+      if (failed(selected))
+        return failure();
+      if (!*selected)
         return site->emitOpError() << "unknown field in C++ work plan";
-      t = selected;
+      // Keep the original symbolic offset expression for template payloads.
+      auto fields = declaration.getFields().getValue();
+      for (auto raw : fields.drop_front((*selected)->ordinal + 1)) {
+        auto field = cast<DictionaryAttr>(raw);
+        auto w = width(field.getAs<TypeAttr>("type").getValue(), s, site);
+        if (failed(w))
+          return failure();
+        result.baseOffset += " + (" + *w + ")";
+      }
+      t = (*selected)->declaredType;
     }
     if (failed(unwrap()))
       return failure();
@@ -801,12 +797,12 @@ private:
     FailureOr<std::string> result = failure();
     if (isa<ac::StructType>(*selected)) {
       auto leaves =
-          ctx.analysis.getFieldPaths(*selected, s.bindings, s.definition);
+          ctx.analysis.getLogicalLeaves(*selected, s.bindings, s.definition);
       auto temp = declarePlane(s, v, path);
       auto count = planeCount(v.getType(), s, s.definition, path);
       if (failed(leaves) || failed(temp) || failed(count))
         return failure();
-      for (auto suffix : *leaves) {
+      for (const auto &suffix : (*leaves)->paths) {
         Path full = path;
         llvm::append_range(full, suffix);
         auto field = emit(s, v, full);
@@ -912,8 +908,17 @@ private:
     return "gfsim::FourState<" + *w + ">::fromMasks(" + bits(value) + ", " +
            bits(known) + ", " + bits(z) + ")";
   }
+  FailureOr<Value> structInput(ac::StructCreateOp create, StringAttr name) {
+    auto decl = ctx.analysis.lookupStruct(create.getResult().getType());
+    auto field = ctx.analysis.lookupField(decl, name, create);
+    if (failed(field))
+      return failure();
+    if (!*field || (*field)->ordinal >= create.getValues().size())
+      return create.emitOpError("unknown struct field in C++ work plan");
+    return create.getValues()[(*field)->ordinal];
+  }
   FailureOr<std::string>
-  scalarExpression(Scope &s, Value value, Path path,
+  scalarExpression(Scope &s, Value value, const Path &path,
                    function_ref<FailureOr<std::string>(Value, Path)> operand) {
     Operation *op = value.getDefiningOp();
     if (!op)
@@ -986,14 +991,12 @@ private:
       return operand(get.getValue(), p);
     }
     if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
-      auto fields =
-          ctx.analysis.lookupStruct(create.getResult().getType()).getFields();
-      if (!path.empty())
-        for (auto [i, raw] : llvm::enumerate(fields))
-          if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
-              path.front())
-            return operand(create.getValues()[i],
-                           Path(path.begin() + 1, path.end()));
+      if (!path.empty()) {
+        auto input = structInput(create, path.front());
+        if (failed(input))
+          return failure();
+        return operand(*input, Path(path.begin() + 1, path.end()));
+      }
       std::string text;
       for (auto v : create.getValues()) {
         auto e = operand(v, {});
@@ -1049,11 +1052,11 @@ private:
         }
         return *base;
       }
-      auto leaves = ctx.analysis.getFieldPaths(value.getType(), s.bindings, op);
+      auto leaves = ctx.analysis.getLogicalLeaves(value.getType(), s.bindings, op);
       if (failed(leaves))
         return failure();
       std::string text;
-      for (auto p : *leaves) {
+      for (const auto &p : (*leaves)->paths) {
         auto e = scalarExpression(s, value, p, operand);
         if (failed(e))
           return failure();
@@ -1238,17 +1241,12 @@ private:
           record ? ctx.analysis.lookupStruct(record) : ac::StructOp();
       if (!declaration)
         return site->emitOpError() << "constant field path requires a struct";
-      Type selected;
-      for (Attribute raw : declaration.getFields()) {
-        auto candidate = cast<DictionaryAttr>(raw);
-        if (candidate.getAs<StringAttr>("name") == path[field]) {
-          selected = candidate.getAs<TypeAttr>("type").getValue();
-          break;
-        }
-      }
-      if (!selected)
+      auto selected = ctx.analysis.lookupField(declaration, path[field], site);
+      if (failed(selected))
+        return failure();
+      if (!*selected)
         return site->emitOpError() << "unknown constant field path";
-      current = selected;
+      current = (*selected)->declaredType;
       ++field;
     }
   }
@@ -1306,22 +1304,16 @@ private:
       return true;
     }
     if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
-      auto declaration =
-          ctx.analysis.lookupStruct(create.getResult().getType());
-      if (!declaration)
-        return op->emitOpError() << "unresolved constant-plane struct";
       if (path.empty()) {
         for (Value input : create.getValues())
           add(input, {});
         return true;
       }
-      for (auto [index, raw] : llvm::enumerate(declaration.getFields()))
-        if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") ==
-            path.front()) {
-          add(create.getValues()[index], Path(path.begin() + 1, path.end()));
-          return true;
-        }
-      return op->emitOpError() << "unknown constant-plane struct field";
+      auto input = structInput(create, path.front());
+      if (failed(input))
+        return failure();
+      add(*input, Path(path.begin() + 1, path.end()));
+      return true;
     }
     if (auto get = dyn_cast<ac::StructGetOp>(op)) {
       Path requested{get.getFieldAttr()};
@@ -1688,12 +1680,10 @@ private:
     }
     if (auto create = dyn_cast<ac::StructCreateOp>(op);
         create && !path.empty()) {
-      for (auto [i, raw] : llvm::enumerate(
-               ctx.analysis.lookupStruct(create.getResult().getType())
-                   .getFields()))
-        if (cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == path.front())
-          return emit(s, create.getValues()[i],
-                      Path(path.begin() + 1, path.end()));
+      auto input = structInput(create, path.front());
+      if (failed(input))
+        return failure();
+      return emit(s, *input, Path(path.begin() + 1, path.end()));
     }
     if (auto get = dyn_cast<ac::StructGetOp>(op)) {
       Path p{get.getFieldAttr()};

@@ -1,0 +1,7 @@
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %python %inputs/structured_gfir_result_schedule.py --emitter %pycircuit_emit --cxx %cxx --include %include --runtime "$RTLIB" > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: queue root.serve -> root.consume seen 7
+// CHECK-NEXT: plain root.serve -> root.consume seen 1
+// CHECK-NEXT: child root.source.serve -> root.consume seen 7

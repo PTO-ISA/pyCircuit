@@ -1,0 +1,34 @@
+# Counts are checked in the saved ACIR and GFIR. Both fusion settings must
+# preserve per-lane state, reverse chains and the four distinct grid links.
+# RUN: out=$(mktemp -d %t.XXXXXX)
+# RUN: %python %S/Inputs/static-module-array.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --scratch "$out"
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+# RUN: for name in 2 40 chain grid fields observations; do \
+# RUN:   d="$out/$name"; driver="$name"; \
+# RUN:   if [ "$name" = 2 ] || [ "$name" = 40 ]; then driver=array; fi; \
+# RUN:   for mode in on off; do \
+# RUN:     flag=""; if [ "$mode" = off ]; then flag="--no-static-loop-reuse"; fi; \
+# RUN:     %pycircuit_emit "$d/linked/design.gfir.mlir" --input-stage gfir --target cpp $flag > "$d/$mode.json" && \
+# RUN:     %python %inputs/unpack_bundle.py "$d/$mode.json" "$d/$mode" && \
+# RUN:     %cxx -std=c++20 -pthread -UNDEBUG -I%include -I"$d/$mode" "%S/Inputs/static-module-$driver.cpp" @"$d/$mode/sources.rsp" "$RTLIB" -o "$d/sim-$mode" && \
+# RUN:     "$d/sim-$mode" || exit; \
+# RUN:   done; \
+# RUN: done
+
+# The single-file view supplies its own standard headers. Exercise the
+# sparse grid with the same driver as the split project.
+# RUN: %pycircuit_emit "$out/grid/linked/design.gfir.mlir" --input-stage gfir --target cpp --format source > "$out/grid/pycircuit_system.hpp"
+# RUN: %cxx -std=c++20 -pthread -UNDEBUG -I%include -I"$out/grid" "%S/Inputs/static-module-grid.cpp" "$RTLIB" -o "$out/grid/sim-source"
+# RUN: "$out/grid/sim-source"
+
+# Constructors are grouped by bank in the header. Their base slots must
+# still match the interleaved construction order checked by the driver.
+# RUN: for mode in on off; do \
+# RUN:   %FileCheck %s --check-prefix=SITE < "$out/observations/$mode/sources/bank/Top.hpp" || exit; \
+# RUN: done
+# SITE-DAG: site_base + 0, path + "/saved_0"
+# SITE-DAG: site_base + 1, path + "/saved_1"
+# SITE-DAG: site_base + 2, path + "/First"
+# SITE-DAG: site_base + 3, path + "/Second"
+# SITE-DAG: site_base + 4, path + "/First__1"
+# SITE-DAG: site_base + 5, path + "/Second__1"

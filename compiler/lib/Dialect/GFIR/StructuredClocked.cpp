@@ -2,9 +2,11 @@
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "Dialect/ACIR/SourceProvenance.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/SymbolTable.h"
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -20,41 +22,33 @@ describeStateFields(const ac::HardwareAnalysis &hardware,
                     ac::detail::SourceCheckBudget &budget, Type type,
                     ArrayAttr fields, Operation *op) {
   StructuredWritePath path{fields, {}, 0, 0};
+  auto root = hardware.getLayout(type, {}, op);
+  if (failed(root))
+    return op->emitOpError("field path exceeds the supported packed width");
+  const auto *layout = *root;
   uint64_t low = 0;
   for (Attribute raw : fields) {
-    auto structure = dyn_cast<ac::StructType>(type);
-    auto declaration = structure ? hardware.lookupStruct(structure) : ac::StructOp();
-    if (!declaration)
+    if (!isa<ac::StructType>(layout->type))
       return op->emitOpError("field path requires a declared Struct at every step");
-    if (failed(budget.debit(declaration.getFields().size(), op)))
+    auto index = hardware.lookupField(
+        hardware.lookupStruct(cast<ac::StructType>(layout->type)),
+        dyn_cast<StringAttr>(raw), op,
+        [&](uint64_t work, Operation *site) { return budget.debit(work, site); });
+    if (failed(index))
       return failure();
-    Type selected;
-    uint64_t offset = 0;
-    for (Attribute item : llvm::reverse(declaration.getFields())) {
-      auto field = cast<DictionaryAttr>(item);
-      Type fieldType = field.getAs<TypeAttr>("type").getValue();
-      if (field.getAs<StringAttr>("name") == raw) {
-        selected = fieldType;
-        break;
-      }
-      auto width = hardware.getPackedWidth(fieldType, {}, op);
-      if (failed(width) || *width > std::numeric_limits<unsigned>::max() - offset)
-        return op->emitOpError("field path exceeds the supported packed width");
-      offset += *width;
-    }
-    if (!selected)
+    if (!*index)
       return op->emitOpError("field path names an undeclared Struct field");
-    if (offset > std::numeric_limits<unsigned>::max() - low)
+    const auto &field = layout->fields[(*index)->ordinal];
+    if (field.low > std::numeric_limits<unsigned>::max() - low)
       return op->emitOpError("field path exceeds the supported packed width");
-    low += offset;
-    type = selected;
-    path.types.push_back(type);
+    low += field.low;
+    path.types.push_back(field.declaredType);
+    layout = field.layout;
   }
-  auto width = hardware.getPackedWidth(type, {}, op);
-  if (failed(width) || *width > std::numeric_limits<unsigned>::max() - low)
+  if (layout->width > std::numeric_limits<unsigned>::max() - low)
     return op->emitOpError("field path exceeds the supported packed width");
   path.low = low;
-  path.width = *width;
+  path.width = layout->width;
   return path;
 }
 
@@ -90,12 +84,14 @@ LogicalResult verifyValueType(const ac::HardwareAnalysis &hardware, Type type,
   }
   if (!isa<ac::BitsType, ac::StructType, ac::EnumType>(type))
     return site->emitOpError("clocked GFIR requires a closed hardware value type");
-  auto leaves = hardware.getLeaves(type, {}, site);
-  if (failed(leaves))
+  auto layout = hardware.getLayout(type, {}, site);
+  if (failed(layout))
     return failure();
-  if (leaves->empty() || llvm::any_of(*leaves, [](const ac::PackedLeaf &leaf) {
-        return !isStructuredLeaf(leaf.type) || leaf.width == 0 ||
-               leaf.width > std::numeric_limits<unsigned>::max() - leaf.low;
+  if ((*layout)->width > std::numeric_limits<unsigned>::max())
+    return site->emitOpError("clocked GFIR value has an unsupported layout");
+  auto leaves = (*layout)->getLeaves();
+  if (leaves.empty() || llvm::any_of(leaves, [](const ac::PackedLeaf &leaf) {
+        return !isStructuredLeaf(leaf.type) || leaf.width == 0;
       }))
     return site->emitOpError("clocked GFIR value has an unsupported layout");
   return success();
@@ -135,13 +131,16 @@ struct BodyUses {
   uint64_t expandedWork = 0;
   uint64_t sampledControls = 0;
   uint64_t effects = 0;
+  unsigned nestedDepth = 0;
 };
 
 class ClockedAnalyzer {
 public:
   ClockedAnalyzer(ModuleOp module, const ac::HardwareAnalysis &hardware,
-                  ac::detail::SourceCheckBudget &budget)
-      : module(module), hardware(hardware), budget(budget) {}
+                  ac::detail::SourceCheckBudget &budget, NestedCallBinder bindNested)
+      : module(module), hardware(hardware), budget(budget), bindNested(bindNested),
+        hierarchy(module->getParentOfType<mlir::ModuleOp>()->hasAttr(
+            "gfir.hierarchy")) {}
   FailureOr<StructuredClocked> run(ClockedCallBinder bindCalls);
 
 private:
@@ -152,28 +151,33 @@ private:
   LogicalResult bindFifo(CallOp call, std::optional<unsigned> rule,
                         FifoPaths *paths = nullptr);
   LogicalResult bindRawMemory(CallOp call, unsigned index);
-  LogicalResult bindTransactionMemory(CallOp call, unsigned index, unsigned rule);
+  LogicalResult bindTransactionMemory(CallOp call, unsigned index);
+  bool hierarchyResource(CallOp call) const;
+  LogicalResult bindResource(CallOp call, BodyUses &uses, std::optional<unsigned> rule);
   LogicalResult verifyBody(Operation *owner, Block &block, BodyUses &uses,
                            std::optional<unsigned> rule);
   LogicalResult mergeUses(BodyUses &into, const BodyUses &from, Operation *site,
                           uint64_t repetitions = 1);
   LogicalResult resolveMethodEffects();
   LogicalResult resolveBranchWrites();
-  LogicalResult resolveRuleEffects(ArrayRef<StructuredChildState> childStates);
+  LogicalResult planHardwareRules();
 
   ModuleOp module;
   const ac::HardwareAnalysis &hardware;
   ac::detail::SourceCheckBudget &budget;
+  NestedCallBinder bindNested;
+  const bool hierarchy;
   StructuredClocked plan;
   llvm::StringMap<unsigned> variables, fifos, memories, methods;
-  SmallVector<BodyUses, 0> methodUses, ruleUses;
+  SmallVector<BodyUses, 0> methodUses;
 };
 
 LogicalResult ClockedAnalyzer::collect() {
   llvm::StringMap<unsigned> ruleIndices;
   for (Operation &op : module.getBody().front()) {
     if (auto var = dyn_cast<VarOp>(op)) {
-      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint"})) ||
+      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint",
+                                        "gfir.table_kind", "gfir.table_pattern"})) ||
           failed(verifyValueType(hardware, var.getInitial().getType(), var, /*maxTableRank=*/1)) ||
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
@@ -212,14 +216,16 @@ LogicalResult ClockedAnalyzer::collect() {
       methods.try_emplace(method.getSymName(), plan.methods.size());
       plan.methods.push_back(method);
     } else if (auto rule = dyn_cast<RuleOp>(op)) {
-      ruleIndices.try_emplace(rule.getSymName(), plan.rules.size());
+      if (!hierarchy)
+        ruleIndices.try_emplace(rule.getSymName(), plan.rules.size());
       auto &record = plan.rules.emplace_back();
       record.operation = rule;
     }
   }
-  for (auto result : module.getBody().front().getOps<ResultOp>())
-    plan.rules[ruleIndices.lookup(result.getRuleAttr().getValue())]
-        .resultUses.push_back(result);
+  if (!hierarchy)
+    for (auto result : module.getBody().front().getOps<ResultOp>())
+      plan.rules[ruleIndices.lookup(result.getRuleAttr().getValue())]
+          .resultUses.push_back(result);
   return success();
 }
 
@@ -260,8 +266,7 @@ LogicalResult ClockedAnalyzer::bindRawMemory(CallOp call, unsigned index) {
   return success();
 }
 
-LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index,
-                                                    unsigned rule) {
+LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index) {
   auto &memory = plan.memories[index];
   if (!memory.transactional || !call.getInterfaceAttr())
     return call.emitOpError("Rule Memory access requires a transaction declaration");
@@ -311,9 +316,7 @@ LogicalResult ClockedAnalyzer::bindTransactionMemory(CallOp call, unsigned index
         !bits(2, memory.maskWidth))
       return call.emitOpError("Memory write requires (address, element, mask) -> ()");
   }
-  if (access == StructuredMemoryAccess::Read)
-    plan.rules[rule].readsByteMemory = true;
-  plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port, rule});
+  plan.transactionMemoryCalls.try_emplace(call, StructuredMemoryUse{index, access, port});
   return success();
 }
 
@@ -347,7 +350,8 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     if (failed(path))
       return failure();
     type = path->types.back();
-    plan.writePaths.try_emplace(op, std::move(*path));
+    if (!hierarchy)
+      plan.writePaths.try_emplace(op, std::move(*path));
   }
   if (index) {
     auto table = dyn_cast<ac::TableType>(type);
@@ -356,7 +360,7 @@ LogicalResult ClockedAnalyzer::bindState(Operation *op, FlatSymbolRefAttr target
     auto rowFields = op->getAttrOfType<ArrayAttr>("row_fields");
     if (rowFields && table.getShape().size() != 1)
       return op->emitOpError("indexed row fields require a rank-one Table");
-    if (!rowFields && plan.writePaths.contains(op) &&
+    if (!rowFields && op->hasAttr("fields") &&
         (table.getShape().size() != 1 || !isa<ac::BitsType>(table.getElementType())))
       return op->emitOpError("indexed field writes require a rank-one Bits Table");
     ac::HardwareBindings bindings;
@@ -461,50 +465,90 @@ LogicalResult ClockedAnalyzer::bindFifo(CallOp call, std::optional<unsigned> rul
   auto duplicate = [&] { return call.emitOpError("Queue physical port conflict"); };
   switch (*access) {
   case Access::RawIn:
-    if (rule || !check(inputs, {false, true}) || !check(outputs, {false}))
+    if (paths || !check(inputs, {false, true}) || !check(outputs, {false}))
       return call.emitOpError("raw_in requires graph signature (bit, element) -> bit");
-    if (fifo.rawInput || !fifo.producers.empty())
+    if (fifo.rawInput)
       return duplicate();
     fifo.rawInput = call;
     break;
   case Access::RawOut:
-    if (rule || !check(inputs, {false}) || !check(outputs, {false, true}))
+    if (paths || !check(inputs, {false}) || !check(outputs, {false, true}))
       return call.emitOpError("raw_out requires graph signature (bit) -> (bit, element)");
-    if (fifo.rawOutput || !fifo.consumers.empty())
+    if (fifo.rawOutput)
       return duplicate();
     fifo.rawOutput = call;
     break;
   case Access::Status:
-    if (rule || !inputs.empty() || !check(outputs, {false, false, true}))
+    if (paths || !inputs.empty() || !check(outputs, {false, false, true}))
       return call.emitOpError("raw_status requires graph signature () -> (bit, bit, element)");
     break;
   case Access::In:
-    if (!rule || !check(inputs, {true}) || !outputs.empty())
+    if (!paths || !check(inputs, {true}) || !outputs.empty())
       return call.emitOpError("in requires Rule signature (element) -> ()");
-    if (fifo.rawInput || !paths->pushes.insert(found->second).second)
-      return duplicate();
-    if (fifo.producers.empty() || fifo.producers.back() != *rule)
-      fifo.producers.push_back(*rule);
-    plan.rules[*rule].requirements.push_back(
-        {found->second, true, paths->precedingPops.contains(found->second)});
     break;
   case Access::Out:
-    if (!rule || !inputs.empty() || !check(outputs, {true}))
+    if (!paths || !inputs.empty() || !check(outputs, {true}))
       return call.emitOpError("out requires Rule signature () -> element");
-    if (fifo.rawOutput || !paths->pops.insert(found->second).second)
-      return duplicate();
-    if (fifo.consumers.empty() || fifo.consumers.back() != *rule)
-      fifo.consumers.push_back(*rule);
-    paths->precedingPops.insert(found->second);
-    plan.rules[*rule].requirements.push_back({found->second, false, false});
     break;
   case Access::View:
-    if (!rule || !inputs.empty() || !check(outputs, {true}))
+    if (!paths || !inputs.empty() || !check(outputs, {true}))
       return call.emitOpError("view requires Rule signature () -> element");
-    plan.rules[*rule].requirements.push_back({found->second, false, false});
     break;
   }
   plan.fifoCalls.try_emplace(call, StructuredFifoUse{found->second, *access});
+  if (!rule)
+    return success(); // Raw graph binding or a Method with no local Rule.
+
+  // The request/response ABI checks direct producers and consumers. Actual
+  // port conflicts and pop credit in a hierarchy belong to QueueAnalysis.
+  bool push = *access == Access::In;
+  if (*access != Access::View) {
+    auto &users = push ? fifo.producers : fifo.consumers;
+    if (users.empty() || users.back() != *rule)
+      users.push_back(*rule);
+  }
+  if (hierarchy)
+    return success();
+  if (push && (fifo.rawInput || !paths->pushes.insert(found->second).second))
+    return duplicate();
+  if (*access == Access::Out) {
+    if (fifo.rawOutput || !paths->pops.insert(found->second).second)
+      return duplicate();
+    paths->precedingPops.insert(found->second);
+  }
+  plan.rules[*rule].requirements.push_back(
+      {found->second, push, push && paths->precedingPops.contains(found->second)});
+  return success();
+}
+
+bool ClockedAnalyzer::hierarchyResource(CallOp call) const {
+  auto receiver = call.getReceiverAttr();
+  if (!hierarchy || !receiver || !receiver.getNestedReferences().empty())
+    return false;
+  auto name = receiver.getRootReference().getValue();
+  auto it = memories.find(name);
+  return fifos.contains(name) ||
+         (it != memories.end() && plan.memories[it->second].isTransactionalSync());
+}
+
+LogicalResult ClockedAnalyzer::bindResource(CallOp call, BodyUses &uses,
+                                            std::optional<unsigned> rule) {
+  if (call.getBindingsAttr())
+    return call.emitOpError("writable formals require an ordinary Method receiver");
+  if (!rule && !hierarchyResource(call))
+    return call.emitOpError("native resource access is limited to a Rule in this profile");
+  auto memory = memories.find(call.getReceiverAttr().getRootReference().getValue());
+  if (memory == memories.end()) {
+    if (failed(bindFifo(call, rule, &uses.fifoPaths)))
+      return failure();
+    // Direct Rule FIFO requirements are counted separately.
+    if (!rule)
+      ++uses.sampledControls;
+  } else {
+    if (failed(bindTransactionMemory(call, memory->second)))
+      return failure();
+    uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
+  }
   return success();
 }
 
@@ -522,6 +566,9 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
   if (isa<RuleOp>(owner) && failed(verifyAttributes(owner, {"sym_name", "function_type"})))
     return failure();
   auto &fifoPaths = uses.fifoPaths;
+  // Methods summarize their own state for binding writable arguments.
+  // Only hardware lowering needs an additional Rule-local state inventory.
+  BodyUses *stateUses = hierarchy && rule ? nullptr : &uses;
   for (BlockArgument argument : block.getArguments().drop_front(isLoop ? 1 : 0))
     if (failed(verifyValueType(hardware, argument.getType(), owner,
                                isa<LoopOp, RuleOp, MethodOp>(owner) ? 1 : 0)))
@@ -529,7 +576,11 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
   for (Operation &op : block) {
     if (inLoop) {
       auto call = dyn_cast<CallOp>(op);
-      if (isa<GuardOp>(op) || (call && call.getReceiverAttr()))
+      // Hierarchical resources inherit the enclosing iteration count.
+      // Check port multiplicity on the bound transaction.
+      if (isa<GuardOp>(op) ||
+          (call && !hierarchyResource(call) &&
+           (call.getReceiverAttr() || call.getRefReceiverAttr())))
         return op.emitOpError("fixed-range body requires local Method calls");
     }
     if (isLoop && isa<YieldOp>(op))
@@ -578,21 +629,51 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (count > 1 && *width < 64 && (count - 1) >> *width)
         return ordinal.emitOpError("Bits width cannot represent every range ordinal");
     } else if (auto read = dyn_cast<ReadOp>(op)) {
-      if (failed(bindState(read, read.getStateAttr(), read.getValue(), {}, &uses, false)))
+      if (failed(bindState(read, read.getStateAttr(), read.getValue(), {}, stateUses, false)))
+        return failure();
+    } else if (auto update = dyn_cast<StructUpdateOp>(op)) {
+      if (failed(verifyAttributes(update, {"fields"})))
+        return failure();
+      auto path = describeStateFields(hardware, budget, update.getRecord().getType(),
+                                      update.getFields(), update);
+      if (failed(path))
+        return failure();
+      if (!ac::areEquivalentHardwareTypes(path->types.back(), update.getValue().getType()))
+        return update.emitOpError("replacement type does not match the selected field");
+      if (failed(verifyValueType(hardware, update.getResult().getType(), update)))
         return failure();
     } else if (auto write = dyn_cast<WriteOp>(op)) {
       if (failed(bindState(write, write.getStateAttr(), write.getValue(),
-                           write.getIndex(), &uses, true)))
+                           write.getIndex(), stateUses, true)))
         return failure();
     } else if (auto call = dyn_cast<CallOp>(op)) {
-      if (failed(verifyAttributes(call, {"receiver", "interface", "bindings", "binding_type"})))
+      if (failed(verifyAttributes(call, {"receiver", "ref_receiver", "interface",
+                                         "bindings", "binding_type"})))
         return failure();
-      if (auto child = plan.childMethodCalls.find(call);
+      if (hierarchy && !rule &&
+          (call.getReceiverAttr() || call.getRefReceiverAttr())) {
+        // A Method owns no transaction. Verify and retain its relative
+        // accesses now, then bind them for each invoking Rule.
+        auto callee = bindNested(plan, call);
+        if (failed(callee))
+          return failure();
+        if (*callee) {
+          using Budget = ac::detail::SourceCheckBudget;
+          uses.expandedWork = Budget::add(uses.expandedWork, (*callee)->expandedWork);
+          uses.sampledControls =
+              Budget::add(uses.sampledControls, (*callee)->boundChecks);
+          uses.nestedDepth = std::max(uses.nestedDepth, (*callee)->depth);
+        } else if (failed(bindResource(call, uses, std::nullopt))) {
+          return failure();
+        }
+      } else if (auto child = plan.childMethodCalls.find(call);
           child != plan.childMethodCalls.end()) {
         const auto &invocation = child->second;
         // Entering a bound Method is an ordered event in a selected arm,
         // including calls that would not otherwise need sampling.
         uses.sampledControls += invocation.requiresSampling || isArm;
+        if (hierarchy)
+          continue; // TransactionAnalysis binds the actual state, including formals.
         if (invocation.path.empty()) {
           const auto &effects = plan.directMethodEffects.find(invocation.method)->second;
           uses.states.append(effects.states);
@@ -612,20 +693,14 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
             plan.rules[*rule].childStates.push_back(binding.slot);
           }
         }
+      } else if (call.getRefReceiverAttr()) {
+        // Rule bodies had their reference calls bound before this walk.
+        return call.emitOpError(rule
+            ? "module reference call must be bound to a Method of the formal's target"
+            : "cross-instance Method calls inside a Method body are not supported");
       } else if (call.getReceiverAttr()) {
-        if (call.getBindingsAttr())
-          return call.emitOpError("writable formals require an ordinary Method receiver");
-        if (!rule)
-          return call.emitOpError("native resource access is limited to a Rule in this profile");
-        auto memory = memories.find(call.getReceiverAttr().getRootReference().getValue());
-        if (memory != memories.end()) {
-          if (failed(bindTransactionMemory(call, memory->second, *rule)))
-            return failure();
-          uses.sampledControls += std::max<unsigned>(1, call.getInputs().size());
-        } else {
-          if (failed(bindFifo(call, rule, &fifoPaths)))
-            return failure();
-        }
+        if (failed(bindResource(call, uses, rule)))
+          return failure();
       } else if (failed(bindMethod(call, uses))) {
         return failure();
       }
@@ -637,7 +712,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       if (effect.getKind() == "assert") {
         if (!isBitOne(hardware, effect.getValues().front().getType(), effect))
           return effect.emitOpError("assertion requires Bits1");
-        if (rule)
+        if (rule && !hierarchy)
           plan.rules[*rule].assertions.push_back(effect);
       } else {
         auto error = [&] { return effect.emitOpError(); };
@@ -660,7 +735,7 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
           if (failed(budget.debit(6 * (*width / 64 + (*width % 64 != 0)), effect)))
             return failure();
         }
-        if (rule)
+        if (rule && !hierarchy)
           plan.rules[*rule].observations.push_back({effect, {}, {}});
       }
     } else if (auto guard = dyn_cast<GuardOp>(op)) {
@@ -677,6 +752,14 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
       for (Type type : branch.getResultTypes())
         if (failed(verifyValueType(hardware, type, branch, /*maxTableRank=*/1)))
           return failure();
+      // A hierarchy keeps both arms. The bound transaction supplies the
+      // exact write and Queue paths, so no local proposal merge is needed.
+      if (hierarchy) {
+        if (failed(verifyBody(branch, branch.getThenBody().front(), uses, rule)) ||
+            failed(verifyBody(branch, branch.getElseBody().front(), uses, rule)))
+          return failure();
+        continue;
+      }
       unsigned firstWrite = uses.writes.size();
       size_t firstCall = uses.methods.size();
       uint64_t earlierControls = uses.sampledControls;
@@ -755,6 +838,14 @@ LogicalResult ClockedAnalyzer::verifyBody(Operation *owner, Block &block,
 
 LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
                                         Operation *site, uint64_t repetitions) {
+  using Budget = ac::detail::SourceCheckBudget;
+  into.expandedWork = Budget::add(
+      into.expandedWork, Budget::multiply(repetitions, from.expandedWork));
+  into.sampledControls = Budget::add(
+      into.sampledControls, Budget::multiply(repetitions, from.sampledControls));
+  into.effects = Budget::add(into.effects, Budget::multiply(repetitions, from.effects));
+  if (hierarchy && isa<RuleOp>(site))
+    return success();
   if (failed(budget.debit(into.states.size() + into.writes.size() +
                               from.states.size() + from.writes.size(), site)))
     return failure();
@@ -766,12 +857,6 @@ LogicalResult ClockedAnalyzer::mergeUses(BodyUses &into, const BodyUses &from,
   append(into.states, from.states);
   append(into.writes, from.writes);
   append(into.formalWrites, {});
-  using Budget = ac::detail::SourceCheckBudget;
-  into.expandedWork = Budget::add(
-      into.expandedWork, Budget::multiply(repetitions, from.expandedWork));
-  into.sampledControls = Budget::add(
-      into.sampledControls, Budget::multiply(repetitions, from.sampledControls));
-  into.effects = Budget::add(into.effects, Budget::multiply(repetitions, from.effects));
   return success();
 }
 
@@ -812,13 +897,11 @@ LogicalResult ClockedAnalyzer::resolveMethodEffects() {
       return failure();
     const auto &uses = methodUses[index];
     bool requiresSampling = uses.sampledControls != 0 || uses.effects != 0;
-    if (requiresSampling)
-      plan.sampledMethods.insert(index);
     using Budget = ac::detail::SourceCheckBudget;
     uint64_t entries = 1; // Callable entry.
     // verifyBody already authenticated every ordinary computation, including
     // pure Table regions. The call-order walk below closes their effects.
-    unsigned depth = 1;
+    unsigned depth = uses.nestedDepth + 1;
     for (auto [callee, calls] : uses.methods) {
       auto effects = plan.directMethodEffects.find(callee);
       if (effects == plan.directMethodEffects.end()) {
@@ -866,8 +949,9 @@ LogicalResult ClockedAnalyzer::resolveBranchWrites() {
   return success();
 }
 
-LogicalResult ClockedAnalyzer::resolveRuleEffects(
-    ArrayRef<StructuredChildState> childStates) {
+// Only closed packages synthesize local proposals. A preserved hierarchy
+// checks writes on the actual owners after binding each Rule's Method calls.
+LogicalResult ClockedAnalyzer::planHardwareRules() {
   auto loopWritesState = [](Operation *op) {
     auto loop = dyn_cast<LoopOp>(op);
     return loop && !loop.getBody().front().getOps<WriteOp>().empty();
@@ -876,38 +960,9 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
   bool hasOrderedFifo = llvm::any_of(plan.fifos, [](const auto &fifo) {
     return fifo.producers.size() > 1 || fifo.consumers.size() > 1;
   });
-  for (auto [index, body] : llvm::enumerate(ruleUses)) {
-    auto &rule = plan.rules[index];
-    for (auto [callee, calls] : body.methods)
-      if (failed(mergeUses(body, methodUses[callee], rule.operation, calls)))
-        return failure();
-    if (failed(mergeUses(body, BodyUses{}, rule.operation)))
-      return failure();
-    if (failed(budget.debit(body.expandedWork, rule.operation)))
-      return failure();
-    for (unsigned state : body.writes)
+  for (const auto &rule : plan.rules)
+    for (unsigned state : rule.writes)
       ++writers[state];
-    rule.states = std::move(body.states);
-    rule.writes = std::move(body.writes);
-    rule.sampled = body.sampledControls != 0 || body.effects != 0 ||
-        llvm::any_of(rule.childStates, [&](unsigned receiver) {
-          return childStates[receiver].writer == index;
-        });
-    if (!rule.assertions.empty() || !rule.observations.empty()) {
-      auto unsupported = rule.operation.walk([&](Operation *op) {
-        bool resource = plan.fifoCalls.contains(op) || plan.transactionMemoryCalls.contains(op);
-        if (isa<CallOp>(op) && !resource &&
-            !plan.methodCalls.contains(op) && !plan.childMethodCalls.contains(op)) {
-          op->emitOpError("effect Rule requires verified Methods or direct resources");
-          return WalkResult::interrupt();
-        }
-        return WalkResult::advance();
-      });
-      if (unsupported.wasInterrupted())
-        return failure();
-      rule.sampled = true;
-    }
-  }
   for (auto &rule : plan.rules) {
     auto shared = [&](unsigned state) { return writers[state] > 1; };
     if (llvm::any_of(rule.writes, shared)) {
@@ -956,10 +1011,8 @@ LogicalResult ClockedAnalyzer::resolveRuleEffects(
         plan.rules[consumer].sampled = true;
     }
   }
-  for (auto [index, rule] : llvm::enumerate(plan.rules)) {
-    if (!rule.sampled)
-      continue;
-    if (rule.requirements.empty())
+  for (auto &rule : plan.rules) {
+    if (!rule.sampled || rule.requirements.empty())
       continue;
     auto invalid = rule.operation.walk([&](Operation *op) {
       auto localMethod = plan.methodCalls.find(op);
@@ -1059,7 +1112,8 @@ LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
           child != owner.childMethodCalls.end()) {
         const auto &binding = child->second;
         const auto &callee = binding.path.empty()
-            ? owner : *definitions[binding.definition].clocked;
+                                 ? owner
+                                 : *definitions[binding.definition].clocked;
         onBoundCall(owner, &op, callee, binding.method,
                     ArrayRef<InstanceOp>(binding.path));
       } else if (auto method = owner.methodCalls.find(&op); method != owner.methodCalls.end()) {
@@ -1287,7 +1341,7 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
   if (failed(collect()))
     return failure();
   methodUses.resize(plan.methods.size());
-  ruleUses.resize(plan.rules.size());
+  // Bind raw ports before any ordered access checks for a competing driver.
   for (Operation &op : module.getBody().front()) {
     if (auto call = dyn_cast<CallOp>(op); call && call.getInterfaceAttr()) {
       auto receiver = call.getReceiverAttr();
@@ -1324,11 +1378,27 @@ FailureOr<StructuredClocked> ClockedAnalyzer::run(ClockedCallBinder bindCalls) {
     for (Type type : operation.getFunctionType().getResults())
       if (failed(verifyValueType(hardware, type, operation)))
         return failure();
-    if (failed(verifyBody(operation, operation.getBody().front(),
-                          ruleUses[index], unsigned(index))))
+    BodyUses body;
+    if (failed(verifyBody(operation, operation.getBody().front(), body, unsigned(index))))
       return failure();
+    for (auto [callee, calls] : body.methods)
+      if (failed(mergeUses(body, methodUses[callee], operation, calls)))
+        return failure();
+    if (failed(budget.debit(body.expandedWork, operation)))
+      return failure();
+    if (hierarchy)
+      continue;
+    rule.sampled = body.sampledControls != 0 || body.effects != 0 ||
+                   !rule.assertions.empty() || !rule.observations.empty();
+    if (failed(mergeUses(body, BodyUses{}, operation)))
+      return failure();
+    rule.states = std::move(body.states);
+    rule.writes = std::move(body.writes);
+    rule.sampled |= llvm::any_of(rule.childStates, [&](unsigned receiver) {
+      return (*childStates)[receiver].writer == index;
+    });
   }
-  if (failed(resolveBranchWrites()) || failed(resolveRuleEffects(*childStates)))
+  if (!hierarchy && (failed(resolveBranchWrites()) || failed(planHardwareRules())))
     return failure();
   return std::move(plan);
 }
@@ -1412,8 +1482,8 @@ describeRawMemory(PrimitiveOp primitive, const ac::HardwareAnalysis &hardware) {
 FailureOr<StructuredClocked>
 analyzeClocked(ModuleOp module, const ac::HardwareAnalysis &hardware,
                ac::detail::SourceCheckBudget &budget,
-               ClockedCallBinder bindCalls) {
-  return ClockedAnalyzer(module, hardware, budget).run(bindCalls);
+               NestedCallBinder bindNested, ClockedCallBinder bindCalls) {
+  return ClockedAnalyzer(module, hardware, budget, bindNested).run(bindCalls);
 }
 
 } // namespace acir::gfir::detail

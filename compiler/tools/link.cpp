@@ -4,10 +4,9 @@
 #include "Compiler/ArtifactDigest.h"
 #include "Compiler/SourceUnit.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
-#include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -48,6 +47,7 @@ struct Options {
   std::optional<std::string> unitOwnerOutput;
   bool verifyOnly = false;
   bool requireFinal = false;
+  bool preserveHierarchy = false;
 };
 
 // Minimal strict JSON string escaping for the private report channels. The
@@ -99,9 +99,17 @@ bool parseOptions(int argc, char **argv, Options &options) {
         arg != "--target" && arg != "--output" &&
         arg != "--entry-owner-out" && arg != "--unit-owner-out" &&
         arg != "--verify-only" &&
-        arg != "--require-final") {
+        arg != "--require-final" && arg != "--preserve-hierarchy") {
       llvm::errs() << "error: unknown option '" << arg << "'\n";
       return false;
+    }
+    if (arg == "--preserve-hierarchy") {
+      if (options.preserveHierarchy) {
+        llvm::errs() << "error: duplicate --preserve-hierarchy\n";
+        return false;
+      }
+      options.preserveHierarchy = true;
+      continue;
     }
     if (arg == "--verify-only") {
       if (options.verifyOnly) {
@@ -158,6 +166,16 @@ bool parseOptions(int argc, char **argv, Options &options) {
 
   if (options.requireFinal && (!options.verifyOnly || !options.design)) {
     llvm::errs() << "error: --require-final requires --verify-only with --design\n";
+    return false;
+  }
+
+  // The experimental hierarchy representation is produced by a link only.
+  // Verification reads the flag from the package; final hardware is lowered
+  // from the default representation.
+  if (options.preserveHierarchy &&
+      (options.verifyOnly || (options.target && *options.target == "final"))) {
+    llvm::errs() << "error: --preserve-hierarchy cannot be combined with "
+                    "--verify-only or --target final\n";
     return false;
   }
 
@@ -498,7 +516,9 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   }
   auto program = acir::compiler::linkStructuredUnits(
       units, *options.top, emitError, options.resetSemantics.value_or("strict"),
-      overrides.getDictionary(&context), options.execution.value_or(""));
+      overrides.getDictionary(&context), options.execution.value_or(""),
+      options.preserveHierarchy ? acir::compiler::HierarchyMode::Preserve
+                                : acir::compiler::HierarchyMode::Default);
   if (mlir::failed(program))
     return mlir::failure();
   llvm::raw_string_ostream output(result);
@@ -678,10 +698,16 @@ mlir::LogicalResult runVerify(const Options &options,
         if (*owners != manifest->owners)
           return emitError() << "structured source owners do not match gfir.json";
       }
-      if (((*input)->hasAttr("gfir.execution_model") ||
-           (*input)->hasAttr("gfir.execution_selection")) &&
-          mlir::failed(acir::gfir::analyzeStructured(*input)))
+      // An execution model and the hierarchy representation both need the
+      // complete binding check; other packages keep the envelope check.
+      if ((*input)->hasAttr("gfir.execution_model") ||
+          (*input)->hasAttr("gfir.execution_selection") ||
+          (*input)->hasAttr("gfir.hierarchy")) {
+        if (mlir::failed(acir::gfir::analyzeProgram(*input)))
+          return mlir::failure();
+      } else if (mlir::failed(acir::gfir::verifyTableAnnotations(*input))) {
         return mlir::failure();
+      }
       if (options.entryOwnerOutput &&
           !writeEntryOwner(*options.entryOwnerOutput, root->getSourceOwner(),
                            root->getSymName()))
@@ -690,9 +716,9 @@ mlir::LogicalResult runVerify(const Options &options,
     }
     if (mlir::failed(mlir::verify(*input)))
       return emitError() << "artifact failed native verification";
-    if (mlir::failed(acir::ac::verifyHardwarePackage(*input)))
-      return mlir::failure();
     acir::ac::HardwareAnalysis hardware(*input);
+    if (mlir::failed(hardware.verify()))
+      return mlir::failure();
     auto logical = acir::ac::detail::resolveHardwareLogicalRootBindings(hardware);
     if (mlir::failed(logical)) return mlir::failure();
     auto root = llvm::dyn_cast_or_null<acir::ac::ModuleOp>(logical->owner);

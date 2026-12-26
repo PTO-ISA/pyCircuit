@@ -228,7 +228,7 @@ bool sameScope(const HardwareIdentityScope &a, const HardwareIdentityScope &b) {
 bool sameEndpoint(const HardwareIdentityEndpoint &a,
                   const HardwareIdentityEndpoint &b) {
   return a.value == b.value && sameScope(a.scope, b.scope) &&
-         areEquivalentHardwareTypes(a.resolvedType, b.resolvedType);
+         a.resolvedType == b.resolvedType;
 }
 LogicalResult payScope(const HardwareIdentityScope &scope,
                        SourceCheckBudget &budget, Operation *site) {
@@ -389,7 +389,7 @@ LogicalResult bindStateEndpoint(StateEndpoint &result, Operation *storage,
     auto candidate = analysis.resolveType(result.data.getType(), bound, result.update);
     auto intentWidth = analysis.getPackedWidth(result.enable.getType(), bound, result.update);
     if (failed(candidate) || failed(intentWidth)) return failure();
-    if (!areEquivalentHardwareTypes(*candidate, result.payloadType) || *intentWidth != 1)
+    if (*candidate != result.payloadType || *intentWidth != 1)
       return result.update.emitOpError() << "bound candidate and intent must match logical state payload and one bit";
     return success();
   }
@@ -1865,8 +1865,7 @@ normalizeCurrentIdentityEndpoint(HardwareIdentityEndpoint current,
     auto resolved = makeIdentityEndpoint(next, *nextScope, analysis, budget);
     if (failed(resolved))
       return failure();
-    if (!areEquivalentHardwareTypes(current.resolvedType,
-                                    resolved->resolvedType))
+    if (current.resolvedType != resolved->resolvedType)
       return site->emitOpError()
              << "hardware identity route changes resolved payload type";
     current = std::move(*resolved);
@@ -1882,7 +1881,7 @@ normalizeIdentityEndpoint(const HardwareIdentityEndpoint &endpoint,
       makeIdentityEndpoint(endpoint.value, endpoint.scope, analysis, budget);
   if (failed(checked))
     return failure();
-  if (!areEquivalentHardwareTypes(checked->resolvedType, endpoint.resolvedType))
+  if (checked->resolvedType != endpoint.resolvedType)
     return valueSite(endpoint.value)->emitOpError()
            << "stale identity endpoint resolved type";
   return normalizeCurrentIdentityEndpoint(std::move(*checked), stops, analysis,
@@ -3933,7 +3932,7 @@ private:
   }
   LogicalResult typeMatches(const HardwareIdentityEndpoint &endpoint, Type type,
                             Operation *site) {
-    if (!areEquivalentHardwareTypes(endpoint.resolvedType, type))
+    if (endpoint.resolvedType != type)
       return site->emitOpError()
              << "transaction candidate/route payload differs from actual state";
     return success();
@@ -4247,7 +4246,7 @@ private:
         failed(payScope(expected.scope, budget, site))) return failure();
     if (sameEndpoint(actual, expected)) return true;
     if (!sameScope(actual.scope, expected.scope) ||
-        !areEquivalentHardwareTypes(actual.resolvedType, expected.resolvedType))
+        actual.resolvedType != expected.resolvedType)
       return false;
     auto a = literal(actual, analysis, budget),
          e = literal(expected, analysis, budget);
@@ -6557,9 +6556,13 @@ verifyTransactionWiring(const HardwareAnalysis &analysis,
     for (Attribute raw : definition.getParameters()) {
       auto name = cast<DictionaryAttr>(raw).getAs<StringAttr>("name");
       auto found = bindings.integers.find(name.getValue());
-      if (found == bindings.integers.end() ||
-          (isa<StaticExprAttr>(found->second) &&
-           !analysis.isStaticEvaluable(found->second, bindings))) concrete = false;
+      if (found == bindings.integers.end()) {
+        concrete = false;
+      } else if (isa<StaticExprAttr>(found->second)) {
+        auto value = analysis.tryEvaluateStatic(found->second, bindings, module);
+        if (failed(value)) return failure();
+        concrete &= value->isResolved();
+      }
     }
     if (!concrete) continue;
     bool verified = false;

@@ -1,10 +1,11 @@
 // Disjoint edits compose into one candidate; a later overlapping write reads
 // that candidate before the driver commits or discards the proposal.
 // RUN: %pycircuit_opt %s --gfir-verify --mlir-print-debuginfo -o %t.gfir
-// RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.behavior.json
 // RUN: %pycircuit_opt %t.gfir --gfir-to-hwir --ac-verify-hardware -o %t.hwir
 // RUN: %pycircuit_emit %t.hwir --target cpp > %t.final.json
-// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; for mode in behavior final; do %python %inputs/unpack_bundle.py %t.$mode.json %t.$mode && %cxx -std=c++20 -pthread -I%include -I%t.$mode %inputs/structured-gfir-disjoint-writes.cpp @%t.$mode/sources.rsp "$RTLIB" -o %t.$mode.exe && %t.$mode.exe || exit; done
+// RUN: %python %inputs/unpack_bundle.py %t.final.json %t.final
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; %cxx -std=c++20 -pthread -I%include -I%t.final %inputs/structured-gfir-disjoint-writes.cpp @%t.final/sources.rsp "$RTLIB" -o %t.final.exe
+// RUN: %t.final.exe
 // RUN: %if rtl-four-state-parameter-types %{ \
 // RUN:   %pycircuit_emit %t.hwir --target verilog --format source --rtl-mode physical > %t.sv && \
 // RUN:   %iverilog -g2012 -s tb -o %t.vvp %t.sv %include/verilog/dff.v %include/verilog/dffe.v %inputs/structured-gfir-disjoint-writes.sv && \

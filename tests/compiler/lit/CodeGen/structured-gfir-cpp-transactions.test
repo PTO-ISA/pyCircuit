@@ -1,0 +1,12 @@
+// Compile both inputs from Python, verify the preserved hierarchy in fresh
+// processes, execute the split-file models, and probe the Work/Xfer boundary.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %python %inputs/structured_cpp_transactions_run.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit --cxx %cxx --runtime "$RTLIB" > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: EVENTS sibling_aliases cycles=4 records=8 status=TERMINATED
+// CHECK-NEXT: EVENTS sibling_aliases cycles=5 records=10 status=TERMINATED
+// CHECK-NEXT: PROBE sibling_aliases fire, candidates and reset
+// CHECK-NEXT: EVENTS sibling_atomic cycles=4 records=8 status=TERMINATED
+// CHECK-NEXT: EVENTS sibling_atomic cycles=5 records=10 status=TERMINATED
+// CHECK-NEXT: PROBE sibling_atomic fire, candidates and reset

@@ -36,7 +36,8 @@ FailureOr<EnumDefinitionView> validateEnumDeclaration(EnumOp declaration,
   if (!members || members.empty())
     return error() << "enum requires at least one member";
 
-  EnumDefinitionView view{width.getZExtValue(), encoding, {}};
+  EnumDefinitionView view{width.getZExtValue(), encoding, {},
+                          declaration.getOperation()};
   llvm::StringSet<> names, codes;
   for (auto [ordinal, raw] : llvm::enumerate(members)) {
     auto member = dyn_cast<DictionaryAttr>(raw);

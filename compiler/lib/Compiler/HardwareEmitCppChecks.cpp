@@ -58,25 +58,19 @@ FailureOr<Address> address(HardwareEmitContext &context, uint64_t ownerIndex) {
     if (failed(child))
       return failure();
     if (auto collection = dyn_cast<ac::CollectionOp>(step.allocation)) {
-      auto shape = context.analysis.resolveShape(collection.getShape(), scope,
+      auto shape = context.analysis.getShapeInfo(collection.getShape(), scope,
                                                  collection);
-      if (failed(shape) || shape->size() != step.coordinates.size())
+      if (failed(shape) ||
+          (*shape)->dimensions.size() != step.coordinates.size())
         return failure();
-      uint64_t count = 1, coordinate = 0;
-      for (auto [extent, index] : llvm::zip(*shape, step.coordinates)) {
-        if (index >= extent ||
-            count > std::numeric_limits<uint64_t>::max() / extent ||
-            coordinate >
-                (std::numeric_limits<uint64_t>::max() - index) / extent)
-          return collection.emitOpError() << "native check lane index overflow";
-        count *= extent;
-        coordinate = coordinate * extent + index;
-        result.suffix += "[" + std::to_string(index) + "]";
-      }
-      if (result.lane >
-          (std::numeric_limits<uint64_t>::max() - coordinate) / count)
+      constexpr uint64_t maxLane = std::numeric_limits<uint64_t>::max();
+      const uint64_t count = (*shape)->elementCount;
+      auto coordinate = (*shape)->ordinal(step.coordinates);
+      if (!coordinate || result.lane > (maxLane - *coordinate) / count)
         return collection.emitOpError() << "native check lane index overflow";
-      result.lane = result.lane * count + coordinate;
+      result.lane = result.lane * count + *coordinate;
+      for (uint64_t index : step.coordinates)
+        result.suffix += "[" + std::to_string(index) + "]";
     }
     scope = std::move(*child);
   }

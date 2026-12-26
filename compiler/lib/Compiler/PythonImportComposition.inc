@@ -6,8 +6,8 @@ LogicalResult Importer::inferModuleGraph() {
         return error() << "module input shadows a source module";
     llvm::StringMap<AstNode> nestedRules;
     llvm::StringSet<> structuralInstances;
-    for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-      auto statement = decl.node.item("body", i);
+    for (size_t i = 0; i < decl.graphSize(); ++i) {
+      auto statement = decl.graphStatement(i);
       if (statement.kind() == "FunctionDef" && hasDecorator(statement, "rule"))
         nestedRules[statement.string("name")] = statement;
       if (statement.kind() == "Assign" && statement.array("targets").size() == 1 &&
@@ -104,8 +104,8 @@ LogicalResult Importer::inferModuleGraph() {
       }
       return success();
     };
-    for (size_t i = 0; i < decl.node.array("body").size(); ++i)
-      if (failed(walk(walk, decl.node.item("body", i), false)))
+    for (size_t i = 0; i < decl.graphSize(); ++i)
+      if (failed(walk(walk, decl.graphStatement(i), false)))
         return failure();
   }
   SmallVector<unsigned> marks(modules.size(), 0);

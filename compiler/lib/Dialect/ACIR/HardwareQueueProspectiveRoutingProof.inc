@@ -150,7 +150,7 @@
       auto zero = literal(enable, scope, false);
       if (failed(enableType) || !isa<BitsType>(*enableType) || failed(width) || *width != 1 ||
           failed(payloadType) || failed(expectedType) ||
-          !areEquivalentHardwareTypes(*payloadType, *expectedType) || failed(zero) || !*zero)
+          *payloadType != *expectedType || failed(zero) || !*zero)
         return instance->emitOpError() << "unrouted child Queue push requires typed payload and known-zero actual enable";
       if (failed(allow(instance, *path, true, RouteEnable)) || failed(allow(instance, *data, true, RouteData))) return failure();
     }

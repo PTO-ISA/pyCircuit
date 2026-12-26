@@ -40,6 +40,7 @@ struct EnumDefinitionView {
   uint64_t width;
   mlir::StringAttr encoding;
   llvm::SmallVector<EnumMember> members;
+  mlir::Operation *declaration = nullptr;
 };
 
 /// Source physical prefix and final-only compiler-generated port suffix.

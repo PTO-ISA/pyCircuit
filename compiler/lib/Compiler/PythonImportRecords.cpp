@@ -1,8 +1,8 @@
 #include "PythonImportRecords.h"
+#include "pycircuit/Analysis/Common/Construction.h"
 #include "ExecutionProjection.h"
 #include "LiteralPayloadWires.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
-#include "Dialect/ACIR/HardwareGrantProof.h"
 #include "Dialect/ACIR/SourceProvenance.h"
 #include "SourceDeclarationContext.h"
 #include "SourceRuleWrites.h"
@@ -20,6 +20,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
@@ -29,14 +30,17 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <variant>
 
 using namespace mlir;
@@ -65,6 +69,33 @@ struct Port {
 };
 enum class ReturnShape { Mapping, Struct, Tuple, None };
 enum class SourceIndexAdmission { Proved, Deferred };
+// The captured AST is immutable. Inference and emission share one typed
+// statement per active construction site, independent of the trip count.
+struct StaticModuleGraph {
+  SmallVector<AstNode, 0> statements;
+  llvm::StringMap<Type> elementTypes;
+  struct Driver {
+    StringAttr name;
+    int32_t lane;
+  };
+  struct Access {
+    AstNode site;
+    Type type;
+    StringAttr name;
+    SmallVector<std::pair<StringAttr, uint64_t>> keys;
+  };
+  struct Site {
+    SmallVector<int32_t> active;
+    SmallVector<StringAttr> outputs;
+    ArrayAttr expression, targets, carry;
+    uint64_t count = 0;
+    bool integer = false;
+  };
+  llvm::DenseMap<DictionaryAttr, Site> sites;
+  llvm::DenseMap<std::pair<StringAttr, uint64_t>, Driver> drivers;
+  llvm::MapVector<DictionaryAttr, Access> accesses;
+  SmallVector<AstNode, 1> roots;
+};
 struct ModuleDecl {
   AstNode node;
   DictionaryAttr executionModel;
@@ -83,6 +114,14 @@ struct ModuleDecl {
   bool transactionEffects = false;
   size_t sourceInputCount = 0;
   ReturnShape returnShape = ReturnShape::Mapping;
+  std::optional<StaticModuleGraph> graph;
+
+  size_t graphSize() const {
+    return graph ? graph->statements.size() : node.array("body").size();
+  }
+  AstNode graphStatement(size_t i) const {
+    return graph ? graph->statements[i] : node.item("body", i);
+  }
 };
 enum class NestedRulePhase { Future, Data, Declared };
 struct NestedRuleBinding {
@@ -145,8 +184,9 @@ struct Instance {
   AstNode node;
   FlatSymbolRefAttr callee;
   Operation *declaration = nullptr;
-  SmallVector<Attribute> parameters;
-  SmallVector<Attribute> typeArguments;
+  // Views of immutable, context-owned argument arrays on explicit storage.
+  ArrayRef<Attribute> parameters;
+  ArrayRef<Attribute> typeArguments;
   SmallVector<Port> inputs, outputs;
   Operation *op = nullptr;
   bool bound = false;
@@ -383,8 +423,6 @@ std::string moduleName(DictionaryAttr owner) {
   return result;
 }
 
-#include "PythonImportGrantProof.inc"
-
 struct LoopAdmissionSummary {
   uint64_t nodes = 0;
 };
@@ -498,6 +536,18 @@ private:
                llvm::StringMap<Instance *> &instances,
                llvm::StringMap<SmallVector<Value>> *captures = nullptr);
   LogicalResult scanModules();
+  class StaticGraphBuilder;
+  Value indexedValue(OpBuilder &at, Location loc, Type type, StringRef kind,
+                     ValueRange inputs, ArrayRef<int32_t> sources,
+                     ArrayRef<int32_t> indices, ArrayAttr data = {}) {
+    return createOp(at, loc, "ac.static.get", inputs, {type},
+                    {at.getNamedAttr("kind", at.getStringAttr(kind)),
+                     at.getNamedAttr("indices", at.getDenseI32ArrayAttr(indices)),
+                     at.getNamedAttr("sources", at.getDenseI32ArrayAttr(sources)),
+                     at.getNamedAttr("values", data ? data : at.getArrayAttr({}))})
+        ->getResult(0);
+  }
+  LogicalResult prepareStaticGraphs();
   LogicalResult scanSourceCallables();
   LogicalResult scanStaticInstanceReferences();
   llvm::StringMap<llvm::StringMap<StaticInstanceReference>> staticInstanceReferences;
@@ -607,7 +657,7 @@ private:
                        FlatSymbolRefAttr symbol,
                        llvm::StringMap<Value> &values,
                        llvm::StringMap<Instance *> &instances);
-  llvm::StringMap<unsigned> sourceNameWrites(const AstNode &module) const;
+  llvm::StringMap<unsigned> sourceNameWrites(const ModuleDecl &module) const;
   LogicalResult readReturnContract(ModuleDecl &result, const AstNode &returns,
                                    llvm::StringSet<> &seen,
                                    bool allowScalar = false);
@@ -770,7 +820,8 @@ private:
                            BranchEnvironment &environment,
                            llvm::StringSet<> &owners, AstNode &returned,
                            size_t begin = 0,
-                           size_t end = std::numeric_limits<size_t>::max());
+                           size_t end = std::numeric_limits<size_t>::max(),
+                           const ModuleDecl *graph = nullptr);
   LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
                                       FlatSymbolRefAttr symbol,
                                       BranchEnvironment &environment);
@@ -819,7 +870,8 @@ private:
   FailureOr<ac::StaticExprAttr> staticExpr(const AstNode &node,
                                            FlatSymbolRefAttr owner,
                                            const llvm::StringMap<Value> *locals = nullptr,
-                                           bool recordSource = true);
+                                           bool recordSource = true,
+                                           bool sliceEndpoint = false);
   FailureOr<SliceShape> resolveSlice(const AstNode &slice, Type base,
                                      FlatSymbolRefAttr owner);
   bool concatCall(const AstNode &node) const;
@@ -861,20 +913,15 @@ private:
   FailureOr<DictionaryAttr> moduleSignatureAttrs(const ModuleDecl &target);
   FailureOr<SmallVector<AstNode>> moduleActuals(DictionaryAttr signature,
                                                 const AstNode &call);
-  FailureOr<SmallVector<Attribute>> bindParameters(DictionaryAttr calleeAttrs,
-                                                 const AstNode &call,
-                                                 FlatSymbolRefAttr parent,
-                                                 bool directCall = false);
-  FailureOr<SmallVector<Attribute>>
-  bindTypeArguments(DictionaryAttr calleeAttrs, const AstNode &call,
-                    FlatSymbolRefAttr parent);
-  FailureOr<Type> substitute(Type type, DictionaryAttr calleeAttrs,
-                            ArrayRef<Attribute> actuals,
-                            ArrayRef<Attribute> typeActuals);
-  Attribute substituteParameterAttribute(Attribute value,
-                                         DictionaryAttr calleeAttrs,
-                                         ArrayRef<Attribute> actuals,
-                                         ArrayRef<Attribute> typeActuals);
+  FailureOr<ac::HardwareBindings>
+  bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
+                 FlatSymbolRefAttr parent, bool directCall = false);
+  FailureOr<ac::HardwareBindings>
+  bindSourceArguments(DictionaryAttr attrs, analysis::ParameterArguments actuals);
+  FailureOr<Type> substitute(Type type, StringAttr owner,
+                             const ac::HardwareBindings &bindings);
+  Attribute substituteParameterAttribute(Attribute value, StringAttr owner,
+                                         const ac::HardwareBindings &bindings);
   FailureOr<Value>
   expression(const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
              llvm::StringMap<Value> &values,
@@ -965,7 +1012,6 @@ private:
   llvm::StringMap<CapturedEnumSyntax> enums;
   llvm::StringMap<ArrayAttr> structFields;
   llvm::StringMap<SmallVector<AstNode>> structDefaults;
-  std::unique_ptr<OwnerEnableProof> grantProof;
   TableQueryBudget queryBudget;
   // Nominal declarations are frozen before body emission. Successful
   // admissions belong to the exact source type and actual lexical Module.
@@ -1003,6 +1049,19 @@ private:
 
 ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 
+// Only a symbolic Bits width can defer a check until specialization.
+// Keep literal widths on the fast path and propagate invalid expressions.
+FailureOr<bool>
+hasSymbolicBitsWidth(const ac::HardwareAnalysis &analysis, ac::BitsType bits,
+                     Operation *site, const ac::HardwareBindings &bindings = {}) {
+  if (!bits || bits.getLiteralWidth())
+    return false;
+  auto width = analysis.tryEvaluateStatic(bits.getWidth(), bindings, site);
+  if (failed(width))
+    return failure();
+  return !width->isResolved();
+}
+
 #include "PythonImportAggregates.inc"
 #include "PythonImportAssignments.inc"
 #include "PythonImportBehavior.inc"
@@ -1013,6 +1072,7 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportQueues.inc"
 #include "PythonImportValueHelpers.inc"
 #include "PythonImportSourceCalls.inc"
+#include "PythonImportStaticGraph.inc"
 #include "PythonImportTransactions.inc"
 #include "StructuredSourceModule.inc"
 #include "StructuredSourceStatements.inc"
@@ -1084,10 +1144,10 @@ void Importer::remember(Value value, std::optional<ac::detail::ValueKind> kind,
       site = argument.getOwner()->getParentOp();
     ac::HardwareAnalysis analysis(*body);
     auto integer = bits ? bits.getLiteralWidth() : ac::MathIntAttr();
-    if (bits && !integer && analysis.isStaticEvaluable(bits.getWidth(), {})) {
-      auto width = analysis.evaluateStatic(bits.getWidth(), {}, site);
+    if (bits && !integer) {
+      auto width = analysis.tryEvaluateStatic(bits.getWidth(), {}, site);
       if (succeeded(width))
-        integer = dyn_cast<ac::MathIntAttr>(*width);
+        integer = dyn_cast<ac::MathIntAttr>(width->value);
     }
     if (integer) {
       llvm::APSInt amount(integer.getCanonicalValue());
@@ -1115,7 +1175,7 @@ Value Importer::captureValue(Block *block, Value original, Location location) {
 }
 FailureOr<bool> Importer::equivalentBoundaryTypes(Type actual, Type declared,
                                                   Operation *site) {
-  if (ac::areEquivalentHardwareTypes(actual, declared))
+  if (actual == declared)
     return true;
   ac::HardwareAnalysis analysis(*body);
   auto resolvedActual = analysis.resolveType(actual, {}, site);
@@ -1124,7 +1184,7 @@ FailureOr<bool> Importer::equivalentBoundaryTypes(Type actual, Type declared,
   auto resolvedDeclared = analysis.resolveType(declared, {}, site);
   if (failed(resolvedDeclared))
     return failure();
-  return ac::areEquivalentHardwareTypes(*resolvedActual, *resolvedDeclared);
+  return *resolvedActual == *resolvedDeclared;
 }
 Value Importer::boundaryBitsIdentity(Value value, Type target,
                                      const AstNode &node, OpBuilder &at,
@@ -2209,13 +2269,14 @@ LogicalResult Importer::stageEnums() {
       if (failed(expression))
         return failure();
       ac::HardwareAnalysis analysis(*body);
-      if (!analysis.isStaticEvaluable(*expression, {}))
-        return error()
-               << "enum width and codes require closed Integer expressions";
-      auto raw = analysis.evaluateStatic(*expression, {}, body->getOperation());
+      auto raw =
+          analysis.tryEvaluateStatic(*expression, {}, body->getOperation());
       if (failed(raw))
         return failure();
-      auto result = dyn_cast<ac::MathIntAttr>(*raw);
+      if (!raw->isResolved())
+        return error()
+               << "enum width and codes require closed Integer expressions";
+      auto result = dyn_cast<ac::MathIntAttr>(raw->value);
       if (!result)
         return error() << "enum width and codes require mathematical Integer, "
                           "never Boolean";
@@ -2269,7 +2330,13 @@ LogicalResult Importer::stageEnums() {
 
 FailureOr<ac::StaticExprAttr>
 Importer::staticExpr(const AstNode &node, FlatSymbolRefAttr ownerSymbol,
-                     const llvm::StringMap<Value> *locals, bool recordSource) {
+                     const llvm::StringMap<Value> *locals, bool recordSource,
+                     bool sliceEndpoint) {
+  // The representative maximum is for type inference only. A shared
+  // hardware template cannot silently specialize all lanes to that value.
+  if (!sliceEndpoint && node && node.value.get("construction_values"))
+    return mlir::emitError(node.location(b.getContext(), source.path))
+           << "static construction requires a uniform hardware parameter";
   auto wrap = [&](StringRef kind, ArrayRef<NamedAttribute> payload) {
     SmallVector<NamedAttribute> fields{
         b.getNamedAttr("kind", b.getStringAttr(kind))};
@@ -2373,12 +2440,12 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     if (failed(width))
       return failure();
     ac::HardwareAnalysis analysis(*body);
-    if (analysis.isStaticEvaluable(*width, {})) {
-      auto evaluated =
-          analysis.evaluateStatic(*width, {}, body->getOperation());
-      if (failed(evaluated))
-        return failure();
-      auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+    auto evaluated =
+        analysis.tryEvaluateStatic(*width, {}, body->getOperation());
+    if (failed(evaluated))
+      return failure();
+    if (evaluated->isResolved()) {
+      auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value);
       if (!integer)
         return error() << "bits width must be a static Integer";
       return Type(ac::BitsType::get(b.getContext(), integer));
@@ -2441,14 +2508,14 @@ FailureOr<Type> Importer::portType(const AstNode &node,
   if (failed(expression))
     return failure();
   ac::HardwareAnalysis analysis(*body);
-  if (!analysis.isStaticEvaluable(*expression, {}))
-    return error() << "integer port range requires a closed power-of-two bound "
-                      "or symbolic 1 << WIDTH";
   auto evaluated =
-      analysis.evaluateStatic(*expression, {}, body->getOperation());
+      analysis.tryEvaluateStatic(*expression, {}, body->getOperation());
   if (failed(evaluated))
     return failure();
-  auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+  if (!evaluated->isResolved())
+    return error() << "integer port range requires a closed power-of-two bound "
+                      "or symbolic 1 << WIDTH";
+  auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value);
   if (!integer)
     return error()
            << "integer port range bound must be an Integer, not Boolean";
@@ -2863,98 +2930,68 @@ Importer::moduleSignatureAttrs(const ModuleDecl &target) {
   return b.getDictionaryAttr(attrs);
 }
 
-FailureOr<SmallVector<Attribute>>
-Importer::bindParameters(DictionaryAttr calleeAttrs, const AstNode &call,
+FailureOr<ac::HardwareBindings>
+Importer::bindParameters(DictionaryAttr attrs, const AstNode &call,
                          FlatSymbolRefAttr parent, bool directCall) {
-  ArrayAttr formals = calleeAttrs.getAs<ArrayAttr>("parameters");
-  SmallVector<std::optional<Attribute>> values(formals.size());
   if (!directCall && !call.array("args").empty())
     return error() << "instance parameters are keyword-only";
+
+  auto formals = analysis::ParameterList::declarations(attrs);
+  NamedAttrList arguments;
   for (size_t i = 0; i < call.array("keywords").size(); ++i) {
     AstNode kw = call.item("keywords", i);
     auto name = dyn_cast_or_null<StringAttr>(kw.get("arg"));
-    auto typeFormals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-    if (name && typeFormals && llvm::is_contained(typeFormals, name))
+    if (!name)
+      return error() << "unknown or repeated instance parameter";
+    if (formals.types && llvm::is_contained(formals.types, name)) {
+      if (arguments.get(name))
+        return error() << "repeated instance type argument";
+      auto type = portType(kw.child("value"), parent);
+      if (failed(type))
+        return failure();
+      arguments.append(name, TypeAttr::get(*type));
       continue;
-    if (directCall && name) {
-      auto references = calleeAttrs.getAs<ArrayAttr>("ac.reference_parameters");
-      if (references && llvm::any_of(references, [&](Attribute raw) {
-            return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
-          })) continue;
-      auto hardware = calleeAttrs.getAs<ArrayAttr>("ac.parameters");
-      if (hardware && llvm::any_of(hardware, [&](Attribute raw) {
-            return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
-          }))
-        continue;
     }
-    size_t ordinal = formals.size();
-    for (size_t j = 0; name && j < formals.size(); ++j)
-      if (cast<DictionaryAttr>(formals[j])
-              .getAs<StringAttr>("name")
-              .getValue() == name.getValue())
-        ordinal = j;
-    if (ordinal == formals.size() || values[ordinal])
+
+    auto declares = [&](ArrayAttr parameters) {
+      return parameters && llvm::any_of(parameters, [&](Attribute raw) {
+        return cast<DictionaryAttr>(raw).getAs<StringAttr>("name") == name;
+      });
+    };
+    if (directCall &&
+        (declares(attrs.getAs<ArrayAttr>("ac.reference_parameters")) ||
+         declares(attrs.getAs<ArrayAttr>("ac.parameters"))))
+      continue;
+    if (!declares(formals.integers) || arguments.get(name))
       return error() << "unknown or repeated instance parameter";
     auto value = staticExpr(kw.child("value"), parent,
                             /*locals=*/nullptr, /*recordSource=*/false);
     if (failed(value))
       return failure();
-    values[ordinal] = *value;
+    arguments.append(name, *value);
   }
-  SmallVector<Attribute> result;
-  for (size_t i = 0; i < formals.size(); ++i) {
-    if (values[i])
-      result.push_back(*values[i]);
-    else {
-      auto value =
-          cast<DictionaryAttr>(formals[i]).getAs<ac::StaticExprAttr>("default");
-      if (!value)
-        return error() << "missing required instance parameter";
-      // Defaults belong to the provider. Substitute earlier parameter actuals
-      // here before the completed list is used as caller-scoped instance args.
-      result.push_back(substituteParameterAttribute(value, calleeAttrs, result,
-                                                     {}));
-    }
-  }
-  return result;
+  return bindSourceArguments(attrs, arguments.getDictionary(b.getContext()));
 }
 
-FailureOr<SmallVector<Attribute>>
-Importer::bindTypeArguments(DictionaryAttr calleeAttrs, const AstNode &call,
-                            FlatSymbolRefAttr parent) {
-  auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-  if (!formals)
-    return error() << "callee has no type parameter declaration";
-  SmallVector<Attribute> values(formals.size());
-  for (size_t i = 0; i < call.array("keywords").size(); ++i) {
-    AstNode keyword = call.item("keywords", i);
-    auto name = dyn_cast_or_null<StringAttr>(keyword.get("arg"));
-    for (size_t j = 0; name && j < formals.size(); ++j) {
-      if (formals[j] != name)
-        continue;
-      if (values[j])
-        return error() << "repeated instance type argument";
-      auto type = portType(keyword.child("value"), parent);
-      if (failed(type))
-        return failure();
-      values[j] = TypeAttr::get(*type);
-    }
-  }
-  for (Attribute value : values)
-    if (!value)
-      return error() << "missing required instance type argument";
-  return values;
+FailureOr<ac::HardwareBindings>
+Importer::bindSourceArguments(DictionaryAttr attrs,
+                              analysis::ParameterArguments actuals) {
+  // Explicit expressions already refer to the caller. Rewrite only defaults
+  // in the provider's scope, retaining symbol references in the source unit.
+  auto owner = attrs.getAs<StringAttr>("sym_name");
+  auto bindInteger = [&](analysis::IntegerArgument arg) -> FailureOr<Attribute> {
+    if (!arg.fromDefault)
+      return arg.value;
+    return substituteParameterAttribute(arg.value, owner, arg.scope);
+  };
+  return analysis::bindParameters(
+      /*owner=*/nullptr, analysis::ParameterList::declarations(attrs), actuals,
+      /*parent=*/nullptr, error, bindInteger, /*resolveType=*/{},
+      {.missingInteger = "missing required instance parameter"});
 }
 
 Attribute Importer::substituteParameterAttribute(
-    Attribute value, DictionaryAttr calleeAttrs, ArrayRef<Attribute> actuals,
-    ArrayRef<Attribute> typeActuals) {
-  ArrayAttr formals = calleeAttrs.getAs<ArrayAttr>("parameters");
-  llvm::StringMap<ac::StaticExprAttr> replacements;
-  for (size_t i = 0; i < actuals.size(); ++i)
-    replacements[cast<DictionaryAttr>(formals[i])
-                     .getAs<StringAttr>("name")
-                     .getValue()] = cast<ac::StaticExprAttr>(actuals[i]);
+    Attribute value, StringAttr owner, const ac::HardwareBindings &bindings) {
   auto rewrite = [&](auto &&self, Attribute value) -> Attribute {
     if (auto expression = dyn_cast<ac::StaticExprAttr>(value)) {
       DictionaryAttr tree = expression.getTree();
@@ -2963,13 +3000,11 @@ Attribute Importer::substituteParameterAttribute(
       if (kind && kind.getValue() == "reference" && ref &&
           ref.getAs<StringAttr>("kind") &&
           ref.getAs<StringAttr>("kind").getValue() == "parameter" &&
-          ref.getAs<FlatSymbolRefAttr>("owner") &&
-          calleeAttrs.getAs<StringAttr>("sym_name") &&
-          ref.getAs<FlatSymbolRefAttr>("owner").getValue() ==
-              calleeAttrs.getAs<StringAttr>("sym_name").getValue()) {
+          owner && ref.getAs<FlatSymbolRefAttr>("owner") &&
+          ref.getAs<FlatSymbolRefAttr>("owner").getValue() == owner.getValue()) {
         auto found =
-            replacements.find(ref.getAs<StringAttr>("name").getValue());
-        if (found != replacements.end())
+            bindings.integers.find(ref.getAs<StringAttr>("name").getValue());
+        if (found != bindings.integers.end())
           return found->second;
       }
       SmallVector<NamedAttribute> fields;
@@ -2981,10 +3016,9 @@ Attribute Importer::substituteParameterAttribute(
     }
     if (auto typeAttr = dyn_cast<TypeAttr>(value)) {
       if (auto parameter = dyn_cast<ac::TypeParamType>(typeAttr.getValue())) {
-        auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-        for (auto [index, formal] : llvm::enumerate(formals))
-          if (formal == parameter.getName() && index < typeActuals.size())
-            return typeActuals[index];
+        auto found = bindings.types.find(parameter.getName().getValue());
+        if (found != bindings.types.end())
+          return TypeAttr::get(found->second);
       }
       return value;
     }
@@ -3006,14 +3040,13 @@ Attribute Importer::substituteParameterAttribute(
   return rewrite(rewrite, value);
 }
 
-FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
-                                   ArrayRef<Attribute> actuals,
-                                   ArrayRef<Attribute> typeActuals) {
+FailureOr<Type> Importer::substitute(Type type, StringAttr owner,
+                                     const ac::HardwareBindings &bindings) {
   if (auto signature = dyn_cast<FunctionType>(type)) {
     SmallVector<Type> specialized(signature.getInputs());
     llvm::append_range(specialized, signature.getResults());
     for (Type &entry : specialized) {
-      auto bound = substitute(entry, calleeAttrs, actuals, typeActuals);
+      auto bound = substitute(entry, owner, bindings);
       if (failed(bound))
         return failure();
       entry = *bound;
@@ -3024,17 +3057,17 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
                                   types.drop_front(inputCount)));
   }
   if (auto parameter = dyn_cast<ac::TypeParamType>(type)) {
-    auto formals = calleeAttrs.getAs<ArrayAttr>("type_parameters");
-    for (auto [index, formal] : llvm::enumerate(formals))
-      if (formal == parameter.getName() && index < typeActuals.size())
-        return cast<TypeAttr>(typeActuals[index]).getValue();
+    auto found = bindings.types.find(parameter.getName().getValue());
+    if (found != bindings.types.end())
+      return found->second;
     return error() << "unbound instance type parameter";
   }
   if (auto table = dyn_cast<ac::TableType>(type)) {
-    auto element = substitute(table.getElementType(), calleeAttrs, actuals, typeActuals);
-    if (failed(element)) return failure();
-    auto shape = cast<ArrayAttr>(substituteParameterAttribute(
-        table.getShape(), calleeAttrs, actuals, typeActuals));
+    auto element = substitute(table.getElementType(), owner, bindings);
+    if (failed(element))
+      return failure();
+    auto shape = cast<ArrayAttr>(
+        substituteParameterAttribute(table.getShape(), owner, bindings));
     return Type(ac::TableType::get(b.getContext(), shape, *element));
   }
   auto bits = dyn_cast<ac::BitsType>(type);
@@ -3042,15 +3075,16 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
     return type;
   auto bound = ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
-                          bits.getWidth(), calleeAttrs, actuals, typeActuals)));
+                          bits.getWidth(), owner, bindings)));
   if (auto literal = bound.getLiteralWidth())
     return Type(ac::BitsType::get(b.getContext(), literal));
   ac::HardwareAnalysis analysis(*body);
-  if (analysis.isStaticEvaluable(bound.getWidth(), {})) {
-    auto width = analysis.evaluateStatic(bound.getWidth(), {}, body->getOperation());
-    if (failed(width))
-      return failure();
-    auto integer = dyn_cast<ac::MathIntAttr>(*width);
+  auto width =
+      analysis.tryEvaluateStatic(bound.getWidth(), {}, body->getOperation());
+  if (failed(width))
+    return failure();
+  if (width->isResolved()) {
+    auto integer = dyn_cast<ac::MathIntAttr>(width->value);
     if (!integer)
       return error() << "specialized Bits width requires a static Integer";
     return Type(ac::BitsType::get(b.getContext(), integer));
@@ -3333,13 +3367,11 @@ FailureOr<Value> Importer::expression(
     if (failed(expression))
       return std::nullopt;
     ac::HardwareAnalysis analysis(*body);
-    if (!analysis.isStaticEvaluable(*expression, {}))
-      return std::nullopt;
-    auto value = analysis.evaluateStatic(*expression, {},
-                                         at.getInsertionBlock()->getParentOp());
+    auto value = analysis.tryEvaluateStatic(
+        *expression, {}, at.getInsertionBlock()->getParentOp());
     if (failed(value))
       return std::nullopt;
-    auto integer = dyn_cast<ac::MathIntAttr>(*value);
+    auto integer = dyn_cast<ac::MathIntAttr>(value->value);
     return integer ? std::optional<llvm::APSInt>(
                          llvm::APSInt(integer.getCanonicalValue()))
                    : std::nullopt;
@@ -3351,10 +3383,8 @@ FailureOr<Value> Importer::expression(
         info.interval->lower.isNegative())
       return false;
     ac::HardwareAnalysis analysis(*body);
-    if (!analysis.isStaticEvaluable(constant.getValue(), {}))
-      return false;
-    auto result = analysis.evaluateStatic(constant.getValue(), {}, constant);
-    auto integer = succeeded(result) ? dyn_cast<ac::MathIntAttr>(*result)
+    auto result = analysis.tryEvaluateStatic(constant.getValue(), {}, constant);
+    auto integer = succeeded(result) ? dyn_cast<ac::MathIntAttr>(result->value)
                                      : ac::MathIntAttr();
     return integer && !llvm::APSInt(integer.getCanonicalValue()).isNegative();
   };
@@ -3399,33 +3429,28 @@ FailureOr<Value> Importer::expression(
       if (failed(lowered))
         return failure();
       expression = *lowered;
-      if (analysis.isStaticEvaluable(expression, {})) {
-        auto evaluated = analysis.evaluateStatic(
-            expression, {}, at.getInsertionBlock()->getParentOp());
-        if (failed(evaluated))
-          return failure();
-        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
-          known = llvm::APSInt(integer.getCanonicalValue());
-      }
+      auto evaluated = analysis.tryEvaluateStatic(
+          expression, {}, at.getInsertionBlock()->getParentOp());
+      if (failed(evaluated))
+        return failure();
+      if (auto integer = dyn_cast<ac::MathIntAttr>(evaluated->value))
+        known = llvm::APSInt(integer.getCanonicalValue());
     }
     Type type;
     if (expected && !known)
       type = *expected;
     if (expected && known && !known->isNegative()) {
       auto hint = cast<ac::BitsType>(*expected);
-      auto width = hint.getLiteralWidth();
-      if (!width && !analysis.isStaticEvaluable(hint.getWidth(), {})) {
+      auto resolved = analysis.tryEvaluateStatic(
+          hint.getWidthSpec(), {}, at.getInsertionBlock()->getParentOp());
+      if (failed(resolved))
+        return failure();
+      if (!resolved->isResolved()) {
         // An unresolved parameter remains contextual; its default is not a
         // proof for all bindings. Mathematical consumers require later proof.
         type = *expected;
       } else {
-        if (!width) {
-          auto resolved = analysis.evaluateStatic(
-              hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
-          if (failed(resolved))
-            return failure();
-          width = dyn_cast<ac::MathIntAttr>(*resolved);
-        }
+        auto width = dyn_cast<ac::MathIntAttr>(resolved->value);
         if (!width)
           return error() << "integer literal hint requires an integer width";
         llvm::APSInt amount(width.getCanonicalValue());
@@ -3460,6 +3485,18 @@ FailureOr<Value> Importer::expression(
           ac::MathIntAttr::get(at.getContext(), encoded), node, ownerSymbol);
     } else if (known) {
       payload = ac::MathIntAttr::get(at.getContext(), *known);
+    }
+    if (auto lanes = node.value.getAs<ArrayAttr>("construction_values")) {
+      Value value = indexedValue(at, node.location(b.getContext(), source.path),
+                                 type, "literal", {}, {}, {}, lanes);
+      auto hi = llvm::APSInt(cast<ac::MathIntAttr>(payload).getCanonicalValue());
+      if (hi.isNegative())
+        return error() << "negative construction literal requires a fixed unsigned representation";
+      auto upper = hi.zext(hi.getBitWidth() + 2);
+      ++upper;
+      remember(value, ValueKind::Integer, IntegerInterval{
+          llvm::APSInt::getUnsigned(0), llvm::APSInt(upper, false)});
+      return value;
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
@@ -5169,7 +5206,7 @@ LogicalResult Importer::prepare() {
   }
   if (failed(scanModules()) || failed(scanStaticInstanceReferences()) ||
       failed(prepareMemoryBindings()) ||
-      failed(inferModuleGraph()))
+      failed(prepareStaticGraphs()) || failed(inferModuleGraph()))
     return failure();
   ac::HardwareAnalysis declarationAnalysis(*body);
   for (auto &item : structs)
@@ -5213,8 +5250,6 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
-  grantProof =
-      std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)
     if (failed(emitModule(decl)))
       return failure();

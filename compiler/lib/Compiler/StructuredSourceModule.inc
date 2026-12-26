@@ -135,6 +135,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         fixedValues.insert(value);
     }
   }
+  // Declare all array reads before lowering pins. Producers can be later
+  // statements or another iteration of the same syntactic construction site.
+  if (decl.graph)
+    for (const auto &[key, read] : decl.graph->accesses) {
+      auto value = indexedValue(at, read.site.location(b.getContext(), source.path),
+                                read.type, "select", {}, {}, {});
+      moduleValues[read.name.getValue()] = value;
+      if (isa<ac::BitsType>(read.type))
+        fixedValues.insert(value);
+    }
   llvm::StringMap<StateOwner> states;
   llvm::StringMap<Value> stateHandles;
   llvm::StringMap<Instance *> instances;
@@ -167,11 +177,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (ac::areEquivalentHardwareTypes(actual, expected))
           return boundaryBitsIdentity(value, type, node, builder, decl.symbol);
         ac::HardwareAnalysis analysis(*body);
-        auto unbound = [&](ac::BitsType bits) {
-          return !bits.getLiteralWidth() &&
-                 !analysis.isStaticEvaluable(bits.getWidth(), {});
-        };
-        if (unbound(actual) || unbound(expected)) {
+        for (auto bits : {actual, expected}) {
+          auto symbolic = hasSymbolicBitsWidth(
+              analysis, bits, builder.getInsertionBlock()->getParentOp());
+          if (failed(symbolic))
+            return failure();
+          if (!*symbolic)
+            continue;
           // A parameterized value must match the declared Bits width at each
           // actual binding. Lower the identity only after checking that width.
           Value boundary = boundaryBitsIdentity(value, type, node, builder,
@@ -289,13 +301,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
         Value source = extract.getInput();
         if (source.getType() != value.getType() ||
-            !isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp()) ||
-            !analysis.isStaticEvaluable(extract.getLow(), {}))
+            !isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp()))
           return value;
-        auto low = analysis.evaluateStatic(extract.getLow(), {}, extract);
+        auto low = analysis.tryEvaluateStatic(extract.getLow(), {}, extract);
         if (failed(low))
           return failure();
-        auto integer = dyn_cast<ac::MathIntAttr>(*low);
+        auto integer = dyn_cast<ac::MathIntAttr>(low->value);
         if (!integer ||
             !llvm::APSInt(integer.getCanonicalValue()).isZero())
           return value;
@@ -377,7 +388,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // states, a local may be rebound by a later module call result; the graph
   // keeps both SSA values.
   llvm::StringSet<> moduleLocals;
+  auto elementType = [&](const AstNode &target) -> Type {
+    return decl.graph ? decl.graph->elementTypes.lookup(target.string("id")) : Type();
+  };
   auto bindModuleValue = [&](const AstNode &target, Value value) -> LogicalResult {
+    if (Type expected = elementType(target)) {
+      auto typed = exactType(value, expected, target, at);
+      if (failed(typed))
+        return failure();
+      value = *typed;
+    }
     StringRef name = target.string("id");
     bool isHandle = isa<ac::ModuleRefType>(value.getType());
     if (isHandle && moduleValues.contains(name))
@@ -418,23 +438,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (declaredNames.contains(name) || moduleValues.contains(name))
       return error() << "explicit storage requires a fresh instance name";
     DictionaryAttr attrs = callee->getAttrDictionary();
-    auto parameters = bindParameters(attrs, call, decl.symbol);
-    auto typeArguments = bindTypeArguments(attrs, call, decl.symbol);
-    if (failed(parameters) || failed(typeArguments))
+    auto bindings = bindParameters(attrs, call, decl.symbol);
+    if (failed(bindings))
       return failure();
+    auto actuals = analysis::orderedParameters(
+        b.getContext(), analysis::ParameterList::declarations(attrs), *bindings);
     const bool memory = ac::detail::isExplicitMemoryImport(callee);
-    if (typeArguments->size() != 1)
+    if (actuals.types.size() != 1)
       return error() << "explicit storage requires one payload type argument";
 
     auto instance = std::make_unique<Instance>();
     instance->name = name.str();
     instance->node = statement;
     instance->callee = FlatSymbolRefAttr::get(callee.getSymNameAttr());
-    instance->parameters = std::move(*parameters);
-    instance->typeArguments = std::move(*typeArguments);
+    instance->parameters = actuals.integers.getValue();
+    instance->typeArguments = actuals.types.getValue();
     auto annotatePort = [&](StringRef portName, Type formal) -> FailureOr<Port> {
-      auto type = substitute(formal, attrs, instance->parameters,
-                             instance->typeArguments);
+      auto type = substitute(formal, callee.getSymNameAttr(), *bindings);
       if (failed(type))
         return failure();
       if (!isa<ac::TypeParamType>(formal)) {
@@ -481,11 +501,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<NamedAttribute> opAttrs{
         at.getNamedAttr("instance_name", at.getStringAttr(name)),
         at.getNamedAttr("callee", instance->callee),
-        at.getNamedAttr("type_arguments", at.getArrayAttr(instance->typeArguments)),
+        at.getNamedAttr("type_arguments", actuals.types),
         at.getNamedAttr("occurrence", sourceOccurrence(at, decl.symbol, statement))};
     if (memory)
-      opAttrs.push_back(at.getNamedAttr("parameters",
-                                       at.getArrayAttr(instance->parameters)));
+      opAttrs.push_back(at.getNamedAttr("parameters", actuals.integers));
     instance->op = createOp(
         at, statement.location(b.getContext(), source.path),
         memory ? "ac.source.memory.explicit" : "ac.source.register", {}, resultTypes, opAttrs);
@@ -566,10 +585,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // immutable result names and participates in the same graph wiring.
   std::optional<llvm::StringMap<unsigned>> graphWrites;
   llvm::StringSet<> graphResultNames;
-  llvm::StringMap<AstNode> graphModuleResults;
+  llvm::StringMap<size_t> graphModuleResults;
   llvm::StringSet<> explicitPinNames;
-  for (size_t index = 0; index < decl.node.array("body").size(); ++index) {
-    auto statement = decl.node.item("body", index);
+  for (size_t index = 0; index < decl.graphSize(); ++index) {
+    auto statement = decl.graphStatement(index);
     if (statement.kind() == "Expr") {
       auto call = statement.child("value");
       auto receiver = call.child("func");
@@ -590,7 +609,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         StringRef name = leaf.string("id");
         graphResultNames.insert(name);
         if (moduleCall(rhs))
-          graphModuleResults.try_emplace(name, statement);
+          graphModuleResults.try_emplace(name, index);
       }
       return success();
     };
@@ -685,7 +704,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (!value && !instance && directNames.contains(name) &&
           graphResultNames.contains(name)) {
         if (!graphWrites)
-          graphWrites.emplace(sourceNameWrites(decl.node));
+          graphWrites.emplace(sourceNameWrites(decl));
         if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
           return mlir::emitError(call.location(b.getContext(), source.path))
                  << "ambiguous forward graph result '" << name << "'";
@@ -796,7 +815,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
     bool explicitPins = !bindingName.empty() && explicitPinNames.contains(bindingName);
-    SmallVector<Attribute> integerActuals;
+    ArrayAttr integerActuals;
     auto actuals = [&]() -> FailureOr<SmallVector<AstNode>> {
       if (!parameterFormals || parameterFormals.empty()) {
         if (explicitPins) {
@@ -823,9 +842,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                   /*directCall=*/!explicitPins);
       if (failed(bound))
         return failure();
-      integerActuals = std::move(*bound);
-
-      auto specialized = substitute(signature, callSignature, integerActuals, {});
+      integerActuals = analysis::orderedParameters(
+          b.getContext(), {parameterFormals, {}}, *bound).integers;
+      auto specialized = substitute(
+          signature, callSignature.getAs<StringAttr>("sym_name"), *bound);
       if (failed(specialized))
         return failure();
       signature = cast<FunctionType>(*specialized);
@@ -861,9 +881,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<NamedAttribute> instanceAttrs{
         at.getNamedAttr("sym_name", at.getStringAttr(name)),
         at.getNamedAttr("callee", binding->symbol)};
-    if (!integerActuals.empty())
-      instanceAttrs.push_back(at.getNamedAttr("integer_actuals",
-                                             at.getArrayAttr(integerActuals)));
+    if (integerActuals && !integerActuals.empty())
+      instanceAttrs.push_back(at.getNamedAttr("integer_actuals", integerActuals));
     Operation *instance = createOp(
         at, location, "ac.source.instance", pins.references, {handleType},
         instanceAttrs);
@@ -969,7 +988,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<Value> results;
     size_t pending;
   };
-  llvm::DenseMap<DictionaryAttr, PredeclaredModuleCall> predeclaredModuleCalls;
+  // Each statement owns one call template, including forward declarations.
+  llvm::DenseMap<size_t, PredeclaredModuleCall> predeclaredModuleCalls;
   auto completeGraphNames = [&](ArrayRef<StringRef> names, const AstNode &site,
                                 llvm::StringMap<Value> &values)
       -> LogicalResult {
@@ -979,12 +999,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           provider == graphModuleResults.end())
         continue;
       if (!graphWrites)
-        graphWrites.emplace(sourceNameWrites(decl.node));
+        graphWrites.emplace(sourceNameWrites(decl));
       if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
         return mlir::emitError(site.location(b.getContext(), source.path))
                << "ambiguous forward graph result '" << name << "'";
 
-      const AstNode &statement = provider->second;
+      const AstNode statement = decl.graphStatement(provider->second);
       AstNode target = statement.item("targets", 0);
       AstNode call = statement.child("value");
       StringRef bindingName;
@@ -1003,7 +1023,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       } else {
         continue;
       }
-      auto existing = predeclaredModuleCalls.find(call.value);
+      auto existing = predeclaredModuleCalls.find(provider->second);
       if (existing == predeclaredModuleCalls.end()) {
         // The source site owns one allocation. Its results can have uses now,
         // but its actuals must be bound where the declaration is authored.
@@ -1013,7 +1033,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(outputs))
           return failure();
         existing = predeclaredModuleCalls
-            .try_emplace(call.value, PredeclaredModuleCall{std::move(*outputs), pending})
+            .try_emplace(provider->second, PredeclaredModuleCall{std::move(*outputs), pending})
             .first;
       }
       const auto &outputs = existing->second.results;
@@ -1034,11 +1054,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     llvm::sort(namesInOrder);
     return completeGraphNames(namesInOrder, expression, values);
   };
-  auto bindDeclaredModuleCall = [&](const AstNode &call,
+  auto bindDeclaredModuleCall = [&](size_t ordinal, const AstNode &call,
                                    llvm::StringMap<Value> &values,
                                    StringRef bindingName)
       -> FailureOr<SmallVector<Value>> {
-    auto existing = predeclaredModuleCalls.find(call.value);
+    auto existing = predeclaredModuleCalls.find(ordinal);
     if (existing == predeclaredModuleCalls.end())
       return structuredModuleCall(call, values, instances, bindingName);
     auto &pending = pendingModuleInputs[existing->second.pending];
@@ -1173,6 +1193,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("policy", at.getStringAttr(policy)),
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(segments))});
+    if (!activeSourceExpansion.empty())
+      recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<AstNode, 3> actuals;
     for (const auto &side : sides)
       if (side)
@@ -1753,8 +1775,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               if (arguments->back()) {
                 ac::HardwareAnalysis analysis(*body);
                 auto payload = dyn_cast<ac::BitsType>(element);
-                if (payload && !payload.getLiteralWidth() &&
-                    !analysis.isStaticEvaluable(payload.getWidth(), {})) {
+                auto symbolic =
+                    hasSymbolicBitsWidth(analysis, payload, allocation);
+                if (failed(symbolic))
+                  return failure();
+                if (*symbolic) {
                   auto binary = [&](StringRef mode, ac::StaticExprAttr lhs,
                                     unsigned rhs) {
                     NamedAttrList expr(literal(0, call, decl.symbol).getTree());
@@ -1961,8 +1986,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             } else {
               parameters = imported->getAttrDictionary();
             }
-            auto specialized =
-                substitute(methodType, parameters, integers.getValue(), {});
+            auto bindings = bindSourceArguments(
+                parameters, analysis::ParameterList{integers, {}});
+            if (failed(bindings))
+              return failure();
+            auto specialized = substitute(
+                methodType, parameters.getAs<StringAttr>("sym_name"), *bindings);
             if (failed(specialized))
               return failure();
             methodType = cast<FunctionType>(*specialized);
@@ -3839,7 +3868,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       auto allocation = graphModuleResults.find(child);
       if (!namedAllocations.contains(child) &&
           allocation != graphModuleResults.end() &&
-          allocation->second.item("targets", 0).kind() == "Name") {
+          decl.graphStatement(allocation->second).item("targets", 0).kind() == "Name") {
         llvm::StringMap<Value> forwardValues;
         if (failed(completeGraphNames({child}, reference.declaration,
                                       forwardValues)))
@@ -3965,6 +3994,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       protectedNames.insert(state.first());
     for (const auto &output : queueOutputs)
       protectedNames.insert(output.first());
+    // Only an unconditional whole-slot binding may drive a static wire.
+    if (decl.graph)
+      for (const auto &element : decl.graph->elementTypes)
+        protectedNames.insert(element.first());
     for (const auto &instance : instanceHandles)
       protectedNames.insert(instance.first());
     for (const auto &binding : moduleValues)
@@ -3986,8 +4019,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
   SmallVector<Value> moduleOutputs;
   bool moduleReturned = false;
-  for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
-    AstNode statement = decl.node.item("body", i);
+  // Elaborate static construction in source order.
+  for (size_t i = 0; i < decl.graphSize(); ++i) {
+    AstNode statement = decl.graphStatement(i);
     if (staticReferenceAssignments.contains(namespaceSite(statement)))
       continue;
     if (statement.kind() == "FunctionDef") {
@@ -4087,15 +4121,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failure();
         if (results->size() != targets.size())
           return error() << "template Rule results must match assignment targets";
-        for (auto [leaf, value] : llvm::zip(targets, *results)) {
-          StringRef name = leaf.string("id");
-          moduleValues[name] = value;
-          moduleLocals.insert(name);
-        }
+        for (auto [leaf, value] : llvm::zip(targets, *results))
+          if (failed(bindModuleValue(leaf, value)))
+            return failure();
         continue;
       }
       if (auto callee = explicitStorageCallee(rhs)) {
-        if (target.kind() != "Name")
+        if (target.kind() != "Name" || elementType(target))
           return error() << "explicit storage allocation requires one Name";
         if (failed(declareExplicitStorage(statement, rhs, target.string("id"),
                                           callee)))
@@ -4141,6 +4173,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(queue))
           return failure();
         if (named) {
+          if (elementType(target))
+            return error() << "ac.array holds values, not Queue handles";
           moduleValues[names->front()] = *queue;
           continue;
         }
@@ -4159,7 +4193,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         auto annotation = rhs.child("func").child("slice");
         for (auto [index, output] : llvm::enumerate(status->getResults())) {
           queueOutputs.insert((*names)[index]);
-          moduleValues[(*names)[index]] = output;
+          if (elementType(targets[index])) {
+            if (failed(bindModuleValue(targets[index], output)))
+              return failure();
+          } else {
+            moduleValues[(*names)[index]] = output;
+          }
           if (index < 2 || fixedAnnotation(annotation))
             fixedValues.insert(output);
           else
@@ -4184,10 +4223,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failed(bound) ? failure()
                                : (error() << "fixed-result producer requires "
                                             << "its Tuple of Names");
-        for (AstNode leaf : targets) {
-          moduleValues[leaf.string("id")] = values.lookup(leaf.string("id"));
-          moduleLocals.insert(leaf.string("id"));
-        }
+        for (AstNode leaf : targets)
+          if (failed(bindModuleValue(leaf, values.lookup(leaf.string("id")))))
+            return failure();
         continue;
       }
       SmallVector<Value> results;
@@ -4206,7 +4244,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                    << "tuple Module result targets must be distinct Names";
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
-        auto call = bindDeclaredModuleCall(rhs, values, bindingName);
+        auto call = bindDeclaredModuleCall(i, rhs, values, bindingName);
         if (failed(call))
           return failure();
         if (target.kind() == "Name" &&
@@ -4217,7 +4255,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       } else {
         if (failed(completeGraphExpressionValues(rhs, values)))
           return failure();
-        auto value = expression(rhs, at, decl.symbol, values, instances);
+        std::optional<Type> expected;
+        if (Type type = elementType(target))
+          expected = type;
+        auto value = expression(rhs, at, decl.symbol, values, instances, expected);
         if (failed(value))
           return failure();
         results.push_back(*value);
@@ -4396,6 +4437,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       model.set("worker", symbol);
       module->setAttr("execution_model", model.getDictionary(b.getContext()));
     }
+  }
+  if (decl.graph && !decl.graph->roots.empty()) {
+#include "StructuredConstruction.inc"
   }
   createOp(at, decl.node.location(b.getContext(), source.path), "ac.source.yield",
            moduleOutputs, {}, {});

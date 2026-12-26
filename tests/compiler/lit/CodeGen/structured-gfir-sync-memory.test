@@ -1,0 +1,25 @@
+# RUN: out=$(mktemp -d %t.XXXXXX)
+# RUN: env PYTHONPATH=%src/python PYCIRCUIT_SOURCE_COMPILER=%pycircuit_source_unit PYCIRCUIT_LINKER=%pycircuit_link PYCIRCUIT_EMITTER=%pycircuit_emit %python -m pycircuit.cli compile -c %inputs/structured_sync_memory.py --source-root %inputs --package-prefix demo -o "$out/unit"
+# RUN: unit="$out/unit/structured_sync_memory"
+# RUN: %pycircuit_link --body "$unit.acir" --header "$unit.interface.acir" --preserve-hierarchy --top demo.structured_sync_memory.Bench --output "$out/design"
+# RUN: %pycircuit_emit "$out/design/design.gfir.mlir" --input-stage gfir --target cpp > "$out/bundle.json"
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+# RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir "$out/generated" --json "$out/bundle.json" --cycles 8 > "$out/events"
+# RUN: %FileCheck %s < "$out/events"
+# RUN: %pycircuit_emit "$out/design/design.gfir.mlir" --input-stage gfir --target cpp --format source > "$out/single.cpp"
+# RUN: %python %inputs/structured_cpp_run.py --cxx %cxx --include %include --runtime "$RTLIB" --dir "$out/generated" --single "$out/single.cpp" --cycles 8 > "$out/single.events"
+# RUN: cmp "$out/events" "$out/single.events"
+# RUN: not %pycircuit_link --body "$unit.acir" --header "$unit.interface.acir" --preserve-hierarchy --top demo.structured_sync_memory.Conflict --output "$out/bad" 2>&1 | %FileCheck %s --check-prefix=CONFLICT
+
+# The independent tick Rule sees the number of commits at cycle start.
+# Only cycles 2 through 5 have all the responses needed by access.
+# CHECK:      "evaluation_epoch":"0"{{.*}}"value":"0"
+# CHECK-NEXT: "evaluation_epoch":"1"{{.*}}"value":"0"
+# CHECK-NEXT: "evaluation_epoch":"2"{{.*}}"value":"0"
+# CHECK-NEXT: "evaluation_epoch":"3"{{.*}}"value":"1"
+# CHECK-NEXT: "evaluation_epoch":"4"{{.*}}"value":"2"
+# CHECK-NEXT: "evaluation_epoch":"5"{{.*}}"value":"3"
+# CHECK-NEXT: "evaluation_epoch":"6"{{.*}}"value":"4"
+# CHECK-NEXT: "evaluation_epoch":"7"{{.*}}"value":"4"
+# CHECK-NEXT: "status":"TERMINATED"
+# CONFLICT: Memory physical port conflict

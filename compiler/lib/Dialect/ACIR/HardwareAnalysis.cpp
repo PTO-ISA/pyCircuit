@@ -1,5 +1,5 @@
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
-#include "AnalysisResolver.h"
+#include "pycircuit/Analysis/Common/ParameterBinding.h"
 #include "HardwareSourceChecks.h"
 #include "SourceCheckBudget.h"
 #include "pycircuit/Dialect/ACIR/SourceMethodAnalysis.h"
@@ -20,8 +20,7 @@ HardwareAnalysis::HardwareAnalysis(mlir::ModuleOp package) : package(package) {
       !package->getRegion(0).hasOneBlock())
     return;
   for (Operation &op : package.getBody()->getOperations()) {
-    if (auto name = op.getAttrOfType<StringAttr>("sym_name"))
-      symbols.try_emplace(name.getValue(), &op);
+    symbols.add(op);
     if (auto module = dyn_cast<ModuleOp>(op))
       definitions.push_back(module);
     if (auto record = dyn_cast<StructOp>(op))
@@ -35,12 +34,10 @@ SmallVector<StructOp> HardwareAnalysis::getStructs() const {
   return structures;
 }
 Operation *HardwareAnalysis::lookupDefinition(StringRef name) const {
-  auto found = symbols.find(name);
-  return found == symbols.end() ? nullptr : found->second;
+  return symbols.lookup(name);
 }
 StructOp HardwareAnalysis::lookupStruct(StructType type) const {
-  return dyn_cast_or_null<StructOp>(
-      lookupDefinition(type.getName().getValue()));
+  return symbols.lookup<StructOp>(type.getName().getValue());
 }
 Operation *HardwareAnalysis::resolveCallee(InstanceOp instance) const {
   return lookupDefinition(instance.getCallee());
@@ -48,78 +45,51 @@ Operation *HardwareAnalysis::resolveCallee(InstanceOp instance) const {
 Operation *HardwareAnalysis::resolveCallee(CollectionOp collection) const {
   return lookupDefinition(collection.getCallee());
 }
-bool HardwareAnalysis::isStaticEvaluable(
-    Attribute expression, const HardwareBindings &bindings) const {
-  if (isa_and_nonnull<MathIntAttr>(expression))
-    return true;
-  return detail::hardwareStaticEvaluable(
-      detail::substituteHardwareAttribute(expression, bindings), bindings,
-      AnalysisResolver(*this));
-}
 StringRef HardwareAnalysis::getPrimitiveKind(Operation *definition) const {
   if (!isa_and_nonnull<ModuleImportOp>(definition))
     return {};
   auto attr = definition->getAttrOfType<StringAttr>("primitive_kind");
   return attr ? attr.getValue() : StringRef();
 }
-FailureOr<Attribute>
-HardwareAnalysis::evaluateStatic(StaticExprAttr expression,
-                                 const HardwareBindings &bindings,
-                                 Operation *site) const {
-  return detail::evaluateHardwareStatic(AnalysisResolver(*this), expression,
-                                        bindings, site);
-}
-FailureOr<Attribute>
-HardwareAnalysis::evaluateStatic(Attribute value,
-                                 const HardwareBindings &bindings,
-                                 Operation *site) const {
-  if (isa_and_nonnull<MathIntAttr>(value))
-    return value;
-  if (auto expression = dyn_cast_or_null<StaticExprAttr>(value))
-    return evaluateStatic(expression, bindings, site);
-  return site->emitOpError("expected an integer or static expression");
-}
 Attribute HardwareAnalysis::substituteAttribute(
     Attribute attribute, const HardwareBindings &bindings) const {
   return detail::substituteHardwareAttribute(attribute, bindings);
 }
-FailureOr<Type> HardwareAnalysis::resolveType(Type type,
-                                              const HardwareBindings &bindings,
-                                              Operation *site) const {
-  return detail::resolveHardwareType(AnalysisResolver(*this), type, bindings,
-                                     site);
+FailureOr<const analysis::FieldDecl *> HardwareAnalysis::lookupField(
+    StructOp declaration, StringAttr name, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  return fields.declarations.lookup(declaration, name, site, debit);
 }
+
+FailureOr<const analysis::FieldTree *> HardwareAnalysis::getFieldTree(
+    Type type, const HardwareBindings &bindings, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  if (debit && (!bindings.integers.empty() || !bindings.types.empty()) &&
+      failed(debit(detail::SourceCheckBudget::bindings(bindings), site)))
+    return failure();
+  auto scope = analysis::snapshotBindings(type.getContext(), bindings);
+  auto resolve = [&](Type input) {
+    return resolveInScope(input, bindings, scope, site);
+  };
+  return fields.get(type, scope, site, resolve, debit);
+}
+
+FailureOr<const analysis::LogicalLeaves *> HardwareAnalysis::getLogicalLeaves(
+    Type type, const HardwareBindings &bindings, Operation *site,
+    const analysis::FieldDebit &debit) const {
+  auto tree = getFieldTree(type, bindings, site, debit);
+  if (failed(tree))
+    return failure();
+  return (*tree)->getLeaves(site, debit);
+}
+
 FailureOr<SmallVector<PackedLeaf>>
 HardwareAnalysis::getLeaves(Type type, const HardwareBindings &bindings,
                             Operation *site) const {
-  auto rootType = resolveType(type, bindings, site);
-  if (failed(rootType))
+  auto layout = getLayout(type, bindings, site);
+  if (failed(layout))
     return failure();
-  type = *rootType;
-  // Nominal fields may depend on occurrence bindings despite a resolved root.
-  // Cache only layouts established without an occurrence-dependent context.
-  bool cacheable = !bindings.owner && bindings.integers.empty() &&
-                   bindings.types.empty();
-  if (cacheable) {
-    auto cached = layouts.find(type);
-    if (cached != layouts.end())
-      return cached->second;
-  }
-  auto leaves = detail::collectPackedLeaves(AnalysisResolver(*this), type,
-                                            bindings, site);
-  if (failed(leaves))
-    return failure();
-  if (cacheable)
-    layouts.try_emplace(type, *leaves);
-  return leaves;
-}
-FailureOr<uint64_t>
-HardwareAnalysis::getPackedWidth(Type type, const HardwareBindings &bindings,
-                                 Operation *site) const {
-  auto leaves = getLeaves(type, bindings, site);
-  if (failed(leaves))
-    return failure();
-  return detail::sumPackedLeaves(site, *leaves);
+  return llvm::to_vector((*layout)->getLeaves());
 }
 FailureOr<HardwareBindings>
 HardwareAnalysis::bindInstance(InstanceOp instance,
@@ -148,51 +118,25 @@ FailureOr<HardwareBindings> HardwareAnalysis::bindCallee(
   if (callee->getAttrOfType<StringAttr>("ac.root_kind"))
     return site->emitOpError()
            << "source system is root-only and cannot be an instance callee";
-  auto parameters = callee->getAttrOfType<ArrayAttr>("parameters");
-  auto names = callee->getAttrOfType<ArrayAttr>("type_parameters");
-  if (!actualParameters || !actualTypes || !parameters || !names ||
-      actualParameters.size() > parameters.size() ||
-      actualTypes.size() != names.size())
+  auto formals = analysis::ParameterList::declarations(callee->getAttrDictionary());
+  if (!actualParameters || !actualTypes || !formals.integers || !formals.types)
     return site->emitOpError() << "instance parameter arity mismatch";
-  HardwareBindings result;
-  result.owner = callee;
-  for (auto [name, raw] : llvm::zip(names, actualTypes)) {
-    auto actual = dyn_cast<TypeAttr>(raw);
-    if (!actual || !isa<StringAttr>(name))
-      return site->emitOpError() << "invalid instance type arguments";
-    auto resolved = resolveType(actual.getValue(), parent, site);
-    if (failed(resolved))
-      return failure();
-    result.types[cast<StringAttr>(name).getValue()] = *resolved;
-  }
-  for (auto [index, raw] : llvm::enumerate(parameters)) {
-    auto parameter = dyn_cast<DictionaryAttr>(raw);
-    if (!parameter || !parameter.getAs<StringAttr>("name"))
-      return site->emitOpError() << "invalid instance static parameter declaration";
-    StaticExprAttr expr;
-    bool supplied = index < actualParameters.size();
-    expr = supplied ? dyn_cast<StaticExprAttr>(actualParameters[index])
-                    : parameter.getAs<StaticExprAttr>("default");
+
+  auto bindInteger = [&](analysis::IntegerArgument arg) -> FailureOr<Attribute> {
+    auto expr = dyn_cast<StaticExprAttr>(arg.value);
     if (!expr)
       return site->emitOpError() << "missing required static parameter";
-    auto substituted = cast<StaticExprAttr>(detail::substituteHardwareAttribute(
-        expr, supplied ? parent : result));
-    Attribute value = substituted;
-    if (detail::hardwareStaticEvaluable(substituted,
-                                        supplied ? parent : result,
-                                        AnalysisResolver(*this))) {
-      auto evaluated =
-          evaluateStatic(substituted, supplied ? parent : result, site);
-      if (failed(evaluated))
-        return failure();
-      if (!isa<MathIntAttr>(*evaluated))
-        return site->emitOpError()
-               << "integer formal requires mathematical integer";
-      value = *evaluated;
-    }
-    result.integers[parameter.getAs<StringAttr>("name").getValue()] = value;
-  }
-  return result;
+    auto evaluated = tryEvaluateStatic(expr, arg.scope, site);
+    if (failed(evaluated))
+      return failure();
+    if (!isa<MathIntAttr, StaticExprAttr>(evaluated->value))
+      return site->emitOpError() << "integer formal requires mathematical integer";
+    return evaluated->value;
+  };
+  return analysis::bindParameters(
+      callee, formals, analysis::ParameterList{actualParameters, actualTypes},
+      &parent, [&] { return site->emitOpError(); }, bindInteger,
+      [&](Type type) { return resolveType(type, parent, site); });
 }
 LogicalResult
 HardwareAnalysis::verifyInstance(InstanceOp instance,
@@ -270,7 +214,7 @@ HardwareAnalysis::verifyOccurrence(Operation *instance,
         return failure();
       e = *table;
     }
-    if (!areEquivalentHardwareTypes(*a, *e))
+    if (*a != *e)
       return LogicalResult(
           instance->emitOpError()
           << "instance wire type does not match bound callee signature");
@@ -342,7 +286,8 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
       }
       if (next) {
         auto formal = resolveType(value.getType(), actual, site), supplied = resolveType(next.getType(), actual, site);
-        if (failed(formal) || failed(supplied) || !areEquivalentHardwareTypes(*formal, *supplied)) return failure();
+        if (failed(formal) || failed(supplied) || *formal != *supplied)
+          return failure();
       }
     } else if (auto result = dyn_cast<OpResult>(value)) {
       if (auto rule = dyn_cast<RuleOp>(result.getOwner())) {
@@ -359,7 +304,8 @@ LogicalResult HardwareAnalysis::verifySourceIndex(
           if (!yield || result.getResultNumber() >= yield.getNumOperands()) return failure();
           next = yield.getOperand(result.getResultNumber());
           auto formal = resolveType(value.getType(), actual, site), supplied = resolveType(next.getType(), *bound, site);
-          if (failed(formal) || failed(supplied) || !areEquivalentHardwareTypes(*formal, *supplied)) return failure();
+          if (failed(formal) || failed(supplied) || *formal != *supplied)
+            return failure();
           auto id = context(*bound); if (failed(id)) return failure(); nextScope = *id;
         }
       }

@@ -77,10 +77,10 @@ LogicalResult verifyCDCRefinementIntents(
 LogicalResult verifyCDCDepth(const HardwareAnalysis &analysis,
     StaticExprAttr depth, const HardwareBindings &bindings, Operation *site) {
   if (!depth) return site->emitOpError("requires typed FIFO DEPTH");
-  if (!analysis.isStaticEvaluable(depth, bindings)) return success();
-  auto evaluated = analysis.evaluateStatic(depth, bindings, site);
+  auto evaluated = analysis.tryEvaluateStatic(depth, bindings, site);
   if (failed(evaluated)) return failure();
-  auto number = dyn_cast<MathIntAttr>(*evaluated);
+  if (!evaluated->isResolved()) return success();
+  auto number = dyn_cast<MathIntAttr>(evaluated->value);
   if (!number) return site->emitOpError("FIFO DEPTH must be an integer");
   llvm::APSInt value(number.getCanonicalValue());
   if (value.isNegative() || value.getActiveBits() > 64 ||
@@ -204,7 +204,7 @@ FailureOr<CDCPrimitiveLayout> getCDCPrimitiveLayout(
     auto a = analysis.resolveType(actual, parent, instance);
     auto e = analysis.resolveType(expected, *bindings, instance);
     if (failed(a) || failed(e)) return failure();
-    if (!areEquivalentHardwareTypes(*a, *e))
+    if (*a != *e)
       return instance.emitOpError("CDC pin type differs from canonical signature");
     return success();
   };
@@ -254,10 +254,10 @@ FailureOr<CDCPrimitiveLayout> getCDCPrimitiveLayout(
     result.depthExpression = cast<StaticExprAttr>(instance.getParameters()[0]);
     Attribute depth = bindings->integers.lookup("DEPTH");
     if (auto expression = dyn_cast_or_null<StaticExprAttr>(depth)) {
-      if (!analysis.isStaticEvaluable(expression, *bindings)) return result;
-      auto value = analysis.evaluateStatic(expression, *bindings, instance);
+      auto value = analysis.tryEvaluateStatic(expression, *bindings, instance);
       if (failed(value)) return failure();
-      depth = *value;
+      if (!value->isResolved()) return result;
+      depth = value->value;
     }
     auto number = dyn_cast_or_null<MathIntAttr>(depth);
     if (!number) return instance.emitOpError("CDC FIFO requires an integer DEPTH");

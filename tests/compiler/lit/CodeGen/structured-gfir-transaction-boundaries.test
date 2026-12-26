@@ -1,0 +1,26 @@
+// Exercise a Queue-free two-result Method with a late guard. Check candidate
+// isolation and availability of a zero result between Work and Xfer.
+// RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
+// RUN: %python %inputs/structured_cpp_boundaries.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit --cxx %cxx --include %include --runtime "$RTLIB" > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: late cycle=0 count=0 candidate=1 written=1 fire=1 effective=1 ticks=0 logs=1
+// CHECK: late cycle=1 count=1 candidate=2 written=1 fire=0 effective=0 ticks=1 logs=1
+// CHECK: late cycle=2 count=1 candidate=2 written=1 fire=0 effective=0 ticks=2 logs=1
+// CHECK: readback count=1 ticks=3
+// CHECK: discard retry=1 reset replay=1
+// CHECK: PAIR two-result Method unchanged by an idle Queue
+// CHECK: zero cycle=0 available=0 ticks=0 held_written=1
+// CHECK: zero cycle=1 available=1 data=0 ticks=1 held_written=0
+// CHECK: readback ticks=2 held=1
+// CHECK: CONDITIONAL ab both counters advance, shared=0,2,1,2,1
+// CHECK: CONDITIONAL ba both counters advance, shared=0,2,1,2,1
+// CHECK: PRIVATE default exclusive excluded
+// CHECK: PRIVATE hierarchy exclusive excluded
+// CHECK: SELECTED exclusive accepted
+// CHECK: PRIVATE default overlap rejected
+// CHECK: PRIVATE hierarchy overlap excluded
+// CHECK: SELECTED overlap rejected
+// CHECK: DIRECT overlap verify=1 emit=1 no product
+// CHECK: DIRECT missing verify=1 emit=1 no product
+// CHECK: DIRECT wrong-type verify=1 emit=1 no product

@@ -21,19 +21,60 @@ def GFIR_ModuleOp : GFIR_Op<"module", [
     retain identity independently of their calls. Graph order is not an
     execution schedule; closed-package verification proves executable types,
     call bindings, value-operation admission and acyclic dependencies.
+
+    A module of a package with gfir.hierarchy may also take module references.
+    Each ref_formals row names one reference formal and the definition it
+    accepts. References are bound per instance by gfir.instance ref_actuals;
+    they carry identity only and never appear in the function type.
   }];
   let arguments = (ins StrAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type, DictionaryAttr:$source_owner,
-      StrArrayAttr:$input_names, StrArrayAttr:$output_names);
+      StrArrayAttr:$input_names, StrArrayAttr:$output_names,
+      OptionalAttr<ArrayAttr>:$ref_formals);
   let regions = (region AnyRegion:$body);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
   let hasRegionVerifier = 1;
 }
 
+// The graph region owns construction order. Bindings capture typed hardware
+// templates in the enclosing graph (including forward references). Integer
+// locals are carried by name; hardware data cannot drive these regions.
+def GFIR_StaticForOp : GFIR_Op<"static_for",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  // The outer loop is closed by literal initializers in iter_args. A nested
+  // loop explicitly receives and returns each carried construction integer.
+  let arguments = (ins Variadic<I64>:$initial, StrAttr:$index,
+                       I64Attr:$count, ArrayAttr:$iter_args);
+  let results = (outs Variadic<I64>:$results);
+  let regions = (region AnyRegion:$body);
+}
+def GFIR_StaticIfOp : GFIR_Op<"static_if",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins Variadic<I64>:$inputs, StrArrayAttr:$names,
+                       ArrayAttr:$condition);
+  let results = (outs Variadic<I64>:$results);
+  let regions = (region AnyRegion:$thenBody, AnyRegion:$elseBody);
+}
+def GFIR_StaticBindOp : GFIR_Op<"static_bind"> {
+  let arguments = (ins Variadic<AnyType>:$templates, DenseI32ArrayAttr:$active,
+                       ArrayAttr:$targets, ArrayAttr:$expression,
+                       StrArrayAttr:$names);
+  let results = (outs Optional<I64>:$integer);
+}
+def GFIR_StaticYieldOp : GFIR_Op<"static_yield"> {
+  let arguments = (ins Variadic<I64>:$values, StrArrayAttr:$names);
+}
+
 def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
   let summary = "Declare a static child module instance";
-  let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee);
+  let description = [{
+    ref_actuals binds each reference formal of the callee, in the callee's
+    order, to a local instance of this module or to a reference formal of this
+    module that is forwarded. A forwarded formal creates no instance.
+  }];
+  let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee,
+      OptionalAttr<ArrayAttr>:$ref_actuals);
   let assemblyFormat = "$sym_name `of` $callee attr-dict";
   let hasVerifier = 1;
 }
@@ -106,7 +147,15 @@ def GFIR_ClockSourceOp : GFIR_Op<"clock_source"> {
 def GFIR_CallOp : GFIR_Op<"call", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Invoke a logical interface on an existing receiver";
+  let description = [{
+    Exactly one of three receivers selects the callee: a local instance path
+    (receiver), the owning module (self) or a reference formal of the owning
+    module (ref_receiver, printed as ref(@formal)). A reference call is an
+    ordered Method call; the formal resolves to an actual instance through the
+    ref_actuals of the enclosing instances.
+  }];
   let arguments = (ins OptionalAttr<SymbolRefAttr>:$receiver,
+      OptionalAttr<FlatSymbolRefAttr>:$ref_receiver,
       OptionalAttr<StrAttr>:$interface, Variadic<AnyType>:$inputs,
       OptionalAttr<ArrayAttr>:$bindings,
       OptionalAttr<TypeAttrOf<FunctionType>>:$binding_type);
@@ -148,6 +197,20 @@ def GFIR_ReadOp : GFIR_Op<"read", [
   let hasVerifier = 1;
 }
 
+def GFIR_StructUpdateOp : GFIR_Op<"struct.update", [Pure]> {
+  let summary = "Return a Struct value with one field path replaced";
+  let description = [{
+    A pure ordered-body expression in a hierarchy package. Unchanged
+    leaves retain their exact input values. This is not a state write.
+  }];
+  let arguments = (ins ACIR_StructType:$record, AnyType:$value,
+                       StrArrayAttr:$fields);
+  let results = (outs ACIR_StructType:$result);
+  let assemblyFormat =
+      "$record $fields `,` $value attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def GFIR_WriteOp : GFIR_Op<"write", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Update a transaction candidate, nested field or indexed row";
@@ -180,12 +243,27 @@ def GFIR_ResultOp : GFIR_Op<"result"> {
 def GFIR_MethodOp : GFIR_Op<"method", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an ordered interface in its caller transaction";
+  let description = [{
+    In a hierarchy package a Method may capture graph values of its own
+    Module. The function type describes only explicit arguments and results.
+    Captures follow the explicit arguments in the body and bind at the
+    actual receiver, independently of the caller's data arguments.
+  }];
   let arguments = (ins SymbolNameAttr:$sym_name,
-      TypeAttrOf<FunctionType>:$function_type, OptionalAttr<DictionaryAttr>:$writable);
+      TypeAttrOf<FunctionType>:$function_type, OptionalAttr<DictionaryAttr>:$writable,
+      Variadic<AnyType>:$captures);
   let regions = (region AnyRegion:$body);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
   let hasRegionVerifier = 1;
+  let extraClassDeclaration = [{
+    auto getExplicitArguments() {
+      return getBody().front().getArguments().take_front(getFunctionType().getNumInputs());
+    }
+    auto getCaptureArguments() {
+      return getBody().front().getArguments().drop_front(getFunctionType().getNumInputs());
+    }
+  }];
 }
 
 def GFIR_IfOp : GFIR_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {

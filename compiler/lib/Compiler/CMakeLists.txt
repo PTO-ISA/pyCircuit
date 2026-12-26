@@ -25,7 +25,9 @@ add_acir_library(ACIRSourceCompiler SOURCES
   LINK_LIBRARIES
     ACIRDialect
     ACIRAnalysis
+    PycircuitAnalysisCommon
     HWIRValidation
+    GFIRStructured
     GFIRToHWIR
     MLIRArithDialect
     MLIRFuncDialect
@@ -38,7 +40,6 @@ target_include_directories(ACIRSourceCompiler PUBLIC
 )
 
 add_acir_library(ACIRCodegen SOURCES
-  BehavioralEmitCpp.cpp
   FinalCppNames.cpp
   FinalEmitCpp.cpp
   FinalEmitVerilog.cpp

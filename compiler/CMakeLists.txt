@@ -352,7 +352,7 @@ function(_pyc_link_closure target out)
           # A layer target mentioned inside an entry that did not resolve to
           # a dependency must not slip through silently (r8 review batch 3).
           foreach(_pyc_layer IN ITEMS GFIRDialect GFIRStructured ACIRDialect ACIRAnalysis ACIRCore
-              HWIRValidation
+              PycircuitAnalysisCommon HWIRValidation
               GFIRToHWIR)
             if("${entry}" MATCHES "(^|[^A-Za-z0-9_:.${_pyc_layer}])${_pyc_layer}([^A-Za-z0-9_:.]|$)")
               set(_pyc_resolved 0)
@@ -383,6 +383,10 @@ function(pycircuit_verify_layering)
     "GFIRStructured:ACIRCodegen"
     "ACIRCore:ACIRDialect"
     "ACIRCore:ACIRAnalysis"
+    "ACIRCore:PycircuitAnalysisCommon"
+    "PycircuitAnalysisCommon:ACIRDialect"
+    "PycircuitAnalysisCommon:ACIRAnalysis"
+    "PycircuitAnalysisCommon:GFIRDialect"
     "ACIRDialect:ACIRAnalysis"
     "ACIRAnalysis:ACIRCodegen"
     "HWIRValidation:GFIRDialect"

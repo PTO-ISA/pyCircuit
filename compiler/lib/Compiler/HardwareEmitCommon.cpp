@@ -2,6 +2,7 @@
 #include "../Dialect/ACIR/HardwareSourceChecks.h"
 #include "FinalCppNames.h"
 #include "HardwareEmitCommon.h"
+#include "Target/Common/Metadata.h"
 #include "mlir/IR/Builders.h"
 #include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "llvm/ADT/APSInt.h"
@@ -480,17 +481,11 @@ buildObservationPlan(HardwareEmitContext &context) {
       auto child = dyn_cast_or_null<ac::ModuleOp>(callee);
       uint64_t shape = 1;
       if (auto collection = dyn_cast<ac::CollectionOp>(op)) {
-        auto extents =
-            context.analysis.resolveShape(collection.getShape(), parent, &op);
-        if (failed(extents))
+        auto info =
+            context.analysis.getShapeInfo(collection.getShape(), parent, &op);
+        if (failed(info))
           return failure();
-        for (uint64_t extent : *extents) {
-          if (extent != 0 &&
-              shape > std::numeric_limits<uint64_t>::max() / extent)
-            return op.emitOpError()
-                   << "native observation lane count overflows";
-          shape *= extent;
-        }
+        shape = (*info)->elementCount;
       }
       auto bindings =
           isa<ac::InstanceOp>(op)
@@ -589,19 +584,11 @@ buildObservationPlan(HardwareEmitContext &context) {
       // changes cannot reuse the first layout for an observed subtree.
       if (auto collection = dyn_cast<ac::CollectionOp>(child.op);
           collection && plan.subtreeWidth.lookup(child.definition) != 0) {
-        auto extents = context.analysis.resolveShape(collection.getShape(),
-                                                     bindings, collection);
-        if (failed(extents))
+        auto info = context.analysis.getShapeInfo(collection.getShape(),
+                                                  bindings, collection);
+        if (failed(info))
           return failure();
-        uint64_t shape = 1;
-        for (auto extent : *extents) {
-          if (extent != 0 &&
-              shape > std::numeric_limits<uint64_t>::max() / extent)
-            return collection.emitOpError()
-                   << "native observation lane count overflows";
-          shape *= extent;
-        }
-        if (shape != child.shape)
+        if ((*info)->elementCount != child.shape)
           return collection.emitOpError()
                  << "binding-dependent observation geometry is unsupported";
       }
@@ -1040,15 +1027,14 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
       uint64_t childMultiplicity = multiplicity;
       if (auto collection = dyn_cast<ac::CollectionOp>(op)) {
         auto shape =
-            analysis.resolveShape(collection.getShape(), bindings, &op);
+            analysis.getShapeInfo(collection.getShape(), bindings, &op);
         if (failed(shape))
           return failure();
-        for (uint64_t extent : *shape) {
-          if (childMultiplicity > std::numeric_limits<uint64_t>::max() / extent)
-            return op.emitOpError() << "enclosing collection multiplicity "
-                                       "overflows target storage indexing";
-          childMultiplicity *= extent;
-        }
+        uint64_t count = (*shape)->elementCount;
+        if (childMultiplicity > std::numeric_limits<uint64_t>::max() / count)
+          return op.emitOpError() << "enclosing collection multiplicity "
+                                     "overflows target storage indexing";
+        childMultiplicity *= count;
       }
       // Storage arrays are not port planes. Check their concrete host-index
       // capacity too, before a generated std::array bound can overflow.
@@ -1612,7 +1598,11 @@ rootControlSource(HardwareEmitContext &context, Value value, uint64_t owner,
     memo.try_emplace(key, *computed);
   return computed;
 }
-FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site);
+// The conversion lives in Target/Common; the local name stays for the callers
+// that read the value instead of its text.
+FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site) {
+  return acir::target::emissionMetadataValue(value, site);
+}
 
 FailureOr<llvm::json::Array>
 domainEndpointMetadata(HardwareEmitContext &context,
@@ -1793,12 +1783,11 @@ FailureOr<std::string> HardwareEmitContext::rootPortMap(bool rtl) {
   auto describe = [&](Type type, StringRef name,
                       unsigned ordinal) -> FailureOr<llvm::json::Object> {
     auto wire = legalizeIdentifier(name, [&] { return root.emitOpError(); });
-    auto width = analysis.getPackedWidth(type, *bindings, root);
-    auto leaves = analysis.getLeaves(type, *bindings, root);
-    if (failed(wire) || failed(width) || failed(leaves))
+    auto packed = analysis.getLayout(type, *bindings, root);
+    if (failed(wire) || failed(packed))
       return failure();
     llvm::json::Array fields;
-    for (const auto &leaf : *leaves) {
+    for (const auto &leaf : (*packed)->getLeaves()) {
       llvm::json::Array path;
       for (auto part : leaf.path)
         path.emplace_back(part.getValue());
@@ -1808,7 +1797,7 @@ FailureOr<std::string> HardwareEmitContext::rootPortMap(bool rtl) {
     return llvm::json::Object{{"ordinal", ordinal},
                               {"name", name},
                               {"wire", *wire},
-                              {"width", *width},
+                              {"width", (*packed)->width},
                               {"fields", std::move(fields)}};
   };
   for (unsigned i = 0; i < layout->sourceInputCount; ++i) {
@@ -2006,6 +1995,13 @@ namespace acir::compiler {
 FailureOr<std::string>
 HardwareEmitContext::shapeSize(ArrayAttr shape, Operation *site, bool rtl,
                                const ac::HardwareBindings &bindings) const {
+  if (isClosedStatic(shape, bindings)) {
+    auto info = analysis.getShapeInfo(shape, bindings, site);
+    if (failed(info))
+      return failure();
+    return std::to_string((*info)->elementCount);
+  }
+  // Keep open extents as expressions in the emitted template or RTL module.
   std::string result = "1";
   for (Attribute raw : shape) {
     auto text = staticTree(*this, cast<ac::StaticExprAttr>(raw).getTree(), site,
@@ -2019,10 +2015,18 @@ HardwareEmitContext::shapeSize(ArrayAttr shape, Operation *site, bool rtl,
 FailureOr<std::string>
 HardwareEmitContext::payloadWidth(Type type, Operation *site, bool rtl,
                                   const ac::HardwareBindings &bindings) const {
-  auto resolved = analysis.resolveType(type, bindings, site);
+  auto resolved = analysis.getResolvedType(type, bindings, site);
   if (failed(resolved))
     return failure();
-  type = *resolved;
+  type = resolved->canonicalType;
+  if (rtl && resolved->state == acir::analysis::ResolutionState::Resolved) {
+    // Concrete RTL ranges require the full layout, including nominal fields.
+    // $bits(package::type) is not portable in packed ranges.
+    auto width = analysis.getPackedWidth(type, bindings, site);
+    if (failed(width))
+      return failure();
+    return std::to_string(*width);
+  }
   if (auto table = dyn_cast<ac::TableType>(type)) {
     auto count = shapeSize(table.getShape(), site, rtl, bindings);
     auto element = payloadWidth(table.getElementType(), site, rtl, bindings);
@@ -2032,14 +2036,6 @@ HardwareEmitContext::payloadWidth(Type type, Operation *site, bool rtl,
   }
   if (auto bits = dyn_cast<ac::BitsType>(type))
     return staticTree(*this, bits.getWidth().getTree(), site, rtl, &bindings);
-  if (rtl && isa<ac::StructType, ac::EnumType>(type)) {
-    // Nominal layouts are verified by common analysis. Render their finite
-    // width directly: $bits(package::type) is not portable in packed ranges.
-    auto width = analysis.getPackedWidth(type, bindings, site);
-    if (failed(width))
-      return failure();
-    return std::to_string(*width);
-  }
   auto text = rtl ? rtlType(type, site) : cppType(type, bindings, site);
   if (failed(text))
     return failure();
@@ -2143,6 +2139,16 @@ HardwareEmitContext::viewIndex(ac::TableViewOp view, StringRef ordinal,
     coordinates.push_back("((" + ordinal.str() + " / (" + outStride[i] +
                           ")) % (" + (*outShape)[i] + "))");
   auto parameters = view.getParameters();
+  SmallVector<uint64_t> rotateShifts;
+  if (kind == "rotate" && isClosedStatic(input.getShape(), bindings) &&
+      isClosedStatic(parameters.get("offset"), bindings) &&
+      isClosedStatic(parameters.get("axis"), bindings)) {
+    auto source = analysis.getViewSourceOrdinal(view, 0, bindings);
+    auto shape = analysis.getShapeInfo(input, bindings, view);
+    if (failed(source) || failed(shape))
+      return failure();
+    rotateShifts = (*shape)->coordinates(*source);
+  }
   std::string result = "0";
   for (size_t axis = 0; axis < inShape->size(); ++axis) {
     std::string coordinate;
@@ -2180,22 +2186,8 @@ HardwareEmitContext::viewIndex(ac::TableViewOp view, StringRef ordinal,
       if (failed(selected) || failed(offset))
         return failure();
       std::string shift;
-      bool closedShape = llvm::all_of(input.getShape(), [&](Attribute raw) {
-        return isClosedStatic(cast<ac::StaticExprAttr>(raw), bindings);
-      });
-      if (closedShape &&
-          isClosedStatic(cast<ac::StaticExprAttr>(parameters.get("offset")),
-                         bindings) &&
-          isClosedStatic(cast<ac::StaticExprAttr>(parameters.get("axis")),
-                         bindings)) {
-        auto source = analysis.getViewSourceOrdinal(view, 0, bindings);
-        auto shape = analysis.getTableShape(input, bindings, view);
-        if (failed(source) || failed(shape))
-          return failure();
-        uint64_t stride = 1;
-        for (size_t j = axis + 1; j < shape->size(); ++j)
-          stride *= (*shape)[j];
-        shift = std::to_string((*source / stride) % (*shape)[axis]);
+      if (!rotateShifts.empty()) {
+        shift = std::to_string(rotateShifts[axis]);
       } else {
         auto offsetExpr = cast<ac::StaticExprAttr>(parameters.get("offset"));
         if (isClosedStatic(offsetExpr, bindings)) {
@@ -2461,42 +2453,6 @@ observationEmissionPlan(HardwareEmitContext &context) {
   return buildObservationPlan(context);
 }
 namespace {
-FailureOr<llvm::json::Value> metadataValue(Attribute value, Operation *site) {
-  if (auto item = dyn_cast<StringAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<FlatSymbolRefAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<BoolAttr>(value))
-    return llvm::json::Value(item.getValue());
-  if (auto item = dyn_cast<IntegerAttr>(value)) {
-    if (item.getValue().getActiveBits() > 64)
-      return site->emitOpError() << "emission metadata integer exceeds u64";
-    return llvm::json::Value(item.getValue().getZExtValue());
-  }
-  if (auto item = dyn_cast<ac::MathIntAttr>(value))
-    return llvm::json::Value(item.getCanonicalValue());
-  if (auto items = dyn_cast<ArrayAttr>(value)) {
-    llvm::json::Array result;
-    for (Attribute item : items) {
-      auto converted = metadataValue(item, site);
-      if (failed(converted))
-        return failure();
-      result.push_back(std::move(*converted));
-    }
-    return llvm::json::Value(std::move(result));
-  }
-  if (auto items = dyn_cast<DictionaryAttr>(value)) {
-    llvm::json::Object result;
-    for (auto item : items) {
-      auto converted = metadataValue(item.getValue(), site);
-      if (failed(converted))
-        return failure();
-      result[item.getName().strref()] = std::move(*converted);
-    }
-    return llvm::json::Value(std::move(result));
-  }
-  return site->emitOpError() << "unsupported emission metadata attribute";
-}
 std::string cppMetadataString(StringRef value) {
   std::string text;
   llvm::raw_string_ostream out(text);
@@ -2507,13 +2463,7 @@ std::string cppMetadataString(StringRef value) {
 }
 } // namespace
 FailureOr<std::string> emissionMetadataJson(Attribute value, Operation *site) {
-  auto converted = metadataValue(value, site);
-  if (failed(converted))
-    return failure();
-  std::string text;
-  llvm::raw_string_ostream out(text);
-  out << *converted;
-  return text;
+  return acir::target::emissionMetadataJson(value, site);
 }
 static FailureOr<std::string>
 observationSiteMetadataJson(DictionaryAttr identity, Operation *site) {

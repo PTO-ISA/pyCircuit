@@ -306,6 +306,33 @@ if (node.kind() == "Subscript") {
         resolveSlice(node.child("slice"), base->getType(), ownerSymbol);
     if (failed(shape))
       return failure();
+    auto slice = node.child("slice");
+    auto laneBounds = [&](StringRef name) {
+      auto bound = slice.child(name);
+      return bound ? bound.value.getAs<ArrayAttr>("construction_values") : ArrayAttr();
+    };
+    auto lows = laneBounds("lower"), highs = laneBounds("upper");
+    if (lows || highs) {
+      if (!lows || !highs || highs.size() != lows.size())
+        return error() << "static construction requires fixed slice width";
+      SmallVector<int32_t> offsets;
+      uint64_t size = 0;
+      for (auto [a, c] : llvm::zip(lows, highs)) {
+        auto loc = node.location(b.getContext(), source.path);
+        auto low = analysis::ConstructionContext::integer(loc, a);
+        auto high = analysis::ConstructionContext::integer(loc, c);
+        if (failed(low) || failed(high) || *high <= *low || *low > INT32_MAX ||
+            (size && *high - *low != size))
+          return error() << "static construction requires fixed slice width";
+        offsets.push_back(*low);
+        size = *high - *low;
+      }
+      auto result = indexedValue(at, node.location(b.getContext(), source.path),
+                                 shape->type, "extract", {*base}, {}, offsets);
+      remember(result, std::nullopt);
+      fixedValues.insert(result);
+      return result;
+    }
     auto result =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsExtractOp::getOperationName(), {*base},
@@ -315,21 +342,30 @@ if (node.kind() == "Subscript") {
     // A symbolic slice still has fixed-bit authority. Range/value facts need
     // concrete widths and remain absent until actual binding proves them.
     auto type = cast<ac::BitsType>(shape->type);
-    if ((!type.getLiteralWidth() &&
-         !analysis.isStaticEvaluable(type.getWidth(), {})) ||
-        !analysis.isStaticEvaluable(shape->low, {})) {
+    auto defer = [&]() {
       remember(result, std::nullopt);
       fixedValues.insert(result);
       return result;
-    }
-    auto low = analysis.evaluateStatic(shape->low, {}, result.getDefiningOp());
-    auto width = analysis.getPackedWidth(shape->type, {}, result.getDefiningOp());
-    if (failed(low) || failed(width))
+    };
+    auto *site = result.getDefiningOp();
+    auto symbolic = hasSymbolicBitsWidth(analysis, type, site);
+    if (failed(symbolic))
+      return failure();
+    if (*symbolic)
+      return defer();
+    auto low = analysis.tryEvaluateStatic(shape->low, {}, site);
+    if (failed(low))
+      return failure();
+    if (!low->isResolved())
+      return defer();
+    auto width = analysis.getPackedWidth(shape->type, {}, site);
+    if (failed(width))
       return failure();
     auto info = valueInfo(*base);
     std::optional<IntegerInterval> interval;
     Attribute closed;
-    if (llvm::APSInt(cast<ac::MathIntAttr>(*low).getCanonicalValue()).isZero()) {
+    auto offset = cast<ac::MathIntAttr>(low->value);
+    if (llvm::APSInt(offset.getCanonicalValue()).isZero()) {
       // A low slice preserves a bound only when every possible value fits.
       if (info.interval && !info.interval->lower.isNegative() &&
           !info.interval->upper.isNegative()) {

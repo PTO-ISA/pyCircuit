@@ -385,7 +385,8 @@ void applyRecovery(const Recovery &recovery) {
 
 bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &program) {
   auto selected = program.root;
-  if (selected.getKind() != "module")
+  // This rewrite relies on the closed hardware plan to prove eligibility.
+  if (program.hierarchy || selected.getKind() != "module")
     return false;
 
   ac::HardwareAnalysis analysis(package);

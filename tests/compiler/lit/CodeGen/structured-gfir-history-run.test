@@ -1,0 +1,10 @@
+// Exercise the actual compaction proof, with a source-qualified module symbol.
+// RUN: %pycircuit_opt %S/structured-gfir-compact-history.mlir --gfir-compact-history-state --gfir-classify-tables -o %t.compact
+// RUN: sed -e '1s/{gfir.contract/{gfir.hierarchy = 1 : i64, gfir.contract/' -e 's/@History/@compact.History/g' %t.compact > %t.gfir
+// RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+// RUN: %python %inputs/unpack_bundle.py %t.json %t.dir
+// RUN: grep -q 'HistoryTable<' %t.dir/sources/compact/History.hpp
+// RUN: grep -q 'ring.view().shift' %t.dir/sources/compact/History.cpp
+// RUN: not grep -q 'materialize()' %t.dir/sources/compact/History.cpp
+// RUN: %cxx -std=c++20 -O2 -Wall -Wextra -Werror -isystem %include -I%t.dir %inputs/structured-history.cpp @%t.dir/sources.rsp -pthread -o %t.driver
+// RUN: %t.driver

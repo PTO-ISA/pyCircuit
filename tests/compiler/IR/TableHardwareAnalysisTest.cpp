@@ -219,11 +219,23 @@ TEST_F(TableHardwareAnalysisTest,
     "ac.module"() ({
     ^bb0(%input: !t3):
       %out = "ac.table.view"(%input) {kind = "slice", parameters = {offsets = [#w0], sizes = [#w2], strides = [#w1]}} : (!t3) -> !t2
-      "ac.yield"(%out) : (!t2) -> ()
-    }) {sym_name = "unit.View", source_owner = {package = "", path = "unit.py"}, parameters = [], type_parameters = [], function_type = (!t3) -> !t2, input_names = ["input"], output_names = ["out"]} : () -> ()
+      %tail = "ac.table.view"(%input) {kind = "slice", parameters = {offsets = [#w1], sizes = [#w2], strides = [#w1]}} : (!t3) -> !t2
+      "ac.yield"(%out, %tail) : (!t2, !t2) -> ()
+    }) {sym_name = "unit.View", source_owner = {package = "", path = "unit.py"}, parameters = [], type_parameters = [], function_type = (!t3) -> (!t2, !t2), input_names = ["input"], output_names = ["out", "tail"]} : () -> ()
   )mlir");
   ASSERT_TRUE(unit);
-  expectModuleRows(*unit, "unit.View", {{{0, {}}, {{0, {}}}}});
+  expectModuleRows(*unit, "unit.View",
+                   {{{0, {}}, {{0, {}}}}, {{1, {}}, {{0, {}}}}});
+  // Equal input and result shapes must not conflate the two slice offsets.
+  ac::HardwareAnalysis analysis(*unit);
+  SmallVector<ac::TableViewOp> views;
+  unit->walk([&](ac::TableViewOp view) { views.push_back(view); });
+  ASSERT_EQ(views.size(), 2u);
+  for (unsigned i : {0u, 1u, 0u}) {
+    auto source = analysis.getViewSourceOrdinal(views[i], 1, {});
+    ASSERT_TRUE(succeeded(source));
+    EXPECT_EQ(*source, i + 1);
+  }
 }
 
 TEST_F(TableHardwareAnalysisTest,
@@ -279,6 +291,337 @@ TEST_F(TableHardwareAnalysisTest,
       badView.getOperation(), {}, /*requireResolved=*/true)));
 }
 
+TEST_F(TableHardwareAnalysisTest, EachLayoutEntryResolvesEachDeclarationOnce) {
+  struct CountingAnalysis : ac::HardwareAnalysis {
+    using HardwareAnalysis::HardwareAnalysis;
+    mutable unsigned lookups = 0;
+    ac::StructOp lookupStruct(ac::StructType type) const override {
+      ++lookups;
+      return HardwareAnalysis::lookupStruct(type);
+    }
+  };
+  auto unit = parse("");
+  ASSERT_TRUE(unit);
+  auto pair = record("types.Pair");
+  CountingAnalysis regular(*unit);
+  auto resolved = regular.getResolvedType(pair, {}, *unit);
+  ASSERT_TRUE(succeeded(resolved));
+  EXPECT_EQ(regular.lookups, 1u);
+  auto leaves = regular.getLeaves(pair, {}, *unit);
+  ASSERT_TRUE(succeeded(leaves));
+  EXPECT_EQ(leaves->size(), 2u);
+  EXPECT_EQ(regular.lookups, 1u);
+
+  // The closed-payload entry can start with an entirely cold resolver.
+  CountingAnalysis direct(*unit);
+  for (unsigned i = 0; i < 2; ++i) {
+    auto width = ac::detail::packedHardwareWidth(direct, pair, {}, *unit);
+    ASSERT_TRUE(succeeded(width));
+    EXPECT_EQ(*width, 9u);
+    EXPECT_EQ(direct.lookups, 1u);
+  }
+  OwningOpRef<mlir::ModuleOp> clone(unit->clone());
+  CountingAnalysis other(*clone);
+  auto rebound = other.getResolvedType(pair, {}, *clone);
+  ASSERT_TRUE(succeeded(rebound));
+  EXPECT_EQ(other.lookups, 1u);
+  EXPECT_NE(rebound->declaration, resolved->declaration);
+  EXPECT_EQ(rebound->declaration, SymbolTable::lookupSymbolIn(*clone, "types.Pair"));
+}
+
+TEST_F(TableHardwareAnalysisTest, RelativeFieldIDsPreserveEachHeaderOccurrence) {
+  auto unit = parse(R"mlir(
+    ac.struct "types.Header" fields [{name = "valid", type = !b1}, {name = "tag", type = !b8}]
+    ac.struct "types.Packet" fields [{name = "headerA", type = !ac.struct<"types.Header">}, {name = "headerB", type = !ac.struct<"types.Header">}, {name = "data", type = !ac.bits<32>}]
+  )mlir");
+  ASSERT_TRUE(unit);
+  Builder b(&context);
+  ac::HardwareAnalysis analysis(*unit);
+  auto packet = record("types.Packet");
+  auto first = b.getStringAttr("headerA"), second = b.getStringAttr("headerB");
+  auto valid = b.getStringAttr("valid"), tag = b.getStringAttr("tag");
+  auto field = analysis.lookupField(analysis.lookupStruct(packet), second, *unit);
+  ASSERT_TRUE(succeeded(field));
+  ASSERT_NE(*field, nullptr);
+  EXPECT_EQ((*field)->ordinal, 1u);
+  EXPECT_EQ((*field)->declaredType, record("types.Header"));
+
+  auto tree = analysis.getFieldTree(packet, {}, *unit);
+  ASSERT_TRUE(succeeded(tree));
+  auto fields = (*tree)->getFields();
+  ASSERT_EQ(fields.size(), 3u);
+  EXPECT_EQ(fields[0].child, fields[1].child);
+  ASSERT_NE(fields[0].child, nullptr);
+  EXPECT_EQ(fields[0].child->nodeCount, 3u);
+  const SmallVector<ac::FieldPath> expected{
+      {}, {first}, {first, valid}, {first, tag}, {second},
+      {second, valid}, {second, tag}, {b.getStringAttr("data")}};
+  ASSERT_EQ((*tree)->nodeCount, expected.size());
+  EXPECT_EQ((*tree)->leafCount, 5u);
+  SmallVector<acir::analysis::FieldRef> nodes;
+  for (auto [id, names] : llvm::enumerate(expected)) {
+    auto ref = (*tree)->lookup(names, *unit);
+    ASSERT_TRUE(succeeded(ref));
+    EXPECT_EQ(ref->id, id);
+    auto byID = (*tree)->getField(id, *unit);
+    ASSERT_TRUE(succeeded(byID));
+    EXPECT_EQ(byID->child, ref->child);
+    EXPECT_EQ(byID->ordinal, ref->ordinal);
+    auto reverse = (*tree)->getPath(id, *unit);
+    ASSERT_TRUE(succeeded(reverse));
+    EXPECT_EQ(*reverse, names);
+    nodes.push_back(*ref);
+  }
+  EXPECT_EQ(nodes[4].size, 3u);
+  EXPECT_TRUE(nodes[4].contains(nodes[6]));
+  EXPECT_FALSE(nodes[5].overlaps(nodes[6]));
+  EXPECT_FALSE(nodes[3].overlaps(nodes[6]));
+  EXPECT_TRUE(failed((*tree)->getPath((*tree)->nodeCount, *unit)));
+  EXPECT_FALSE((*tree)->hasCachedLeaves());
+  // Count published leaf lists for this root, independently of budget units.
+  auto countLists = [&]() { return unsigned((*tree)->hasCachedLeaves()); };
+  unsigned before = countLists();
+  auto leaves = (*tree)->getLeaves(*unit);
+  ASSERT_TRUE(succeeded(leaves));
+  unsigned cold = countLists() - before;
+  EXPECT_EQ(cold, 1u);
+  RecordProperty("cold_leaf_lists_built", cold);
+  before = countLists();
+  auto reused = analysis.getLogicalLeaves(packet, {}, *unit);
+  ASSERT_TRUE(succeeded(reused));
+  EXPECT_EQ(*reused, *leaves);
+  EXPECT_EQ(countLists(), before);
+  RecordProperty("warm_leaf_lists_built", countLists() - before);
+  EXPECT_EQ((*leaves)->ids,
+            (SmallVector<acir::analysis::FieldID>{2, 3, 5, 6, 7}));
+  for (StringRef extent : {"4", "512"}) {
+    auto rows = ac::TableType::get(&context, b.getArrayAttr({integer(extent)}),
+                                   packet);
+    auto rowPaths = analysis.getLogicalLeaves(rows, {}, *unit);
+    ASSERT_TRUE(succeeded(rowPaths));
+    EXPECT_EQ(*rowPaths, *leaves);
+    auto tableTree = analysis.getFieldTree(rows, {}, *unit);
+    ASSERT_TRUE(succeeded(tableTree));
+    EXPECT_EQ((*tableTree)->leafCount, 5u);
+    EXPECT_EQ((*tableTree)->nodeCount, 8u);
+    auto packed = analysis.getLayout(rows, {}, *unit);
+    ASSERT_TRUE(succeeded(packed));
+    EXPECT_EQ((*packed)->getLeaves().size(), 1u);
+  }
+
+  // Same nominal type, different declaration in another package.
+  OwningOpRef<mlir::ModuleOp> clone(unit->clone());
+  auto header = cast<ac::StructOp>(
+      SymbolTable::lookupSymbolIn(*clone, "types.Header"));
+  header->setAttr("fields", b.getArrayAttr({header.getFields()[0]}));
+  ac::HardwareAnalysis other(*clone);
+  auto changed = other.getFieldTree(packet, {}, *clone);
+  ASSERT_TRUE(succeeded(changed));
+  EXPECT_EQ((*changed)->nodeCount, 6u);
+  EXPECT_EQ((*tree)->nodeCount, 8u);
+}
+
+TEST_F(TableHardwareAnalysisTest, FieldQueriesChargeConstructionAndReuse) {
+  auto unit = parse("");
+  ASSERT_TRUE(unit);
+  ac::HardwareAnalysis analysis(*unit);
+  auto pair = record("types.Pair");
+  uint64_t work = 0;
+  auto debit = [&](uint64_t units, Operation *) {
+    work += units;
+    return success();
+  };
+  ac::HardwareAnalysis interrupted(*unit);
+  auto tree = interrupted.getFieldTree(pair, {}, *unit);
+  ASSERT_TRUE(succeeded(tree));
+  auto deny = [](uint64_t, Operation *) { return failure(); };
+  EXPECT_TRUE(failed((*tree)->getLeaves(*unit, deny)));
+  EXPECT_FALSE((*tree)->hasCachedLeaves());
+  ASSERT_TRUE(succeeded((*tree)->getLeaves(*unit)));
+  auto first = analysis.getLogicalLeaves(pair, {}, *unit, debit);
+  ASSERT_TRUE(succeeded(first));
+  uint64_t initial = work;
+  // Grow the cache with unrelated roots while the original view is borrowed.
+  for (unsigned width = 1; width <= 128; ++width) {
+    auto bits = ac::BitsType::get(
+        &context, ac::MathIntAttr::get(&context, llvm::APSInt::get(width)));
+    ASSERT_TRUE(succeeded(analysis.getFieldTree(bits, {}, *unit)));
+  }
+  work = 0;
+  auto again = analysis.getLogicalLeaves(pair, {}, *unit, debit);
+  ASSERT_TRUE(succeeded(again));
+  EXPECT_EQ(*again, *first);
+  EXPECT_GT(work, 0u);
+  EXPECT_LT(work, initial);
+  RecordProperty("initial_work_units", std::to_string(initial));
+  RecordProperty("cached_work_units", std::to_string(work));
+  uint64_t borrowed = work;
+  work = 0;
+  auto copy = analysis.getFieldPaths(pair, {}, *unit, debit);
+  ASSERT_TRUE(succeeded(copy));
+  EXPECT_EQ(*copy, (*first)->paths);
+  EXPECT_GT(work, borrowed);
+  RecordProperty("copy_work_units", std::to_string(work));
+}
+
+TEST_F(TableHardwareAnalysisTest, ResolutionTracksTheWholeBindingAndNominalType) {
+  using acir::analysis::ResolutionState;
+  auto unit = parse(declaration("(!b8) -> !b8", "[\"T\"]"), false);
+  ASSERT_TRUE(unit);
+  auto owner = imported(*unit);
+  ac::HardwareBindings bindings;
+  bindings.owner = owner;
+  Builder b(&context);
+  auto symbol = FlatSymbolRefAttr::get(owner.getSymNameAttr());
+  auto t = ac::TypeParamType::get(&context, symbol, b.getStringAttr("T"));
+  auto ref = b.getDictionaryAttr({
+      b.getNamedAttr("kind", b.getStringAttr("parameter")),
+      b.getNamedAttr("owner", symbol),
+      b.getNamedAttr("name", b.getStringAttr("W"))});
+  auto expr = ac::StaticExprAttr::get(&context, b.getDictionaryAttr({
+      b.getNamedAttr("kind", b.getStringAttr("reference")),
+      b.getNamedAttr("ref", ref)}));
+  owner->setAttr("parameters", b.getArrayAttr({b.getDictionaryAttr({
+      b.getNamedAttr("name", b.getStringAttr("W")),
+      b.getNamedAttr("type", TypeAttr::get(ac::MathIntType::get(&context)))})}));
+  ac::HardwareAnalysis analysis(*unit);
+  auto opaque = analysis.getFieldTree(t, bindings, owner);
+  ASSERT_TRUE(succeeded(opaque));
+  EXPECT_EQ((*opaque)->type, t);
+  EXPECT_EQ((*opaque)->nodeCount, 1u);
+  EXPECT_TRUE(failed((*opaque)->lookup({b.getStringAttr("left")}, owner)));
+  bindings.types["T"] = ac::BitsType::get(&context, expr);
+  auto table = ac::TableType::get(&context, b.getArrayAttr({integer("3")}), t);
+  auto open = analysis.getResolvedType(table, bindings, owner);
+  ASSERT_TRUE(succeeded(open));
+  EXPECT_EQ(open->state, ResolutionState::Symbolic);
+  auto shape = analysis.getShapeInfo(table, bindings, owner);
+  ASSERT_TRUE(succeeded(shape));
+  EXPECT_EQ((*shape)->elementCount, 3u);
+  EXPECT_TRUE(failed(analysis.getPackedWidth(table, bindings, owner)));
+  auto symbolic = analysis.getLogicalLeaves(table, bindings, owner);
+  ASSERT_TRUE(succeeded(symbolic));
+  ASSERT_EQ((*symbolic)->paths.size(), 1u);
+  EXPECT_TRUE((*symbolic)->paths.front().empty());
+  auto viaWidth = ac::BitsType::get(
+      &context, ac::StaticExprAttr::get(&context, b.getDictionaryAttr({
+                    b.getNamedAttr("kind", b.getStringAttr("type_width")),
+                    b.getNamedAttr("type", TypeAttr::get(t))})));
+  auto bits = bindings.types.lookup("T");
+  auto shallow = analysis.getResolvedType(viaWidth, bindings, owner);
+  ASSERT_TRUE(succeeded(shallow));
+  EXPECT_EQ(shallow->state, ResolutionState::Symbolic);
+  bindings.types["T"] =
+      ac::TableType::get(&context, b.getArrayAttr({integer("3")}), bits);
+  auto deep = analysis.getResolvedType(viaWidth, bindings, owner);
+  ASSERT_TRUE(succeeded(deep));
+  EXPECT_EQ(deep->state, ResolutionState::Symbolic);
+  EXPECT_NE(shallow->canonicalType, deep->canonicalType);
+  auto nested = analysis.getShapeInfo(table, bindings, owner);
+  ASSERT_TRUE(succeeded(nested));
+  EXPECT_EQ((*nested)->dimensions, (SmallVector<uint64_t>{3, 3}));
+  EXPECT_EQ((*nested)->elementCount, 9u);
+  bindings.types["T"] = t;
+  EXPECT_TRUE(failed(analysis.getResolvedType(t, bindings, owner)));
+  bindings.types["T"] = bits;
+  const acir::analysis::PackedLayout *first = nullptr;
+  for (auto width : {8, 32, 8}) {
+    bindings.integers["W"] = ac::MathIntAttr::get(&context, llvm::APSInt::get(width));
+    auto result = analysis.getResolvedType(table, bindings, owner);
+    ASSERT_TRUE(succeeded(result));
+    EXPECT_EQ(result->state, ResolutionState::Resolved);
+    auto concrete = cast<ac::TableType>(result->canonicalType);
+    EXPECT_EQ(cast<ac::BitsType>(concrete.getElementType()).getWidthSpec(),
+              bindings.integers.lookup("W"));
+    EXPECT_FALSE(cast<ac::StaticExprAttr>(concrete.getShape()[0])
+                     .getTree().get("location"));
+    auto packed = analysis.getPackedWidth(table, bindings, owner);
+    ASSERT_TRUE(succeeded(packed));
+    EXPECT_EQ(*packed, 3u * width);
+    auto layout = analysis.getLayout(table, bindings, owner);
+    ASSERT_TRUE(succeeded(layout));
+    EXPECT_EQ((*layout)->type, concrete);
+    if (!first)
+      first = *layout;
+    EXPECT_EQ(*layout == first, width == 8);
+    auto closed = analysis.resolveType(deep->canonicalType, bindings, owner);
+    ASSERT_TRUE(succeeded(closed));
+    auto expected = ac::MathIntAttr::get(&context, llvm::APSInt::get(3 * width));
+    EXPECT_EQ(*closed, ac::BitsType::get(&context, expected));
+  }
+  bindings.integers.clear();
+  auto again = analysis.getResolvedType(table, bindings, owner);
+  ASSERT_TRUE(succeeded(again));
+  EXPECT_EQ(again->state, ResolutionState::Symbolic);
+  EXPECT_EQ(again->canonicalType, open->canonicalType);
+  EXPECT_TRUE(failed(analysis.getLayout(table, bindings, owner)));
+  auto twice = analysis.resolveType(again->canonicalType, bindings, owner);
+  ASSERT_TRUE(succeeded(twice));
+  EXPECT_EQ(*twice, again->canonicalType);
+  NamedAttrList unknown(ref);
+  unknown.set("name", b.getStringAttr("Missing"));
+  NamedAttrList tree(expr.getTree());
+  tree.set("ref", unknown.getDictionary(&context));
+  auto invalid = ac::BitsType::get(
+      &context, ac::StaticExprAttr::get(&context, tree.getDictionary(&context)));
+  bindings.integers["Missing"] =
+      ac::MathIntAttr::get(&context, llvm::APSInt::get(8));
+  EXPECT_TRUE(failed(analysis.getResolvedType(invalid, bindings, owner)));
+  bindings.integers.clear();
+  for (StringRef name : {"types.Pair", "types.Other"}) {
+    bindings.types["T"] = record(name);
+    auto value = analysis.getResolvedType(t, bindings, owner);
+    ASSERT_TRUE(succeeded(value));
+    EXPECT_EQ(value->declaration, SymbolTable::lookupSymbolIn(*unit, name));
+    EXPECT_EQ(value->canonicalType, record(name));
+    auto bound = analysis.getFieldTree(t, bindings, owner);
+    ASSERT_TRUE(succeeded(bound));
+    EXPECT_EQ((*bound)->type, record(name));
+    EXPECT_EQ((*bound)->nodeCount, 3u);
+    auto selected = (*bound)->lookup({b.getStringAttr("left")}, owner);
+    ASSERT_TRUE(succeeded(selected));
+    EXPECT_EQ(selected->id, 1u);
+  }
+}
+
+TEST_F(TableHardwareAnalysisTest, TableShapeControlsRowMajorAndPackedOffsets) {
+  auto unit = parse("");
+  ASSERT_TRUE(unit);
+  Builder b(&context);
+  ac::HardwareAnalysis analysis(*unit);
+  auto byte = ac::BitsType::get(&context, integer("8"));
+  auto dims = b.getArrayAttr({integer("2"), integer("3")});
+  auto table = ac::TableType::get(&context, dims, byte);
+  auto layout = analysis.getLayout(table, {}, *unit);
+  ASSERT_TRUE(succeeded(layout));
+  EXPECT_EQ((*layout)->width, 48u);
+  const auto &packed = (*layout)->table;
+  ASSERT_NE(packed.element, nullptr);
+  EXPECT_EQ(packed.element->width, 8u);
+  ASSERT_NE(packed.shape, nullptr);
+  EXPECT_EQ(packed.shape->elementCount, 6u);
+  EXPECT_EQ(packed.shape->ordinal({1, 0}), 3u);
+  EXPECT_EQ(packed.shape->coordinates(3), (SmallVector<uint64_t>{1, 0}));
+  EXPECT_FALSE(packed.shape->ordinal({0, 3}));
+  EXPECT_FALSE(packed.shape->ordinal({2, 0}));
+  EXPECT_FALSE(packed.shape->ordinal({1}));
+  EXPECT_EQ(packed.elementLow(0), 40u);
+  EXPECT_EQ(packed.elementLow(3), 16u);
+  EXPECT_EQ(packed.elementLow(5), 0u);
+  EXPECT_FALSE(packed.elementLow(6));
+  EXPECT_EQ(packed.elementOrdinal(47), 0u);
+  EXPECT_EQ(packed.elementOrdinal(16), 3u);
+  EXPECT_EQ(packed.elementOrdinal(0), 5u);
+  EXPECT_FALSE(packed.elementOrdinal(48));
+
+  auto reversed = analysis.getShapeInfo(b.getArrayAttr({dims[1], dims[0]}),
+                                        {}, *unit);
+  ASSERT_TRUE(succeeded(reversed));
+  EXPECT_EQ((*reversed)->elementCount, 6u);
+  EXPECT_EQ((*reversed)->ordinal({1, 0}), 2u);
+  EXPECT_EQ((*reversed)->coordinates(3), (SmallVector<uint64_t>{1, 1}));
+}
+
 TEST_F(TableHardwareAnalysisTest,
        NestedTablesKeepCompactLeavesAndMostSignificantFieldOrder) {
   auto unit = parse(R"mlir(
@@ -311,6 +654,40 @@ TEST_F(TableHardwareAnalysisTest,
       record("types.Shared"), {}, *unit);
   ASSERT_TRUE(succeeded(shared));
   EXPECT_EQ(*shared, 50u); // Repeated acyclic children are not recursion.
+  auto layout = analysis.getLayout(record("types.Shared"), {}, *unit);
+  ASSERT_TRUE(succeeded(layout));
+  EXPECT_FALSE((*layout)->hasCachedLeaves());
+  const auto &fields = (*layout)->fields;
+  ASSERT_EQ(fields.size(), 2u);
+  EXPECT_EQ(fields[0].name.getValue(), "first");
+  EXPECT_EQ(fields[0].low, 25u);
+  EXPECT_EQ(fields[1].low, 0u);
+  ASSERT_NE(fields[0].layout, nullptr);
+  EXPECT_EQ(fields[0].layout, fields[1].layout);
+  auto parent = analysis.getLayout(envelope, {}, *unit);
+  ASSERT_TRUE(succeeded(parent));
+  ASSERT_EQ((*parent)->fields.size(), 3u);
+  ASSERT_NE((*parent)->fields[1].layout, nullptr);
+  EXPECT_EQ((*parent)->fields[1].layout->table.element, fields[0].layout);
+  auto expanded = (*layout)->getLeaves();
+  EXPECT_TRUE((*layout)->hasCachedLeaves());
+  ASSERT_EQ(expanded.size(), 4u);
+  EXPECT_EQ(expanded[0].low, 49u);
+  EXPECT_EQ(expanded[2].low, 24u);
+  EXPECT_FALSE(fields[0].layout->hasCachedLeaves());
+  EXPECT_EQ(expanded[0].path[0].getValue(), "first");
+  EXPECT_EQ(expanded[2].path[0].getValue(), "second");
+  // Keep borrowed paths and fields live while growing the owning cache.
+  for (uint64_t n = 2; n < 150; ++n) {
+    auto w = ac::MathIntAttr::get(&context, llvm::APSInt::get(n));
+    auto bits = ac::BitsType::get(&context, w);
+    ASSERT_TRUE(succeeded(analysis.getPackedWidth(bits, {}, *unit)));
+  }
+  auto same = analysis.getLayout(record("types.Shared"), {}, *unit);
+  ASSERT_TRUE(succeeded(same));
+  EXPECT_EQ(*same, *layout);
+  EXPECT_EQ(fields[0].layout->width, 25u);
+  EXPECT_EQ((*layout)->getLeaves().data(), expanded.data());
   auto modes = analysis.getPackedWidth(
       record("types.Modes"), {}, *unit);
   ASSERT_TRUE(succeeded(modes));
@@ -341,6 +718,12 @@ TEST_F(TableHardwareAnalysisTest,
   ASSERT_EQ(leaves->size(), 1u);
   EXPECT_TRUE(leaves->front().path.empty());
   EXPECT_EQ(leaves->front().width, 168u);
+  auto tree = analysis.getFieldTree(table, {}, *unit);
+  ASSERT_TRUE(succeeded(tree));
+  auto cells = (*tree)->getField(2, *unit);
+  ASSERT_TRUE(succeeded(cells));
+  EXPECT_TRUE(isa<ac::TableType>(cells->type));
+  EXPECT_EQ(cells->size, 3u); // The collection itself, header and lanes.
 }
 
 TEST_F(TableHardwareAnalysisTest,
@@ -359,6 +742,7 @@ TEST_F(TableHardwareAnalysisTest,
       return success();
     });
     ac::HardwareAnalysis analysis(*unit);
+    EXPECT_TRUE(failed(analysis.getFieldTree(record("types.Cycle"), {}, *unit)));
     EXPECT_TRUE(failed(analysis.getPackedWidth(
         record("types.Cycle"), {}, *unit)));
     EXPECT_TRUE(failed(analysis.getLeaves(

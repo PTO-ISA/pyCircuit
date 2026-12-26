@@ -1,0 +1,19 @@
+// RUN: %python %inputs/structured_gfir_schedule.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --opt %pycircuit_opt --emitter %pycircuit_emit > %t.report
+// RUN: FileCheck --input-file=%t.report %s
+
+// CHECK: ACCEPT pipeline
+// CHECK-NEXT: ACCEPT local
+// CHECK-NEXT: REJECT duplicate-method
+// CHECK-NEXT: ACCEPT prior-pop
+// CHECK-NEXT: ACCEPT later-pop
+// CHECK-NEXT: ACCEPT peek
+// CHECK-NEXT: ACCEPT single-trip
+// CHECK-NEXT: REJECT repeated
+// CHECK-NEXT: REJECT raw-conflict
+// CHECK-NEXT: ACCEPT ready
+// CHECK-NEXT: ACCEPT valid
+// CHECK-NEXT: REJECT ready-cycle
+// CHECK-NEXT: ACCEPT exclusive
+// CHECK-NEXT: REJECT overlap
+// CHECK-NEXT: REJECT ring
+// CHECK-NEXT: ACCEPT broken-ring

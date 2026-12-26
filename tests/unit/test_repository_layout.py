@@ -148,14 +148,15 @@ def test_cmake_package_exports_only_the_approved_runtime_and_compiler_components
     root_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
     assert "pycircuit::pyc6_runtime" in runtime
-    compiler_install = (
-        root_cmake.split("install(TARGETS ACIRDialect ", 1)[1]
-        .split("EXPORT pycircuitCompilerTargets", 1)[0]
-        .split()
-    )
-    assert {"ACIRSourceCompiler", "ACIRDialect", "GFIRStructured", "GFIRToHWIR"} <= set(
-        compiler_install
-    )
+    before_export = root_cmake.split("EXPORT pycircuitCompilerTargets", 1)[0]
+    compiler_install = set(before_export.rsplit("install(TARGETS ", 1)[1].split())
+    assert {
+        "ACIRSourceCompiler",
+        "ACIRDialect",
+        "GFIRStructured",
+        "GFIRToHWIR",
+        "PycircuitAnalysisCommon",
+    } <= compiler_install
     assert {"ACIRToGFIR", "ACIRConversionCommon", "GFIRValidation"}.isdisjoint(
         compiler_install
     )

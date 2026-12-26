@@ -84,12 +84,15 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
     if (failed(StaticExprAttr::verify(error, expression.getTree())) ||
         failed(detail::verifyHardwareAttributeScope(expression, owner)))
       return failure();
-    if (!requireResolved && !analysis.isStaticEvaluable(expression, bindings))
-      return std::optional<uint64_t>{};
-    auto value = analysis.evaluateStatic(expression, bindings, queue);
+    auto value = analysis.tryEvaluateStatic(expression, bindings, queue);
     if (failed(value))
       return failure();
-    auto number = dyn_cast<MathIntAttr>(*value);
+    if (!value->isResolved()) {
+      if (requireResolved)
+        return error() << "unresolved hardware static expression";
+      return std::optional<uint64_t>{};
+    }
+    auto number = dyn_cast<MathIntAttr>(value->value);
     if (!number)
       return error() << "queue " << name << " requires an integer";
     llvm::APSInt n(number.getCanonicalValue());
@@ -158,20 +161,21 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
       if (failed(TableType::verify(error, table.getShape(),
                                    table.getElementType())))
         return failure();
-      bool shapeClosed = analysis.isStaticEvaluable(table.getShape(), bindings);
-      if ((requireResolved || shapeClosed) &&
-          failed(analysis.getTableSize(table, bindings, queue)))
+      auto shapeClosed = analysis.areStaticsResolved(table.getShape(), bindings, queue);
+      if (failed(shapeClosed))
+        return failure();
+      if ((requireResolved || *shapeClosed) &&
+          failed(analysis.getShapeInfo(table, bindings, queue)))
         return failure();
       auto elementClosed = finite(table.getElementType());
       if (failed(elementClosed))
         return failure();
-      return (requireResolved || shapeClosed) && *elementClosed;
+      return (requireResolved || *shapeClosed) && *elementClosed;
     }
     if (auto bits = dyn_cast<BitsType>(*resolved)) {
       if (failed(BitsType::verify(error, bits.getWidthSpec())))
         return failure();
-      if (!requireResolved &&
-          !analysis.isStaticEvaluable(bits.getWidthSpec(), bindings))
+      if (!requireResolved && !bits.getLiteralWidth())
         return false;
     }
     if (failed(analysis.getPackedWidth(*resolved, bindings, queue)))
@@ -201,7 +205,7 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
       analysis.resolveType(payloadTypes[1], bindings, queue);
   if (failed(input) || failed(output))
     return failure();
-  if (!areEquivalentHardwareTypes(*input, *output))
+  if (*input != *output)
     return error() << "queue input and output payload types must match";
   auto payloadClosed = finite(*input);
   if (failed(payloadClosed))
@@ -210,30 +214,24 @@ FailureOr<ResolvedQueueConfig> checkQueueConfiguration(
   if (!*payloadClosed)
     return config;
 
-  auto width = analysis.getPackedWidth(*input, bindings, queue);
-  if (failed(width))
+  auto layout = analysis.getLayout(*input, bindings, queue);
+  if (failed(layout))
     return failure();
-  config.packedWidth = *width;
+  config.packedWidth = (*layout)->width;
   config.tokenCardinality = 1;
-  Type element = *input;
-  while (auto table = dyn_cast<TableType>(element)) {
-    auto shape = analysis.getTableShape(table, bindings, queue);
-    if (failed(shape))
-      return failure();
-    for (uint64_t extent : *shape) {
-      if (config.tokenCardinality >
-          uint64_t(std::numeric_limits<int64_t>::max()) / extent)
-        return error() << "queue token cardinality exceeds signed 64 bits";
-      config.tokenCardinality *= extent;
-      config.tokenShape.push_back(extent);
-    }
-    element = table.getElementType();
+  config.tokenElementType = (*layout)->type;
+  if (isa<TableType>((*layout)->type)) {
+    // Type resolution joins directly nested Table dimensions before the
+    // shared shape query checks their product, including bound type actuals.
+    const auto &table = (*layout)->table;
+    config.tokenShape = table.shape->dimensions;
+    config.tokenCardinality = table.shape->elementCount;
+    config.tokenElementType = table.element->type;
   }
-  config.tokenElementType = element;
   if (*depth) {
-    if (config.depth > std::numeric_limits<uint64_t>::max() / *width)
+    if (config.depth > std::numeric_limits<uint64_t>::max() / config.packedWidth)
       return error() << "queue logical storage bit count overflows u64";
-    config.storageBitCount = config.depth * *width;
+    config.storageBitCount = config.depth * config.packedWidth;
     if (config.storageBitCount >
         std::numeric_limits<uint64_t>::max() - config.timingStorageBitCount)
       return error()
@@ -347,8 +345,7 @@ FailureOr<ResolvedQueueConfig> checkQueue(const HardwareAnalysis &analysis,
       controls, bindings, requireResolved);
   if (failed(resolved))
     return failure();
-  if (!areEquivalentHardwareTypes(resolved->payloadType,
-                                  payloadBinding->second))
+  if (resolved->payloadType != payloadBinding->second)
     return error() << "canonical FIFO payload pins must match bound T";
   return resolved;
 }

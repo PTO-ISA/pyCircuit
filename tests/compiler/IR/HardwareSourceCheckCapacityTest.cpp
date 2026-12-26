@@ -695,11 +695,13 @@ TEST_F(HardwareSourceCheckCapacityTest,
   ac::HardwareAnalysis analysis(*package);
   ac::HardwareBindings bindings;
   bindings.owner = root;
-  EXPECT_TRUE(analysis.isStaticEvaluable(width, bindings));
+  auto ready = analysis.tryEvaluateStatic(width, bindings, root);
+  ASSERT_TRUE(succeeded(ready) && ready->isResolved());
   auto evaluated = capture([&] {
     return analysis.evaluateStatic(width, bindings, root);
   });
   ASSERT_TRUE(succeeded(evaluated)) << diagnostics;
+  EXPECT_EQ(ready->value, *evaluated);
   EXPECT_EQ(cast<ac::MathIntAttr>(*evaluated).getCanonicalValue(), "37");
   EXPECT_EQ(analysis.substituteAttribute(width, bindings), width);
   b.setInsertionPoint(root.getBody().front().getTerminator());
@@ -733,7 +735,9 @@ TEST_F(HardwareSourceCheckCapacityTest,
   ac::HardwareAnalysis analysis(*package);
   ac::HardwareBindings bindings;
   bindings.owner = root;
-  EXPECT_TRUE(analysis.isStaticEvaluable(width, bindings));
+  EXPECT_TRUE(failed(capture([&] {
+    return analysis.tryEvaluateStatic(width, bindings, root);
+  })));
   EXPECT_TRUE(failed(capture([&] {
     return analysis.evaluateStatic(width, bindings, root);
   })));

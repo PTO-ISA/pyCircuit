@@ -16,6 +16,45 @@ class ACIR_SourceOp<string mnemonic, list<Trait> traits = []>
 // operation this vocabulary mirrors the GFIR package; the link
 // swaps each op one-to-one and never rewrites bodies.
 
+// The graph region owns construction order. Bindings capture typed hardware
+// templates in the enclosing graph (including forward references). Integer
+// locals are carried by name; hardware data cannot drive these regions.
+def ACIR_SourceStaticForOp : ACIR_SourceOp<"static_for",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  // The outer loop is closed by literal initializers in iter_args. A nested
+  // loop explicitly receives and returns each carried construction integer.
+  let arguments = (ins Variadic<I64>:$initial, StrAttr:$index,
+                       I64Attr:$count, ArrayAttr:$iter_args);
+  let results = (outs Variadic<I64>:$results);
+  let regions = (region AnyRegion:$body);
+}
+def ACIR_SourceStaticIfOp : ACIR_SourceOp<"static_if",
+    [SingleBlock, NoTerminator, RegionKindInterface, HasOnlyGraphRegion]> {
+  let arguments = (ins Variadic<I64>:$inputs, StrArrayAttr:$names,
+                       ArrayAttr:$condition);
+  let results = (outs Variadic<I64>:$results);
+  let regions = (region AnyRegion:$thenBody, AnyRegion:$elseBody);
+}
+def ACIR_SourceStaticBindOp : ACIR_SourceOp<"static_bind"> {
+  let arguments = (ins Variadic<AnyType>:$templates, DenseI32ArrayAttr:$active,
+                       ArrayAttr:$targets, ArrayAttr:$expression,
+                       StrArrayAttr:$names);
+  let results = (outs Optional<I64>:$integer);
+}
+def ACIR_SourceStaticYieldOp : ACIR_SourceOp<"static_yield"> {
+  let arguments = (ins Variadic<I64>:$values, StrArrayAttr:$names);
+}
+// An indexed wire endpoint, integer literal or fixed-width extract.
+// Selector tables are in dense consumer order. Each selected producer is
+// addressed by its own dense lane, independent of scheduling direction.
+def ACIR_StaticGetOp : ACIR_Op<"static.get", [Pure]> {
+  let arguments = (ins Variadic<AnyType>:$drivers, StrAttr:$kind,
+                       DenseI32ArrayAttr:$sources, DenseI32ArrayAttr:$indices,
+                       ArrayAttr:$values);
+  let results = (outs AnyType:$result);
+  let hasVerifier = 1;
+}
+
 def ACIR_SourceModuleOp : ACIR_SourceOp<"module", [
     Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {

@@ -364,6 +364,50 @@ TEST(SystemLifecycleTest, WorkReadsOldQAndPrecommitConsumesFrozenSlots) {
   EXPECT_FALSE(producer.workSlots.immutable);
 }
 
+TEST(SystemLifecycleTest, SplitStepPreservesOneCandidateUntilCommitOrDiscard) {
+  using gfsim::SimStepResult;
+  ProbeSystem system;
+  ProbeModule first("first"), second("second");
+  add(system, first);
+  add(system, second);
+  system.Build();
+  system.Reset();
+  EXPECT_EQ(system.Commit(), SimStepResult::InvalidState);
+  ASSERT_EQ(system.Evaluate(), SimStepResult::Running);
+  EXPECT_TRUE(system.HasPendingStep());
+  EXPECT_EQ(system.Evaluate(), SimStepResult::InvalidState);
+  EXPECT_EQ(system.Step(), SimStepResult::InvalidState);
+  EXPECT_EQ(system.ResetCycle(), SimStepResult::InvalidState);
+  EXPECT_EQ(first.counts.work, 1u);
+  EXPECT_EQ(system.precommitCalls, 0u);
+  EXPECT_EQ(first.value(), 3);
+  EXPECT_EQ(system.cycle(), 0u);
+
+  system.Discard();
+  EXPECT_FALSE(system.HasPendingStep());
+  EXPECT_FALSE(first.workSlots.immutable);
+  EXPECT_FALSE(second.workSlots.immutable);
+  EXPECT_EQ(system.Commit(), SimStepResult::InvalidState);
+  first.nextValue = 9;
+  ASSERT_EQ(system.Evaluate(), SimStepResult::Running);
+  first.nextValue = 11;
+  ASSERT_EQ(system.Commit(), SimStepResult::Running);
+  EXPECT_EQ(first.value(), 9);
+  EXPECT_EQ(second.value(), 7);
+  EXPECT_EQ(system.Commit(), SimStepResult::InvalidState);
+  EXPECT_EQ(system.cycle(), 1u);
+  EXPECT_EQ(system.precommitCalls, 1u);
+
+  second.checkPasses = false;
+  ASSERT_EQ(system.Evaluate(), SimStepResult::Running);
+  EXPECT_EQ(system.Commit(), SimStepResult::Failed);
+  EXPECT_FALSE(system.HasPendingStep());
+  EXPECT_EQ(system.failureInfo().phase, gfsim::SimFailurePhase::Check);
+  EXPECT_EQ(system.cycle(), 1u);
+  EXPECT_EQ(first.value(), 9);
+  EXPECT_EQ(first.counts.cycleXfer, 1u);
+}
+
 TEST(SystemLifecycleTest, RejectedPrecommitDiscardsAllSlotsWithoutTransfer) {
   ProbeSystem system;
   ProbeModule early("early"), failing("failing"), sibling("sibling");

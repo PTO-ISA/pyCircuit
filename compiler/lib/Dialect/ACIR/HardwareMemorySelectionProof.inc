@@ -16,8 +16,8 @@
       auto payload = normal(merge.getValues().front(), selected.scope);
       auto fallback = normal(merge.getBase(), selected.scope);
       if (failed(condition) || failed(payload) || failed(fallback)) return failure();
-      if (!areEquivalentHardwareTypes(selected.resolvedType, payload->resolvedType) ||
-          !areEquivalentHardwareTypes(selected.resolvedType, fallback->resolvedType))
+      if (selected.resolvedType != payload->resolvedType ||
+          selected.resolvedType != fallback->resolvedType)
         return module->emitOpError() << "Memory selected payload types differ from the physical pin";
       return std::optional<MemorySelection>(MemorySelection{*condition, *payload, *fallback});
     }

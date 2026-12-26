@@ -116,11 +116,13 @@ Importer::prepareMatch(const AstNode &statement, OpBuilder &at,
     return diagnostic()
            << "match signed or mathematical Integer selectors are unsupported";
   ac::HardwareAnalysis analysis(*body);
-  if (scalar && !scalar.getLiteralWidth() &&
-      !analysis.isStaticEvaluable(scalar.getWidth(), {}))
+  auto *typeSite = at.getInsertionBlock()->getParentOp();
+  auto symbolic = hasSymbolicBitsWidth(analysis, scalar, typeSite);
+  if (failed(symbolic))
+    return failure();
+  if (*symbolic)
     return diagnostic() << "match selector requires a closed positive width";
-  auto width = analysis.getPackedWidth(subject->getType(), {},
-                                       at.getInsertionBlock()->getParentOp());
+  auto width = analysis.getPackedWidth(subject->getType(), {}, typeSite);
   if (failed(width))
     return failure();
   if (!*width || (boolean && *width != 1))
@@ -2193,7 +2195,7 @@ Importer::moduleStatement(const ModuleDecl &decl, size_t ordinal, OpBuilder &at,
                           llvm::StringMap<BindingBoundary> &boundaries,
                           llvm::StringMap<Instance *> &instances,
                           const llvm::StringSet<> &protectedNames) {
-  auto statement = decl.node.item("body", ordinal);
+  auto statement = decl.graphStatement(ordinal);
   llvm::StringSet<> assignedNames;
   ModuleStatementContext context{instances, values, protectedNames,
                                  assignedNames};
@@ -2246,7 +2248,7 @@ Importer::moduleStatement(const ModuleDecl &decl, size_t ordinal, OpBuilder &at,
   llvm::StringSet<> noWritableOwners;
   AstNode returned;
   if (failed(statements(decl.node, "body", at, decl.symbol, environment,
-                        noWritableOwners, returned, ordinal, ordinal + 1)))
+                        noWritableOwners, returned, ordinal, ordinal + 1, &decl)))
     return failure();
   if (returned || !environment.writes.empty())
     return error()
@@ -2295,7 +2297,8 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
                                    OpBuilder &at, FlatSymbolRefAttr symbol,
                                    BranchEnvironment &environment,
                                    llvm::StringSet<> &owners, AstNode &returned,
-                                   size_t begin, size_t end) {
+                                   size_t begin, size_t end,
+                                   const ModuleDecl *graph) {
   auto &values = environment.values;
   auto &writes = environment.writes;
   llvm::StringMap<Instance *> noInstances;
@@ -2303,8 +2306,9 @@ LogicalResult Importer::statements(const AstNode &parent, StringRef field,
                     : activeRule && activeRule->instances
                         ? *activeRule->instances
                         : noInstances;
-  for (size_t i = begin; i < std::min(end, parent.array(field).size()); ++i) {
-    auto stmt = parent.item(field, i);
+  size_t count = graph ? graph->graphSize() : parent.array(field).size();
+  for (size_t i = begin; i < std::min(end, count); ++i) {
+    auto stmt = graph ? graph->graphStatement(i) : parent.item(field, i);
     auto loc = stmt.location(b.getContext(), source.path);
     if (docstring(stmt) || stmt.kind() == "Pass")
       continue;

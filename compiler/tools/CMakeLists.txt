@@ -31,8 +31,8 @@ target_link_libraries(pycircuit-emit PRIVATE
   pycircuit_project_options
   ACIRDialect
   ACIRAnalysis
-  HWIRValidation
   GFIRDialect
+  HWIRValidation
   ACIRCodegen
   MLIRArithDialect
   MLIRFuncDialect

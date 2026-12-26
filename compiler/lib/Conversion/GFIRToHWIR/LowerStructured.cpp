@@ -1,6 +1,7 @@
 // GFIR retains module instances and typed call bindings. This
 // refinement turns those bindings into the common hardware graph directly.
 #include "pycircuit/Conversion/GFIRToHWIR.h"
+#include "LowerConstruction.h"
 #include "LowerStructuredClocked.h"
 #include "LowerStructuredInputs.h"
 #include "Dialect/ACIR/HardwareSourceCheckPreflight.h"
@@ -10,7 +11,7 @@
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
-#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -557,7 +558,19 @@ namespace detail {
 FailureOr<OwningOpRef<mlir::ModuleOp>>
 materializeStructuredHardware(mlir::ModuleOp package,
                               ac::detail::SourceCheckBudget *linkBudget) {
-  auto program = gfir::analyzeStructured(package);
+  // This lowering reads per-definition hardware plans, which do not
+  // describe reference calls. Lowering such a package would ignore the
+  // references instead of reporting them.
+  if (package->hasAttr("gfir.hierarchy"))
+    return package.emitOpError(
+        "hierarchy GFIR keeps module references that hardware lowering does not "
+        "read; link again without --preserve-hierarchy");
+  auto constructed = materializeConstruction(package, linkBudget);
+  if (failed(constructed))
+    return failure();
+  if (*constructed)
+    package = **constructed;
+  auto program = gfir::analyzeProgram(package);
   if (failed(program))
     return failure();
   bool requiresExpansion = false;
@@ -584,19 +597,21 @@ materializeStructuredHardware(mlir::ModuleOp package,
             result.replaceAllUsesWith(mapping.lookup(result));
         loop.erase();
       }
+    gfir::clearTableAnnotations(*expanded);
     if (failed(verify(*expanded)))
       return failure();
     package = *expanded;
-    program = gfir::analyzeStructured(package);
+    program = gfir::analyzeProgram(package);
     if (failed(program))
       return failure();
   }
   auto reduced = pruneUnusedAggregates(package, *program);
   if (reduced) {
+    gfir::clearTableAnnotations(*reduced);
     if (failed(verify(*reduced)))
       return failure();
     package = *reduced;
-    program = gfir::analyzeStructured(package);
+    program = gfir::analyzeProgram(package);
     if (failed(program))
       return failure();
   }
@@ -653,6 +668,8 @@ materializeStructuredHardware(mlir::ModuleOp package,
       !supportsAutonomousFifo(*program))
     system.addAttribute("ac.managed_sampling", builder.getUnitAttr());
   builder.create(system);
+  // Generic ACIR operation clones must not leak GFIR annotations into HWIR.
+  gfir::clearTableAnnotations(*candidate);
   if (failed(materializeStructuredCDC(*candidate)) || failed(verify(*candidate)))
     return failure();
   if (linkBudget ? failed(ac::detail::buildSourceCheckPlan(

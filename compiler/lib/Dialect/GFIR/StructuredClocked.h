@@ -28,10 +28,12 @@ mlir::FailureOr<StructuredMemory>
 describeRawMemory(PrimitiveOp primitive, const ac::HardwareAnalysis &hardware);
 using ClockedCallBinder = llvm::function_ref<
     mlir::FailureOr<llvm::ArrayRef<StructuredChildState>>(StructuredClocked &)>;
+using NestedCallBinder = llvm::function_ref<
+    mlir::FailureOr<const StructuredMethodEffects *>(StructuredClocked &, CallOp)>;
 mlir::FailureOr<StructuredClocked>
 analyzeClocked(ModuleOp module, const ac::HardwareAnalysis &hardware,
                ac::detail::SourceCheckBudget &budget,
-               ClockedCallBinder bindCalls);
+               NestedCallBinder bindNested, ClockedCallBinder bindCalls);
 mlir::LogicalResult buildClockedChecks(ModuleOp module, StructuredClocked &plan,
                                       llvm::ArrayRef<StructuredDefinition> definitions,
                                       ac::detail::SourceCheckBudget &budget);

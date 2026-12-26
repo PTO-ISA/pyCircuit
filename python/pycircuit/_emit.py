@@ -156,10 +156,34 @@ def _target_files(payload: dict, target: str):
         return groups[key]["files"]
 
     if target == "cpp":
-        add("pycircuit_support.hpp", payload["support_header"], "runtime-glue")
-        add("pycircuit_system.hpp", payload["system_header"], "runtime-glue")
+        add(
+            payload.get("support_path", "pycircuit_support.hpp"),
+            payload["support_header"],
+            "runtime-glue",
+        )
+        add(
+            payload.get("system_header_path", "pycircuit_system.hpp"),
+            payload["system_header"],
+            "runtime-glue",
+        )
+        if "system_source" in payload:
+            add(
+                payload.get("system_source_path", "system.cpp"),
+                payload["system_source"],
+                "runtime-glue",
+            )
         for row in payload["source_groups"]:
             members = group(row["source"])
+            if "files" in row:
+                # One source owner may own several generated files.
+                for entry in row["files"]:
+                    if entry["kind"] not in ("header", "source"):
+                        raise _DriverError("native emission has an invalid file kind")
+                    add(entry["path"], entry["text"], entry["kind"])
+                    members.append(entry["path"])
+                    if entry["kind"] == "source":
+                        sources.append(entry["path"])
+                continue
             add(row["header_path"], row["header"], "header")
             members.append(row["header_path"])
             if row["source_path"] is not None:
@@ -176,6 +200,22 @@ def _target_files(payload: dict, target: str):
             add(row["path"], row["text"], "rtl")
             group(row["source"]).append(row["path"])
             rtl_sources.append(row["path"])
+    if target == "cpp" and "system_source" in payload:
+        # The system adapter defines the entry the simulation main calls.
+        sources.append(payload.get("system_source_path", "system.cpp"))
+    if "compile_order" in payload:
+        # The native emission states the compile order itself: the order it
+        # registered the files. The groups only say where a file comes from
+        # and may list them in another order. It must name each source once.
+        order = payload["compile_order"]
+        if (
+            type(order) is not list
+            or not all(type(path) is str for path in order)
+            or len(set(order)) != len(order)
+            or set(order) != set(sources)
+        ):
+            raise _DriverError("native emission states an invalid compile order")
+        sources = list(order)
     if "port_availability" in payload:
         add(
             "ports.json",

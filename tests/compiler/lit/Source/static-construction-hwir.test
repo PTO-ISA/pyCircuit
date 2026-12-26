@@ -1,0 +1,17 @@
+# Re-read compact construction graphs before making physical hardware.
+# The reverse chain also contains a zero-trip loop. The grid has two
+# boundary Add instances and four active links with independent FIFOs.
+# RUN: out=$(mktemp -d %t.XXXXXX)
+# RUN: %python %S/Inputs/static-module-array.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --scratch "$out"
+# RUN: for name in chain grid; do \
+# RUN:   d="$out/$name"; \
+# RUN:   %pycircuit_link --body "$d/unit/bank.acir" --header "$d/unit/bank.interface.acir" --top bank.Top --output "$d/hw" && \
+# RUN:   grep -F 'gfir.static_for' "$d/hw/design.gfir.mlir" && \
+# RUN:   %pycircuit_opt "$d/hw/design.gfir.mlir" --gfir-to-hwir --ac-verify-hardware -o "$d/final.mlir" || exit; \
+# RUN: done
+# RUN: test "$(grep -Ec 'ac\.instance.*callee = @bank\.Add\b' "$out/chain/final.mlir")" = 3
+# RUN: test "$(grep -Ec 'ac\.instance.*callee = @bank\.Add\b' "$out/grid/final.mlir")" = 6
+# RUN: test "$(grep -Ec 'ac\.instance.*callee = @pycircuit\.__builtins__\.fifo_' "$out/grid/final.mlir")" = 4
+# RUN: not grep -E 'gfir\.static_|ac\.static\.get' "$out/chain/final.mlir" "$out/grid/final.mlir"
+# RUN: not %pycircuit_opt "$out/chain/linked/design.gfir.mlir" --gfir-to-hwir -o %t.bad 2>&1 | %FileCheck %s
+# CHECK: hierarchy GFIR keeps module references

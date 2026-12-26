@@ -13,7 +13,7 @@ using namespace mlir;
 namespace acir::ac {
 
 EnumOp HardwareAnalysis::lookupEnum(EnumType type) const {
-  return dyn_cast_or_null<EnumOp>(lookupDefinition(type.getName().getValue()));
+  return symbols.lookup<EnumOp>(type.getName().getValue());
 }
 
 FailureOr<EnumDefinitionView>
@@ -35,7 +35,7 @@ HardwareAnalysis::verifyEnumValueOperation(Operation *operation,
     if (failed(resolved))
       return failure();
     bits = cast<BitsType>(*resolved);
-    if (!isStaticEvaluable(bits.getWidthSpec(), bindings)) {
+    if (!bits.getLiteralWidth()) {
       if (requireResolved || !operation->getParentOfType<ModuleOp>())
         return operation->emitOpError()
                << description << " requires a resolved finite width";

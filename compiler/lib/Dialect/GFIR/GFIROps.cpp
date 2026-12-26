@@ -27,35 +27,48 @@ bool isValueOwner(Operation *op) {
   return isa<ModuleOp>(op) || isOrderedOwner(op);
 }
 
+// Module references and receiver-local Method captures require a hierarchy
+// package so consumers can bind them to actual instances.
+bool carriesHierarchy(Operation *op) {
+  return op->getParentOfType<mlir::ModuleOp>()->hasAttr("gfir.hierarchy");
+}
+
 ParseResult parseOrderedCallable(OpAsmParser &parser, OperationState &result,
-                                 bool bindsCaptures = false) {
+                                 bool isRule) {
   StringAttr name;
   SmallVector<OpAsmParser::Argument> arguments;
   SmallVector<Type> resultTypes;
   if (parser.parseSymbolName(name, "sym_name", result.attributes))
     return failure();
-  if (bindsCaptures) {
-    if (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Paren, [&]() -> ParseResult {
-          OpAsmParser::Argument argument;
-          OpAsmParser::UnresolvedOperand capture;
-          if (parser.parseArgument(argument) || parser.parseEqual() ||
-              parser.parseOperand(capture) || parser.parseColonType(argument.type) ||
-              parser.resolveOperand(capture, argument.type, result.operands))
-            return failure();
-          arguments.push_back(argument);
-          return success();
-        }))
+  auto parseCapture = [&]() -> ParseResult {
+    OpAsmParser::Argument argument;
+    OpAsmParser::UnresolvedOperand capture;
+    if (parser.parseArgument(argument) || parser.parseEqual() ||
+        parser.parseOperand(capture) || parser.parseColonType(argument.type) ||
+        parser.resolveOperand(capture, argument.type, result.operands))
+      return failure();
+    arguments.push_back(argument);
+    return success();
+  };
+  if (isRule) {
+    if (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Paren, parseCapture))
       return failure();
   } else if (parser.parseArgumentList(arguments, OpAsmParser::Delimiter::Paren,
-                                       /*allowType=*/true)) {
+                                      /*allowType=*/true)) {
     return failure();
   }
-  if (parser.parseArrowTypeList(resultTypes) ||
-      parser.parseOptionalAttrDictWithKeyword(result.attributes))
-    return failure();
+  // A Rule's inputs are its captures. Method captures occupy a separate
+  // suffix of the body arguments, outside the call signature.
   SmallVector<Type> inputs;
   for (const auto &argument : arguments)
     inputs.push_back(argument.type);
+  if (!isRule && succeeded(parser.parseOptionalLSquare()) &&
+      (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::None, parseCapture) ||
+       parser.parseRSquare()))
+    return failure();
+  if (parser.parseArrowTypeList(resultTypes) ||
+      parser.parseOptionalAttrDictWithKeyword(result.attributes))
+    return failure();
   result.addAttribute("function_type", TypeAttr::get(
       parser.getBuilder().getFunctionType(inputs, resultTypes)));
   return parser.parseRegion(*result.addRegion(), arguments,
@@ -63,23 +76,34 @@ ParseResult parseOrderedCallable(OpAsmParser &parser, OperationState &result,
 }
 
 void printOrderedCallable(OpAsmPrinter &printer, Operation *op,
-                          StringRef name, FunctionType type, Region &body,
-                          ValueRange captures = {}) {
+                          StringRef name, FunctionType type, Region &body) {
   printer << ' ';
   printer.printSymbolName(name);
   printer << '(';
-  llvm::interleaveComma(body.front().getArguments(), printer,
-                        [&](BlockArgument argument) {
-                          if (argument.getArgNumber() < captures.size()) {
-                            printer.printOperand(argument);
+  auto printCaptures = [&](auto arguments) {
+    llvm::interleaveComma(llvm::zip_equal(arguments, op->getOperands()), printer,
+                          [&](auto pair) {
+                            auto [arg, value] = pair;
+                            printer.printOperand(arg);
                             printer << " = ";
-                            printer.printOperand(captures[argument.getArgNumber()]);
-                            printer << " : " << argument.getType();
-                          } else {
-                            printer.printRegionArgument(argument);
-                          }
-                        });
-  printer << ") -> (";
+                            printer.printOperand(value);
+                            printer << " : " << arg.getType();
+                          });
+  };
+  if (auto method = dyn_cast<MethodOp>(op)) {
+    llvm::interleaveComma(method.getExplicitArguments(), printer,
+                          [&](BlockArgument arg) { printer.printRegionArgument(arg); });
+    printer << ')';
+    if (!method.getCaptures().empty()) {
+      printer << '[';
+      printCaptures(method.getCaptureArguments());
+      printer << ']';
+    }
+  } else {
+    printCaptures(body.front().getArguments());
+    printer << ')';
+  }
+  printer << " -> (";
   llvm::interleaveComma(type.getResults(), printer,
                         [&](Type result) { printer.printType(result); });
   printer << ')';
@@ -96,8 +120,24 @@ LogicalResult verifyOrderedCallable(Operation *op, FunctionType type,
     return op->emitOpError("requires direct gfir.module placement");
   if (!body.hasOneBlock())
     return op->emitOpError("requires one ordered body block");
-  if (!llvm::equal(body.front().getArgumentTypes(), type.getInputs()))
+  auto args = body.front().getArguments();
+  if (auto method = dyn_cast<MethodOp>(op)) {
+    if (!method.getCaptures().empty() && !carriesHierarchy(op))
+      return op->emitOpError("Method captures require the gfir.hierarchy package flag");
+    if (args.size() != type.getNumInputs() + method.getCaptures().size() ||
+        !llvm::equal(llvm::map_range(method.getCaptureArguments(),
+                                     [](BlockArgument arg) { return arg.getType(); }),
+                     method.getCaptures().getTypes()))
+      return op->emitOpError("Method body must bind its captures after explicit arguments");
+    args = method.getExplicitArguments();
+  }
+  if (!llvm::equal(llvm::map_range(args, [](BlockArgument arg) { return arg.getType(); }),
+                   type.getInputs()))
     return op->emitOpError("body arguments must match the function inputs");
+  if (llvm::any_of(op->getOperands(), [&](Value capture) {
+        return capture.getParentBlock() != op->getBlock();
+      }))
+    return op->emitOpError("captures must be values in the owning Module graph");
   return success();
 }
 
@@ -165,6 +205,23 @@ LogicalResult ModuleOp::verify() {
       if (name.empty() || name.contains('\0') || !names.insert(name).second)
         return emitOpError("port names must be nonempty and unique");
     }
+  if (auto formals = getRefFormalsAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_formals requires the gfir.hierarchy package flag");
+    for (Attribute raw : formals) {
+      auto formal = dyn_cast<DictionaryAttr>(raw);
+      auto name = formal ? formal.getAs<StringAttr>("name") : StringAttr();
+      auto target = formal ? formal.getAs<SymbolRefAttr>("target") : SymbolRefAttr();
+      if (!formal || formal.size() != 2 || !name || name.getValue().empty() ||
+          !target || !target.getNestedReferences().empty())
+        return emitOpError(
+            "ref_formals rows require a nonempty name and a definition symbol");
+      // A formal is named beside the ports that forward its data.
+      if (!names.insert(name.getValue()).second)
+        return emitOpError(
+            "reference formal names must differ from each other and from every port name");
+    }
+  }
   if (!getBody().hasOneBlock())
     return emitOpError("requires one body block");
   if (!llvm::equal(getBody().front().getArgumentTypes(), signature.getInputs()))
@@ -182,6 +239,25 @@ LogicalResult ModuleOp::verifyRegions() {
 LogicalResult InstanceOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct gfir.module placement");
+  if (auto actuals = getRefActualsAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_actuals requires the gfir.hierarchy package flag");
+    llvm::StringSet<> bound;
+    for (Attribute raw : actuals) {
+      auto actual = dyn_cast<DictionaryAttr>(raw);
+      auto formal = actual ? actual.getAs<StringAttr>("formal") : StringAttr();
+      auto kind = actual ? actual.getAs<StringAttr>("kind") : StringAttr();
+      auto symbol = actual ? actual.getAs<SymbolRefAttr>("symbol") : SymbolRefAttr();
+      if (!actual || actual.size() != 3 || !formal || !kind || !symbol ||
+          formal.getValue().empty() || !symbol.getNestedReferences().empty() ||
+          (kind.getValue() != "local_instance" &&
+           kind.getValue() != "forwarded_formal"))
+        return emitOpError("ref_actuals rows require a formal, kind local_instance or "
+                           "forwarded_formal, and a symbol");
+      if (!bound.insert(formal.getValue()).second)
+        return emitOpError("each reference formal takes exactly one actual");
+    }
+  }
   return success();
 }
 
@@ -272,6 +348,14 @@ LogicalResult ClockSourceOp::verify() {
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
+  if (auto reference = getRefReceiverAttr()) {
+    if (!carriesHierarchy(*this))
+      return emitOpError("ref_receiver requires the gfir.hierarchy package flag");
+    if (getReceiverAttr() || !getInterfaceAttr() ||
+        !isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("a module reference call is an ordered Method call "
+                         "without a local receiver");
+  }
   if (!getReceiverAttr() && !getInterfaceAttr())
     return emitOpError("self call requires a named interface");
   if (auto receiver = getReceiverAttr(); receiver && !receiver.getNestedReferences().empty() &&
@@ -348,7 +432,13 @@ LogicalResult YieldOp::verify() {
 }
 
 ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
-  if (failed(parser.parseOptionalKeyword("self"))) {
+  if (succeeded(parser.parseOptionalKeyword("ref"))) {
+    FlatSymbolRefAttr formal;
+    if (parser.parseLParen() ||
+        parser.parseAttribute(formal, "ref_receiver", result.attributes) ||
+        parser.parseRParen())
+      return failure();
+  } else if (failed(parser.parseOptionalKeyword("self"))) {
     SymbolRefAttr receiver;
     if (parser.parseAttribute(receiver, "receiver", result.attributes))
       return failure();
@@ -428,7 +518,11 @@ ParseResult CallOp::parse(OpAsmParser &parser, OperationState &result) {
 
 void CallOp::print(OpAsmPrinter &printer) {
   printer << ' ';
-  if (auto receiver = getReceiverAttr())
+  if (auto reference = getRefReceiverAttr()) {
+    printer << "ref(";
+    printer.printAttributeWithoutType(reference);
+    printer << ')';
+  } else if (auto receiver = getReceiverAttr())
     printer.printAttributeWithoutType(receiver);
   else
     printer << "self";
@@ -463,7 +557,8 @@ void CallOp::print(OpAsmPrinter &printer) {
     printer << ')';
   }
   printer.printOptionalAttrDict((*this)->getAttrs(),
-                                {"receiver", "interface", "bindings", "binding_type"});
+                                {"ref_receiver", "receiver", "interface", "bindings",
+                                 "binding_type"});
   printer << " : ";
   if (signature)
     printer << signature.getValue();
@@ -521,6 +616,24 @@ void ReadOp::getEffects(
     llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   effects.emplace_back(MemoryEffects::Read::get(),
                        ac::SourceStateResource::get());
+}
+
+LogicalResult StructUpdateOp::verify() {
+  auto *owner = (*this)->getParentOp();
+  while (isa_and_nonnull<IfOp, LoopOp>(owner))
+    owner = owner->getParentOp();
+  auto package = (*this)->getParentOfType<mlir::ModuleOp>();
+  if (!package || !package->hasAttr("gfir.hierarchy") ||
+      !isa_and_nonnull<RuleOp, MethodOp>(owner))
+    return emitOpError("requires an ordered hierarchy Rule or Method body");
+  if (getResult().getType() != getRecord().getType())
+    return emitOpError("result must retain its record type");
+  if (getFields().empty() || llvm::any_of(getFields(), [](Attribute field) {
+        return cast<StringAttr>(field).getValue().empty();
+      }))
+    return emitOpError("field path must contain nonempty names");
+  // The closed package resolves every nominal field and its payload type.
+  return success();
 }
 
 ParseResult WriteOp::parse(OpAsmParser &parser, OperationState &result) {
@@ -600,21 +713,16 @@ void WriteOp::getEffects(
 }
 
 ParseResult RuleOp::parse(OpAsmParser &parser, OperationState &result) {
-  return parseOrderedCallable(parser, result, /*bindsCaptures=*/true);
+  return parseOrderedCallable(parser, result, /*isRule=*/true);
 }
 
 void RuleOp::print(OpAsmPrinter &printer) {
-  printOrderedCallable(printer, *this, getSymName(), getFunctionType(), getBody(),
-                       getCaptures());
+  printOrderedCallable(printer, *this, getSymName(), getFunctionType(), getBody());
 }
 
 LogicalResult RuleOp::verify() {
   if (!llvm::equal(getCaptures().getTypes(), getFunctionType().getInputs()))
     return emitOpError("capture types must match the Rule inputs");
-  if (llvm::any_of(getCaptures(), [&](Value capture) {
-        return capture.getParentBlock() != (*this)->getBlock();
-      }))
-    return emitOpError("captures must be values in the owning Module graph");
   return verifyOrderedCallable(*this, getFunctionType(), getBody());
 }
 
@@ -639,7 +747,7 @@ LogicalResult ResultOp::verify() {
 }
 
 ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
-  return parseOrderedCallable(parser, result);
+  return parseOrderedCallable(parser, result, /*isRule=*/false);
 }
 
 void MethodOp::print(OpAsmPrinter &printer) {

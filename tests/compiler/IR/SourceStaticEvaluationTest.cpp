@@ -184,6 +184,25 @@ TEST_F(SourceStaticEvaluationTest, FixedBitsWidthsUseIntegerStorage) {
   ASSERT_TRUE(legacyType);
   EXPECT_EQ(mlir::cast<BitsType>(legacyType).getWidthSpec(), sourceWidth);
   EXPECT_TRUE(areEquivalentHardwareTypes(fixed, legacyType));
+  HardwareAnalysis analysis(*container);
+  auto resolved = analysis.resolveType(legacyType, {}, evaluationSite);
+  ASSERT_TRUE(mlir::succeeded(resolved));
+  EXPECT_EQ(*resolved, fixed);
+  EXPECT_EQ(mlir::cast<BitsType>(legacyType).getWidthSpec(), sourceWidth);
+  auto computed = analysis.resolveType(
+      BitsType::get(&context, binary("add", integer("16"), integer("16"))),
+      {}, evaluationSite);
+  ASSERT_TRUE(mlir::succeeded(computed));
+  EXPECT_EQ(*computed, fixed);
+  auto table = [&](int count, int width) {
+    return TableType::get(&context,
+                          builder.getArrayAttr({integer(std::to_string(count))}),
+                          BitsType::get(&context, integer(std::to_string(width))));
+  };
+  auto a = analysis.resolveType(table(4, 8), {}, evaluationSite);
+  auto b = analysis.resolveType(table(8, 4), {}, evaluationSite);
+  ASSERT_TRUE(mlir::succeeded(a) && mlir::succeeded(b));
+  EXPECT_NE(*a, *b);
 
   mlir::ScopedDiagnosticHandler ignore(&context,
                                        [](mlir::Diagnostic &) {

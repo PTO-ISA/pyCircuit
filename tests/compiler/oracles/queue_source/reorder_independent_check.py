@@ -657,15 +657,23 @@ def artifact_structure(design_ac, rtl_dir, cpp_dir):
     pointer = next((item for item in dffes if "(64)-1:0" in item[1]), None)
     assert entry is not None, "no Entry table register"
     assert pointer is not None, "no 64-bit pointer register"
-    lane = re.match(r"(\w+)", entry[2]["q"]).group(1)
-    extent = re.search(
-        r"wire logic \[\(\(\(1 \* \((\d+)\)\) \* \((\d+)\)\)\)-1:0\] " + lane + r";",
-        blob,
+    # Net names are module-local. A folded total width alone cannot prove
+    # how the Entry register is sliced into lanes.
+    (owner,) = (
+        module
+        for module in re.findall(r"^module\b.*?^endmodule\b", blob, re.M | re.S)
+        if entry in instances(module, "dffe")
     )
-    assert extent and (int(extent.group(1)), int(extent.group(2))) == (
-        CAPACITY,
-        ENTRY_WIDTH,
-    ), (lane, extent)
+    selected = re.fullmatch(
+        r"(\w+)\[\(\((.+?)\)-1-(\w+)\)\*\((\d+)\) \+: \((\d+)\)\]", entry[2]["q"]
+    )
+    assert selected, entry[2]["q"]
+    lane, count, index, stride, width = selected.groups()
+    assert count in (str(CAPACITY), f"(1 * ({CAPACITY}))"), count
+    assert int(stride) == int(width) == ENTRY_WIDTH, (stride, width)
+    assert f"for (genvar {index}=0; {index} < ({count}); ++{index})" in owner
+    totals = (str(CAPACITY * ENTRY_WIDTH), f"((1 * ({CAPACITY})) * ({ENTRY_WIDTH}))")
+    assert any(f"wire logic [({total})-1:0] {lane};" in owner for total in totals), lane
     assert (
         re.search(r"\.clk\(pyc_7079635f636c6b\)", entry[2]["clk"] and "" or "") is None
     )
@@ -674,7 +682,7 @@ def artifact_structure(design_ac, rtl_dir, cpp_dir):
     ok(
         "V3-rtl-state",
         f"RTL: one Entry table register ({entry[0]}) with a "
-        f"{extent.group(1)}-lane table, one 64-bit pointer register "
+        f"{CAPACITY}-lane table, one 64-bit pointer register "
         f"({pointer[0]}); no third state element",
     )
 
