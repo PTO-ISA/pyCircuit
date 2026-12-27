@@ -17,12 +17,28 @@ ConnectionPlan::references(InstanceGroupId child) const {
   return it->second.refs;
 }
 
-Value ConnectionPlan::input(InstanceGroupId child, unsigned ordinal) const {
+ArrayRef<ConnectionPlan::Slot>
+ConnectionPlan::inputs(InstanceGroupId child) const {
   auto it = ports.find(child);
-  if (it == ports.end() || ordinal >= it->second.values.size())
+  if (it == ports.end())
     return {};
-  auto slot = it->second.values[ordinal];
-  return groups[slot.group].values[slot.offset].value();
+  return it->second.values;
+}
+
+Value ConnectionPlan::input(InstanceGroupId child, unsigned ordinal) const {
+  auto slots = inputs(child);
+  return ordinal < slots.size() ? value(slots[ordinal]) : Value{};
+}
+
+RawQueuePins ConnectionPlan::rawQueue(InstanceGroupId child) const {
+  auto it = rawQueues.find(child);
+  if (it == rawQueues.end())
+    return {};
+  const auto &pins = it->second;
+  auto read = [&](std::optional<Slot> slot) {
+    return slot ? value(*slot) : Value{};
+  };
+  return {read(pins.valid), read(pins.data), read(pins.take)};
 }
 
 LogicalResult resolveReferences(ModuleOp module, ac::HardwareAnalysis &hardware,
@@ -78,10 +94,8 @@ LogicalResult resolveReferences(ModuleOp module, ac::HardwareAnalysis &hardware,
 
 struct ConnectionBuilder {
   ConnectionPlan &plan;
-  const ConstructionPlan *construction;
+  StructuredDefinition &definition;
   const StructuredProgram &program;
-  ModuleOp module;
-  DenseMap<StringAttr, InstanceOp> instances;
   DenseMap<size_t, SmallVector<unsigned, 1>> byHash;
   using Key = std::pair<std::pair<InstanceGroupId, InstanceGroupId>, StaticIndexMapId>;
   DenseMap<Key, unsigned> byEndpoints;
@@ -114,7 +128,7 @@ struct ConnectionBuilder {
   }
 
   unsigned lanes(Operation *op) const {
-    return construction ? construction->lanes(op) : 1;
+    return definition.construction ? definition.construction->lanes(op) : 1;
   }
 
   LogicalResult bind(const ReferenceActual &actual) {
@@ -122,7 +136,8 @@ struct ConnectionBuilder {
     const auto &binding = actual.binding;
     InstanceGroupId provider = binding.local;
     if (!provider)
-      provider = module;
+      provider = definition.module;
+    const auto &construction = definition.construction;
     StaticIndexMap map;
     if (auto indices = actual.indices) {
       if (indices.size() != lanes(child))
@@ -151,40 +166,50 @@ struct ConnectionBuilder {
     return success();
   }
 
-  void bind(CallOp call, InstanceOp child, bool native = false) {
-    for (auto [ordinal, value] : llvm::enumerate(call.getInputs())) {
-      // A computed value belongs to the enclosing graph. A direct child
-      // result (including a single-driver selection) names its provider.
-      Value source = value;
-      auto select = value.getDefiningOp<ac::StaticGetOp>();
-      unsigned mapping = 0;
-      if (select && select.getKind() == "select") {
-        mapping = plan.selections.at(select);
-        if (select.getDrivers().size() == 1)
-          source = select.getDrivers().front();
-      } else if (lanes(child) > 1 && lanes(source.getDefiningOp()) == 1) {
-        StaticIndexMap broadcast;
-        broadcast.indices.resize(lanes(child), 0);
-        mapping = intern(std::move(broadcast));
-      }
-      InstanceGroupId provider = module;
-      if (auto producer = source.getDefiningOp<CallOp>())
-        if (auto receiver = producer.getReceiverAttr())
-          if (auto local = instances.lookup(receiver.getRootReference()))
-            provider = local;
-      unsigned id = group(child, provider, mapping);
-      auto &values = plan.groups[id].values;
-      if (!native)
-        plan.ports[child].values.push_back({id, unsigned(values.size())});
-      values.push_back({call, unsigned(ordinal)});
+  InstanceGroupId provider(Value source) const {
+    auto call = source.getDefiningOp<CallOp>();
+    if (!call)
+      return definition.module;
+    if (auto receiver = program.graphReceivers.lookup(call))
+      return receiver;
+    if (const auto &clocked = definition.clocked) {
+      auto fifo = clocked->fifoCalls.find(call);
+      if (fifo != clocked->fifoCalls.end())
+        return clocked->fifos[fifo->second.fifo].instance;
+      auto memory = clocked->memoryCalls.find(call);
+      if (memory != clocked->memoryCalls.end())
+        return clocked->memories[memory->second].instance;
     }
+    return definition.module;
+  }
+
+  ConnectionPlan::Slot bind(CallOp call, InstanceOp child, unsigned ordinal) {
+    Value value = call.getInputs()[ordinal];
+    Value source = value;
+    StaticIndexMapId mapping = 0;
+    // Only a single driver names one provider. A multi-driver select is
+    // an expression in the enclosing module with its own selection map.
+    if (auto get = value.getDefiningOp<ac::StaticGetOp>();
+        get && get.getKind() == "select" && get.getDrivers().size() == 1) {
+      source = get.getDrivers().front();
+      mapping = plan.selections.at(get);
+    }
+    // A scalar selector may itself feed an entire bank. Compose the
+    // broadcast without changing the shared selector's one-lane map.
+    if (lanes(child) > 1 && lanes(value.getDefiningOp()) == 1) {
+      StaticIndexMap broadcast;
+      broadcast.indices.resize(lanes(child), plan.maps[mapping].lane(0));
+      mapping = intern(std::move(broadcast));
+    }
+    unsigned id = group(child, provider(source), mapping);
+    auto &values = plan.groups[id].values;
+    values.push_back({call, ordinal});
+    return {id, unsigned(values.size() - 1)};
   }
 
   LogicalResult run(ArrayRef<ReferenceActual> actuals) {
-    auto &body = module.getBody().front();
+    auto &body = definition.module.getBody().front();
     intern({}); // 0 is the shared identity, including for scalar definitions.
-    for (auto instance : body.getOps<InstanceOp>())
-      instances.try_emplace(instance.getSymNameAttr(), instance);
     for (auto get : body.getOps<ac::StaticGetOp>()) {
       if (get.getKind() != "select")
         continue;
@@ -200,7 +225,20 @@ struct ConnectionBuilder {
         return failure();
     for (auto call : body.getOps<CallOp>())
       if (auto child = program.graphReceivers.lookup(call))
-        bind(call, child);
+        for (unsigned i = 0; i < call.getInputs().size(); ++i)
+          plan.ports[child].values.push_back(bind(call, child, i));
+    if (definition.clocked)
+      for (const auto &fifo : definition.clocked->fifos) {
+        if (!fifo.rawInput && !fifo.rawOutput)
+          continue;
+        auto &pins = plan.rawQueues[fifo.instance];
+        if (fifo.rawInput) {
+          pins.valid = bind(fifo.rawInput, fifo.instance, 0);
+          pins.data = bind(fifo.rawInput, fifo.instance, 1);
+        }
+        if (fifo.rawOutput)
+          pins.take = bind(fifo.rawOutput, fifo.instance, 0);
+      }
     return success();
   }
 };
@@ -209,15 +247,9 @@ LogicalResult bindConnections(StructuredDefinition &definition,
                               const StructuredProgram &program,
                               ArrayRef<ReferenceActual> actuals) {
   auto plan = std::make_shared<ConnectionPlan>();
-  ConnectionBuilder builder{*plan, definition.construction.get(), program,
-                            definition.module};
+  ConnectionBuilder builder{*plan, definition, program};
   if (failed(builder.run(actuals)))
     return failure();
-  if (definition.clocked)
-    for (const auto &fifo : definition.clocked->fifos)
-      for (auto call : {fifo.rawInput, fifo.rawOutput})
-        if (call)
-          builder.bind(call, fifo.instance, true);
   definition.connections = std::move(plan);
   return success();
 }

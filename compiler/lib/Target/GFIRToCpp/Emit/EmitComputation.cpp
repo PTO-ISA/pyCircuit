@@ -190,7 +190,7 @@ LogicalResult ScheduledModule::graphValues() {
       continue;
     }
     if (wire.call) {
-      auto &child = module.instances[bindings.graphCalls.at(op)];
+      const auto &child = module.instance(wire.call->receiver);
       text = child.member + ".read_field_" + std::to_string(wire.call->output) + "()";
       continue;
     }
@@ -241,7 +241,7 @@ LogicalResult ScheduledModule::graphValues() {
 
   for (Operation &op : module.op->getRegion(0).front()) {
     if (auto call = dyn_cast<gfir::CallOp>(op)) {
-      if (!bindings.graphCalls.contains(call) &&
+      if (!plan.program.graphReceivers.contains(call) &&
           (!def.clocked || !def.clocked->fifoCalls.contains(call)))
         return call.emitOpError("unsupported module graph interface");
     } else if (!op.getNumResults() && !isa<gfir::RuleOp, gfir::MethodOp,
@@ -336,8 +336,7 @@ void ScheduledModule::emitInput(unsigned definition, StringRef receiver, unsigne
 
 void ScheduledModule::evaluate(const Evaluation &action) {
   if (action.child) {
-    auto inst = cast<gfir::InstanceOp>(action.child);
-    auto &child = module.instances[module.instanceByName.lookup(inst.getSymName())];
+    const auto &child = module.instance(action.child);
     emitInput(child.definition, child.member, action.destination,
               transferValue(action.field, action.aggregateDepth), "    ", action.aggregateDepth);
     return;

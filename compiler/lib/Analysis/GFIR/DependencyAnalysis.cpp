@@ -217,12 +217,13 @@ LogicalResult Builder::roots() {
             failed(bind(effect.ownerOccurrence, effect.target, effect.lanes)))
           return failure();
     }
-    for (auto &fifo : def.clocked->fifos)
-      for (CallOp raw : {fifo.rawInput, fifo.rawOutput})
-        if (raw)
-          for (Value value : raw.getInputs())
-            for (unsigned wire : def.valueWires.at(value))
-              field(owner, wire);
+    for (const auto &fifo : def.clocked->fifos) {
+      auto pins = def.connections->rawQueue(fifo.instance);
+      for (Value value : {pins.valid, pins.data, pins.take})
+        if (value)
+          for (unsigned wire : def.valueWires.at(value))
+            field(owner, wire);
+    }
   }
   if (queues)
     for (auto [index, access] : llvm::enumerate(queues->accesses)) {
@@ -236,8 +237,8 @@ LogicalResult Builder::roots() {
         auto &queue = queues->queues[access.queue];
         unsigned owner = queue.resource.ownerOccurrence;
         auto &def = definition(owner);
-        auto raw = def.clocked->fifos[queue.fifo].rawOutput;
-        unsigned from = field(owner, def.valueWires.at(raw.getInputs().front()).front());
+        Value take = def.connections->rawQueue(queue.resource.declaration).take;
+        unsigned from = field(owner, def.valueWires.at(take).front());
         graph.nodes[to].inputs.push_back(from);
         if (failed(capture(from, to, txs[to].effects[access.step].lanes)))
           return failure();
@@ -442,8 +443,8 @@ LogicalResult Builder::verifyUnusedFeedback() {
         auto call = wire.endpoint.value.getDefiningOp<CallOp>();
         if (id != def.valueWires.at(call.getOutputs().front()).front())
           continue;
-        for (Value v : call.getInputs()) {
-          auto &actual = def.valueWires.at(v);
+        for (auto slot : def.connections->inputs(wire.call->receiver)) {
+          auto &actual = def.valueWires.at(def.connections->value(slot));
           if (actual.front() >= id)
             for (unsigned leaf : actual)
               field(owner, leaf);

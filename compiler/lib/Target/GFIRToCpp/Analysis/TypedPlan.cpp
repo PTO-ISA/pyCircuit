@@ -157,9 +157,7 @@ LogicalResult bindMethod(CppModel &model, unsigned index,
       index = ref.definition;
     }
     for (gfir::InstanceOp step : receiver->path) {
-      const auto &module = model.modules[index];
-      auto childIndex = module.instanceByName.at(step.getSymName());
-      const auto &child = module.instances[childIndex];
+      const auto &child = model.modules[index].instance(step);
       method.callee += child.member + ".";
       index = child.definition;
     }
@@ -175,15 +173,10 @@ LogicalResult bindMethod(CppModel &model, unsigned index,
 LogicalResult bindModule(CppModel &model, unsigned index,
                          const gfir::StructuredDefinition &def,
                          ArrayRef<gfir::CallOp> calls) {
-  const auto &module = model.modules[index];
-  auto &plan = *model.hierarchy;
-  auto &bindings = plan.bindings[index];
-  auto &program = plan.program;
+  const auto &program = model.hierarchy->program;
   for (gfir::CallOp call : calls) {
-    if (auto receiver = program.graphReceivers.lookup(call)) {
-      bindings.graphCalls.try_emplace(call, module.instanceByName.at(receiver.getSymName()));
+    if (program.graphReceivers.contains(call))
       continue;
-    }
     if (!def.clocked)
       return call.emitOpError("unsupported module graph interface");
     if (!def.clocked->fifoCalls.contains(call) &&
@@ -308,7 +301,7 @@ LogicalResult planTypedModel(CppModel &model,
           instance.declaration = item;
           // The verified definition order places owned children first.
           module.collectsQueues |= model.modules[instance.definition].collectsQueues;
-          module.instanceByName[instance.symbol] = module.instances.size();
+          module.instanceIds.try_emplace(item, module.instances.size());
           module.instances.push_back(std::move(instance));
         }
       }

@@ -2,6 +2,7 @@
 #include "Target/GFIRToCpp/Model/TypedPlan.h"
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
@@ -10,10 +11,9 @@ namespace {
 void planInstanceIdentity(Module &module, const gfir::ConstructionPlan &plan) {
   // Splice each loop's bindings at its first declaration in the module.
   // Scalars retain their names and their position relative to each loop.
-  llvm::DenseMap<Operation *, unsigned> children, groups;
+  llvm::DenseMap<Operation *, unsigned> groups;
   llvm::StringSet<> used;
-  for (auto [i, child] : llvm::enumerate(module.instances)) {
-    children[child.declaration] = i;
+  for (auto &child : module.instances) {
     if (child.coordinates.empty())
       used.insert(child.symbol);
     else
@@ -35,8 +35,8 @@ void planInstanceIdentity(Module &module, const gfir::ConstructionPlan &plan) {
     if (!emitted.insert(found->second).second)
       continue;
     for (const auto &entry : plan.instanceGroups[found->second]) {
-      auto it = children.find(entry.declaration);
-      if (it == children.end())
+      auto it = module.instanceIds.find(entry.declaration);
+      if (it == module.instanceIds.end())
         continue;
       auto &instance = module.instances[it->second];
       auto &name = instance.laneNames[entry.lane];

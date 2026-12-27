@@ -40,6 +40,11 @@ struct ValueConnection {
   mlir::Value value() const { return call->getOperand(input); }
 };
 
+// Each direction is optional. A missing pin has no SSA value.
+struct RawQueuePins {
+  mlir::Value valid, data, take;
+};
+
 struct Connection {
   InstanceGroupId consumer;
   InstanceGroupId provider;
@@ -65,13 +70,20 @@ public:
   const StaticIndexMap &selection(mlir::Operation *get) const {
     return maps[selections.at(get)];
   }
+  llvm::ArrayRef<Slot> inputs(InstanceGroupId child) const;
+  mlir::Value value(Slot slot) const {
+    return groups[slot.group].values[slot.offset].value();
+  }
   mlir::Value input(InstanceGroupId child, unsigned ordinal) const;
+  RawQueuePins rawQueue(InstanceGroupId child) const;
 
 private:
   struct Ports { std::vector<Slot> refs, values; };
+  struct RawSlots { std::optional<Slot> valid, data, take; };
   std::vector<Connection> groups;
   std::vector<StaticIndexMap> maps;
   llvm::DenseMap<InstanceGroupId, Ports> ports;
+  llvm::DenseMap<InstanceGroupId, RawSlots> rawQueues;
   llvm::DenseMap<mlir::Operation *, StaticIndexMapId> selections;
   friend struct ConnectionBuilder;
 };

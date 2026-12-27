@@ -67,8 +67,7 @@ void ScheduledModule::emitReferences() {
       const auto &ref = plan.bindings[child.definition].references[actual.input];
       std::string source;
       if (auto local = actual.local) {
-        auto id = module.instanceByName.at(local.getSymName());
-        source = "&" + providerMember(module.instances[id], connections.mapping(slot),
+        source = "&" + providerMember(module.instance(local), connections.mapping(slot),
                                      child.multiplicity());
       } else {
         source = bindings.references[*actual.formal].member;
@@ -83,8 +82,7 @@ void ScheduledModule::emitReferences() {
 
 std::string ScheduledModule::indexedChildField(ac::StaticGetOp read, unsigned source) const {
   auto &wire = def.wires[source];
-  auto *call = wire.endpoint.value.getDefiningOp();
-  auto &child = module.instances[bindings.graphCalls.at(call)];
+  const auto &child = module.instance(wire.call->receiver);
   auto receiver = providerMember(child, def.connections->selection(read),
                                  def.construction->lanes(read));
   return receiver + ".read_field_" + std::to_string(wire.call->output) + "()";

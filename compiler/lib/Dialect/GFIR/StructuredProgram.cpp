@@ -1506,7 +1506,9 @@ LogicalResult Analyzer::appendReadyDependencies(
     return success();
   if (fifo.rawOutput) {
     auto call = fifo.rawOutput;
-    auto wire = findWire(definition, {call.getInputs().front(), {}}, call);
+    Value take = hierarchy ? definition.connections->rawQueue(fifo.instance).take
+                           : call.getInputs().front();
+    auto wire = findWire(definition, {take, {}}, call);
     if (failed(wire))
       return failure();
     dependencies.push_back(*wire);
@@ -2269,6 +2271,19 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         return failure();
   }
 
+  // The ready wire of a raw Queue can depend on its bound take pin.
+  // Resolve construction domains and connections before building edges.
+  if (llvm::any_of(body, [](Operation &op) {
+        return isa<StaticForOp, StaticIfOp, StaticBindOp, StaticYieldOp, ac::StaticGetOp>(op);
+      })) {
+    auto construction = bindConstruction(module);
+    if (failed(construction))
+      return failure();
+    definition.construction = std::make_shared<ConstructionPlan>(std::move(*construction));
+  }
+  if (hierarchy && failed(bindConnections(definition, result, references.at(module))))
+    return failure();
+
   auto childDefinition = [&](InstanceOp instance) -> unsigned {
     return result.definitionIds.lookup(hardware.lookupDefinition(instance.getCalleeAttr().getValue()));
   };
@@ -2346,16 +2361,6 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
       definition.outputs.push_back(
           {{unsigned(port), definition.wires[wire].endpoint.path}, wire, {}, false});
   if (!hierarchy && failed(planHardware(definition)))
-    return failure();
-  if (llvm::any_of(body, [](Operation &op) {
-        return isa<StaticForOp, StaticIfOp, StaticBindOp, StaticYieldOp, ac::StaticGetOp>(op);
-      })) {
-    auto construction = bindConstruction(module);
-    if (failed(construction))
-      return failure();
-    definition.construction = std::make_shared<ConstructionPlan>(std::move(*construction));
-  }
-  if (hierarchy && failed(bindConnections(definition, result, references.at(module))))
     return failure();
   for (auto &wire : definition.wires) {
     auto get = wire.endpoint.value.getDefiningOp<ac::StaticGetOp>();
