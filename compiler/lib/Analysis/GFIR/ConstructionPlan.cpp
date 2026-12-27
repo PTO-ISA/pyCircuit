@@ -71,6 +71,8 @@ private:
   SmallVector<Operation *> pending;
   DenseMap<StringAttr, InstanceOp> instances;
   DenseMap<StringAttr, SmallVector<Operation *, 3>> calls;
+  DenseMap<Operation *, CallOp> instanceBindings;
+  DenseSet<Operation *> capturedInstances;
   DenseMap<Operation *, Environment> inputs;
   DenseMap<Operation *, unsigned> visits;
   DenseSet<Operation *> entered;
@@ -122,6 +124,18 @@ LogicalResult Binder::capture(StaticBindOp bind, uint64_t count,
   }
   if (hardware && domain.active.empty())
     return bind.emitOpError("inactive construction cannot own hardware");
+  if (auto symbol = bind.getInstanceAttr()) {
+    auto peers = calls.find(symbol.getAttr());
+    if (hardware || domain.active.empty() || bind->getNumResults() ||
+        peers == calls.end() || peers->second.size() != 1)
+      return bind.emitOpError("expected one local zero-output instance");
+    auto call = cast<CallOp>(peers->second.front());
+    if (call.getInterfaceAttr() || call->getNumResults() ||
+        !capturedInstances.insert(call).second)
+      return bind.emitOpError("expected a unique zero-output module call");
+    instanceBindings.try_emplace(bind, call);
+    return assign(call, domain);
+  }
   if (bind->getNumResults()) {
     auto target = bind.getTargets().size() == 1
                       ? dyn_cast<ArrayAttr>(bind.getTargets()[0]) : ArrayAttr();
@@ -390,8 +404,9 @@ LogicalResult Binder::execute(Block &block, unsigned coordinate, Integers &yield
 // bitmap offset without changing the set of active Queue instances.
 LogicalResult Binder::validateMapping(StaticBindOp bind, unsigned lane) {
   auto expression = bind.getExpression();
-  Value first = bind->getOperand(0);
-  if (auto get = first.getDefiningOp<ac::StaticGetOp>();
+  auto status = instanceBindings.lookup(bind);
+  Value first = status ? Value() : bind->getOperand(0);
+  if (auto get = first ? first.getDefiningOp<ac::StaticGetOp>() : ac::StaticGetOp();
       get && get.getKind() == "literal") {
     auto result = evaluate(bind, expression);
     if (failed(result))
@@ -399,7 +414,8 @@ LogicalResult Binder::validateMapping(StaticBindOp bind, unsigned lane) {
     if (*result != get.getValues()[lane])
       return bind.emitOpError("construction literal disagrees with SSA at lane ") << lane;
   }
-  auto status = first.getDefiningOp<CallOp>();
+  if (!status)
+    status = first.getDefiningOp<CallOp>();
   if (status && !status.getInterfaceAttr()) {
     // A single target names the instance after its actual array element.
     // Tuple assignments use the callee in source order (even when two
@@ -605,7 +621,11 @@ FailureOr<ConstructionPlan> Binder::run() {
     } else if (auto call = dyn_cast<CallOp>(op)) {
       if (auto ref = call.getReceiverAttr())
         calls[ref.getRootReference()].push_back(&op);
-    } else if (isa<StaticForOp>(op)) {
+    }
+  }
+  // Graph declarations and calls may follow the loop that binds them.
+  for (Operation &op : body) {
+    if (isa<StaticForOp>(op)) {
       Environment outer;
       if (failed(region(&op, 1, 0, outer)))
         return failure();
