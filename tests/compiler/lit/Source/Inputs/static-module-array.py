@@ -52,8 +52,8 @@ def compile_unit(name, source, error=None):
     return folder
 
 
-def link(folder, output, *options):
-    subprocess.run(
+def link(folder, output, *options, error=None):
+    result = subprocess.run(
         [
             args.linker,
             "--body",
@@ -68,8 +68,14 @@ def link(folder, output, *options):
         ],
         env=env,
         cwd=folder,
-        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
+    if error:
+        assert result.returncode == 1 and error in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, result.stderr
     subprocess.run(
         [args.linker, "--verify-only", "--design", output],
         env=env,
@@ -205,6 +211,166 @@ def Top(value: ac.u8) -> tuple[
 )
 grid_ir = link(grid, "linked", "--preserve-hierarchy")
 check_bank(grid, grid_ir, 2, ("Add", "Add"), queues=1)
+
+
+# Two adjacent clients may borrow the same cell. With a shared choice
+# exactly one of them can update it. Per-client choices do not exclude this.
+references = """import pycircuit as ac
+
+@ac.module
+def Cell(delta: ac.u8):
+    total: ac.u8 = 0
+
+    @ac.method
+    def add() -> ac.u8:
+        total = total + delta
+        return total
+
+@ac.module
+def Client(left: Cell, right: Cell, choose: ac.u1) -> ac.u8:
+    @ac.rule
+    def update() -> ac.u8:
+        if choose:
+            value = right.add()
+        else:
+            value = left.add()
+        return value
+
+    return update
+
+@ac.module
+def Top(deltas: ac.table[3, ac.u8], choose: ac.u1) -> tuple[ac.u8, ac.u8]:
+    cells = ac.array[Cell](3)
+    totals = ac.array[ac.u8](2)
+    for i in range(3):
+        cells[i] = Cell(deltas[i])
+    for j in range(2):
+        totals[j] = Client(cells[j], cells[j + 1], choose)
+    return totals[0], totals[1]
+"""
+work = compile_unit("references", references)
+ir = link(work, "linked", "--preserve-hierarchy")
+check_bank(work, ir, 2, ("Cell", "Client"))
+conflict = compile_unit(
+    "overlap",
+    references.replace("choose: ac.u1) -> tuple", "choose: ac.u2) -> tuple").replace(
+        "cells[j + 1], choose)", "cells[j + 1], choose[j:j + 1])"
+    ),
+)
+link(conflict, "linked", "--preserve-hierarchy", error="conflicting writes")
+
+
+# Two credits connect the same pair of Rule templates. The second lane must
+# run first, and a stalled sink must suppress both transfers when full.
+credit_chain = compile_unit(
+    "credits",
+    """import pycircuit as ac
+
+@ac.module
+def Channel():
+    data = ac.queue[ac.u8](depth=1, latency=1, ready_policy="downstream_pop")
+    tags = ac.queue[ac.u8](depth=1, latency=1, ready_policy="downstream_pop")
+
+    @ac.method
+    def send(value: ac.u8) -> None:
+        data.push(value)
+        tags.push(value + 1)
+
+    @ac.method
+    def receive() -> ac.u8:
+        value = data.pop()
+        tag = tags.pop()
+        assert tag == value + 1, "channel tag"
+        return value
+
+@ac.module
+def Source(outgoing: Channel, value: ac.u8) -> ac.u8:
+    @ac.rule
+    def produce() -> ac.u8:
+        outgoing.send(value)
+        return value
+    return produce
+
+@ac.module
+def Stage(incoming: Channel, outgoing: Channel) -> ac.u8:
+    @ac.rule
+    def transfer() -> ac.u8:
+        value = incoming.receive()
+        outgoing.send(value)
+        return value
+    return transfer
+
+@ac.module
+def Sink(incoming: Channel, take: ac.u1) -> ac.u8:
+    @ac.rule(guard=lambda: take)
+    def consume() -> ac.u8:
+        return incoming.receive()
+    return consume
+
+@ac.module
+def Top(value: ac.u8, take: ac.u1) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8]:
+    channels = ac.array[Channel](3)
+    moved = ac.array[ac.u8](2)
+    for i in range(3):
+        channels[i] = Channel()
+    sent = Source(channels[0], value)
+    for j in range(2):
+        moved[j] = Stage(channels[j], channels[j + 1])
+    received = Sink(channels[2], take)
+    return sent, moved[0], moved[1], received
+""",
+)
+link(credit_chain, "linked", "--preserve-hierarchy")
+
+
+# The neighbor's pop and the local pop both feed the same producer Rule.
+# Dropping the local edge would hide the cycle between the two local queues.
+mixed = compile_unit(
+    "mixed",
+    """import pycircuit as ac
+
+@ac.module
+def Channel():
+    data = ac.queue[ac.u8](depth=1, latency=1, ready_policy="downstream_pop")
+
+    @ac.method
+    def send(value: ac.u8) -> None:
+        data.push(value)
+
+    @ac.method
+    def receive() -> ac.u8:
+        return data.pop()
+
+@ac.module
+def Client(left: Channel, right: Channel) -> ac.u8:
+    first = ac.queue[ac.u8](depth=1, latency=1, ready_policy="downstream_pop")
+    second = ac.queue[ac.u8](depth=1, latency=1, ready_policy="downstream_pop")
+
+    @ac.rule
+    def produce() -> None:
+        value = second.pop()
+        first.push(value)
+        left.send(value)
+
+    @ac.rule
+    def consume() -> ac.u8:
+        value = first.pop() + right.receive()
+        second.push(value)
+        return value
+    return consume
+
+@ac.module
+def Top() -> ac.u8:
+    channels = ac.array[Channel](3)
+    moved = ac.array[ac.u8](2)
+    for i in range(3):
+        channels[i] = Channel()
+    for j in range(2):
+        moved[j] = Client(channels[j], channels[j + 1])
+    return moved[0]
+""",
+)
+link(mixed, "linked", "--preserve-hierarchy", error="dependency cycle")
 
 
 # Reading one field must not implicitly demand the entire record. The
