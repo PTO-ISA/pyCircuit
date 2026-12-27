@@ -14,7 +14,6 @@ struct BoundQueue {
   unsigned fifo; // StructuredClocked::fifos in the owner's definition.
   bool downstreamPop;
   std::vector<unsigned> pushes, pops, peeks;
-  std::vector<mlir::Operation *> graphCalls;
   unsigned pushCapacity = 0;
 };
 

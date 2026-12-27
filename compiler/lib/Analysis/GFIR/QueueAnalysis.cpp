@@ -76,29 +76,18 @@ void QueueSession::trace(InFlightDiagnostic &problem, const QueueAccess &a) {
 // declaration order, and retain each invocation of a shared Method separately.
 LogicalResult QueueSession::collect() {
   budget.setPhase("binding Queue accesses");
-  using GraphCall = std::pair<unsigned, Operation *>;
-  llvm::DenseMap<unsigned, SmallVector<GraphCall>> graph;
-  for (auto [id, occurrence] : llvm::enumerate(hierarchy.occurrences)) {
-    unsigned owner = id;
+  for (unsigned owner = 0; owner < hierarchy.occurrences.size(); ++owner) {
     auto &def = definition(owner);
     if (!def.clocked || def.clocked->fifos.empty())
       continue;
     auto &plan = *def.clocked;
-    auto [it, fresh] = graph.try_emplace(occurrence.definition);
-    if (fresh)
-      for (Operation &op : def.module.getBody().front())
-        if (auto found = plan.fifoCalls.find(&op); found != plan.fifoCalls.end())
-          it->second.emplace_back(found->second.fifo, &op);
-    if (failed(budget.debit(plan.fifos.size() + it->second.size(), def.module)))
+    if (failed(budget.debit(plan.fifos.size(), def.module)))
       return failure();
-    unsigned first = result.queues.size();
     for (auto [ordinal, fifo] : llvm::enumerate(plan.fifos)) {
       ResourceKey key{owner, fifo.instance};
       result.queueIds.try_emplace({owner, key.declaration}, result.queues.size());
-      result.queues.push_back({key, unsigned(ordinal), fifo.downstreamPop, {}, {}, {}, {}});
+      result.queues.push_back({key, unsigned(ordinal), fifo.downstreamPop, {}, {}, {}});
     }
-    for (auto [fifo, call] : it->second)
-      result.queues[first + fifo].graphCalls.push_back(call);
   }
   if (result.queues.empty())
     return success();
@@ -241,16 +230,29 @@ void QueueAnalysis::print(const StructuredProgram &program, ArrayRef<QueueDepend
   using Reason = QueueDependency::Reason;
   const auto &hierarchy = *program.hierarchy;
   auto &tx = program.transactions->transactions;
+  // Only the report needs these names. Scan each definition once in source
+  // order, sharing the per-FIFO lists across all its occurrences.
+  llvm::DenseMap<Operation *, SmallVector<StringRef, 0>> graphCalls;
+  for (const auto &def : program.definitions) {
+    if (!def.clocked || def.clocked->fifos.empty())
+      continue;
+    ModuleOp module = def.module;
+    const auto &plan = *def.clocked;
+    for (CallOp call : module.getBody().front().getOps<CallOp>())
+      if (auto it = plan.fifoCalls.find(call); it != plan.fifoCalls.end())
+        graphCalls[plan.fifos[it->second.fifo].instance].push_back(
+            call.getInterfaceAttr().getValue());
+  }
   for (auto [id, q] : llvm::enumerate(queues)) {
     auto &owner = hierarchy.occurrences[q.resource.ownerOccurrence];
-    auto &fifo = program.definitions[owner.definition].clocked->fifos[q.fifo];
+    const auto &fifo = program.definitions[owner.definition].clocked->fifos[q.fifo];
     out << "queue " << id << " " << name(hierarchy, q)
         << " depth=" << fifo.depth << " latency=" << fifo.latency
         << " policy=" << (q.downstreamPop ? "downstream_pop" : "local_occupancy")
         << " pushes=" << q.pushes.size() << " pops=" << q.pops.size()
         << " peeks=" << q.peeks.size() << "\n";
-    for (auto *call : q.graphCalls)
-      out << "  graph " << cast<CallOp>(call).getInterfaceAttr().getValue() << "\n";
+    for (StringRef interfaceName : graphCalls[q.resource.declaration])
+      out << "  graph " << interfaceName << "\n";
   }
   for (auto [id, a] : llvm::enumerate(accesses)) {
     auto &check = a.admission;

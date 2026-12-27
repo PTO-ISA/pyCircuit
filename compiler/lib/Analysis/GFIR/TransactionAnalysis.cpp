@@ -477,8 +477,6 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
       return failure();
     for (Path id = effect.path; id; id = conditions.term(id).parent)
       effective = conditions.require(effective, conditions.term(id).literal);
-    if (state.writers.empty() || state.writers.back() != index)
-      state.writers.push_back(index);
     state.writes.push_back({index, static_cast<unsigned>(offset), effective, region});
   }
   return success();

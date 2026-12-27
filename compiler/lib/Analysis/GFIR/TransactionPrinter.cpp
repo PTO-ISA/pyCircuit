@@ -33,10 +33,15 @@ void TransactionAnalysis::print(const StructuredProgram &program,
     }
     if (def.clocked)
       for (VarOp var : def.clocked->variables) {
-        auto state = states.find({id, var});
+        unsigned writers = 0;
+        if (auto state = states.find({id, var}); state != states.end()) {
+          const auto &writes = state->second.writes;
+          for (auto [i, write] : llvm::enumerate(writes))
+            if (!i || writes[i - 1].transaction != write.transaction)
+              ++writers;
+        }
         out << "owner " << path(id) << "." << var.getSymName() << " commit "
-            << path(id) << " writers=" << (state == states.end() ? 0 : state->second.writers.size())
-            << "\n";
+            << path(id) << " writers=" << writers << "\n";
       }
   }
   for (auto &resource : resources)

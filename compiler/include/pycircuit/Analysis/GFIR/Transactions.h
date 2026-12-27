@@ -85,7 +85,7 @@ struct WriteSite {
 };
 
 struct StateAccesses {
-  std::vector<unsigned> writers;
+  /// Appended in transaction order, with repeated writes kept together.
   std::vector<WriteSite> writes;
   /// Maximum distinct (Rule, lane) candidates on one physical instance.
   unsigned writerCapacity = 0;
