@@ -6,6 +6,7 @@
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/STLExtras.h"
+#include <cassert>
 #include <map>
 
 using namespace mlir;
@@ -77,17 +78,14 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     group[id] = producer.try_emplace({node.owner, v}, id).first->second;
     grouped |= group[id] != id;
   }
-  ArrayRef<unsigned> materialized = graph.order;
-  std::vector<unsigned> reordered;
   if (grouped) {
     if (failed(gfir::orderMaterializations(program, group, plan.indexedSchedule)))
       return failure();
-    for (auto &loop : plan.indexedSchedule.groups)
-      llvm::append_range(reordered, loop.body);
-    materialized = reordered;
   } else {
     plan.indexedSchedule = graph.indexedSchedule;
   }
+  if (fuseLoops)
+    fuseAdjacentLoops(graph.indexedGraph, plan.indexedSchedule, group);
 
   // Different occurrences of a definition share the same C++ slot layout.
   auto checked = gfir::fieldsRequiringStatus(program, group);
@@ -101,29 +99,6 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     plan.checked[defId][slot] = true;
   }
 
-  // Scalar actions retain the existing batching. Indexed actions may share
-  // one Work segment only within the same traversal and branch mask.
-  std::vector<unsigned> batch(graph.nodes.size());
-  if (!graph.indexedGraph.nodes.empty()) {
-    plan.indexedGraph = graph.indexedGraph;
-    if (fuseLoops)
-      fuseAdjacentLoops(plan.indexedGraph, plan.indexedSchedule, group);
-    plan.nodeSteps.resize(graph.nodes.size());
-    unsigned run = 0;
-    for (auto &loop : plan.indexedSchedule.groups) {
-      if (loop.axes.empty())
-        continue;
-      const std::vector<unsigned> *previous = nullptr;
-      for (unsigned id : loop.body) {
-        auto &active = plan.indexedGraph.nodes[id].active;
-        if (!previous || active != *previous)
-          ++run;
-        batch[id] = run;
-        previous = &active;
-      }
-    }
-  }
-
   struct Action {
     unsigned owner, node;
     Evaluation evaluation;
@@ -131,12 +106,12 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   std::vector<std::vector<Action>> buckets(txs.size() + 1);
   std::vector<unsigned> order;
   std::vector<unsigned> before(txs.size());
-  for (unsigned id : materialized) {
+  auto record = [&](unsigned id) {
     auto &node = graph.nodes[id];
     if (!node.field) {
       before[id] = order.size();
       order.push_back(id);
-      continue;
+      return;
     }
     auto &actual = occurrences[node.owner];
     unsigned field = *node.field;
@@ -149,6 +124,25 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
       steps.push_back({*actual.parent, id, {*source.field, actual.declaration, slot}});
     } else if (producer.contains({node.owner, v})) {
       steps.push_back({node.owner, id, {field}});
+    }
+  };
+  // One batch per contiguous traversal and mask, including the scalar
+  // regions on either side of an intervening loop with no emitted action.
+  plan.nodeStep.resize(graph.nodes.size());
+  std::vector<unsigned> batch(graph.nodes.size());
+  unsigned run = 0;
+  for (auto &loop : plan.indexedSchedule.groups) {
+    ++run;
+    const std::vector<unsigned> *previous = nullptr;
+    for (unsigned id : loop.body) {
+      if (!loop.axes.empty()) {
+        auto &active = graph.indexedGraph.nodes[id].active;
+        if (previous && active != *previous)
+          ++run;
+        previous = &active;
+      }
+      batch[id] = run;
+      record(id);
     }
   }
 
@@ -197,8 +191,8 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
       entry = intern(*parent, {{}, child, entry, {}});
       owner = *parent;
     }
-    if (!graph.indexedGraph.nodes.empty())
-      plan.nodeSteps[node].push_back(plan.steps.size());
+    assert(!plan.nodeStep[node] && "a schedule node starts at most one Work step");
+    plan.nodeStep[node] = plan.steps.size();
     plan.steps.push_back({origin, std::move(ids), local, entry});
   };
   unsigned pos = 0;
@@ -263,7 +257,7 @@ FailureOr<std::string> describeSchedule(ModuleOp package, bool staticLoopReuse) 
     });
     out << "] body=[";
     llvm::interleaveComma(loop.body, out, [&](unsigned id) {
-      out << plan->indexedGraph.describe(id);
+      out << program->dependencies->indexedGraph.describe(id);
     });
     out << "]\n";
   }

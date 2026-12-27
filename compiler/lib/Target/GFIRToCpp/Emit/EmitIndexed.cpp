@@ -76,12 +76,11 @@ std::string ScheduledModule::indexedValue(ac::StaticGetOp read) const {
   return expr;
 }
 
-void ScheduledModule::indexedCalls(llvm::function_ref<void(const WorkSegment &)> emit) {
+void ScheduledModule::emitSchedule(llvm::function_ref<void(const WorkSegment &)> emit) {
   auto &schedule = plan.schedule;
   auto emitNode = [&](unsigned node, unsigned depth) {
     auto start = files.source.size();
-    for (auto step : schedule.nodeSteps[node])
-      emit(segments[schedule.steps[step].rootSegment]);
+    emit(segments[schedule.steps[*schedule.nodeStep[node]].rootSegment]);
     // Reuse the ordinary statement writer. Each nested loop or mask adds
     // one indentation level to that segment, including its exception paths.
     if (depth && files.source.size() != start) {
@@ -96,18 +95,19 @@ void ScheduledModule::indexedCalls(llvm::function_ref<void(const WorkSegment &)>
     }
   };
   for (auto &group : schedule.indexedSchedule.groups) {
+    if (group.axes.empty()) {
+      for (unsigned node : group.body)
+        if (schedule.nodeStep[node])
+          emitNode(node, 0);
+      continue;
+    }
     SmallVector<unsigned> nodes;
     for (unsigned node : group.body)
-      if (!schedule.nodeSteps[node].empty())
+      if (schedule.nodeStep[node])
         nodes.push_back(node);
     if (nodes.empty())
       continue;
-    if (group.axes.empty()) {
-      for (unsigned node : nodes)
-        emitNode(node, 0);
-      continue;
-    }
-    auto &graph = schedule.indexedGraph;
+    auto &graph = plan.program.dependencies->indexedGraph;
     auto &active = graph.nodes[nodes.front()].active;
     unsigned size = 1;
     for (auto &axis : group.axes)

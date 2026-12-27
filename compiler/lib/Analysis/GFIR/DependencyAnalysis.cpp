@@ -488,11 +488,7 @@ LogicalResult Builder::sort() {
   auto &root = program.definitions[program.rootIndex];
   if (root.construction && failed(indexConstruction(*root.construction)))
     return failure();
-  if (failed(scheduleSites(program, graph, graph.indexedSchedule)))
-    return failure();
-  for (auto &group : graph.indexedSchedule.groups)
-    llvm::append_range(graph.order, group.body);
-  return success();
+  return scheduleSites(program, graph, graph.indexedSchedule);
 }
 } // namespace
 

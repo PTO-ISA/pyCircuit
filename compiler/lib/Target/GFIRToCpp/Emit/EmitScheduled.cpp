@@ -151,11 +151,7 @@ void ScheduledModule::work() {
   out << "bool " << cls << "::CanXfer() const noexcept {\n"
       << "    return prepared && failure.phase == gfsim::SimFailurePhase::None;\n}\n"
       << "void " << cls << "::Work() {\n    Discard();\n";
-  if (def.construction)
-    indexedCalls([&](const WorkSegment &s) { call(s, "failure"); });
-  else
-    for (const auto &step : plan.schedule.steps)
-      call(segments[step.rootSegment], "failure");
+  emitSchedule([&](const WorkSegment &s) { call(s, "failure"); });
   for (unsigned i = 0; i < signature(module.op).getNumResults(); ++i)
     out << "    try { output_" << i << " = read_output_" << i << "(); available_" << i
         << " = true; }\n    catch (pyc_model::Unavailable&) { available_" << i << " = false; }\n";
