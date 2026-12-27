@@ -31,6 +31,37 @@ class Builder {
   llvm::DenseSet<Point> packed;
   llvm::DenseMap<Key, unsigned> rules, children;
   llvm::DenseMap<Point, unsigned> fields;
+  // Several resources can induce the same site pair. Keep a local edge
+  // alongside shifted edges, e.g. two Rules sharing local and remote FIFOs.
+  struct Route {
+    bool local = false;
+    SmallVector<Point, 2> pairs;
+  };
+  llvm::DenseMap<Point, Route> routes;
+
+  bool localRoute(unsigned from, unsigned to) {
+    auto *a = hierarchy.occurrences[graph.nodes[from].owner].domain;
+    auto *b = hierarchy.occurrences[graph.nodes[to].owner].domain;
+    if (a != b)
+      return false;
+    if (a)
+      routes[{from, to}].local = true;
+    return true;
+  }
+
+  LogicalResult capture(unsigned from, unsigned to, ArrayRef<unsigned> lanes) {
+    if (lanes.empty() && localRoute(from, to))
+      return success();
+    auto count = hierarchy.lanes(graph.nodes[to].owner);
+    if (failed(budget.debit(count, txs[to].rule)))
+      return failure();
+    auto &pairs = routes[{from, to}].pairs;
+    for (unsigned i = 0; i < count; ++i)
+      pairs.emplace_back(lanes.empty() ? i : lanes[i], i);
+    return success();
+  }
+
+  LogicalResult popCredit(unsigned pop, unsigned to, std::optional<unsigned> push);
 
   StructuredDefinition &definition(unsigned owner) {
     return program.definitions[hierarchy.occurrences[owner].definition];
@@ -162,7 +193,8 @@ LogicalResult Builder::roots() {
       // Call effects include nested Methods and identify their actual
       // receivers. All captured fields feed the outer Rule's Work.
       llvm::SmallDenseSet<Point, 4> seen;
-      auto bind = [&](unsigned receiver, Operation *callable) -> LogicalResult {
+      auto bind = [&](unsigned receiver, Operation *callable,
+                      ArrayRef<unsigned> lanes = {}) -> LogicalResult {
         if (!callable->getNumOperands())
           return success();
         auto [it, fresh] = captures.try_emplace(callable);
@@ -170,16 +202,19 @@ LogicalResult Builder::roots() {
           return failure();
         if (failed(budget.debit(it->second.size(), callable)))
           return failure();
-        for (unsigned wire : it->second)
+        for (unsigned wire : it->second) {
           if (seen.insert({receiver, wire}).second)
             input(id, receiver, wire);
+          if (failed(capture(fields.at({receiver, wire}), id, lanes)))
+            return failure();
+        }
         return success();
       };
       if (failed(bind(owner, rule.operation)))
         return failure();
       for (const auto &effect : txs[id].effects)
         if (effect.kind == BoundEffect::Call &&
-            failed(bind(effect.ownerOccurrence, effect.target)))
+            failed(bind(effect.ownerOccurrence, effect.target, effect.lanes)))
           return failure();
     }
     for (auto &fifo : def.clocked->fifos)
@@ -193,7 +228,8 @@ LogicalResult Builder::roots() {
     for (auto [index, access] : llvm::enumerate(queues->accesses)) {
       unsigned to = access.transaction;
       for (unsigned pop : access.admission.externalPops)
-        producer(to, queues->accesses[pop].transaction, {Reason::PopCredit, pop, unsigned(index)});
+        if (failed(popCredit(pop, to, unsigned(index))))
+          return failure();
       // A raw handshake has no fire bit. Its take value must be ready at
       // the actual queue owner before a caller can rely on the credit.
       if (access.admission.rawPop) {
@@ -201,9 +237,48 @@ LogicalResult Builder::roots() {
         unsigned owner = queue.resource.ownerOccurrence;
         auto &def = definition(owner);
         auto raw = def.clocked->fifos[queue.fifo].rawOutput;
-        input(to, owner, def.valueWires.at(raw.getInputs().front()).front());
+        unsigned from = field(owner, def.valueWires.at(raw.getInputs().front()).front());
+        graph.nodes[to].inputs.push_back(from);
+        if (failed(capture(from, to, txs[to].effects[access.step].lanes)))
+          return failure();
       }
     }
+  return success();
+}
+
+// A push/ready may use only the pop that reaches the same physical queue.
+// A pop in the very same transaction is handled by the local admission
+// check. Different lanes of the same Rule are distinct transactions.
+LogicalResult Builder::popCredit(unsigned pop, unsigned to, std::optional<unsigned> push) {
+  auto &access = queues->accesses[pop];
+  unsigned from = access.transaction;
+  auto &reader = txs[from].effects[access.step];
+  auto *writer = push ? &txs[to].effects[queues->accesses[*push].step] : nullptr;
+  if (!reader.lanes.empty() || (writer && !writer->lanes.empty()) ||
+      !localRoute(from, to)) {
+    unsigned readers = hierarchy.lanes(graph.nodes[from].owner);
+    unsigned writers = hierarchy.lanes(graph.nodes[to].owner);
+    if (failed(budget.debit(uint64_t(readers) + writers, reader.site)))
+      return failure();
+    llvm::DenseMap<unsigned, SmallVector<unsigned, 1>> byQueue;
+    for (unsigned r = 0; r < readers; ++r)
+      byQueue[reader.lane(r)].push_back(r);
+    auto &pairs = routes[{from, to}].pairs;
+    auto previous = pairs.size();
+    for (unsigned w = 0; w < writers; ++w) {
+      auto it = byQueue.find(writer ? writer->lane(w) : w);
+      if (it == byQueue.end())
+        continue;
+      if (failed(budget.debit(it->second.size(), reader.site)))
+        return failure();
+      for (unsigned r : it->second)
+        if (from != to || r != w)
+          pairs.emplace_back(r, w);
+    }
+    if (pairs.size() == previous)
+      return success();
+  }
+  producer(to, from, {push ? Reason::PopCredit : Reason::ReadySignal, pop, push});
   return success();
 }
 
@@ -271,7 +346,8 @@ LogicalResult Builder::expand(unsigned id) {
       if (failed(budget.debit(q.pops.size(), fifo.instance)))
         return failure();
       for (unsigned pop : q.pops)
-        producer(id, queues->accesses[pop].transaction, {Reason::ReadySignal, pop, {}});
+        if (failed(popCredit(pop, id, {})))
+          return failure();
     }
   }
   for (unsigned dep : wire.dependencies) {
@@ -402,33 +478,10 @@ LogicalResult Builder::verifyUnusedFeedback() {
 // runs once for each selected coordinate of that declaration. Root graph
 // operations instead have their own domains, including the Queue queries.
 LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
-  std::vector<const ConstructionDomain *> inherited(hierarchy.occurrences.size());
-  for (auto [owner, instance] : llvm::enumerate(hierarchy.occurrences)) {
-    if (!instance.parent)
-      continue;
-    auto parent = *instance.parent;
-    inherited[owner] = hierarchy.occurrences[parent].parent
-        ? inherited[parent] : construction.domain(instance.declaration);
-  }
-  // A scalar Method actual is not a broadcast value. Treating it as one
-  // would count N physical writers as a single transaction. References
-  // inside one constructed subtree inherit the same lane. Across different
-  // construction sites even equal extents cannot establish that binding.
-  for (auto [owner, instance] : llvm::enumerate(hierarchy.occurrences))
-    for (unsigned target : instance.references)
-      if (inherited[owner] != inherited[target]) {
-        InstanceOp declaration = instance.declaration;
-        return declaration.emitOpError(
-            "module reference crosses construction domains without a lane binding");
-      }
-  for (auto &[caller, receiver] : hierarchy.receivers)
-    if (inherited[caller.first] != inherited[receiver])
-      return caller.second->emitOpError(
-          "Method call crosses construction domains without a lane binding");
   auto &indexed = graph.indexedGraph;
   indexed.nodes.reserve(graph.nodes.size());
   for (auto [id, node] : llvm::enumerate(graph.nodes)) {
-    auto *site = inherited[node.owner];
+    auto *site = hierarchy.occurrences[node.owner].domain;
     std::string name = hierarchy.describe("root", node.owner);
     if (node.field) {
       auto &def = definition(node.owner);
@@ -448,17 +501,29 @@ LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
     }
   }
 
-  // Preserve every original field dependency. Only a select changes the
-  // coordinate: dense lane numbers in the binding are relative to the
-  // selected producer and to the consumer, not to a shared storage array.
+  // Selects, Method captures and Queue credits carry physical lane maps.
+  // Convert dense lane numbers into each site's active coordinates here.
   for (auto [id, node] : llvm::enumerate(graph.nodes)) {
     auto &def = definition(node.owner);
     ac::StaticGetOp get;
     if (node.field)
       get = def.wires[*node.field].endpoint.value.getDefiningOp<ac::StaticGetOp>();
     if (!get || get.getKind() != "select") {
-      for (unsigned input : node.inputs)
-        indexed.addEdge(input, id);
+      for (unsigned input : node.inputs) {
+        auto it = routes.find({input, id});
+        if (it == routes.end() || it->second.local)
+          indexed.addEdge(input, id);
+        if (it == routes.end())
+          continue;
+        auto &source = indexed.nodes[input].active;
+        auto &target = indexed.nodes[id].active;
+        for (auto [p, c] : it->second.pairs)
+          indexed.addMapping(input, id, source.empty() ? 0 : source[p],
+                             target.empty() ? 0 : target[c]);
+        // Several effects can induce the same site pair. All of their
+        // mappings have just been emitted, so skip later copies of it.
+        it->second = {};
+      }
       continue;
     }
     auto &target = indexed.nodes[id].active;

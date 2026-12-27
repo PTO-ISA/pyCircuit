@@ -53,7 +53,8 @@ private:
   }
   void trace(InFlightDiagnostic &problem, const QueueAccess &a);
   LogicalResult collect();
-  LogicalResult checkPort(const BoundQueue &q, ArrayRef<unsigned> drivers, CallOp raw);
+  LogicalResult checkPort(const BoundQueue &q, ArrayRef<unsigned> drivers, CallOp raw,
+                          unsigned &capacity);
   LogicalResult admit(const BoundQueue &q);
 };
 
@@ -119,9 +120,9 @@ LogicalResult QueueSession::collect() {
 }
 
 LogicalResult QueueSession::checkPort(const BoundQueue &q, ArrayRef<unsigned> drivers,
-                                     CallOp raw) {
-  auto &conditions = analysis.conditions;
-  for (auto [index, id] : llvm::enumerate(drivers)) {
+                                     CallOp raw, unsigned &capacity) {
+  SmallVector<PhysicalDriver, 2> sites;
+  for (unsigned id : drivers) {
     auto &a = result.accesses[id];
     auto *site = effect(a).site;
     if (raw || a.mayRepeat) {
@@ -136,29 +137,25 @@ LogicalResult QueueSession::checkPort(const BoundQueue &q, ArrayRef<unsigned> dr
       trace(problem, a);
       return failure();
     }
-    // Unlike successive writes, two same-direction transfers inside one
-    // Rule also contend. Do not count resource availability as exclusion.
-    for (unsigned previous : drivers.take_front(index)) {
-      auto &b = result.accesses[previous];
-      if (failed(budget.debit(1 + conditions.term(a.condition).length +
-                              conditions.term(b.condition).length, site)))
-        return failure();
-      ++result.comparisons;
-      if (conditions.disjoint(a.condition, b.condition))
-        continue;
-      auto problem = site->emitOpError("Queue physical port conflict on ");
-      problem << name(hierarchy, q) << "." << action(a.kind) << " by "
-              << name(hierarchy, transactions[b.transaction]) << " and "
-              << name(hierarchy, transactions[a.transaction])
-              << (!a.condition && !b.condition
-                      ? " (two unconditional requests)"
-                      : " (cannot prove mutually exclusive Queue requests)");
-      trace(problem, b);
-      trace(problem, a);
-      return failure();
-    }
+    sites.push_back({a.transaction, a.step, a.condition});
   }
-  return success();
+  auto conflict = [&](DriverConflict pair) {
+    auto &a = result.accesses[drivers[pair.second]];
+    auto &b = result.accesses[drivers[pair.first]];
+    auto problem = effect(a).site->emitOpError("Queue physical port conflict on ");
+    problem << name(hierarchy, q) << "." << action(a.kind) << " by "
+            << name(hierarchy, transactions[b.transaction]) << " and "
+            << name(hierarchy, transactions[a.transaction])
+            << (!a.condition && !b.condition
+                    ? " (two unconditional requests)"
+                    : " (cannot prove mutually exclusive Queue requests)");
+    pair.describe(problem);
+    trace(problem, b);
+    trace(problem, a);
+    return failure();
+  };
+  return checkDrivers(hierarchy, analysis, budget, sites, capacity, result.comparisons,
+                      conflict);
 }
 
 LogicalResult QueueSession::admit(const BoundQueue &q) {
@@ -176,12 +173,37 @@ LogicalResult QueueSession::admit(const BoundQueue &q) {
       return failure();
     for (unsigned other : q.pops) {
       auto &pop = result.accesses[other];
-      if (pop.transaction == push.transaction) {
-        if (pop.step < push.step)
-          check.priorPops.push_back(other);
-      } else {
-        check.externalPops.push_back(other);
+      auto &reader = effect(pop);
+      auto &writer = effect(push);
+      // Lanes of one Rule are distinct transactions. An aligned lane can
+      // use only its own earlier pop, a neighbour needs final fire.
+      bool local = pop.transaction == push.transaction;
+      bool external = !local;
+      if (!reader.lanes.empty() || !writer.lanes.empty()) {
+        auto count = [&](const QueueAccess &a) {
+          return hierarchy.lanes(transactions[a.transaction].originOccurrence);
+        };
+        if (failed(budget.debit(uint64_t(count(pop)) + count(push), writer.site)))
+          return failure();
+        llvm::DenseMap<unsigned, unsigned> readers;
+        for (unsigned i = 0; i < count(pop); ++i) {
+          auto [found, unique] = readers.try_emplace(reader.lane(i), i);
+          if (!unique)
+            found->second = count(pop); // More than one possible reader.
+        }
+        local = external = false;
+        for (unsigned i = 0; i < count(push); ++i) {
+          auto found = readers.find(writer.lane(i));
+          if (found == readers.end())
+            continue;
+          local |= pop.transaction == push.transaction && reader.lane(i) == writer.lane(i);
+          external |= pop.transaction != push.transaction || found->second != i;
+        }
       }
+      if (local && pop.step < push.step)
+        check.priorPops.push_back(other);
+      if (external)
+        check.externalPops.push_back(other);
     }
   }
   return success();
@@ -195,8 +217,9 @@ LogicalResult QueueSession::run() {
   budget.setPhase("proving Queue port exclusion");
   for (auto &q : result.queues) {
     auto &fifo = declaration(q);
-    if (failed(checkPort(q, q.pushes, fifo.rawInput)) ||
-        failed(checkPort(q, q.pops, fifo.rawOutput)))
+    unsigned popDrivers;
+    if (failed(checkPort(q, q.pushes, fifo.rawInput, q.pushCapacity)) ||
+        failed(checkPort(q, q.pops, fifo.rawOutput, popDrivers)))
       return failure();
   }
   budget.setPhase("checking Queue admission");

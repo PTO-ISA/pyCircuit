@@ -330,23 +330,17 @@ LogicalResult planTypedModel(CppModel &model,
   }
   if (failed(planAggregateTransfers(model, hardware)))
     return failure();
+  // The analysis counts physical writers per lane, including aliases and
+  // many-to-one mappings. A shared class needs the largest bound instance.
   for (auto &[key, state] : analysis.states) {
     auto &capacity = plan.writers[key.second];
-    capacity = std::max(capacity, unsigned(state.writers.size()));
+    capacity = std::max(capacity, state.writerCapacity);
   }
   if (const auto &memories = program.memoryAnalysis) {
-    // Repeated calls through aliases or exclusive branches share the outer
-    // Rule's fire flag and need only one candidate per physical port.
-    auto countOwners = [&](ArrayRef<unsigned> accesses) {
-      llvm::SmallDenseSet<unsigned, 4> owners;
-      for (unsigned id : accesses)
-        owners.insert(memories->accesses[id].transaction);
-      return static_cast<unsigned>(owners.size());
-    };
     for (const auto &memory : memories->memories) {
       auto &slots = plan.memorySlots[memory.resource.declaration];
-      slots.requesters = std::max(slots.requesters, countOwners(memory.requests));
-      slots.writers = std::max(slots.writers, countOwners(memory.writes));
+      slots.requesters = std::max(slots.requesters, memory.requestCapacity);
+      slots.writers = std::max(slots.writers, memory.writeCapacity);
     }
   }
   if (program.queueAnalysis) {
@@ -365,7 +359,7 @@ LogicalResult planTypedModel(CppModel &model,
     std::vector<unsigned> pops(analysis.transactions.size());
     for (auto &queue : queues.queues) {
       auto &capacity = plan.writers[queue.resource.declaration];
-      capacity = std::max(capacity, unsigned(queue.pushes.size()));
+      capacity = std::max(capacity, queue.pushCapacity);
       for (unsigned id : queue.pops)
         plan.popCapacity = std::max(plan.popCapacity,
                                     ++pops[queues.accesses[id].transaction]);

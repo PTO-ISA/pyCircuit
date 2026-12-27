@@ -10,6 +10,7 @@ target_sources(GFIRStructured PRIVATE
   GFIR/IndexedGraph.cpp
   GFIR/IndexedSchedule.cpp
   GFIR/TransactionAnalysis.cpp
+  GFIR/DriverAnalysis.cpp
   GFIR/QueueAnalysis.cpp
   GFIR/MemoryAnalysis.cpp
   GFIR/TableAnalysis.cpp

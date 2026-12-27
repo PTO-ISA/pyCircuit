@@ -305,6 +305,7 @@ struct StructuredClockedCall {
 };
 
 struct ConstructionPlan;
+struct ConstructionDomain;
 class ConnectionPlan;
 struct StructuredDefinition {
   std::shared_ptr<const ConstructionPlan> construction;
@@ -344,8 +345,9 @@ struct StructuredDefinition {
   }
 };
 
-/// One actual instance of a definition, reached from the root along
-/// ownership edges only. Native resources stay declared in their owner.
+/// An owned instance group. A physical instance is (occurrence, dense lane);
+/// descendants inherit the enclosing construction site. Native resources
+/// stay declared in their owner.
 struct StructuredOccurrence {
   unsigned definition;
   /// The gfir.instance in the parent; invalid for the root.
@@ -355,6 +357,10 @@ struct StructuredOccurrence {
   llvm::SmallVector<unsigned, 0> children;
   /// Actual instances bound to the reference formals, by formal ordinal.
   llvm::SmallVector<unsigned, 0> references;
+  const ConstructionDomain *domain = nullptr;
+  /// Parallel to references. Empty maps are identity. A forwarded reference
+  /// borrows the original map from its declaring ConnectionPlan.
+  llvm::SmallVector<llvm::ArrayRef<unsigned>, 0> referenceLanes;
 };
 
 /// The actual instances of a hierarchy package, numbered in a breadth-first
@@ -363,6 +369,13 @@ struct StructuredOccurrence {
 struct StructuredHierarchy {
   llvm::SmallVector<StructuredOccurrence, 0> occurrences;
   llvm::DenseMap<std::pair<unsigned, mlir::Operation *>, unsigned> receivers;
+  llvm::DenseMap<std::pair<unsigned, mlir::Operation *>, llvm::ArrayRef<unsigned>>
+      receiverMappings;
+
+  unsigned lanes(unsigned owner) const;
+  llvm::ArrayRef<unsigned> receiverLanes(unsigned owner, mlir::Operation *call) const {
+    return receiverMappings.lookup({owner, call});
+  }
 
   /// "root.writer.counter": the root is named root.
   std::string describe(mlir::StringRef root, unsigned occurrence) const;

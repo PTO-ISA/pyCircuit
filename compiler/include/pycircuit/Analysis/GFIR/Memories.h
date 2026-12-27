@@ -14,6 +14,7 @@ struct BoundMemory {
   ResourceKey resource;
   unsigned memory; // StructuredClocked::memories in the owner's definition.
   std::vector<unsigned> requests, writes, results;
+  unsigned requestCapacity = 0, writeCapacity = 0;
 };
 
 struct MemoryAccess {

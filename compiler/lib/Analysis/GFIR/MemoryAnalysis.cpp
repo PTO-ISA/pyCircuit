@@ -16,9 +16,8 @@ using Budget = ac::detail::SourceCheckBudget;
 // A result reads the old response and never drives a port.
 LogicalResult checkPort(StructuredProgram &program, MemoryAnalysis &analysis,
                         const BoundMemory &memory, ArrayRef<unsigned> drivers,
-                        Budget &budget) {
+                        unsigned &capacity, Budget &budget) {
   auto &bound = *program.transactions;
-  auto &conditions = bound.conditions;
   auto name = [&](unsigned owner, Operation *op) {
     return program.hierarchy->describe("root", owner) + "." +
            SymbolTable::getSymbolName(op).str();
@@ -38,38 +37,37 @@ LogicalResult checkPort(StructuredProgram &program, MemoryAnalysis &analysis,
           << "through " << name(call.ownerOccurrence, call.target);
     }
   };
-  for (auto [index, id] : llvm::enumerate(drivers)) {
-    auto &a = analysis.accesses[id];
+  auto conflict = [&](const MemoryAccess &a) {
     auto *site = bound.transactions[a.transaction].effects[a.step].site;
-    auto conflict = [&]() {
-      auto error = site->emitOpError("Memory physical port conflict on ");
-      error << name(memory.resource.ownerOccurrence, memory.resource.declaration)
-            << (a.kind == Kind::Write ? ".write" : ".request");
-      return error;
-    };
+    auto error = site->emitOpError("Memory physical port conflict on ");
+    error << name(memory.resource.ownerOccurrence, memory.resource.declaration)
+          << (a.kind == Kind::Write ? ".write" : ".request");
+    return error;
+  };
+  SmallVector<PhysicalDriver, 2> sites;
+  for (unsigned id : drivers) {
+    auto &a = analysis.accesses[id];
     if (a.mayRepeat) {
-      auto error = conflict();
+      auto error = conflict(a);
       error << " (loop may issue more than one request)";
       trace(error, a);
       return failure();
     }
-    for (auto prior : drivers.take_front(index)) {
-      auto &b = analysis.accesses[prior];
-      if (failed(budget.debit(1 + conditions.term(a.condition).length +
-                              conditions.term(b.condition).length, site)))
-        return failure();
-      ++analysis.comparisons;
-      if (conditions.disjoint(a.condition, b.condition))
-        continue;
-      auto error = conflict();
-      error << " by " << rule(b) << " and " << rule(a)
-            << " (cannot prove mutually exclusive accesses)";
-      trace(error, b);
-      trace(error, a);
-      return failure();
-    }
+    sites.push_back({a.transaction, a.step, a.condition});
   }
-  return success();
+  auto report = [&](DriverConflict pair) {
+    auto &a = analysis.accesses[drivers[pair.second]];
+    auto &b = analysis.accesses[drivers[pair.first]];
+    auto error = conflict(a);
+    error << " by " << rule(b) << " and " << rule(a)
+          << " (cannot prove mutually exclusive accesses)";
+    pair.describe(error);
+    trace(error, b);
+    trace(error, a);
+    return failure();
+  };
+  return checkDrivers(*program.hierarchy, bound, budget, sites, capacity,
+                      analysis.comparisons, report);
 }
 
 } // namespace
@@ -120,8 +118,10 @@ LogicalResult analyzeMemories(StructuredProgram &program, Budget &budget) {
 
   budget.setPhase("proving Memory port exclusion");
   for (auto &memory : result.memories)
-    if (failed(checkPort(program, result, memory, memory.requests, budget)) ||
-        failed(checkPort(program, result, memory, memory.writes, budget)))
+    if (failed(checkPort(program, result, memory, memory.requests, memory.requestCapacity,
+                         budget)) ||
+        failed(checkPort(program, result, memory, memory.writes, memory.writeCapacity,
+                         budget)))
       return failure();
   program.memoryAnalysis = std::move(result);
   return success();
