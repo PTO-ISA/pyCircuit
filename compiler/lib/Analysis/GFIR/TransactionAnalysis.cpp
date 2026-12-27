@@ -1,4 +1,5 @@
 #include "Analysis/GFIR/TransactionAnalysis.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "llvm/ADT/STLExtras.h"
@@ -136,11 +137,12 @@ Literal AnalysisSession::graphValue(unsigned owner, Value value) {
     auto &instance = hierarchy.occurrences[owner];
     if (!arg || !instance.parent)
       break;
-    auto call = program.instanceCalls.lookup(instance.declaration);
-    if (!call || arg.getArgNumber() >= call.getInputs().size())
+    auto &parent = definition(*instance.parent);
+    Value actual = parent.connections->input(instance.declaration, arg.getArgNumber());
+    if (!actual)
       break;
     owner = *instance.parent;
-    value = call.getInputs()[arg.getArgNumber()];
+    value = actual;
   }
   auto id = fresh();
   graphValues.try_emplace({owner, value}, id);

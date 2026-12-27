@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Analysis/GFIR/DependencyAnalysis.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "mlir/IR/SymbolTable.h"
@@ -235,18 +236,17 @@ LogicalResult Builder::expand(unsigned id) {
   if (auto arg = dyn_cast<BlockArgument>(wire.endpoint.value)) {
     if (!occurrence.parent)
       return success();
-    auto call = program.instanceCalls.lookup(occurrence.declaration);
-    if (!call || arg.getArgNumber() >= call.getInputs().size())
-      return def.module.emitOpError("unbound graph input in ")
-             << hierarchy.describe("root", owner);
     unsigned parent = *occurrence.parent;
     auto &outer = definition(parent);
-    auto actual = call.getInputs()[arg.getArgNumber()];
+    auto actual = outer.connections->input(occurrence.declaration, arg.getArgNumber());
+    if (!actual)
+      return def.module.emitOpError("unbound graph input in ")
+             << hierarchy.describe("root", owner);
     auto &leaves = outer.valueWires.at(actual);
     unsigned ordinal = index - def.valueWires.at(arg).front();
     if (ordinal >= leaves.size() ||
         outer.wires[leaves[ordinal]].endpoint.path != wire.endpoint.path)
-      return call.emitOpError("unresolved graph input field");
+      return def.module.emitOpError("unresolved graph input field");
     input(id, parent, leaves[ordinal]);
     return success();
   }
@@ -465,7 +465,9 @@ LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
     if (get.getSources().size() != (target.empty() ? 1 : target.size()))
       return get.emitOpError("coordinate count differs from the consumer domain");
     unsigned ordinal = *node.field - def.valueWires.at(get.getResult()).front();
-    for (auto [lane, source] : llvm::enumerate(get.getSources())) {
+    const auto &mapping = def.connections->selection(get);
+    for (unsigned lane = 0; lane < get.getSources().size(); ++lane) {
+      unsigned source = mapping.source(lane);
       auto &leaves = def.valueWires.at(get.getDrivers()[source]);
       if (ordinal >= leaves.size())
         return get.emitOpError("missing selected driver field");
@@ -473,7 +475,7 @@ LogicalResult Builder::indexConstruction(const ConstructionPlan &construction) {
       if (it == fields.end())
         return get.emitOpError("missing selected driver dependency");
       auto &origin = indexed.nodes[it->second].active;
-      unsigned index = get.getIndices()[lane];
+      unsigned index = mapping.lane(lane);
       if (index >= (origin.empty() ? 1 : origin.size()))
         return get.emitOpError("driver lane outside construction domain at lane ")
                << lane << ": " << index;

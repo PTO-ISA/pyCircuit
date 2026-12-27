@@ -65,6 +65,7 @@ struct ScheduledModule {
   std::string indexedValue(ac::StaticGetOp get) const;
   std::string indexedChildField(ac::StaticGetOp get, unsigned source) const;
   void emitSchedule(llvm::function_ref<void(const WorkSegment &)> emit);
+  void emitReferences();
   void emitChildren();
   void emitQueues();
   mlir::LogicalResult body(mlir::Operation *callable, const Rule *rule);

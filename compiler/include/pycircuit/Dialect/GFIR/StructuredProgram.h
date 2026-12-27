@@ -305,8 +305,10 @@ struct StructuredClockedCall {
 };
 
 struct ConstructionPlan;
+class ConnectionPlan;
 struct StructuredDefinition {
   std::shared_ptr<const ConstructionPlan> construction;
+  std::shared_ptr<const ConnectionPlan> connections;
   bool explicitDomains = false;
   ModuleOp module;
   llvm::SmallVector<StructuredWire, 0> wires;
@@ -366,14 +368,6 @@ struct StructuredHierarchy {
   std::string describe(mlir::StringRef root, unsigned occurrence) const;
 };
 
-/// A checked argument to a child's reference formal, relative to its parent
-/// definition. A null local means the parent forwards its own formal by index.
-/// Keep this route even when two formals alias in one particular occurrence.
-struct StructuredReferenceActual {
-  InstanceOp local;
-  std::optional<unsigned> formal;
-  mlir::FlatSymbolRefAttr target;
-};
 
 /// Verified facts reference the original, unmodified structured package.
 /// Definitions are in callee-before-caller order. Wire dependencies and output
@@ -396,11 +390,6 @@ struct StructuredProgram {
   llvm::DenseMap<mlir::Operation *, unsigned> definitionIds;
   /// Module graph CallOp -> owned ordinary instance, including zero outputs.
   llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;
-  /// In a preserved hierarchy every child input binds via its instance call.
-  llvm::DenseMap<mlir::Operation *, CallOp> instanceCalls;
-  /// InstanceOp -> arguments in the referenced definition's formal order.
-  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredReferenceActual, 0>>
-      referenceActuals;
 
   mlir::FailureOr<StructuredMethodBinding>
   methodBinding(const StructuredClocked &caller, CallOp call) const;

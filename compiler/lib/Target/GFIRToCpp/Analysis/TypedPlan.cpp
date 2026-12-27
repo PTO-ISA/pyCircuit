@@ -170,8 +170,8 @@ LogicalResult bindMethod(CppModel &model, unsigned index,
   return success();
 }
 
-// Resolve uses only after the declaration walk: a borrower may precede its
-// actual in the parent. The same verified routes also bind GFIR occurrences.
+// Resolve uses only after the declaration walk: a call may precede its
+// receiver's declaration in the parent.
 LogicalResult bindModule(CppModel &model, unsigned index,
                          const gfir::StructuredDefinition &def,
                          ArrayRef<gfir::CallOp> calls) {
@@ -179,25 +179,9 @@ LogicalResult bindModule(CppModel &model, unsigned index,
   auto &plan = *model.hierarchy;
   auto &bindings = plan.bindings[index];
   auto &program = plan.program;
-  auto childIndex = [&](gfir::InstanceOp child) {
-    return module.instanceByName.at(child.getSymName());
-  };
-  for (const auto &child : module.instances) {
-    auto found = program.referenceActuals.find(child.declaration);
-    if (found == program.referenceActuals.end())
-      continue;
-    const auto &refs = plan.bindings[child.definition].references;
-    for (auto [i, actual] : llvm::enumerate(found->second)) {
-      auto source = actual.local
-                        ? "&" + module.instances[childIndex(actual.local)].member
-                        : bindings.references[*actual.formal].member;
-      bindings.links.emplace_back(child.member + "." + refs[i].member,
-                                  std::move(source));
-    }
-  }
   for (gfir::CallOp call : calls) {
     if (auto receiver = program.graphReceivers.lookup(call)) {
-      bindings.graphCalls.try_emplace(call, childIndex(receiver));
+      bindings.graphCalls.try_emplace(call, module.instanceByName.at(receiver.getSymName()));
       continue;
     }
     if (!def.clocked)

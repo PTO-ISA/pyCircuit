@@ -37,8 +37,7 @@ LogicalResult ScheduledModule::declarations() {
   for (const auto &ref : bindings.references)
     h << "    " << model.modules[ref.definition].qualifiedName()
       << "* " << ref.member << " = nullptr;\n";
-  for (const auto &[formal, actual] : bindings.links)
-    init += "    " + formal + " = " + actual + ";\n";
+  emitReferences();
   emitChildren();
   if (def.clocked) {
     emitQueues();

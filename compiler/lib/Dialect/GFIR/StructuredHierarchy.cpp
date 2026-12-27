@@ -1,4 +1,5 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -57,12 +58,12 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
     }
     // Every owned instance exists before any reference is resolved, so an
     // actual may name a sibling declared later in the same module.
+    const auto &connections =
+        *definitions[hierarchy.occurrences[index].definition].connections;
     for (InstanceOp instance : body.getOps<InstanceOp>()) {
-      auto actuals = program.referenceActuals.find(instance);
-      if (actuals == program.referenceActuals.end())
-        continue;
       unsigned child = owned.lookup(instance.getOperation());
-      for (auto [position, actual] : llvm::enumerate(actuals->second)) {
+      for (auto slot : connections.references(instance)) {
+        const auto &actual = connections.reference(slot);
         unsigned target;
         if (actual.local) {
           auto local = owned.find(actual.local);
@@ -79,12 +80,6 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
                                         "reference formal of the enclosing module");
           target = references[*actual.formal];
         }
-        auto &targetOccurrence = hierarchy.occurrences[target];
-        ModuleOp targetModule = definitions[targetOccurrence.definition].module;
-        if (targetModule.getOperation() !=
-            SymbolTable::lookupSymbolIn(package, actual.target.getValue()))
-          return instance.emitOpError("reference actual and callee formal ")
-                 << position << " accept different definitions";
         hierarchy.occurrences[child].references.push_back(target);
       }
     }

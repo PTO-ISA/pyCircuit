@@ -33,7 +33,6 @@ struct ModuleBindings {
     llvm::SmallVector<mlir::Value, 2> arguments;
   };
   std::vector<Reference> references;
-  std::vector<std::pair<std::string, std::string>> links;
   llvm::DenseMap<mlir::Operation *, unsigned> graphCalls;
   llvm::DenseMap<mlir::Operation *, Method> methods;
 };
