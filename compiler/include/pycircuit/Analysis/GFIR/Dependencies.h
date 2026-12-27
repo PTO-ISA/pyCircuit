@@ -36,18 +36,16 @@ struct ProgramDependencies {
   /// For a construction, each node represents one operation in a domain.
   /// order is then a projection of the schedule bodies (not an execution
   /// order over fully expanded instances). Recurrences require the axes.
-  std::optional<IndexedGraph> indexedGraph;
+  IndexedGraph indexedGraph; // Empty when all inputs are scalar.
   IndexedSchedule indexedSchedule;
   std::vector<unsigned> order;
 };
 
 /// Reorder a consumer's grouped values using the same edges. group[i] is
-/// the representative node, owner[i] is a locality hint, never a constraint.
-mlir::FailureOr<std::vector<unsigned>>
-orderMaterializations(const StructuredProgram &program, llvm::ArrayRef<unsigned> group,
-                      llvm::ArrayRef<unsigned> owner,
-                      IndexedGraph *indexedGraph = nullptr,
-                      IndexedSchedule *indexedSchedule = nullptr);
+/// the representative node. Only the representatives are executed.
+mlir::LogicalResult orderMaterializations(const StructuredProgram &program,
+                                          llvm::ArrayRef<unsigned> group,
+                                          IndexedSchedule &schedule);
 
 /// Fields that can carry an absent Rule result or a failed lookup. With
 /// the same grouping as orderMaterializations only representatives are set.

@@ -4,11 +4,30 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace acir::gfir {
+
+/// Borrowed only while scheduling. Plain graphs provide their incoming IDs
+/// directly. A coordinate graph supplies the complete mapped edges instead.
+struct ScheduleSite {
+  enum Kind { Field, Rule } kind;
+  unsigned executionOwner;
+  std::span<const unsigned> inputs = {};
+};
+
+struct ScheduleView {
+  std::span<const ScheduleSite> sites = {};
+  std::span<const unsigned> representatives = {};
+
+  unsigned rep(unsigned id) const {
+    return representatives.empty() ? id : representatives[id];
+  }
+};
 
 /// Dependencies between construction sites. The caller interns a node for each
 /// (instance group, Rule or Wire), after binding actuals and checking drivers.
@@ -45,12 +64,16 @@ struct IndexedGraph {
   void addMapping(unsigned from, unsigned to, unsigned producerIndex,
                   unsigned consumerIndex);
 
+  struct Neighbor {
+    unsigned node; // Opposite endpoint after materialization.
+    unsigned edge; // Original edge ID when coordinates are present.
+  };
   struct Dependencies {
     std::vector<unsigned> live;
-    std::vector<std::vector<unsigned>> inputs, users; // edge IDs by node
+    std::vector<std::vector<Neighbor>> inputs, users;
   };
-  /// Validate domains and retain only edges between active coordinates.
-  bool index(Dependencies &result, std::string &error) const;
+  /// Validate domains before projection, preserving every live member edge.
+  bool index(Dependencies &result, std::string &error, ScheduleView view = {}) const;
   std::string describe(unsigned id) const;
   std::string describe(const Edge &edge) const;
 
@@ -78,10 +101,19 @@ struct IndexedSchedule {
   bool usedSCC = false;
 };
 
+struct ScheduleDiagnostic {
+  enum Kind { None, InvalidGraph, Cycle, Conditional, CrossDomain, MixedDirections };
+  Kind kind = None;
+  // Closed producer-to-consumer path, including the repeated start node.
+  std::vector<unsigned> cycle;
+  std::optional<unsigned> coordinate;
+};
+
 /// Reject invalid index relations and unprovable orders. The result remains
 /// empty on failure. Optional backend loop fusion is separate.
 bool scheduleIndexed(const IndexedGraph &graph, IndexedSchedule &schedule,
-                     std::string &error);
+                     std::string &error, ScheduleView view = {},
+                     ScheduleDiagnostic *diagnostic = nullptr);
 
 } // namespace acir::gfir
 #endif

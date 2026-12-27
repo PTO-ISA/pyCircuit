@@ -22,16 +22,19 @@ bool compatibleAxes(const ScheduleGroup &left, const ScheduleGroup &right) {
 } // namespace
 
 void fuseAdjacentLoops(const gfir::IndexedGraph &graph,
-                       gfir::IndexedSchedule &schedule) {
-  if (schedule.groups.size() < 2)
+                       gfir::IndexedSchedule &schedule,
+                       std::span<const unsigned> representatives) {
+  if (graph.nodes.empty() || schedule.groups.size() < 2)
     return;
 
   // Record all non-pointwise producers once. Looking up the output group of
   // each producer catches A -> C even after A and B have already fused.
   std::vector<std::vector<unsigned>> blocked(graph.nodes.size());
+  // Non-representative fields still constrain fusion of their shared slots.
+  gfir::ScheduleView view{{}, representatives};
   for (auto &edge : graph.edges)
     if (!edge.isPointwise())
-      blocked[edge.to].push_back(edge.from);
+      blocked[view.rep(edge.to)].push_back(view.rep(edge.from));
 
   std::vector<ScheduleGroup> result;
   std::vector<unsigned> owner(graph.nodes.size()); // 1-based, 0 = not visited

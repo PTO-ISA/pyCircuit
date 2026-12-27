@@ -87,14 +87,54 @@ std::string IndexedGraph::describe(const Edge &edge) const {
   return describe(edge.from) + " -> " + describe(edge.to);
 }
 
-// Adjacency lists hold edge IDs to keep source index relationships available
-// when checking cycles. Zero-trip nodes and empty intersections disappear here.
-bool IndexedGraph::index(Dependencies &result, std::string &error) const {
+bool IndexedGraph::index(Dependencies &result, std::string &error,
+                         ScheduleView view) const {
   result = {};
   error.clear();
+  const auto n = nodes.empty() ? view.sites.size() : nodes.size();
+  if ((!view.sites.empty() && view.sites.size() != n) ||
+      (!view.representatives.empty() && view.representatives.size() != n)) {
+    error = "incomplete scheduling view";
+    return false;
+  }
   Dependencies deps;
-  deps.inputs.resize(nodes.size());
-  deps.users.resize(nodes.size());
+  deps.inputs.resize(n);
+  deps.users.resize(n);
+  auto connect = [&](unsigned from, unsigned to, unsigned edge) {
+    unsigned a = view.rep(from), b = view.rep(to);
+    deps.users[a].push_back({b, edge});
+    deps.inputs[b].push_back({a, edge});
+  };
+  for (unsigned id = 0; id < n; ++id) {
+    unsigned rep = view.rep(id);
+    if (rep >= n || view.rep(rep) != rep) {
+      error = "invalid scheduling representative";
+      return false;
+    }
+    if (!nodes.empty() && id != rep &&
+        (nodes[id].extents != nodes[rep].extents ||
+         nodes[id].active != nodes[rep].active ||
+         nodes[id].barrier || nodes[rep].barrier)) {
+      error = "cannot materialize fields from different domains or across barriers";
+      return false;
+    }
+  }
+  // The zero-dimensional view needs no per-site shapes, names or mappings.
+  if (nodes.empty() && edges.empty()) {
+    for (unsigned id = 0; id < n; ++id) {
+      if (view.rep(id) == id)
+        deps.live.push_back(id);
+      for (unsigned input : view.sites[id].inputs) {
+        if (input >= n) {
+          error = "unknown dependency endpoint";
+          return false;
+        }
+        connect(input, id, 0);
+      }
+    }
+    result = std::move(deps);
+    return true;
+  }
   Ids sizes;
   for (auto &node : nodes) {
     auto &shape = node.extents;
@@ -113,7 +153,7 @@ bool IndexedGraph::index(Dependencies &result, std::string &error) const {
       error = "invalid active coordinates at " + describe(sizes.size());
       return false;
     }
-    if (size)
+    if (size && view.rep(sizes.size()) == sizes.size())
       deps.live.push_back(sizes.size());
     sizes.push_back(size);
   }
@@ -156,8 +196,7 @@ bool IndexedGraph::index(Dependencies &result, std::string &error) const {
           continue;
       }
     }
-    deps.users[a].push_back(id);
-    deps.inputs[b].push_back(id);
+    connect(a, b, id);
   }
   result = std::move(deps);
   return true;

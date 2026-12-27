@@ -8,6 +8,7 @@ namespace acir::gfir_to_cpp {
 /// Optional C++ planning step. The input schedule must already be legal.
 /// Keep recurrence groups intact and never move work across intervening groups.
 void fuseAdjacentLoops(const gfir::IndexedGraph &graph,
-                       gfir::IndexedSchedule &schedule);
+                       gfir::IndexedSchedule &schedule,
+                       std::span<const unsigned> representatives = {});
 } // namespace acir::gfir_to_cpp
 #endif

@@ -62,7 +62,7 @@ TEST(IndexedGraphTest, ExplicitGridBindingRetainsCoordinates) {
   std::string error;
   ASSERT_TRUE(graph.index(deps, error)) << error;
   ASSERT_EQ(deps.inputs[router].size(), 1u);
-  auto &edge = graph.edges[deps.inputs[router].front()];
+  auto &edge = graph.edges[deps.inputs[router].front().edge];
   EXPECT_EQ(edge.coordinates.size(), 4u);
   EXPECT_EQ(edge.coordinates.at(2), std::make_pair(3u, 4u));
   EXPECT_FALSE(edge.isPointwise());
