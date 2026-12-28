@@ -349,7 +349,7 @@ LogicalResult Builder::planModules() {
   model.parallelWaves = parallelDepth > 0 && model.ports.has_value() &&
                         model.slots.empty() && !references &&
                         model.modules[model.rootModule].subtreeSites == 0;
-  return success();
+  return planWorkSchedule(model, hardware);
 }
 
 } // namespace

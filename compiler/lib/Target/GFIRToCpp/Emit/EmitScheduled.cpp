@@ -1,4 +1,5 @@
 #include "Target/GFIRToCpp/Emit/Scheduled.h"
+#include "Target/GFIRToCpp/Analysis/ChildBatching.h"
 
 #include <algorithm>
 #include <vector>
@@ -115,6 +116,8 @@ void ScheduledModule::invoke(unsigned definition, StringRef receiver, unsigned p
 }
 
 void ScheduledModule::emitEntry(const WorkSegment &entry, StringRef failureName) {
+  for (const WorkSegment &item : entry.items)
+    emitEntry(item, failureName);
   if (entry.child) {
     auto instance = cast<gfir::InstanceOp>(entry.child);
     auto &child = module.instances[module.instanceByName.lookup(instance.getSymName())];
@@ -181,7 +184,6 @@ void ScheduledModule::parallelWork() {
     unsigned child;
     std::vector<unsigned> calls;
   };
-  constexpr unsigned minParallelTasks = 4;
   std::vector<Call> calls;
   std::vector<Task> tasks;
   std::vector<unsigned> taskByChild(module.instances.size(), ~0u);
@@ -193,7 +195,7 @@ void ScheduledModule::parallelWork() {
   auto flush = [&] {
     if (calls.empty())
       return;
-    if (tasks.size() < minParallelTasks) {
+    if (tasks.size() < kMinParallelTasks) {
       for (const Call &call : calls)
         invoke(call.definition, module.instances[call.child].member, call.part,
                "failure", "    ");
@@ -252,7 +254,8 @@ void ScheduledModule::parallelWork() {
   };
   for (const auto &step : plan.schedule.steps) {
     const WorkSegment &entry = segments[step.rootSegment];
-    if (entry.child && entry.compute.empty() && entry.rules.empty()) {
+    if (entry.child && entry.compute.empty() && entry.rules.empty() &&
+        entry.items.empty()) {
       auto instance = cast<gfir::InstanceOp>(entry.child);
       unsigned childIndex = module.instanceByName.lookup(instance.getSymName());
       if (childIndex < module.instances.size() &&

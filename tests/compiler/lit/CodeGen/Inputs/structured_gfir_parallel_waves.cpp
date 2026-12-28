@@ -13,20 +13,27 @@ int main(int argc, char **argv) {
   dut.system().Build();
   dut.system().Reset();
   pyc_dut::Inputs inputs{};
-  inputs.en = gfsim::wire<gfsim::Bits<1>>::known(gfsim::Bits<1>{1});
+  inputs.en = gfsim::wire<gfsim::Bits<8>>::known(gfsim::Bits<8>{1});
+  unsigned expected[5] = {1, 1, 1, 1, 1};
   for (unsigned cycle = 0; cycle < 8; ++cycle) {
     dut.drive(inputs);
     if (dut.system().Step() != gfsim::SimStepResult::Running)
       return 3;
     const auto output = dut.sample();
-    const unsigned values[4] = {output.result_0.value().value(),
+    const unsigned values[5] = {output.result_0.value().value(),
                                 output.result_1.value().value(),
                                 output.result_2.value().value(),
-                                output.result_3.value().value()};
-    for (unsigned lane = 0; lane < 4; ++lane)
-      if (values[lane] != cycle)
+                                output.result_3.value().value(),
+                                output.result_4.value().value()};
+    for (unsigned lane = 0; lane < 5; ++lane)
+      if (values[lane] != expected[lane])
         return 4;
-    std::printf("%u %u %u %u\n", values[0], values[1], values[2], values[3]);
+    std::printf("%u %u %u %u %u\n", values[0], values[1], values[2], values[3],
+                values[4]);
+    // Each counter adds its predecessor's output plus one.
+    for (unsigned lane = 4; lane > 0; --lane)
+      expected[lane] = (expected[lane] + expected[lane - 1] + 1) % 256;
+    expected[0] = (expected[0] + 1) % 256;
   }
   return 0;
 }

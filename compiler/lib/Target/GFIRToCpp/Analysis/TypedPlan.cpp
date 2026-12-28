@@ -239,10 +239,6 @@ LogicalResult planTypedModel(CppModel &model,
                              const ac::HardwareAnalysis &hardware) {
   auto &plan = *model.hierarchy;
   auto &program = plan.program;
-  auto schedule = buildSchedulePlan(program, MergePolicy::LinearChain, model.staticLoopReuse);
-  if (failed(schedule))
-    return failure();
-  plan.schedule = std::move(*schedule);
   plan.bindings.resize(model.modules.size());
   // The shared class needs the union of calls from all its occurrences.
   // Bound effects already include nested calls and skip zero-trip bodies.
@@ -344,8 +340,6 @@ LogicalResult planTypedModel(CppModel &model,
     if (failed(bindModule(model, index, def, calls)))
       return failure();
   }
-  if (failed(planAggregateTransfers(model, hardware)))
-    return failure();
   for (auto &[key, state] : analysis.states) {
     auto &capacity = plan.writers[key.second];
     capacity = std::max(capacity, unsigned(state.writers.size()));
@@ -388,6 +382,18 @@ LogicalResult planTypedModel(CppModel &model,
     }
   }
   return bindPorts(model);
+}
+
+LogicalResult planWorkSchedule(CppModel &model,
+                               const ac::HardwareAnalysis &hardware) {
+  auto &plan = *model.hierarchy;
+  auto schedule =
+      buildSchedulePlan(plan.program, MergePolicy::LinearChain,
+                        model.staticLoopReuse, model.parallelWaves);
+  if (failed(schedule))
+    return failure();
+  plan.schedule = std::move(*schedule);
+  return planAggregateTransfers(model, hardware);
 }
 
 std::string typedSupport(const TypedPlan &plan) {

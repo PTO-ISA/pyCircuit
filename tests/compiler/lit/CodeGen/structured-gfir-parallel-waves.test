@@ -1,6 +1,7 @@
-# Parallel depth 1 groups four independent Counter Work calls into one wave.
-# The default and explicit depth 0 emissions stay identical and serial; the
-# depth 1 binary runs with one and two workers and produces the same samples.
+# The parent computes each child input from the previous child, so parallel
+# depth 1 reorders and merges child segments into waves. The default and explicit
+# depth 0 emissions stay identical and serial; the depth 1 binary runs with one
+# and two workers and produces the same samples.
 # RUN: rm -rf %t.d
 # RUN: mkdir -p %t.d
 # RUN: env PYTHONPATH=%src/python PYCIRCUIT_SOURCE_COMPILER=%pycircuit_source_unit PYCIRCUIT_LINKER=%pycircuit_link PYCIRCUIT_EMITTER=%pycircuit_emit %python -m pycircuit.cli compile -c %inputs/structured_gfir_parallel_waves.py --source-root %inputs --package-prefix demo -o %t.d/unit
@@ -20,11 +21,11 @@
 # RUN: env PYC_PAR_MIN_US=0.001 %t.d/parallel.exe 2 > %t.d/w2.txt
 # RUN: cmp %t.d/w1.txt %t.d/w2.txt
 # RUN: %FileCheck %s < %t.d/w2.txt
-# CHECK: 0 0 0 0
-# CHECK-NEXT: 1 1 1 1
-# CHECK-NEXT: 2 2 2 2
-# CHECK-NEXT: 3 3 3 3
-# CHECK-NEXT: 4 4 4 4
-# CHECK-NEXT: 5 5 5 5
-# CHECK-NEXT: 6 6 6 6
-# CHECK-NEXT: 7 7 7 7
+# CHECK: 1 1 1 1 1
+# CHECK-NEXT: 2 3 3 3 3
+# CHECK-NEXT: 3 6 7 7 7
+# CHECK-NEXT: 4 10 14 15 15
+# CHECK-NEXT: 5 15 25 30 31
+# CHECK-NEXT: 6 21 41 56 62
+# CHECK-NEXT: 7 28 63 98 119
+# CHECK-NEXT: 8 36 92 162 218

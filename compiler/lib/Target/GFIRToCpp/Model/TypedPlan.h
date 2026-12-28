@@ -73,6 +73,9 @@ mlir::LogicalResult planAggregateTransfers(CppModel &model,
                                           const ac::HardwareAnalysis &hardware);
 mlir::LogicalResult planTypedModel(CppModel &model,
                                    const ac::HardwareAnalysis &hardware);
+// Runs after planTypedModel, once model.parallelWaves is known.
+mlir::LogicalResult planWorkSchedule(CppModel &model,
+                                     const ac::HardwareAnalysis &hardware);
 std::string typedSupport(const TypedPlan &plan);
 struct ModuleFiles { std::string header, source; };
 mlir::FailureOr<ModuleFiles> emitScheduled(const CppModel &model, unsigned index);

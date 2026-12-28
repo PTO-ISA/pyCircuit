@@ -1,25 +1,25 @@
-"""Four independent child modules scheduled as one parallel root wave."""
+"""Five chained counters; the parent computes each input between child calls."""
 
 # ruff: noqa: F823, F841, N802 -- captured state and hardware component names.
 import pycircuit as ac
 
 
 @ac.module
-def Counter(en: ac.u1) -> ac.u8:
+def Counter(step: ac.u8) -> ac.u8:
     count: ac.u8 = 0
 
     @ac.rule
     def bump() -> None:
-        if en:
-            count = count + 1
+        count = count + step
 
-    return count
+    return count + 1
 
 
 @ac.module
-def Top(en: ac.u1) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8]:
+def Top(en: ac.u8) -> tuple[ac.u8, ac.u8, ac.u8, ac.u8, ac.u8]:
     a = Counter(en)
-    b = Counter(en)
-    c = Counter(en)
-    d = Counter(en)
-    return a, b, c, d
+    b = Counter(a + 1)
+    c = Counter(b + 1)
+    d = Counter(c + 1)
+    e = Counter(d + 1)
+    return a, b, c, d, e

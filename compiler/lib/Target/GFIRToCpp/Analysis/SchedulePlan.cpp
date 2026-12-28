@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Target/GFIRToCpp/Model/SchedulePlan.h"
+#include "Target/GFIRToCpp/Analysis/ChildBatching.h"
 #include "Target/GFIRToCpp/Analysis/LoopFusion.h"
 #include "Target/GFIRToCpp/GFIRToCpp.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
@@ -12,7 +13,8 @@ using namespace mlir;
 namespace acir::gfir_to_cpp {
 
 FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program,
-                                          MergePolicy policy, bool fuseLoops) {
+                                          MergePolicy policy, bool fuseLoops,
+                                          bool batchChildren) {
   if (!program.transactions || !program.hierarchy || !program.dependencies) {
     gfir::RootOp root = program.root;
     return root.emitOpError("Work scheduling requires a bound dependency graph");
@@ -94,6 +96,17 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
   } else if (graph.indexedGraph) {
     plan.indexedGraph = *graph.indexedGraph;
     plan.indexedSchedule = graph.indexedSchedule;
+  }
+
+  const bool batching = batchChildren && !graph.indexedGraph;
+  std::vector<unsigned> batched;
+  if (batching) {
+    batched = batchByChild(program, materialized, group, owner, producer);
+    if (batched.size() != materialized.size()) {
+      gfir::RootOp op = program.root;
+      return op.emitOpError("cannot order Work by child");
+    }
+    materialized = batched;
   }
 
   // Different occurrences of a definition share the same C++ slot layout.
@@ -193,14 +206,19 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
       table.push_back(std::move(segment));
     return entry->second;
   };
+  std::vector<std::pair<unsigned, WorkSegment>> unmerged;
   auto publish = [&](unsigned node, unsigned owner, WorkSegment segment,
                      std::vector<unsigned> ids) {
+    if (batching) {
+      unmerged.emplace_back(owner, std::move(segment));
+      return;
+    }
     unsigned origin = owner;
     unsigned local = intern(owner, std::move(segment));
     unsigned entry = local;
     while (auto parent = occurrences[owner].parent) {
       auto child = occurrences[owner].declaration;
-      entry = intern(*parent, {{}, child, entry, {}});
+      entry = intern(*parent, {{}, child, entry, {}, {}});
       owner = *parent;
     }
     if (graph.indexedGraph)
@@ -233,6 +251,8 @@ FailureOr<SchedulePlan> buildSchedulePlan(const gfir::StructuredProgram &program
     } while (shared.lookup(segment.rules.back()));
     publish(first, owner, std::move(segment), std::move(ids));
   }
+  if (batching)
+    plan.steps = mergeChildSteps(program, std::move(unmerged), intern);
   return plan;
 }
 
