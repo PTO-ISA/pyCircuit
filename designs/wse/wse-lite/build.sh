@@ -16,7 +16,7 @@ for unit in config types align memory tx rx reduce compute node calendar router 
   units+=("$target")
   imports+=(-I "$target")
 done
-cli link link "${units[@]}" --top mesh.Mesh --target gfir -o "$out/structured" --replace
+cli link link "${units[@]}" --top mesh.Mesh --target gfir -o "$out/structured" --preserve-hierarchy --replace
 
 cpp="$out/behavioral"
 stage emit-cpp bash -c '"$PYCIRCUIT_EMITTER" "$1" --input-stage gfir --target cpp > "$2"' \

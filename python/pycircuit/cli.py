@@ -86,6 +86,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
             target=args.target,
             from_gfir=args.from_gfir,
             verify_only=args.verify_only,
+            preserve_hierarchy=args.preserve_hierarchy,
         )
     except (
         _DriverError,
@@ -295,6 +296,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     link_program.add_argument("--from-gfir", help="Reload a GFIR directory")
     link_program.add_argument("--verify-only", action="store_true")
+    link_program.add_argument(
+        "--preserve-hierarchy",
+        action="store_true",
+        help="Keep module hierarchy in a GFIR package for behavioral C++",
+    )
     link_program.set_defaults(fn=_cmd_link)
 
     emit = sub.add_parser("emit", help="Emit C++ or Verilog from a saved final design.")
@@ -411,6 +417,11 @@ def main(argv: list[str] | None = None) -> int:
             link_program.error(
                 f"{saved_option} refinement requires --target final and -o"
             )
+        if args.preserve_hierarchy:
+            if saved_option is not None:
+                link_program.error(f"{saved_option} forbids --preserve-hierarchy")
+            if args.target != "gfir":
+                link_program.error("--preserve-hierarchy requires --target gfir")
     try:
         return args.fn(args)
     except KeyboardInterrupt:

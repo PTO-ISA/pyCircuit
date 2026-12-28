@@ -69,9 +69,12 @@ struct ScheduledModule {
   void emitQueues();
   mlir::LogicalResult body(mlir::Operation *callable, const Rule *rule);
   void work();
+  void parallelWork();
+  void emitEntry(const WorkSegment &entry, llvm::StringRef failureName);
   void lifecycle();
   std::string resultType(mlir::Operation *op) const;
   std::string segment(unsigned index) const;
+  std::string segmentFor(unsigned definition, unsigned part) const;
   std::string rawPop(const gfir::StructuredFifo &fifo) const;
   std::string rawReady(const gfir::StructuredFifo &fifo) const;
   std::string qname(const gfir::StructuredFifo &fifo) const {

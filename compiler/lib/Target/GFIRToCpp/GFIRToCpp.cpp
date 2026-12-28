@@ -4,6 +4,8 @@
 #include "Target/GFIRToCpp/Emit/Emit.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 
+#include <cstdlib>
+
 namespace acir::gfir_to_cpp {
 
 mlir::FailureOr<acir::target::EmitResult>
@@ -19,7 +21,10 @@ emitGFIRToCpp(mlir::ModuleOp package, bool staticLoopReuse) {
   if (!program->hierarchy || !program->transactions || !program->dependencies)
     return package.emitOpError(
         "behavioral C++ requires a bound execution plan");
-  auto model = buildCppModel(hardware, *program, staticLoopReuse);
+  const char *parallel = std::getenv("PYC_PARALLEL_DEPTH");
+  const long depth = parallel ? std::strtol(parallel, nullptr, 10) : 0;
+  auto model = buildCppModel(hardware, *program, staticLoopReuse,
+                             depth > 0 ? static_cast<unsigned>(depth) : 0);
   if (mlir::failed(model))
     return mlir::failure();
   return emitBundle(*model);

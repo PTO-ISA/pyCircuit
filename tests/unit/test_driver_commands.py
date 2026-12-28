@@ -193,6 +193,7 @@ def write_record():
         "top": value("--top"),
         "ir": value("--ir"),
         "target": value("--target"),
+        "preserve_hierarchy": "--preserve-hierarchy" in arguments,
         "output": value("--output"),
         "report": value("--entry-owner-out"),
         "bodies": [
@@ -1159,6 +1160,54 @@ def test_link_requires_the_helper_to_produce_both_outputs(
         )
         assert "GFIR program file set is not closed" in _reject(cli, "link")
         _assert_nothing_published(destination)
+
+
+def test_link_forwards_preserve_hierarchy_only_for_gfir_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, units = _two_units(tmp_path, monkeypatch)
+    record_path = tmp_path / "design-record.json"
+    monkeypatch.setenv(
+        "PYCIRCUIT_LINKER",
+        str(
+            _fake_design(
+                tmp_path, record_path, _design_ok("// linked\n", _OWNER_REPORT)
+            )
+        ),
+    )
+    destination = tmp_path / "gfir"
+    plain = tmp_path / "plain"
+    for output, extra in ((plain, []), (destination, ["--preserve-hierarchy"])):
+        cli = _cli(
+            "link",
+            str(units / "types"),
+            str(units / "counter"),
+            "--top",
+            "demo.counter.Counter",
+            "--target",
+            "gfir",
+            *extra,
+            "-o",
+            str(output),
+        )
+        assert cli.code == 0, cli.stderr
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        assert record["preserve_hierarchy"] is bool(extra)
+
+    rejected = _cli(
+        "link",
+        str(units / "types"),
+        "--top",
+        "demo.counter.Counter",
+        "--target",
+        "final",
+        "--preserve-hierarchy",
+        "-o",
+        str(tmp_path / "final.ac"),
+    )
+    assert rejected.argparse_exit
+    assert rejected.code == 2
+    assert "--preserve-hierarchy requires --target gfir" in rejected.stderr
 
 
 # --------------------------------------------------------------------------

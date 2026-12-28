@@ -141,17 +141,25 @@ mlir::FailureOr<std::string> emitSystemSource(const CppModel &model) {
          "};\n\n";
   if (model.ports)
     out << emitPortBindings(*model.ports);
+  const bool parallel = model.parallelWaves;
   out << "// Work evaluates the model once per hardware cycle from committed "
          "state. Xfer\n"
          "// applies the staged values only after every root passed the system "
          "checks.\n"
          "class RootAdapter final : public gfsim::SimModule, private "
          "pyc_model::ObservationSink {\n"
-         "public:\n"
-         "    explicit RootAdapter(System& system, gfsim::ObservationSlots& slots)\n"
-         "        : gfsim::SimModule(\"root\"), system_(system), slots_(slots), "
-      << (entry.subtreeSites ? "model_(this, 0)" : "model_()") << " {}\n"
-         "    // Each successful Step advances one hardware cycle.\n"
+         "public:\n";
+  if (parallel) {
+    out << "    explicit RootAdapter(System& system, gfsim::ObservationSlots& slots, "
+           "std::size_t workers = 1)\n"
+           "        : gfsim::SimModule(\"root\"), system_(system), slots_(slots), "
+           "executor_(workers), model_(this, 0, \"root\", &executor_) {}\n";
+  } else {
+    out << "    explicit RootAdapter(System& system, gfsim::ObservationSlots& slots)\n"
+           "        : gfsim::SimModule(\"root\"), system_(system), slots_(slots), "
+        << (entry.subtreeSites ? "model_(this, 0)" : "model_()") << " {}\n";
+  }
+  out << "    // Each successful Step advances one hardware cycle.\n"
          "    bool HasWork() const noexcept override { return true; }\n";
   if (model.ports)
     out << "    Ports ports;\n";
@@ -198,19 +206,26 @@ mlir::FailureOr<std::string> emitSystemSource(const CppModel &model) {
          "                                       : "
          "gfsim::SlotValue::Unsigned(value),\n"
          "                     true, true, system_.cycle());\n"
-         "    }\n\n"
-         "private:\n"
+         "    }\n\n";
+  out << "private:\n"
          "    System& system_;\n"
-         "    gfsim::ObservationSlots& slots_;\n"
-         "    Model model_;\n";
+         "    gfsim::ObservationSlots& slots_;\n";
+  if (parallel)
+    out << "    pyc_model::WavePool executor_;\n";
+  out << "    Model model_;\n";
   out << R"cpp(    bool resetting_ = false;
 };
 
 struct Session {
     gfsim::ObservationSlots slots;
     System system;
-    RootAdapter root{system, slots};
-
+)cpp";
+  if (parallel)
+    out << "    RootAdapter root;\n"
+           "    explicit Session(std::size_t workers = 1) : root(system, slots, workers) {}\n";
+  else
+    out << "    RootAdapter root{system, slots};\n";
+  out << R"cpp(
     bool setup() {
         return slots.Configure(kDescriptors, kDescriptors.size()) &&
                system.AttachObservations(slots) && system.AddModule(root);
@@ -219,7 +234,7 @@ struct Session {
 
 )cpp";
   if (model.ports) {
-    out << "} // namespace pyc_root\n\n" << emitPortDriver();
+    out << "} // namespace pyc_root\n\n" << emitPortDriver(parallel);
     return text;
   }
   out << "constexpr std::string_view kConfig =\n"

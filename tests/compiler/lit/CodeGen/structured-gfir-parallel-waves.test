@@ -1,0 +1,30 @@
+# Parallel depth 1 groups four independent Counter Work calls into one wave.
+# The default and explicit depth 0 emissions stay identical and serial; the
+# depth 1 binary runs with one and two workers and produces the same samples.
+# RUN: rm -rf %t.d
+# RUN: mkdir -p %t.d
+# RUN: env PYTHONPATH=%src/python PYCIRCUIT_SOURCE_COMPILER=%pycircuit_source_unit PYCIRCUIT_LINKER=%pycircuit_link PYCIRCUIT_EMITTER=%pycircuit_emit %python -m pycircuit.cli compile -c %inputs/structured_gfir_parallel_waves.py --source-root %inputs --package-prefix demo -o %t.d/unit
+# RUN: %pycircuit_link --body %t.d/unit/structured_gfir_parallel_waves.acir --header %t.d/unit/structured_gfir_parallel_waves.interface.acir --preserve-hierarchy --top demo.structured_gfir_parallel_waves.Top --output %t.d/design
+# RUN: %pycircuit_emit %t.d/design/design.gfir.mlir --input-stage gfir --target cpp > %t.d/default.json
+# RUN: env PYC_PARALLEL_DEPTH=0 %pycircuit_emit %t.d/design/design.gfir.mlir --input-stage gfir --target cpp > %t.d/zero.json
+# RUN: cmp %t.d/default.json %t.d/zero.json
+# RUN: %python %inputs/unpack_bundle.py %t.d/default.json %t.d/default
+# RUN: not grep -q "ParallelTask<" %t.d/default/sources/demo/structured_gfir_parallel_waves/Top.cpp
+# RUN: not grep -q "WavePool" %t.d/default/system.cpp
+# RUN: env PYC_PARALLEL_DEPTH=1 %pycircuit_emit %t.d/design/design.gfir.mlir --input-stage gfir --target cpp > %t.d/parallel.json
+# RUN: %python %inputs/unpack_bundle.py %t.d/parallel.json %t.d/parallel
+# RUN: grep -q "pyc_model::ParallelTask<" %t.d/parallel/sources/demo/structured_gfir_parallel_waves/Top.cpp
+# RUN: grep -q "pyc_model::WavePool" %t.d/parallel/system.cpp
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -O2 -pthread -I%include -I%t.d/parallel %inputs/structured_gfir_parallel_waves.cpp @%t.d/parallel/sources.rsp "$RTLIB" -o %t.d/parallel.exe
+# RUN: env PYC_PAR_MIN_US=0.001 %t.d/parallel.exe 1 > %t.d/w1.txt
+# RUN: env PYC_PAR_MIN_US=0.001 %t.d/parallel.exe 2 > %t.d/w2.txt
+# RUN: cmp %t.d/w1.txt %t.d/w2.txt
+# RUN: %FileCheck %s < %t.d/w2.txt
+# CHECK: 0 0 0 0
+# CHECK-NEXT: 1 1 1 1
+# CHECK-NEXT: 2 2 2 2
+# CHECK-NEXT: 3 3 3 3
+# CHECK-NEXT: 4 4 4 4
+# CHECK-NEXT: 5 5 5 5
+# CHECK-NEXT: 6 6 6 6
+# CHECK-NEXT: 7 7 7 7

@@ -32,4 +32,181 @@ protected:
   return text;
 }
 
+std::string emitParallelSupport() {
+  return R"cpp(
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <exception>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+namespace pyc_model {
+struct WaveItem {
+    void* instance = nullptr;
+    void (*work)(void*) = nullptr;
+};
+template <class Child, std::size_t Calls>
+struct ParallelTask {
+    Child* child = nullptr;
+    std::array<gfsim::SimFailureInfo, Calls> failure{};
+};
+struct WaveGate {
+    bool parallel = false;
+    double serialUs = 0.0;
+    unsigned strikes = 0;
+    unsigned cooldown = 0;
+    static double environment(const char* name, double fallback) noexcept {
+        const char* text = std::getenv(name);
+        if (!text)
+            return fallback;
+        const double value = std::strtod(text, nullptr);
+        return value > 0.0 ? value : fallback;
+    }
+    void record(double elapsedUs, bool ranParallel, unsigned workers) noexcept {
+        if (workers <= 1) {
+            serialUs = elapsedUs;
+            parallel = false;
+            strikes = 0;
+            cooldown = 0;
+            return;
+        }
+        if (!ranParallel) {
+            if (cooldown > 0) {
+                --cooldown;
+                return;
+            }
+            serialUs = elapsedUs;
+            if (elapsedUs >= environment("PYC_PAR_MIN_US", 100.0)) {
+                parallel = true;
+                strikes = 0;
+            }
+            return;
+        }
+        if (elapsedUs + environment("PYC_PAR_MIN_GAIN_US", 30.0) > serialUs) {
+            if (++strikes >= 2) {
+                parallel = false;
+                strikes = 0;
+                cooldown = 16;
+            }
+        } else {
+            strikes = 0;
+        }
+    }
+};
+class WavePool {
+public:
+    explicit WavePool(unsigned workers = 1) : workers_(workers ? workers : 1) {}
+    ~WavePool() {
+        stop_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_release);
+        for (auto& thread : threads_)
+            thread.join();
+    }
+    WavePool(const WavePool&) = delete;
+    WavePool& operator=(const WavePool&) = delete;
+    unsigned workers() const noexcept { return workers_; }
+    static void runInline(std::span<const WaveItem> items) {
+        for (const auto& item : items)
+            item.work(item.instance);
+    }
+    void run(std::span<const WaveItem> items) {
+        if (items.empty())
+            return;
+        if (workers_ <= 1 || items.size() <= 1) {
+            runInline(items);
+            return;
+        }
+        std::lock_guard lock(runMutex_);
+        if (!started_) {
+            threads_.reserve(workers_ - 1);
+            for (unsigned i = 1; i < workers_; ++i)
+                threads_.emplace_back([this] { worker(); });
+            started_ = true;
+        }
+        items_ = items;
+        next_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        failed_.store(false, std::memory_order_relaxed);
+        error_ = {};
+        epoch_.fetch_add(1, std::memory_order_release);
+        execute();
+        unsigned spins = 0;
+        while (done_.load(std::memory_order_acquire) < workers_ - 1) {
+            if (++spins < 512) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        items_ = {};
+        if (failed_.load(std::memory_order_acquire)) {
+            std::lock_guard errorLock(errorMutex_);
+            std::rethrow_exception(error_);
+        }
+    }
+private:
+    void execute() noexcept {
+        for (;;) {
+            const unsigned index =
+                next_.fetch_add(1, std::memory_order_relaxed);
+            if (index >= items_.size())
+                return;
+            try {
+                items_[index].work(items_[index].instance);
+            } catch (...) {
+                std::lock_guard lock(errorMutex_);
+                if (!failed_.exchange(true, std::memory_order_acq_rel))
+                    error_ = std::current_exception();
+            }
+        }
+    }
+    void worker() {
+        unsigned seen = 0;
+        unsigned spins = 0;
+        auto lastWork = std::chrono::steady_clock::now();
+        for (;;) {
+            if (stop_.load(std::memory_order_acquire))
+                return;
+            if (epoch_.load(std::memory_order_acquire) == seen) {
+                const auto idle = std::chrono::steady_clock::now() - lastWork;
+                if (idle > std::chrono::microseconds(200)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    spins = 0;
+                } else if (++spins < 64) {
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                } else {
+                    std::this_thread::yield();
+                }
+                continue;
+            }
+            seen = epoch_.load(std::memory_order_acquire);
+            execute();
+            done_.fetch_add(1, std::memory_order_release);
+            lastWork = std::chrono::steady_clock::now();
+            spins = 0;
+        }
+    }
+    unsigned workers_ = 1;
+    bool started_ = false;
+    std::vector<std::thread> threads_;
+    std::atomic<bool> stop_{false};
+    std::atomic<unsigned> epoch_{0};
+    std::atomic<unsigned> next_{0};
+    std::atomic<unsigned> done_{0};
+    std::atomic<bool> failed_{false};
+    std::span<const WaveItem> items_;
+    std::mutex runMutex_;
+    std::mutex errorMutex_;
+    std::exception_ptr error_{};
+};
+} // namespace pyc_model
+)cpp";
+}
+
 } // namespace acir::gfir_to_cpp

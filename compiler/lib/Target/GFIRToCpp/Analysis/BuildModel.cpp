@@ -75,6 +75,7 @@ struct Builder {
   const gfir::StructuredProgram &program;
   const ac::HardwareAnalysis &hardware;
   CppModel model;
+  unsigned parallelDepth = 0;
 
   LogicalResult run();
   LogicalResult planModules();
@@ -340,15 +341,23 @@ LogicalResult Builder::planModules() {
     for (auto &child : module.instances)
       module.subtreeSites += child.multiplicity() * model.modules[child.definition].subtreeSites;
   }
-  return planObservations(model);
+  if (failed(planObservations(model)))
+    return failure();
+  bool references = false;
+  for (const ModuleBindings &binding : model.hierarchy->bindings)
+    references |= !binding.references.empty();
+  model.parallelWaves = parallelDepth > 0 && model.ports.has_value() &&
+                        model.slots.empty() && !references &&
+                        model.modules[model.rootModule].subtreeSites == 0;
+  return success();
 }
 
 } // namespace
 
 FailureOr<CppModel> buildCppModel(const ac::HardwareAnalysis &hardware,
                                   const gfir::StructuredProgram &program,
-                                  bool staticLoopReuse) {
-  Builder builder{hardware.getPackage(), program, hardware, {}};
+                                  bool staticLoopReuse, unsigned parallelDepth) {
+  Builder builder{hardware.getPackage(), program, hardware, {}, parallelDepth};
   builder.model.staticLoopReuse = staticLoopReuse;
   if (failed(builder.run()))
     return failure();

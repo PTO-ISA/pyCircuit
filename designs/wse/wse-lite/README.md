@@ -48,6 +48,8 @@ bash build.sh
 [build.sh](build.sh) 独立编译模型源单元，链接为 `mesh.Mesh`，从验证后的 GFIR
 只生成行为级 C++。省略输入参数时从当前目录的 `workloads/ffn_allgather/` 读取默认输入。
 `--case DIR` 接受任意 case 目录，换负载无需重新构建。
+默认发射为单线程；设置 `PYC_PARALLEL_DEPTH=1` 重新构建后，根模块中可独立的子调用块
+按波次并行执行，运行时用 `PYC_WORKERS=N` 选择线程数。默认值保持单线程生成码不变。
 
 ```bash
 bash test.sh --no-build

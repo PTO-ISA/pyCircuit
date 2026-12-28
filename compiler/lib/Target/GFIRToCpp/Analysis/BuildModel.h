@@ -22,7 +22,7 @@ namespace acir::gfir_to_cpp {
 // its own location and stops the analysis.
 mlir::FailureOr<CppModel> buildCppModel(
     const ac::HardwareAnalysis &hardware, const gfir::StructuredProgram &program,
-    bool staticLoopReuse = true);
+    bool staticLoopReuse = true, unsigned parallelDepth = 0);
 
 // The last step of buildCppModel: the observation slots of the instance tree
 // below the root, in instance order.
