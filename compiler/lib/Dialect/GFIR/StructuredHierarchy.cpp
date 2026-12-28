@@ -1,4 +1,6 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
+#include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -16,6 +18,11 @@ namespace {
 constexpr size_t maxOccurrences = 1u << 16;
 
 } // namespace
+
+unsigned StructuredHierarchy::lanes(unsigned owner) const {
+  auto *domain = occurrences[owner].domain;
+  return domain ? domain->active.size() : 1;
+}
 
 std::string StructuredHierarchy::describe(StringRef root,
                                           unsigned occurrence) const {
@@ -39,7 +46,8 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
   hierarchy.occurrences.push_back({program.rootIndex, InstanceOp(), std::nullopt, {}, {}});
   // Children are appended while the walk proceeds: breadth-first order.
   for (unsigned index = 0; index < hierarchy.occurrences.size(); ++index) {
-    ModuleOp owner = definitions[hierarchy.occurrences[index].definition].module;
+    const auto &definition = definitions[hierarchy.occurrences[index].definition];
+    ModuleOp owner = definition.module;
     auto &body = owner.getBody().front();
     llvm::DenseMap<Operation *, unsigned> owned;
     for (InstanceOp instance : body.getOps<InstanceOp>()) {
@@ -51,18 +59,26 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
         return instance.emitOpError("instance tree exceeds ")
                << maxOccurrences << " actual instances";
       unsigned child = hierarchy.occurrences.size();
-      hierarchy.occurrences.push_back({found->second, instance, index, {}, {}});
+      const auto *domain = hierarchy.occurrences[index].domain;
+      if (definition.construction) {
+        if (auto *local = definition.construction->domain(instance)) {
+          if (domain)
+            return instance.emitOpError("nested instance array domains are unsupported");
+          domain = local;
+        }
+      }
+      hierarchy.occurrences.push_back({found->second, instance, index, {}, {}, domain, {}});
       hierarchy.occurrences[index].children.push_back(child);
       owned.try_emplace(instance.getOperation(), child);
     }
     // Every owned instance exists before any reference is resolved, so an
     // actual may name a sibling declared later in the same module.
+    const auto &connections = *definition.connections;
     for (InstanceOp instance : body.getOps<InstanceOp>()) {
-      auto actuals = program.referenceActuals.find(instance);
-      if (actuals == program.referenceActuals.end())
-        continue;
       unsigned child = owned.lookup(instance.getOperation());
-      for (auto [position, actual] : llvm::enumerate(actuals->second)) {
+      for (auto slot : connections.references(instance)) {
+        const auto &actual = connections.reference(slot);
+        ArrayRef<unsigned> mapping = connections.mapping(slot).indices;
         unsigned target;
         if (actual.local) {
           auto local = owned.find(actual.local);
@@ -73,24 +89,26 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
             return instance.emitOpError("an instance cannot be its own module reference");
           target = local->second;
         } else {
-          const auto &references = hierarchy.occurrences[index].references;
-          if (*actual.formal >= references.size())
+          const auto &parent = hierarchy.occurrences[index];
+          if (*actual.formal >= parent.references.size())
             return instance.emitOpError("a forwarded reference must name a "
                                         "reference formal of the enclosing module");
-          target = references[*actual.formal];
+          target = parent.references[*actual.formal];
+          if (!mapping.empty())
+            return instance.emitOpError("cannot reshape a forwarded formal inside a nested array");
+          mapping = parent.referenceLanes[*actual.formal];
         }
-        auto &targetOccurrence = hierarchy.occurrences[target];
-        ModuleOp targetModule = definitions[targetOccurrence.definition].module;
-        if (targetModule.getOperation() !=
-            SymbolTable::lookupSymbolIn(package, actual.target.getValue()))
-          return instance.emitOpError("reference actual and callee formal ")
-                 << position << " accept different definitions";
         hierarchy.occurrences[child].references.push_back(target);
+        hierarchy.occurrences[child].referenceLanes.push_back(mapping);
       }
     }
-    // Every bound child Method call of this definition lands on an actual
-    // instance of the Method's definition.
-    const auto &plan = definitions[hierarchy.occurrences[index].definition].clocked;
+  }
+  // Resolve Methods only after binding every owned and borrowed declaration.
+  for (auto [index, occurrence] : llvm::enumerate(hierarchy.occurrences)) {
+    const auto &definition = definitions[occurrence.definition];
+    ModuleOp owner = definition.module;
+    auto &body = owner.getBody().front();
+    const auto &plan = definition.clocked;
     if (!plan)
       continue;
     for (Operation &callable : body) {
@@ -104,14 +122,22 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
         // A writable-formal binding on the calling definition itself.
         if (binding.path.empty() && !binding.formal)
           return WalkResult::advance();
+        // A Method may itself call another Method. A single call must
+        // still respect the module boundary, even if descendants exist.
+        if (binding.path.size() + unsigned(binding.formal.has_value()) > 1) {
+          call.emitOpError("receiver path must name a direct instance or a reference formal");
+          return WalkResult::interrupt();
+        }
         unsigned receiver = index;
+        ArrayRef<unsigned> lanes;
         if (binding.formal) {
-          auto references = hierarchy.occurrences[index].references;
+          const auto &references = occurrence.references;
           if (*binding.formal >= references.size()) {
             call.emitOpError("module reference call names a formal that has no actual");
             return WalkResult::interrupt();
           }
           receiver = references[*binding.formal];
+          lanes = occurrence.referenceLanes[*binding.formal];
         }
         for (InstanceOp step : binding.path) {
           unsigned next = 0;
@@ -126,6 +152,10 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
             call.emitOpError("call receiver path must stay inside declared instances");
             return WalkResult::interrupt();
           }
+          if (hierarchy.occurrences[next].domain != hierarchy.occurrences[receiver].domain) {
+            call.emitOpError("direct Method call into an instance array requires a lane binding");
+            return WalkResult::interrupt();
+          }
           receiver = next;
         }
         if (hierarchy.occurrences[receiver].definition != binding.definition) {
@@ -133,6 +163,8 @@ bindStructuredHierarchy(mlir::ModuleOp package, const StructuredProgram &program
           return WalkResult::interrupt();
         }
         hierarchy.receivers.try_emplace({index, call}, receiver);
+        if (!lanes.empty())
+          hierarchy.receiverMappings.try_emplace({index, call}, lanes);
         return WalkResult::advance();
       });
       if (checked.wasInterrupted())

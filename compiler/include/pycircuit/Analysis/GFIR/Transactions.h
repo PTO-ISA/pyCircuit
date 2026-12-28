@@ -4,8 +4,10 @@
 #include "pycircuit/Analysis/Common/Condition.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Value.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/raw_ostream.h"
+#include <memory>
 #include <vector>
 
 namespace acir::gfir {
@@ -49,6 +51,9 @@ struct BoundEffect {
   std::optional<unsigned> caller;
   std::optional<analysis::Literal> predicate;
   bool mayRepeat = false; // Includes loops enclosing any caller.
+  /// Dense outer Rule lane -> actual owner's lane. Empty means identity.
+  llvm::ArrayRef<unsigned> lanes = {};
+  unsigned lane(unsigned origin) const { return lanes.empty() ? origin : lanes[origin]; }
 };
 
 struct BoundTransaction {
@@ -80,8 +85,10 @@ struct WriteSite {
 };
 
 struct StateAccesses {
-  std::vector<unsigned> writers;
+  /// Appended in transaction order, with repeated writes kept together.
   std::vector<WriteSite> writes;
+  /// Maximum distinct (Rule, lane) candidates on one physical instance.
+  unsigned writerCapacity = 0;
 };
 
 /// Resource accesses share the enclosing Rule's explicit guard and branch
@@ -100,6 +107,14 @@ struct TransactionAnalysis {
   llvm::DenseMap<IndexKey, StateAccesses> states;
   analysis::Conditions conditions;
   llvm::DenseMap<unsigned, std::pair<unsigned, mlir::Value>> sources;
+  // Direct maps borrow immutable definition plans. Keep composed maps
+  // alive across copies of the program too, as effects hold ArrayRefs.
+  std::vector<std::shared_ptr<const std::vector<unsigned>>> composedLanes;
+  struct ProjectedAtom {
+    unsigned source;
+    llvm::ArrayRef<unsigned> lanes; // Empty here denotes a scalar broadcast.
+  };
+  llvm::DenseMap<unsigned, ProjectedAtom> projections;
   uint64_t bindings = 0;
   uint64_t accesses = 0;
   uint64_t comparisons = 0;

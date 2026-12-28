@@ -31,6 +31,93 @@ TEST_F(IndexedScheduleTest, BroadcastTransmitRouteReceiveAndGather) {
   EXPECT_EQ(order, (std::vector<unsigned>{domain, tx, route, rx, gather}));
 }
 
+TEST_F(IndexedScheduleTest, DrainReadyFieldsOfOneOwnerBeforeSwitching) {
+  auto firstRule = graph.addNode({});
+  auto laterRule = graph.addNode({});
+  auto next = graph.addNode({}, "child.input");
+  auto a = graph.addNode({}, "parent.a");
+  auto b = graph.addNode({}, "parent.b");
+  graph.addEdge(b, next);
+  graph.addEdge(next, firstRule);
+  const ScheduleSite hints[] = {
+      {ScheduleSite::Rule, 0}, {ScheduleSite::Rule, 0},
+      {ScheduleSite::Field, 1}, {ScheduleSite::Field, 2},
+      {ScheduleSite::Field, 2}};
+  ASSERT_TRUE(scheduleIndexed(graph, plan, error, {hints})) << error;
+  std::vector<unsigned> order;
+  for (const auto &group : plan.groups)
+    order.insert(order.end(), group.body.begin(), group.body.end());
+  EXPECT_EQ(order, (std::vector<unsigned>{b, a, next, firstRule, laterRule}));
+}
+
+TEST_F(IndexedScheduleTest, ScalarProjectionUsesEveryInputAndKeepsSelfEdges) {
+  const unsigned after[] = {2}, input[] = {3, 3};
+  const ScheduleSite sites[] = {{ScheduleSite::Rule, 0, after},
+                                {ScheduleSite::Field, 0},
+                                {ScheduleSite::Field, 0, input},
+                                {ScheduleSite::Field, 0}};
+  const unsigned group[] = {0, 1, 1, 3};
+  ASSERT_TRUE(scheduleIndexed(graph, plan, error, {sites, group})) << error;
+  ASSERT_EQ(plan.groups.size(), 1u);
+  EXPECT_TRUE(plan.groups.front().axes.empty());
+  EXPECT_EQ(plan.groups.front().body, (std::vector<unsigned>{3, 1, 0}));
+  const unsigned cyclic[] = {0, 1, 1, 1};
+  ScheduleDiagnostic detail;
+  EXPECT_FALSE(scheduleIndexed(graph, plan, error, {sites, cyclic}, &detail));
+  EXPECT_TRUE(plan.groups.empty());
+  EXPECT_EQ(detail.kind, ScheduleDiagnostic::Cycle);
+  EXPECT_EQ(detail.cycle, (std::vector<unsigned>{1, 1}));
+}
+
+TEST_F(IndexedScheduleTest, ZeroTripAndOneLaneAreDistinctFromScalar) {
+  auto scalar = graph.addNode({});
+  auto empty = graph.addNode({0});
+  auto lane = graph.addNode({1});
+  graph.addEdge(empty, scalar);
+  graph.addEdge(scalar, lane);
+  ASSERT_TRUE(scheduleIndexed(graph, plan, error)) << error;
+  ASSERT_EQ(plan.groups.size(), 2u);
+  EXPECT_TRUE(plan.groups[0].axes.empty());
+  EXPECT_EQ(plan.groups[0].body, (std::vector<unsigned>{scalar}));
+  ASSERT_EQ(plan.groups[1].axes.size(), 1u);
+  EXPECT_EQ(plan.groups[1].axes.front().extent, 1u);
+  EXPECT_EQ(plan.groups[1].body, (std::vector<unsigned>{lane}));
+}
+
+TEST_F(IndexedScheduleTest, ProjectedMappingsKeepDirectionAndCycleCoordinate) {
+  auto a = graph.addNode({3}, "A");
+  auto b = graph.addNode({3}, "B");
+  graph.addMapping(b, a, 0, 1);
+  const unsigned group[] = {a, a};
+  ScheduleDiagnostic detail;
+  ASSERT_TRUE(scheduleIndexed(graph, plan, error, {{}, group}, &detail)) << error;
+  ASSERT_EQ(plan.groups.size(), 1u);
+  EXPECT_EQ(plan.groups.front().body, (std::vector<unsigned>{a}));
+  ASSERT_EQ(plan.groups.front().axes.size(), 1u);
+  EXPECT_EQ(plan.groups.front().axes[0].direction, LoopDirection::Forward);
+  graph.addMapping(b, a, 1, 1);
+  EXPECT_FALSE(scheduleIndexed(graph, plan, error, {{}, group}, &detail));
+  EXPECT_EQ(detail.kind, ScheduleDiagnostic::Cycle);
+  EXPECT_EQ(detail.coordinate, 1u);
+  EXPECT_EQ(detail.cycle, (std::vector<unsigned>{a, a}));
+}
+
+TEST_F(IndexedScheduleTest, WitnessMustSatisfyAllMasksAndMappings) {
+  auto a = graph.addNode({3}, "A", {0, 1, 2});
+  auto b = graph.addNode({3}, "B", {0, 1, 2});
+  graph.addMapping(a, b, 2, 2);
+  graph.addEdge(b, a);
+  ScheduleDiagnostic detail;
+  EXPECT_FALSE(scheduleIndexed(graph, plan, error, {}, &detail));
+  EXPECT_EQ(detail.kind, ScheduleDiagnostic::Cycle);
+  EXPECT_EQ(detail.coordinate, 2u);
+  graph.edges.back().coordinates = {{0, 0}};
+  EXPECT_FALSE(scheduleIndexed(graph, plan, error, {}, &detail));
+  EXPECT_EQ(detail.kind, ScheduleDiagnostic::Conditional);
+  EXPECT_FALSE(detail.coordinate);
+  EXPECT_TRUE(detail.cycle.empty());
+}
+
 TEST_F(IndexedScheduleTest, ReverseColumnsBeforeDownstream) {
   auto sum = graph.addNode({}, "sum");
   auto inner = graph.addNode({2, 3}, "inner", {0, 1, 3, 4});

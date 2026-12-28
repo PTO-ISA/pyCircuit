@@ -305,8 +305,11 @@ struct StructuredClockedCall {
 };
 
 struct ConstructionPlan;
+struct ConstructionDomain;
+class ConnectionPlan;
 struct StructuredDefinition {
   std::shared_ptr<const ConstructionPlan> construction;
+  std::shared_ptr<const ConnectionPlan> connections;
   bool explicitDomains = false;
   ModuleOp module;
   llvm::SmallVector<StructuredWire, 0> wires;
@@ -342,8 +345,9 @@ struct StructuredDefinition {
   }
 };
 
-/// One actual instance of a definition, reached from the root along
-/// ownership edges only. Native resources stay declared in their owner.
+/// An owned instance group. A physical instance is (occurrence, dense lane);
+/// descendants inherit the enclosing construction site. Native resources
+/// stay declared in their owner.
 struct StructuredOccurrence {
   unsigned definition;
   /// The gfir.instance in the parent; invalid for the root.
@@ -353,6 +357,10 @@ struct StructuredOccurrence {
   llvm::SmallVector<unsigned, 0> children;
   /// Actual instances bound to the reference formals, by formal ordinal.
   llvm::SmallVector<unsigned, 0> references;
+  const ConstructionDomain *domain = nullptr;
+  /// Parallel to references. Empty maps are identity. A forwarded reference
+  /// borrows the original map from its declaring ConnectionPlan.
+  llvm::SmallVector<llvm::ArrayRef<unsigned>, 0> referenceLanes;
 };
 
 /// The actual instances of a hierarchy package, numbered in a breadth-first
@@ -361,19 +369,18 @@ struct StructuredOccurrence {
 struct StructuredHierarchy {
   llvm::SmallVector<StructuredOccurrence, 0> occurrences;
   llvm::DenseMap<std::pair<unsigned, mlir::Operation *>, unsigned> receivers;
+  llvm::DenseMap<std::pair<unsigned, mlir::Operation *>, llvm::ArrayRef<unsigned>>
+      receiverMappings;
+
+  unsigned lanes(unsigned owner) const;
+  llvm::ArrayRef<unsigned> receiverLanes(unsigned owner, mlir::Operation *call) const {
+    return receiverMappings.lookup({owner, call});
+  }
 
   /// "root.writer.counter": the root is named root.
   std::string describe(mlir::StringRef root, unsigned occurrence) const;
 };
 
-/// A checked argument to a child's reference formal, relative to its parent
-/// definition. A null local means the parent forwards its own formal by index.
-/// Keep this route even when two formals alias in one particular occurrence.
-struct StructuredReferenceActual {
-  InstanceOp local;
-  std::optional<unsigned> formal;
-  mlir::FlatSymbolRefAttr target;
-};
 
 /// Verified facts reference the original, unmodified structured package.
 /// Definitions are in callee-before-caller order. Wire dependencies and output
@@ -396,11 +403,6 @@ struct StructuredProgram {
   llvm::DenseMap<mlir::Operation *, unsigned> definitionIds;
   /// Module graph CallOp -> owned ordinary instance, including zero outputs.
   llvm::DenseMap<mlir::Operation *, InstanceOp> graphReceivers;
-  /// In a preserved hierarchy every child input binds via its instance call.
-  llvm::DenseMap<mlir::Operation *, CallOp> instanceCalls;
-  /// InstanceOp -> arguments in the referenced definition's formal order.
-  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<StructuredReferenceActual, 0>>
-      referenceActuals;
 
   mlir::FailureOr<StructuredMethodBinding>
   methodBinding(const StructuredClocked &caller, CallOp call) const;

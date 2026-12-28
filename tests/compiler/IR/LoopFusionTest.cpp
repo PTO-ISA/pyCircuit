@@ -26,6 +26,19 @@ TEST_F(LoopFusionTest, ConsiderEveryProducerInPreviousGroup) {
   EXPECT_EQ(schedule.groups[1].body, (std::vector<unsigned>{c}));
 }
 
+TEST_F(LoopFusionTest, ProjectedNonPointwiseEdgeStillBlocksFusion) {
+  auto a = graph.addNode({4}, "A");
+  auto b = graph.addNode({4}, "B");
+  auto c = graph.addNode({4}, "C");
+  graph.addEdge(a, c, {1});
+  const unsigned group[] = {a, b, b};
+  ASSERT_TRUE(gfir::scheduleIndexed(graph, schedule, error, {{}, group})) << error;
+  fuseAdjacentLoops(graph, schedule, group);
+  ASSERT_EQ(schedule.groups.size(), 2u);
+  EXPECT_EQ(schedule.groups[0].body, (std::vector<unsigned>{a}));
+  EXPECT_EQ(schedule.groups[1].body, (std::vector<unsigned>{b}));
+}
+
 TEST_F(LoopFusionTest, PreserveTraversalDirectionAndRequiredInterleaving) {
   auto input = graph.addNode({4}, "Source");
   auto a = graph.addNode({4}, "A");

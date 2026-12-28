@@ -3,7 +3,7 @@
 # RUN: out=$(mktemp -d %t.XXXXXX)
 # RUN: %python %S/Inputs/static-module-array.py --repo %src --source-compiler %pycircuit_source_unit --linker %pycircuit_link --scratch "$out"
 # RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"
-# RUN: for name in 2 40 chain grid fields observations; do \
+# RUN: for name in 2 40 chain grid fields observations references credits; do \
 # RUN:   d="$out/$name"; driver="$name"; \
 # RUN:   if [ "$name" = 2 ] || [ "$name" = 40 ]; then driver=array; fi; \
 # RUN:   for mode in on off; do \

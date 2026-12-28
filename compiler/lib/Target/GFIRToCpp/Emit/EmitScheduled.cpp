@@ -1,4 +1,5 @@
 #include "Target/GFIRToCpp/Emit/Scheduled.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 
 using namespace mlir;
 namespace acir::gfir_to_cpp {
@@ -37,8 +38,7 @@ LogicalResult ScheduledModule::declarations() {
   for (const auto &ref : bindings.references)
     h << "    " << model.modules[ref.definition].qualifiedName()
       << "* " << ref.member << " = nullptr;\n";
-  for (const auto &[formal, actual] : bindings.links)
-    init += "    " + formal + " = " + actual + ";\n";
+  emitReferences();
   emitChildren();
   if (def.clocked) {
     emitQueues();
@@ -87,11 +87,11 @@ LogicalResult ScheduledModule::declarations() {
 }
 
 std::string ScheduledModule::rawPop(const gfir::StructuredFifo &q) const {
-  gfir::CallOp pop = q.rawOutput;
-  if (!pop)
+  Value take = def.connections->rawQueue(q.instance).take;
+  if (!take)
     return "req_" + qname(q) + ".pop";
   return "(queue_" + qname(q) + ".valid() && pyc_model::take([&] { return " +
-         get(pop->getOperand(0)) + ".toBool(); }))";
+         get(take) + ".toBool(); }))";
 }
 
 std::string ScheduledModule::rawReady(const gfir::StructuredFifo &q) const {
@@ -111,8 +111,7 @@ void ScheduledModule::work() {
   auto cls = module.className;
   auto call = [&](const WorkSegment &entry, StringRef failureName) {
     if (entry.child) {
-      auto instance = cast<gfir::InstanceOp>(entry.child);
-      auto &child = module.instances[module.instanceByName.lookup(instance.getSymName())];
+      const auto &child = module.instance(entry.child);
       invoke(child.definition, child.member, entry.childSegment, failureName, "    ");
     }
     for (const auto &action : entry.compute)
@@ -151,11 +150,7 @@ void ScheduledModule::work() {
   out << "bool " << cls << "::CanXfer() const noexcept {\n"
       << "    return prepared && failure.phase == gfsim::SimFailurePhase::None;\n}\n"
       << "void " << cls << "::Work() {\n    Discard();\n";
-  if (def.construction)
-    indexedCalls([&](const WorkSegment &s) { call(s, "failure"); });
-  else
-    for (const auto &step : plan.schedule.steps)
-      call(segments[step.rootSegment], "failure");
+  emitSchedule([&](const WorkSegment &s) { call(s, "failure"); });
   for (unsigned i = 0; i < signature(module.op).getNumResults(); ++i)
     out << "    try { output_" << i << " = read_output_" << i << "(); available_" << i
         << " = true; }\n    catch (pyc_model::Unavailable&) { available_" << i << " = false; }\n";
@@ -172,13 +167,14 @@ void ScheduledModule::lifecycle() {
       if (indexed != bindings.layout.indexedQueues.end())
         collect += "    for (unsigned lane = 0; lane < " +
                    std::to_string(indexed->second.count) + "; ++lane) {\n";
-      if (q.rawOutput)
+      auto pins = def.connections->rawQueue(q.instance);
+      if (pins.take)
         collect += "    req_" + name + ".pop = " + rawPop(q) + ";\n";
-      if (gfir::CallOp input = q.rawInput) {
+      if (pins.valid) {
         // An unavailable raw input closes this direction only.
-        collect += "    try {\n        if (" + get(input->getOperand(0)) + ".toBool() && " +
+        collect += "    try {\n        if (" + get(pins.valid) + ".toBool() && " +
                    rawReady(q) + ") {\n            auto payload = " +
-                   get(input->getOperand(1)) + ";\n            req_" + name +
+                   get(pins.data) + ";\n            req_" + name +
                    ".input.edit(driven, {}) = payload;\n        }\n"
                    "    } catch (const pyc_model::Unavailable&) {}\n";
       }

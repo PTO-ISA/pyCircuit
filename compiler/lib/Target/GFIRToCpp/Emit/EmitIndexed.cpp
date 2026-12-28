@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "Target/GFIRToCpp/Emit/Scheduled.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 
 using namespace mlir;
@@ -7,7 +8,7 @@ namespace acir::gfir_to_cpp {
 namespace {
 // These tables come from verified endpoint bindings. The physical lane of
 // an edge may differ from both its public bit number and loop coordinate.
-std::string lookup(ArrayRef<int32_t> values) {
+template <class Range> std::string lookup(const Range &values) {
   if (llvm::all_equal(values))
     return std::to_string(values.front());
   if (llvm::all_of(llvm::enumerate(values), [](const auto &item) {
@@ -15,10 +16,25 @@ std::string lookup(ArrayRef<int32_t> values) {
       }))
     return "lane";
   std::vector<std::string> entries;
-  for (int32_t value : values)
+  for (auto value : values)
     entries.push_back(std::to_string(value));
   return "::std::array<unsigned, " + std::to_string(entries.size()) + ">{" +
          target::join(entries, ", ") + "}[lane]";
+}
+
+// A scalar selector of the first element also has an identity map, but
+// executes outside a lane loop. A broadcast maps every lane to one index.
+std::string providerLane(const gfir::StaticIndexMap &mapping, unsigned count) {
+  if (count == 1)
+    return std::to_string(mapping.lane(0));
+  return mapping.identity() ? "lane" : lookup(mapping.indices);
+}
+
+std::string providerMember(const Instance &provider,
+                           const gfir::StaticIndexMap &mapping, unsigned count) {
+  return provider.coordinates.empty()
+             ? provider.member
+             : provider.bankName + "[" + providerLane(mapping, count) + "]";
 }
 
 std::string literal(StringRef type, Attribute attr) {
@@ -32,12 +48,43 @@ std::string literal(StringRef type, Attribute attr) {
 }
 } // namespace
 
+// Bind each reference once, before entering any child Bind(). A forwarded
+// formal already points to its physical instance in the enclosing module.
+void ScheduledModule::emitReferences() {
+  if (!def.connections)
+    return;
+  const auto &connections = *def.connections;
+  for (const auto &child : module.instances) {
+    auto slots = connections.references(child.declaration);
+    if (slots.empty())
+      continue;
+    bool bank = !child.coordinates.empty();
+    if (bank)
+      init += "    for (unsigned lane = 0; lane < " +
+              std::to_string(child.multiplicity()) + "; ++lane) {\n";
+    for (auto slot : slots) {
+      const auto &actual = connections.reference(slot);
+      const auto &ref = plan.bindings[child.definition].references[actual.input];
+      std::string source;
+      if (auto local = actual.local) {
+        source = "&" + providerMember(module.instance(local), connections.mapping(slot),
+                                     child.multiplicity());
+      } else {
+        source = bindings.references[*actual.formal].member;
+      }
+      init += (bank ? "        " : "    ") + child.member + "." + ref.member +
+              " = " + source + ";\n";
+    }
+    if (bank)
+      init += "    }\n";
+  }
+}
+
 std::string ScheduledModule::indexedChildField(ac::StaticGetOp read, unsigned source) const {
   auto &wire = def.wires[source];
-  auto *call = wire.endpoint.value.getDefiningOp();
-  auto &child = module.instances[bindings.graphCalls.at(call)];
-  auto receiver = child.coordinates.empty() ? child.member :
-                  child.bankName + "[" + lookup(read.getIndices()) + "]";
+  const auto &child = module.instance(wire.call->receiver);
+  auto receiver = providerMember(child, def.connections->selection(read),
+                                 def.construction->lanes(read));
   return receiver + ".read_field_" + std::to_string(wire.call->output) + "()";
 }
 
@@ -51,12 +98,13 @@ std::string ScheduledModule::indexedValue(ac::StaticGetOp read) const {
            std::to_string(elements.size()) + "> data{" +
            target::join(elements, ", ") + "}; return data[i]; }(lane)";
   }
-  auto index = lookup(read.getIndices());
   if (read.getKind() == "extract")
     return "gfsim::extract<" + type + "::kWidth>(" + get(read.getDrivers().front()) +
-           ", " + index + ")";
+           ", " + lookup(read.getIndices()) + ")";
 
-  auto source = lookup(read.getSources());
+  const auto &mapping = def.connections->selection(read);
+  auto index = providerLane(mapping, def.construction->lanes(read));
+  auto source = mapping.sources.empty() ? "0" : lookup(mapping.sources);
   std::string expr;
   for (auto [i, v] : llvm::enumerate(read.getDrivers())) {
     auto &demand = def.valueWires.at(read.getResult());
@@ -76,12 +124,11 @@ std::string ScheduledModule::indexedValue(ac::StaticGetOp read) const {
   return expr;
 }
 
-void ScheduledModule::indexedCalls(llvm::function_ref<void(const WorkSegment &)> emit) {
+void ScheduledModule::emitSchedule(llvm::function_ref<void(const WorkSegment &)> emit) {
   auto &schedule = plan.schedule;
   auto emitNode = [&](unsigned node, unsigned depth) {
     auto start = files.source.size();
-    for (auto step : schedule.nodeSteps[node])
-      emit(segments[schedule.steps[step].rootSegment]);
+    emit(segments[schedule.steps[*schedule.nodeStep[node]].rootSegment]);
     // Reuse the ordinary statement writer. Each nested loop or mask adds
     // one indentation level to that segment, including its exception paths.
     if (depth && files.source.size() != start) {
@@ -96,18 +143,19 @@ void ScheduledModule::indexedCalls(llvm::function_ref<void(const WorkSegment &)>
     }
   };
   for (auto &group : schedule.indexedSchedule.groups) {
+    if (group.axes.empty()) {
+      for (unsigned node : group.body)
+        if (schedule.nodeStep[node])
+          emitNode(node, 0);
+      continue;
+    }
     SmallVector<unsigned> nodes;
     for (unsigned node : group.body)
-      if (!schedule.nodeSteps[node].empty())
+      if (schedule.nodeStep[node])
         nodes.push_back(node);
     if (nodes.empty())
       continue;
-    if (group.axes.empty()) {
-      for (unsigned node : nodes)
-        emitNode(node, 0);
-      continue;
-    }
-    auto &graph = schedule.indexedGraph;
+    auto &graph = plan.program.dependencies->indexedGraph;
     auto &active = graph.nodes[nodes.front()].active;
     unsigned size = 1;
     for (auto &axis : group.axes)

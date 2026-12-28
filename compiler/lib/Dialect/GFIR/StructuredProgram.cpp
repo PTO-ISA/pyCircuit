@@ -6,6 +6,7 @@
 #include "Dialect/GFIR/StructuredVerification.h"
 #include "pycircuit/Analysis/GFIR/ProgramAnalysis.h"
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
 #include "pycircuit/Transforms/GFIR/ReuseReads.h"
 #include "pycircuit/Dialect/ACIR/SourceOnlyOp.h"
 #include "mlir/IR/Verifier.h"
@@ -442,6 +443,7 @@ public:
 private:
   llvm::StringMap<std::pair<unsigned, unsigned>> explicitInputs;
   llvm::DenseMap<Operation *, std::pair<Value, Value>> domainPins;
+  llvm::DenseMap<Operation *, SmallVector<ReferenceActual, 0>> references;
   LogicalResult verifyDefinition(ModuleOp module, bool clocked);
   FailureOr<StructuredDefinition> analyzeDefinition(ModuleOp module);
   LogicalResult planHardware(StructuredDefinition &definition);
@@ -684,54 +686,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     }
     instances.try_emplace(instance.getSymName(), instance);
   }
-  // Every reference actual of an instance binds one callee formal, in the
-  // callee's order, to a sibling instance or to a formal of this module.
-  // It is settled before any call is read: an instance may name a sibling
-  // declared later in the same module.
-  ArrayAttr noFormals = ArrayAttr::get(module.getContext(), {});
-  auto ownFormals = module.getRefFormalsAttr();
-  for (auto instance : body->getOps<InstanceOp>()) {
-    auto callee = dyn_cast_or_null<ModuleOp>(
-        hardware.lookupDefinition(instance.getCalleeAttr().getValue()));
-    auto formals = callee ? callee.getRefFormalsAttr() : ArrayAttr();
-    auto actuals = instance.getRefActualsAttr();
-    // An absent attribute binds no formal, which is right only for a callee
-    // that takes none. Another tool may spell an empty list out: it binds
-    // the same nothing, so both lists are read as arrays from here on.
-    if (!formals && !actuals)
-      continue;
-    formals = formals ? formals : noFormals;
-    actuals = actuals ? actuals : noFormals;
-    if (actuals.size() != formals.size())
-      return instance.emitOpError(
-          "reference actuals must cover exactly the callee's reference formals");
-    for (auto [position, raw] : llvm::enumerate(actuals)) {
-      auto actual = cast<DictionaryAttr>(raw);
-      auto formal = cast<DictionaryAttr>(formals[position]);
-      if (actual.getAs<StringAttr>("formal") != formal.getAs<StringAttr>("name"))
-        return instance.emitOpError("reference actuals must follow the callee's formal order");
-      auto target = actual.getAs<SymbolRefAttr>("symbol");
-      auto accepts = formal.getAs<FlatSymbolRefAttr>("target");
-      StructuredReferenceActual binding;
-      binding.target = accepts;
-      if (actual.getAs<StringAttr>("kind").getValue() == "local_instance") {
-        auto local = instances.lookup(target.getRootReference().getValue());
-        if (local == instance)
-          return instance.emitOpError("an instance cannot be its own module reference");
-        if (local && local.getCalleeAttr() == accepts)
-          binding.local = local;
-      } else if (auto index = referenceOrdinal(
-                     module, target.getRootReference().getValue())) {
-        auto row = cast<DictionaryAttr>(ownFormals[*index]);
-        if (row.getAs<SymbolRefAttr>("target") == accepts)
-          binding.formal = *index;
-      }
-      if (!binding.local && !binding.formal)
-        return instance.emitOpError("reference actual must name an instance or formal "
-                                    "that accepts the callee formal's definition");
-      result.referenceActuals[instance].push_back(binding);
-    }
-  }
+  if (hierarchy && failed(resolveReferences(module, hardware, instances, references[module])))
+    return failure();
   llvm::StringSet<> registers;
   auto matchesDomainInputs = [&](StringRef domain, Value clock, Value reset = {}) {
     auto pins = explicitInputs.find(domain);
@@ -885,10 +841,8 @@ LogicalResult Analyzer::bindCall(CallOp call,
   if (!detail::matchesSignature(call, callee.getFunctionType()))
     return call.emitOpError("instance call type does not match callee signature");
   result.graphReceivers.try_emplace(call, receiver);
-  if (hierarchy) {
-    result.instanceCalls.try_emplace(receiver, call);
+  if (hierarchy)
     return success();
-  }
   if (failed(budget.debit(call.getNumResults(), call)))
     return failure();
   auto &used = usedResultPorts.try_emplace(callee, call.getNumResults()).first->second;
@@ -1552,7 +1506,9 @@ LogicalResult Analyzer::appendReadyDependencies(
     return success();
   if (fifo.rawOutput) {
     auto call = fifo.rawOutput;
-    auto wire = findWire(definition, {call.getInputs().front(), {}}, call);
+    Value take = hierarchy ? definition.connections->rawQueue(fifo.instance).take
+                           : call.getInputs().front();
+    auto wire = findWire(definition, {take, {}}, call);
     if (failed(wire))
       return failure();
     dependencies.push_back(*wire);
@@ -2315,6 +2271,19 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
         return failure();
   }
 
+  // The ready wire of a raw Queue can depend on its bound take pin.
+  // Resolve construction domains and connections before building edges.
+  if (llvm::any_of(body, [](Operation &op) {
+        return isa<StaticForOp, StaticIfOp, StaticBindOp, StaticYieldOp, ac::StaticGetOp>(op);
+      })) {
+    auto construction = bindConstruction(module);
+    if (failed(construction))
+      return failure();
+    definition.construction = std::make_shared<ConstructionPlan>(std::move(*construction));
+  }
+  if (hierarchy && failed(bindConnections(definition, result, references.at(module))))
+    return failure();
+
   auto childDefinition = [&](InstanceOp instance) -> unsigned {
     return result.definitionIds.lookup(hardware.lookupDefinition(instance.getCalleeAttr().getValue()));
   };
@@ -2393,14 +2362,6 @@ FailureOr<StructuredDefinition> Analyzer::analyzeDefinition(ModuleOp module) {
           {{unsigned(port), definition.wires[wire].endpoint.path}, wire, {}, false});
   if (!hierarchy && failed(planHardware(definition)))
     return failure();
-  if (llvm::any_of(body, [](Operation &op) {
-        return isa<StaticForOp, StaticIfOp, StaticBindOp, StaticYieldOp, ac::StaticGetOp>(op);
-      })) {
-    auto construction = bindConstruction(module);
-    if (failed(construction))
-      return failure();
-    definition.construction = std::make_shared<ConstructionPlan>(std::move(*construction));
-  }
   for (auto &wire : definition.wires) {
     auto get = wire.endpoint.value.getDefiningOp<ac::StaticGetOp>();
     if (!get || get.getKind() != "select")

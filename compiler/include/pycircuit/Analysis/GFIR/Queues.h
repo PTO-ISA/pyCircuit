@@ -14,7 +14,7 @@ struct BoundQueue {
   unsigned fifo; // StructuredClocked::fifos in the owner's definition.
   bool downstreamPop;
   std::vector<unsigned> pushes, pops, peeks;
-  std::vector<mlir::Operation *> graphCalls;
+  unsigned pushCapacity = 0;
 };
 
 /// Check only at a reached access, in order. The Rule still has to pass

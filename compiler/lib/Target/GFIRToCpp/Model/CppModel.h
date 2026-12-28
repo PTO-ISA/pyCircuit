@@ -3,8 +3,8 @@
 
 #include "Target/Common/EmitResult.h"
 #include "Target/GFIRToCpp/Model/PortModel.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
 
 #include <cstdint>
@@ -78,7 +78,12 @@ struct Module {
   llvm::SmallVector<Rule, 0> rules;
   llvm::SmallVector<mlir::Operation *, 0> methods;
   llvm::SmallVector<Instance, 0> instances;
-  llvm::StringMap<unsigned> instanceByName;
+  // Every bound call, input and reference names the same GFIR declaration.
+  llvm::DenseMap<mlir::Operation *, unsigned> instanceIds;
+  const Instance &instance(mlir::Operation *declaration) const {
+    return instances[instanceIds.at(declaration)];
+  }
+
   // Observations follow construction order, independently of the array
   // layout of children or the permutation chosen by the scheduler.
   std::vector<std::pair<unsigned, unsigned>> instanceOrder;

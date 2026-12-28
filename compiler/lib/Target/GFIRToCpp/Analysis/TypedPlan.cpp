@@ -157,9 +157,7 @@ LogicalResult bindMethod(CppModel &model, unsigned index,
       index = ref.definition;
     }
     for (gfir::InstanceOp step : receiver->path) {
-      const auto &module = model.modules[index];
-      auto childIndex = module.instanceByName.at(step.getSymName());
-      const auto &child = module.instances[childIndex];
+      const auto &child = model.modules[index].instance(step);
       method.callee += child.member + ".";
       index = child.definition;
     }
@@ -170,36 +168,15 @@ LogicalResult bindMethod(CppModel &model, unsigned index,
   return success();
 }
 
-// Resolve uses only after the declaration walk: a borrower may precede its
-// actual in the parent. The same verified routes also bind GFIR occurrences.
+// Resolve uses only after the declaration walk: a call may precede its
+// receiver's declaration in the parent.
 LogicalResult bindModule(CppModel &model, unsigned index,
                          const gfir::StructuredDefinition &def,
                          ArrayRef<gfir::CallOp> calls) {
-  const auto &module = model.modules[index];
-  auto &plan = *model.hierarchy;
-  auto &bindings = plan.bindings[index];
-  auto &program = plan.program;
-  auto childIndex = [&](gfir::InstanceOp child) {
-    return module.instanceByName.at(child.getSymName());
-  };
-  for (const auto &child : module.instances) {
-    auto found = program.referenceActuals.find(child.declaration);
-    if (found == program.referenceActuals.end())
-      continue;
-    const auto &refs = plan.bindings[child.definition].references;
-    for (auto [i, actual] : llvm::enumerate(found->second)) {
-      auto source = actual.local
-                        ? "&" + module.instances[childIndex(actual.local)].member
-                        : bindings.references[*actual.formal].member;
-      bindings.links.emplace_back(child.member + "." + refs[i].member,
-                                  std::move(source));
-    }
-  }
+  const auto &program = model.hierarchy->program;
   for (gfir::CallOp call : calls) {
-    if (auto receiver = program.graphReceivers.lookup(call)) {
-      bindings.graphCalls.try_emplace(call, childIndex(receiver));
+    if (program.graphReceivers.contains(call))
       continue;
-    }
     if (!def.clocked)
       return call.emitOpError("unsupported module graph interface");
     if (!def.clocked->fifoCalls.contains(call) &&
@@ -324,7 +301,7 @@ LogicalResult planTypedModel(CppModel &model,
           instance.declaration = item;
           // The verified definition order places owned children first.
           module.collectsQueues |= model.modules[instance.definition].collectsQueues;
-          module.instanceByName[instance.symbol] = module.instances.size();
+          module.instanceIds.try_emplace(item, module.instances.size());
           module.instances.push_back(std::move(instance));
         }
       }
@@ -346,23 +323,17 @@ LogicalResult planTypedModel(CppModel &model,
   }
   if (failed(planAggregateTransfers(model, hardware)))
     return failure();
+  // The analysis counts physical writers per lane, including aliases and
+  // many-to-one mappings. A shared class needs the largest bound instance.
   for (auto &[key, state] : analysis.states) {
     auto &capacity = plan.writers[key.second];
-    capacity = std::max(capacity, unsigned(state.writers.size()));
+    capacity = std::max(capacity, state.writerCapacity);
   }
   if (const auto &memories = program.memoryAnalysis) {
-    // Repeated calls through aliases or exclusive branches share the outer
-    // Rule's fire flag and need only one candidate per physical port.
-    auto countOwners = [&](ArrayRef<unsigned> accesses) {
-      llvm::SmallDenseSet<unsigned, 4> owners;
-      for (unsigned id : accesses)
-        owners.insert(memories->accesses[id].transaction);
-      return static_cast<unsigned>(owners.size());
-    };
     for (const auto &memory : memories->memories) {
       auto &slots = plan.memorySlots[memory.resource.declaration];
-      slots.requesters = std::max(slots.requesters, countOwners(memory.requests));
-      slots.writers = std::max(slots.writers, countOwners(memory.writes));
+      slots.requesters = std::max(slots.requesters, memory.requestCapacity);
+      slots.writers = std::max(slots.writers, memory.writeCapacity);
     }
   }
   if (program.queueAnalysis) {
@@ -381,7 +352,7 @@ LogicalResult planTypedModel(CppModel &model,
     std::vector<unsigned> pops(analysis.transactions.size());
     for (auto &queue : queues.queues) {
       auto &capacity = plan.writers[queue.resource.declaration];
-      capacity = std::max(capacity, unsigned(queue.pushes.size()));
+      capacity = std::max(capacity, queue.pushCapacity);
       for (unsigned id : queue.pops)
         plan.popCapacity = std::max(plan.popCapacity,
                                     ++pops[queues.accesses[id].transaction]);

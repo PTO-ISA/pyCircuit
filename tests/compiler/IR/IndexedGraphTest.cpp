@@ -1,54 +1,46 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "pycircuit/Analysis/GFIR/IndexedSchedule.h"
-#include "Analysis/GFIR/DependencyAnalysis.h"
+#include "Analysis/GFIR/TransactionAnalysis.h"
 #include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
-#include "pycircuit/Dialect/GFIR/GFIRDialect.h"
-#include "mlir/IR/Diagnostics.h"
-#include "mlir/Parser/Parser.h"
 #include "gtest/gtest.h"
 
 namespace acir::gfir {
 namespace {
-TEST(IndexedGraphTest, ModuleReferenceNeedsAConcreteReceiverForEachLane) {
+TEST(IndexedGraphTest, CheckEachPhysicalQueuePortAcrossClientLanes) {
+  // Both clients invoke one Method template. Only the broadcast route
+  // contends for the same physical push port.
   mlir::MLIRContext context;
-  context.loadDialect<GFIRDialect>();
-  auto package = mlir::parseSourceString<mlir::ModuleOp>(R"(
-    module {
-      gfir.module @bank.Top() -> () attributes {
-          input_names = [], output_names = [],
-          source_owner = {package = "", path = "bank.py"}} {
-        gfir.instance @client of @bank.Client
-        gfir.instance @counter of @bank.Counter
-        gfir.yield
-      }
-    }
-  )", &context);
-  ASSERT_TRUE(package);
-  auto top = *package->getOps<ModuleOp>().begin();
-  auto children = top.getBody().front().getOps<InstanceOp>().begin();
-  InstanceOp client = *children;
-  InstanceOp counter = *++children;
-
-  // Supply bound occurrences directly. The caller borrows a single scalar
-  // Counter. It cannot implicitly borrow that same resource in two lanes.
-  StructuredProgram program;
-  program.rootIndex = 0;
-  program.definitions.resize(3);
-  program.definitions[0].module = top;
-  auto &instances = program.hierarchy.emplace().occurrences;
-  instances.push_back({0, {}, {}, {1, 2}, {}});
-  instances.push_back({1, client, 0, {}, {2}});
-  instances.push_back({2, counter, 0, {}, {}});
-  program.transactions.emplace();
-  auto plan = std::make_shared<ConstructionPlan>();
-  plan->domains[client] = {{2}, {0, 1}};
-  program.definitions[0].construction = plan;
+  auto site = mlir::ModuleOp::create(mlir::UnknownLoc::get(&context));
+  mlir::OwningOpRef<mlir::ModuleOp> owned(site);
+  ConstructionDomain clients{{2}, {0, 1}};
+  StructuredHierarchy hierarchy;
+  hierarchy.occurrences.resize(2);
+  hierarchy.occurrences[0].domain = &clients;
+  hierarchy.occurrences[1].domain = &clients;
+  TransactionAnalysis analysis;
+  auto &tx = analysis.transactions.emplace_back();
+  tx.originOccurrence = 0;
+  tx.effects.push_back({BoundEffect::Queue, site, 1, 0, analysis::Conditions::always});
   ac::detail::SourceCheckBudget budget{{}};
-  mlir::ScopedDiagnosticHandler ignore(&context, [](mlir::Diagnostic &) {
-    return mlir::success();
-  });
-  EXPECT_TRUE(mlir::failed(analyzeDependencies(program, budget, TableDemand::Fields)));
-  EXPECT_FALSE(program.dependencies);
+  PhysicalDriver writer{0, 0, analysis::Conditions::always};
+  unsigned capacity;
+  std::optional<DriverConflict> conflict;
+  auto check = [&](llvm::ArrayRef<unsigned> mapping) {
+    tx.effects.front().lanes = mapping;
+    return checkDrivers(hierarchy, analysis, budget, writer, capacity,
+                        analysis.comparisons, [&](DriverConflict pair) {
+                          conflict = pair;
+                          return mlir::failure();
+                        });
+  };
+  EXPECT_TRUE(mlir::succeeded(check({1, 0})));
+  EXPECT_EQ(capacity, 1u);
+  hierarchy.occurrences[1].domain = nullptr;
+  EXPECT_TRUE(mlir::failed(check({0, 0})));
+  ASSERT_TRUE(conflict);
+  EXPECT_EQ(conflict->firstLane, 0u);
+  EXPECT_EQ(conflict->secondLane, 1u);
+  EXPECT_EQ(conflict->targetLane, 0u);
 }
 
 TEST(IndexedGraphTest, ExplicitGridBindingRetainsCoordinates) {
@@ -62,7 +54,7 @@ TEST(IndexedGraphTest, ExplicitGridBindingRetainsCoordinates) {
   std::string error;
   ASSERT_TRUE(graph.index(deps, error)) << error;
   ASSERT_EQ(deps.inputs[router].size(), 1u);
-  auto &edge = graph.edges[deps.inputs[router].front()];
+  auto &edge = graph.edges[deps.inputs[router].front().edge];
   EXPECT_EQ(edge.coordinates.size(), 4u);
   EXPECT_EQ(edge.coordinates.at(2), std::make_pair(3u, 4u));
   EXPECT_FALSE(edge.isPointwise());

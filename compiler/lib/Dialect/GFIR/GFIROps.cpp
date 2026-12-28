@@ -248,12 +248,21 @@ LogicalResult InstanceOp::verify() {
       auto formal = actual ? actual.getAs<StringAttr>("formal") : StringAttr();
       auto kind = actual ? actual.getAs<StringAttr>("kind") : StringAttr();
       auto symbol = actual ? actual.getAs<SymbolRefAttr>("symbol") : SymbolRefAttr();
-      if (!actual || actual.size() != 3 || !formal || !kind || !symbol ||
+      bool indexed = kind && kind.getValue() == "indexed_instance";
+      if (!actual || actual.size() != (indexed ? 4u : 3u) || !formal || !kind || !symbol ||
           formal.getValue().empty() || !symbol.getNestedReferences().empty() ||
-          (kind.getValue() != "local_instance" &&
+          (!indexed && kind.getValue() != "local_instance" &&
            kind.getValue() != "forwarded_formal"))
-        return emitOpError("ref_actuals rows require a formal, kind local_instance or "
+        return emitOpError("ref_actuals rows require a formal, kind local_instance, indexed_instance or "
                            "forwarded_formal, and a symbol");
+      if (indexed) {
+        auto indices = actual.getAs<ArrayAttr>("indices");
+        if (!indices || indices.empty() || !llvm::all_of(indices, [](Attribute a) {
+              auto i = dyn_cast<IntegerAttr>(a);
+              return i && i.getType().isSignlessInteger(32) && i.getInt() >= 0;
+            }))
+          return emitOpError("indexed references require nonnegative i32 lane indices");
+      }
       if (!bound.insert(formal.getValue()).second)
         return emitOpError("each reference formal takes exactly one actual");
     }

@@ -5,6 +5,7 @@
 #include "pycircuit/Analysis/GFIR/IndexedSchedule.h"
 #include "mlir/Support/LogicalResult.h"
 #include <compare>
+#include <optional>
 #include <vector>
 
 namespace mlir { class Operation; }
@@ -39,12 +40,11 @@ struct SchedulePlan {
     unsigned rootSegment;
   };
   std::vector<Step> steps; // Interleaved calculations and transactions.
-  // Indexed Work traverses groups, then coordinates, then the body in
+  // Work traverses groups, then coordinates, then the body in
   // order. Aliases perform no work. A contiguous batch of calculations
   // is attached to its first executable node, never split across loops.
-  gfir::IndexedGraph indexedGraph;
   gfir::IndexedSchedule indexedSchedule;
-  std::vector<std::vector<unsigned>> nodeSteps; // node -> indices in steps
+  std::vector<std::optional<unsigned>> nodeStep; // First node -> step index.
   std::vector<std::vector<unsigned>> inputSlot; // Packed row fields share one input.
   std::vector<std::vector<bool>> checked; // Storage needs availability or a fault.
   std::vector<std::vector<bool>> live; // Fields demanded by any occurrence.

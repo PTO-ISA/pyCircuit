@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Elaborate the Module graph, leaving the captured AST and all ordered
-// Rule/Method bodies alone. A slot is a name for a wire, never a state owner.
+// Rule/Method bodies alone. A slot names a wire or a statically bound child.
 class Importer::StaticGraphBuilder {
   Importer &imp;
   ModuleDecl &decl;
@@ -82,13 +82,21 @@ class Importer::StaticGraphBuilder {
     StringRef name = target.string("id");
     if (protectedName(name))
       return error(target) << "ac.array shadows an existing binding: " << name;
-    auto type = imp.portType(call.child("func").child("slice"), decl.symbol);
-    if (failed(type))
-      return failure();
+    auto annotation = call.child("func").child("slice");
+    Type element;
+    if (auto binding = imp.lookupBinding(annotation);
+        binding && binding->category == BindingCategory::Module) {
+      element = ac::ModuleRefType::get(b.getContext(), binding->symbol);
+    } else {
+      auto type = imp.portType(annotation, decl.symbol);
+      if (failed(type))
+        return failure();
+      element = *type;
+    }
     auto count = number(call.item("args", 0));
     if (failed(count))
       return failure();
-    if (!arrays.try_emplace(name, Array{*type, *count, position, {}}).second)
+    if (!arrays.try_emplace(name, Array{element, *count, position, {}}).second)
       return error(target) << "duplicate ac.array declaration: " << name;
     return success();
   }

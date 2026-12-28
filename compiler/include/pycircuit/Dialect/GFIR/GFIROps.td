@@ -57,9 +57,13 @@ def GFIR_StaticIfOp : GFIR_Op<"static_if",
   let regions = (region AnyRegion:$thenBody, AnyRegion:$elseBody);
 }
 def GFIR_StaticBindOp : GFIR_Op<"static_bind"> {
+  let description = [{
+    A zero-output module has no SSA data result. The optional instance
+    symbol then identifies its graph call at this construction site.
+  }];
   let arguments = (ins Variadic<AnyType>:$templates, DenseI32ArrayAttr:$active,
                        ArrayAttr:$targets, ArrayAttr:$expression,
-                       StrArrayAttr:$names);
+                       StrArrayAttr:$names, OptionalAttr<FlatSymbolRefAttr>:$instance);
   let results = (outs Optional<I64>:$integer);
 }
 def GFIR_StaticYieldOp : GFIR_Op<"static_yield"> {
@@ -72,6 +76,8 @@ def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
     ref_actuals binds each reference formal of the callee, in the callee's
     order, to a local instance of this module or to a reference formal of this
     module that is forwarded. A forwarded formal creates no instance.
+    An indexed_instance row selects a dense lane of a local declaration
+    for each active lane of the consumer, in construction order.
   }];
   let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee,
       OptionalAttr<ArrayAttr>:$ref_actuals);

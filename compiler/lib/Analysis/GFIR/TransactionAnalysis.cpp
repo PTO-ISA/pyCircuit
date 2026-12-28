@@ -1,4 +1,6 @@
 #include "Analysis/GFIR/TransactionAnalysis.h"
+#include "pycircuit/Analysis/GFIR/ConnectionPlan.h"
+#include "pycircuit/Analysis/GFIR/ConstructionPlan.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "llvm/ADT/STLExtras.h"
@@ -32,14 +34,17 @@ using Path = analysis::Conditions::Id;
 using Key = TransactionAnalysis::IndexKey;
 using Budget = ac::detail::SourceCheckBudget;
 using Kind = BoundEffect::Kind;
+using Lanes = ArrayRef<unsigned>;
 
 // Only formals and values whose identity survives a call need a binding.
 // Local results in different calls must never compare equal by SSA name.
 struct Frame {
   unsigned owner;
   unsigned number;
+  Lanes lanes;
   llvm::DenseMap<Value, Literal> values;
-  llvm::DenseMap<unsigned, StateKey> formals;
+  struct Actual { StateKey state; Lanes lanes; };
+  llvm::DenseMap<unsigned, Actual> formals;
   std::optional<unsigned> caller;
 };
 
@@ -58,6 +63,7 @@ private:
   llvm::DenseMap<Operation *, unsigned> summary;
   llvm::DenseMap<Key, unsigned> initial;
   llvm::DenseMap<std::pair<unsigned, Value>, Literal> graphValues;
+  SmallVector<Key> stateOrder;
   // The transaction owns the union of writes on all arms. Only reaching
   // versions are path-local. Save the entry version of touched keys only.
   using Versions = llvm::DenseMap<Key, ReachingWrite>;
@@ -78,17 +84,18 @@ private:
                       Operation *target = nullptr) {
     auto &effects = transaction().effects;
     effects.push_back({kind, site, frame.owner, frame.number, path, target,
-                       {}, frame.caller, {}});
+                       {}, frame.caller, {}, false, frame.lanes});
     return effects.back();
   }
   Literal fresh() { return {atoms++, true}; }
-  Literal atStart(unsigned owner, Operation *var, Value read) {
+  Literal project(Literal base, unsigned owner, Value source, Lanes lanes);
+  Literal atStart(unsigned owner, Operation *var, Value read, Lanes lanes) {
     auto [it, inserted] = initial.try_emplace({owner, var}, atoms);
     if (inserted) {
       result.sources.try_emplace(atoms, owner, read);
       ++atoms;
     }
-    return {it->second, true};
+    return project({it->second, true}, owner, read, lanes);
   }
   void setVersion(Key key, ReachingWrite version) {
     if (branchEntry)
@@ -96,27 +103,49 @@ private:
     versions[key] = version;
   }
   Literal literal(Frame &frame, Value value);
-  Literal graphValue(unsigned owner, Value value);
+  Literal graphValue(unsigned owner, Value value, Lanes lanes = {});
   LogicalResult access(Frame &frame, Operation *op, Path path);
   LogicalResult call(Frame &frame, CallOp call, Path path, unsigned depth,
                      bool inLoop);
   LogicalResult visit(Frame &frame, ArrayRef<Operation *> ops, Path path,
                       unsigned depth, bool inLoop);
   LogicalResult indexWrites(unsigned index);
+  LogicalResult checkWrites();
   LogicalResult indexResourceAccesses();
 };
 
 static Literal inverted(Literal value) { return {value.atom, !value.positive}; }
 
+// Each projected predicate retains its source atom for pairwise physical
+// comparisons. A parent's scalar can be shared by every lane, while the
+// output of a static.get in the same parent can still be lane-varying.
+Literal AnalysisSession::project(Literal base, unsigned owner, Value source, Lanes lanes) {
+  auto &construction = definition(owner).construction;
+  auto *op = source.getDefiningOp();
+  if (hierarchy.lanes(owner) == 1 && (!construction || !op || !construction->domain(op))) {
+    if (hierarchy.lanes(transaction().originOccurrence) > 1)
+      result.projections.try_emplace(base.atom, TransactionAnalysis::ProjectedAtom{base.atom, {}});
+    return base;
+  }
+  if (lanes.empty())
+    return base;
+  auto id = fresh();
+  result.sources.try_emplace(id.atom, owner, source);
+  result.projections.try_emplace(id.atom, TransactionAnalysis::ProjectedAtom{base.atom, lanes});
+  return id;
+}
+
 // The graph is evaluated before its captured values enter a Rule. Borrow
 // the identity of the parent's operand even for a forwarded data input.
-Literal AnalysisSession::graphValue(unsigned owner, Value value) {
+Literal AnalysisSession::graphValue(unsigned owner, Value value, Lanes lanes) {
   bool negate = false;
   llvm::SmallPtrSet<Operation *, 4> seen;
   for (;;) {
     auto found = graphValues.find({owner, value});
-    if (found != graphValues.end())
-      return negate ? inverted(found->second) : found->second;
+    if (found != graphValues.end()) {
+      auto id = project(found->second, owner, value, lanes);
+      return negate ? inverted(id) : id;
+    }
     if (auto op = value.getDefiningOp<ac::BitsUnaryOp>()) {
       // Forward references are legal in graphs. Dependency analysis diagnoses cycles.
       if (!seen.insert(op).second)
@@ -128,7 +157,7 @@ Literal AnalysisSession::graphValue(unsigned owner, Value value) {
     if (auto read = value.getDefiningOp<ReadOp>()) {
       auto *var = SymbolTable::lookupSymbolIn(definition(owner).module, read.getStateAttr());
       if (var) {
-        auto id = atStart(owner, var, value);
+        auto id = atStart(owner, var, value, lanes);
         return negate ? inverted(id) : id;
       }
     }
@@ -136,15 +165,17 @@ Literal AnalysisSession::graphValue(unsigned owner, Value value) {
     auto &instance = hierarchy.occurrences[owner];
     if (!arg || !instance.parent)
       break;
-    auto call = program.instanceCalls.lookup(instance.declaration);
-    if (!call || arg.getArgNumber() >= call.getInputs().size())
+    auto &parent = definition(*instance.parent);
+    Value actual = parent.connections->input(instance.declaration, arg.getArgNumber());
+    if (!actual)
       break;
     owner = *instance.parent;
-    value = call.getInputs()[arg.getArgNumber()];
+    value = actual;
   }
   auto id = fresh();
   graphValues.try_emplace({owner, value}, id);
   result.sources.try_emplace(id.atom, owner, value);
+  id = project(id, owner, value, lanes);
   return negate ? inverted(id) : id;
 }
 
@@ -178,18 +209,26 @@ static std::optional<uint64_t> fixedRow(Value index) {
 LogicalResult AnalysisSession::access(Frame &frame, Operation *op, Path path) {
   auto &plan = *definition(frame.owner).clocked;
   StateKey state{};
+  Lanes lanes = frame.lanes;
   if (auto it = plan.stateAccesses.find(op); it != plan.stateAccesses.end())
     state = {frame.owner, plan.variables[it->second]};
-  else if (auto it = plan.formalAccesses.find(op); it != plan.formalAccesses.end())
-    state = frame.formals.lookup(it->second);
+  else if (auto it = plan.formalAccesses.find(op); it != plan.formalAccesses.end()) {
+    auto actual = frame.formals.lookup(it->second);
+    state = actual.state;
+    lanes = actual.lanes;
+  }
   if (!state.variable)
     return op->emitOpError("ordered access requires an actual state binding");
   bool writing = isa<WriteOp>(op);
   auto &effect = record(writing ? Kind::Write : Kind::Read, op, frame, path, state.variable);
   effect.ownerOccurrence = state.ownerOccurrence;
+  effect.lanes = lanes;
   ++result.accesses;
   Key key{state.ownerOccurrence, state.variable};
   effect.previousWrite = versions.lookup(key);
+  if (effect.previousWrite.kind == ReachingWrite::Single &&
+      transaction().effects[effect.previousWrite.step].lanes != lanes)
+    effect.previousWrite = {ReachingWrite::Merged};
   if (writing) {
     if (written.insert(key).second)
       transaction().writes.push_back(state);
@@ -207,7 +246,7 @@ LogicalResult AnalysisSession::access(Frame &frame, Operation *op, Path path) {
     }
   } else if (effect.previousWrite.kind == ReachingWrite::Initial &&
              !plan.formalAccesses.contains(op)) {
-    auto initialValue = atStart(key.first, key.second, op->getResult(0));
+    auto initialValue = atStart(key.first, key.second, op->getResult(0), lanes);
     frame.values.try_emplace(op->getResult(0), initialValue);
   }
   return success();
@@ -229,6 +268,7 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
   }
   Frame next;
   next.owner = frame.owner;
+  next.lanes = frame.lanes;
   next.number = ++frames;
   auto resolved = program.methodBinding(plan, op);
   if (failed(resolved))
@@ -241,6 +281,19 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
       if (actual == hierarchy.receivers.end())
         return op.emitOpError("no bound Method receiver");
       next.owner = actual->second;
+      auto map = hierarchy.receiverLanes(frame.owner, op);
+      if (frame.lanes.empty())
+        next.lanes = map;
+      else if (!map.empty()) {
+        if (failed(budget.debit(frame.lanes.size(), op)))
+          return failure();
+        auto route = std::make_shared<std::vector<unsigned>>();
+        route->reserve(frame.lanes.size());
+        for (unsigned lane : frame.lanes)
+          route->push_back(map[lane]);
+        next.lanes = *route;
+        result.composedLanes.push_back(std::move(route));
+      }
     }
     for (const auto &formal : binding.formals) {
       unsigned owner = frame.owner;
@@ -258,7 +311,8 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
         }
         ordinal = route.state;
       }
-      next.formals[formal.formal] = {owner, definition(owner).clocked->variables[ordinal]};
+      next.formals[formal.formal] = {
+          {owner, definition(owner).clocked->variables[ordinal]}, frame.lanes};
     }
   } else {
     for (auto [formal, actual] : resolved->forwarded) {
@@ -279,9 +333,10 @@ LogicalResult AnalysisSession::call(Frame &frame, CallOp op, Path path,
     return failure();
   for (auto [arg, value] : llvm::zip_equal(method.getCaptureArguments(),
                                            method.getCaptures()))
-    next.values.try_emplace(arg, graphValue(next.owner, value));
+    next.values.try_emplace(arg, graphValue(next.owner, value, next.lanes));
   auto &effect = record(Kind::Call, op, frame, path, method);
   effect.ownerOccurrence = next.owner;
+  effect.lanes = next.lanes;
   next.caller = transaction().effects.size() - 1;
   ++result.bindings;
   if (failed(visit(next, result.summaries[summary.lookup(method)].ordered,
@@ -380,11 +435,6 @@ static std::string named(const StructuredHierarchy &hierarchy, unsigned occurren
          SymbolTable::getSymbolName(op).str();
 }
 
-static unsigned pathLength(const WriteRegion &region) {
-  return (region.fields ? region.fields.size() : 0) +
-         (region.rowFields ? region.rowFields.size() : 0);
-}
-
 static std::string describe(const WriteRegion &region) {
   std::string text;
   llvm::raw_string_ostream os(text);
@@ -412,7 +462,11 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
   for (auto [offset, effect] : llvm::enumerate(tx.effects)) {
     if (effect.kind != Kind::Write)
       continue;
-    auto &state = result.states[{effect.ownerOccurrence, effect.target}];
+    Key key{effect.ownerOccurrence, effect.target};
+    auto [found, first] = result.states.try_emplace(key);
+    if (first)
+      stateOrder.push_back(key);
+    auto &state = found->second;
     auto write = cast<WriteOp>(effect.site);
     WriteRegion region{write.getFieldsAttr(), bool(write.getIndex()), std::nullopt,
                        write.getRowFieldsAttr()};
@@ -423,27 +477,30 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
       return failure();
     for (Path id = effect.path; id; id = conditions.term(id).parent)
       effective = conditions.require(effective, conditions.term(id).literal);
-    // Only compare distinct outer transactions, never successive writes
-    // through aliases of the same actual variable in one invocation.
-    for (const auto &prior : state.writes) {
-      if (prior.transaction == index)
-        break;
-      ++result.comparisons;
-      if (failed(budget.debit(1 + pathLength(region) + pathLength(prior.region), effect.site)))
-        return failure();
-      if (prior.region.disjoint(region))
-        continue;
-      if (failed(budget.debit(conditions.term(effective).length +
-                              conditions.term(prior.condition).length, effect.site)))
-        return failure();
-      if (conditions.disjoint(prior.condition, effective))
-        continue;
+    state.writes.push_back({index, static_cast<unsigned>(offset), effective, region});
+  }
+  return success();
+}
+
+LogicalResult AnalysisSession::checkWrites() {
+  for (Key key : stateOrder) {
+    auto &state = result.states.at(key);
+    SmallVector<PhysicalDriver, 2> sites;
+    for (auto &write : state.writes)
+      sites.push_back({write.transaction, write.effect, write.condition, &write.region});
+    auto conflict = [&](DriverConflict pair) {
+      const auto &prior = state.writes[pair.first];
+      const auto &current = state.writes[pair.second];
+      const auto &region = current.region;
+      const auto &tx = result.transactions[current.transaction];
+      const auto &effect = tx.effects[current.effect];
       const auto &other = result.transactions[prior.transaction];
       auto problem = effect.site->emitOpError("conflicting writes to ");
       problem << named(hierarchy, effect.ownerOccurrence, effect.target) << " by "
           << named(hierarchy, other.originOccurrence, other.rule) << " and "
           << named(hierarchy, tx.originOccurrence, tx.rule)
           << " (cannot prove mutually exclusive write conditions)";
+      pair.describe(problem);
       if (region.indexed || prior.region.indexed || region.fields || prior.region.fields)
         problem << " overlapping regions " << describe(prior.region)
                 << " and " << describe(region);
@@ -459,12 +516,12 @@ LogicalResult AnalysisSession::indexWrites(unsigned index) {
         }
       };
       trace(other, prior.effect);
-      trace(tx, offset);
+      trace(tx, current.effect);
       return failure();
-    }
-    if (state.writers.empty() || state.writers.back() != index)
-      state.writers.push_back(index);
-    state.writes.push_back({index, static_cast<unsigned>(offset), effective, region});
+    };
+    if (failed(checkDrivers(hierarchy, result, budget, sites, state.writerCapacity,
+                            result.comparisons, conflict)))
+      return failure();
   }
   return success();
 }
@@ -535,13 +592,12 @@ LogicalResult AnalysisSession::run() {
       auto &ops = result.summaries[summary.lookup(rule)].ordered;
       if (failed(visit(root, ops, analysis::Conditions::always, 0, false)))
         return failure();
-      budget.setPhase("proving hierarchy writes");
       if (failed(indexWrites(index)))
         return failure();
-      budget.setPhase("binding hierarchy transactions");
     }
   }
-  if (failed(indexResourceAccesses()))
+  budget.setPhase("proving hierarchy writes");
+  if (failed(checkWrites()) || failed(indexResourceAccesses()))
     return failure();
   program.transactions.emplace(std::move(result));
   return success();

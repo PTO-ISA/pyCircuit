@@ -298,6 +298,13 @@ bool isStructuredHandle(Type type) {
              ac::PrimitiveType>(type);
 }
 
+// A reference selection is consumed while linking the instance's formal
+// arguments. It never becomes an SSA data result in the GFIR graph.
+bool isReferenceSelection(Operation *op) {
+  auto get = dyn_cast<ac::StaticGetOp>(op);
+  return get && isa<ac::ModuleRefType>(get.getResult().getType());
+}
+
 // Source ACIR captures resource identities as SSA handles. The upstream GFIR schema
 // refers to those same declarations by symbol, including in isolated Rules.
 // A module reference reaches a call or an instance actual through a static
@@ -349,6 +356,19 @@ public:
       attrs.erase("ac.declaration_role");
     SmallVector<Value> operands(source.getOperands());
     SmallVector<Type> results(source.getResultTypes());
+    if (auto bind = dyn_cast<ac::SourceStaticBindOp>(source);
+        bind && !operands.empty() &&
+        isa<ac::ModuleRefType>(operands.front().getType())) {
+      auto instance = operands.front().getDefiningOp<ac::SourceInstanceOp>();
+      if (!instance || instance->getParentOfType<ac::SourceModuleOp>() !=
+                           bind->getParentOfType<ac::SourceModuleOp>())
+        return bind.emitOpError("construction requires a locally declared instance");
+      operands.erase(operands.begin());
+      // With no graph result there is no value left to identify the
+      // template. Keep its declaration explicitly on the construction site.
+      if (operands.size() == bind.getNames().size())
+        attrs.set("instance", reference(instance));
+    }
     if (auto module = dyn_cast<ac::SourceModuleOp>(source)) {
       attrs.erase("parameters");
       attrs.erase("argument_kinds");
@@ -715,9 +735,24 @@ private:
       // An instance yields its own handle and takes references as actuals.
       if (op == module.getOperation() || isa<ac::SourceInstanceOp>(op))
         return WalkResult::advance();
+      if (isReferenceSelection(op)) {
+        auto get = cast<ac::StaticGetOp>(op);
+        if (op->getParentOp() != module || get.getKind() != "select" ||
+            get.getDrivers().size() != 1 ||
+            !get.getDrivers().front().getDefiningOp<ac::SourceInstanceOp>()) {
+          get.emitOpError("indexed module references require a single local instance template");
+          return WalkResult::interrupt();
+        }
+        if (!llvm::all_of(get->getUsers(), [](Operation *user) {
+              return isa<ac::SourceInstanceOp>(user);
+            }))
+          return refuse(op);
+        return WalkResult::advance();
+      }
       for (auto [index, operand] : llvm::enumerate(op->getOpOperands()))
         if (isReference(operand.get()) &&
             !(isa<ac::SourceRuleOp, ac::SourceMethodOp>(op) ||
+              (isa<ac::SourceStaticBindOp>(op) && index == 0) ||
               (isa<ac::SourceCallOp>(op) && index == 0 &&
                cast<ac::SourceCallOp>(op).getReceiver())))
           return refuse(op);
@@ -767,6 +802,16 @@ private:
             builder.getNamedAttr("kind", builder.getStringAttr("forwarded_formal")),
             builder.getNamedAttr("symbol",
                                  FlatSymbolRefAttr::get(formals[ordinal->second].name))});
+      } else if (auto get = actual.getDefiningOp<ac::StaticGetOp>()) {
+        auto local = get.getDrivers().front().getDefiningOp<ac::SourceInstanceOp>();
+        SmallVector<Attribute> indices;
+        for (int32_t lane : get.getIndices())
+          indices.push_back(builder.getI32IntegerAttr(lane));
+        row = builder.getDictionaryAttr({
+            builder.getNamedAttr("formal", formal.name),
+            builder.getNamedAttr("kind", builder.getStringAttr("indexed_instance")),
+            builder.getNamedAttr("symbol", reference(local)),
+            builder.getNamedAttr("indices", builder.getArrayAttr(indices))});
       } else if (auto local = actual.getDefiningOp<ac::SourceInstanceOp>()) {
         row = builder.getDictionaryAttr({
             builder.getNamedAttr("formal", formal.name),
@@ -870,6 +915,8 @@ private:
 
   LogicalResult appendBlock(Block &source, Block &destination, bool guard = false) {
     for (Operation &op : source) {
+      if (hierarchy == HierarchyMode::Preserve && isReferenceSelection(&op))
+        continue;
       auto copy = clone(op, &destination, guard && op.hasTrait<OpTrait::IsTerminator>());
       if (failed(copy))
         return failure();
@@ -1534,11 +1581,14 @@ private:
     for (Operation *definition : selected_) {
       auto module = dyn_cast<ac::SourceModuleOp>(definition);
       if (!module) continue;
-      for (Operation &op : module.getBody().front())
+      for (Operation &op : module.getBody().front()) {
+        if (hierarchy != HierarchyMode::Preserve && isReferenceSelection(&op))
+          return op.emitOpError("indexed module references require --preserve-hierarchy");
         if (isa<ac::SourceRuleOp, ac::SourceMethodOp>(op)) {
           callableModules[&op] = module;
           calls.try_emplace(&op);
         }
+      }
     }
     for (auto &[callable, module] : callableModules) {
       callable->walk([&](ac::SourceCallOp call) {

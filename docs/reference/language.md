@@ -703,8 +703,9 @@ distinct admission boundaries. The loop itself adds no clock cycle.
 ### Static Module construction
 
 Use `ac.array[T](N)` in a Module body to name a fixed set of connections.
-Each element has the declared port type `T`. The declaration creates no
-storage. Use a Table for a hardware value with run-time indexing.
+Each element names a value of port type `T` or a static reference to a
+Module of type `T`. The declaration creates no storage. Use a Table for
+a hardware value with run-time indexing.
 
 ```python
 @ac.module
@@ -744,7 +745,7 @@ The actual connections determine combinational dependencies and scheduling.
   Run-time inputs cannot select a branch that constructs hardware.
 - Each occurrence of a Module call creates a child, including a call inside
   an expression. A local can carry a result to the next iteration, for
-  example `x = Child(x)`. Collections hold values. They cannot serve as
+  example `x = Child(x)`. Static collections cannot serve as
   run-time collections of instance or Queue handles inside a Rule or Method.
 
 For example, each of these two rows contains three children. The final
@@ -770,10 +771,39 @@ array drivers, bounds and the nested trip budget before publishing the
 graph. It materializes physical instances on a private copy at the GFIR
 to HWIR boundary. Hardware lowering still requires a default link.
 
-For behavioral C++, link with `--preserve-hierarchy`. The current backend
+#### Static Module references
+
+For behavioral C++ with `--preserve-hierarchy`, a Module array can connect
+children built in separate loops. Here `Channel` has Methods and no data
+outputs. Each `Stage` takes two references and returns an independent value.
+
+```python
+channels = ac.array[Channel](3)
+moved = ac.array[ac.u8](2)
+for i in range(3):
+    channels[i] = Channel()
+for j in range(2):
+    moved[j] = Stage(channels[j], channels[j + 1])
+```
+
+The first stage's outgoing reference and the second stage's incoming
+reference both name `channels[1]`. They share its state. The compiler checks
+writes and port use on the actual instance, including aliases reached through
+forwarded references. A reference alone creates no scheduling dependency.
+For example, a Queue with `downstream_pop` inside the channel may require the
+consumer's Rule to finish before the producer can use the released slot.
+
+Each indexed reference argument must select instances from one local
+construction site. The selected indices are fixed during construction.
+GFIR records them on `ref_actuals`, and the generated C++ binds each reference
+once before simulation. A Rule can call a Method through the bound formal.
+It cannot choose a Module instance dynamically. Indexed Module references
+are currently limited to the preserving link.
+
+The current behavioral C++ backend
 supports construction in the root module, including children with their
 own Rules and raw handshake Queues. It diagnoses nested module definitions
-that construct their own banks and unsupported indexed Method receivers.
+that construct their own banks and direct Method calls without a bound lane.
 Schedule groups separate creation order from evaluation order. For example,
 the two rows above run backwards within each row. Complex recurrences
 without a proven traversal order are rejected.

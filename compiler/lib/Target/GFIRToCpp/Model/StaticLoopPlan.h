@@ -17,7 +17,6 @@ struct StaticLayout {
     unsigned count;
   };
   llvm::DenseMap<mlir::Operation *, Storage> indexedQueues;
-  llvm::DenseMap<mlir::Operation *, unsigned> queueIndex;
 };
 
 void planStaticStorage(CppModel &model, unsigned index,

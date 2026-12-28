@@ -60,8 +60,7 @@ struct TransferPlanner {
         (origin != ids.front() && origin != ids.back()))
       return 1u;
 
-    auto name = cast<gfir::InstanceOp>(copy.child).getSymName();
-    const auto &child = module.instances[module.instanceByName.at(name)];
+    const auto &child = module.instance(copy.child);
     const auto &dest = plan.program.definitions[child.definition];
     const auto &input = dest.wires[copy.destination].endpoint;
     unsigned depth = wire.endpoint.path.size();
