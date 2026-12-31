@@ -52,8 +52,6 @@ FailureOr<EmitResult> emitBundle(const CppModel &model) {
   // The files the compiler owns belong to no Python source.
   auto supportText = emitRuntimeSupport(model);
   supportText += typedSupport(*model.hierarchy);
-  if (model.parallelWaves)
-    supportText += emitParallelSupport();
   auto support = add(kSupportPath.str(), kSupport, std::move(supportText),
                      {}, std::nullopt);
   auto systemSource = emitSystemSource(model);

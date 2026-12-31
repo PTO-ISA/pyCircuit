@@ -211,7 +211,7 @@ mlir::FailureOr<std::string> emitSystemSource(const CppModel &model) {
          "    System& system_;\n"
          "    gfsim::ObservationSlots& slots_;\n";
   if (parallel)
-    out << "    pyc_model::WavePool executor_;\n";
+    out << "    gfsim::WavePool executor_;\n";
   out << "    Model model_;\n";
   out << R"cpp(    bool resetting_ = false;
 };

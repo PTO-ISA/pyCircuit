@@ -211,6 +211,7 @@ target_compile_definitions(ACIRFifoSingleEdgeRuntimeTests PRIVATE
   PYC_GFSIM_TWO_STATE=1 PYC_GFSIM_SINGLE_EDGE=1)
 add_gfsim_test(ACIRSystemLifecycleTests "${_runtime_tests}/SystemLifecycleTest.cpp")
 add_gfsim_test(ACIRWorkExecutorTests "${_runtime_tests}/WorkExecutorTest.cpp")
+add_gfsim_test(ACIRWorkWaveTests "${_runtime_tests}/WorkWaveTest.cpp")
 
 add_library(PycircuitBorrowedExecutorTestPool SHARED "${_runtime_tests}/BorrowedExecutorTestPool.cpp")
 set_target_properties(PycircuitBorrowedExecutorTestPool PROPERTIES
@@ -274,7 +275,7 @@ add_custom_target(check-pycircuit
     ACIRFinalSourceUnitsTests
     ACIRRegRuntimeTests ACIRCollectionRuntimeTests ACIRFifoRuntimeTests
     ACIRFifoSingleEdgeRuntimeTests ACIRSystemLifecycleTests ACIRObservationTests ACIRSimExecutorTests
-    ACIRWorkExecutorTests
+    ACIRWorkExecutorTests ACIRWorkWaveTests
     ACIRWorkPartitionTests
     ACIRGFIRStandaloneTests ACIROpsStandaloneTests ACIRAnalysisStandaloneTests ACIRCoreStandaloneTests
     AnalysisCommonStandaloneTests HWIRValidationStandaloneTests

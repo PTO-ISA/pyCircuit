@@ -203,7 +203,7 @@ void ScheduledModule::parallelWork() {
       return;
     }
     out << "    {\n"
-        << "        static thread_local pyc_model::WaveGate pyc_gate{};\n"
+        << "        static thread_local gfsim::WaveGate pyc_gate{};\n"
         << "        const unsigned pyc_workers = executor_ ? static_cast<unsigned>(executor_->workers()) : 1u;\n"
         << "        if (!pyc_gate.parallel || pyc_workers <= 1) {\n"
         << "            const auto pyc_start = std::chrono::steady_clock::now();\n";
@@ -217,14 +217,14 @@ void ScheduledModule::parallelWork() {
         << "            const auto pyc_start = std::chrono::steady_clock::now();\n";
     for (auto [taskIndex, task] : llvm::enumerate(tasks)) {
       const std::string child = model.modules[module.instances[task.child].definition].qualifiedName();
-      out << "            pyc_model::ParallelTask< " << child << ", " << task.calls.size()
+      out << "            gfsim::ParallelTask< " << child << ", " << task.calls.size()
           << "> pyc_task_" << taskIndex << "{&" << module.instances[task.child].member << "};\n";
     }
-    out << "            std::array<pyc_model::WaveItem, " << tasks.size() << "> pyc_items{{\n";
+    out << "            std::array<gfsim::WorkItem, " << tasks.size() << "> pyc_items{{\n";
     for (auto [taskIndex, task] : llvm::enumerate(tasks)) {
       const std::string child = model.modules[module.instances[task.child].definition].qualifiedName();
       out << "                {&pyc_task_" << taskIndex << ", +[](void *pyc_ptr) {\n"
-          << "                    auto &pyc_task = *static_cast<pyc_model::ParallelTask< "
+          << "                    auto &pyc_task = *static_cast<gfsim::ParallelTask< "
           << child << ", " << task.calls.size() << "> *>(pyc_ptr);\n";
       for (unsigned callIndex : task.calls) {
         const Call &call = calls[callIndex];
@@ -310,7 +310,7 @@ void ScheduledModule::lifecycle() {
     << "    void Reset() noexcept;\n    void Xfer() noexcept;\n";
   out << cls << "::" << cls << "(pyc_model::ObservationSink* observer, unsigned base, ::std::string name";
   if (root && model.parallelWaves)
-    out << ", pyc_model::WavePool* executor";
+    out << ", gfsim::WavePool* executor";
   out << ")\n"
       << "    : sink(observer), site_base(base), path(::std::move(name))";
   if (root && model.parallelWaves)
@@ -355,14 +355,14 @@ LogicalResult ScheduledModule::run() {
     << "    explicit " << cls << "(pyc_model::ObservationSink* sink = nullptr, unsigned base = 0,"
        " ::std::string path = \"root\"";
   if (root && model.parallelWaves)
-    h << ", pyc_model::WavePool* executor = nullptr";
+    h << ", gfsim::WavePool* executor = nullptr";
   h << ");\n"
     << "    " << cls << "(const " << cls << "&) = delete;\n"
     << "    " << cls << "& operator=(const " << cls << "&) = delete;\n"
     << "    pyc_model::ObservationSink* sink;\n    unsigned site_base;\n"
     << "    ::std::string path;\n";
   if (root && model.parallelWaves)
-    h << "    pyc_model::WavePool* executor_ = nullptr;\n";
+    h << "    gfsim::WavePool* executor_ = nullptr;\n";
   if (module.ownSites) {
     h << "    ::std::array<::std::uint64_t, " << module.ownSites << "> logged{};\n"
       << "    ::std::array<bool, " << module.ownSites << "> reached{};\n";

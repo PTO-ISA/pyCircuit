@@ -64,9 +64,6 @@ MacroKind macroKind(llvm::StringRef name);
 
 std::string emitRuntimeSupport(const CppModel &model);
 
-// Root-level parallel task storage emitted only for parallel modules.
-std::string emitParallelSupport();
-
 } // namespace acir::gfir_to_cpp
 
 #endif
