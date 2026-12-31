@@ -12,10 +12,10 @@ class SourceModuleOp;
 
 namespace acir::compiler {
 
-/// Capture ordered Queue status from the graph without adding an admission
-/// demand. An empty result means the original module requires no rewrite.
+/// Materialize borrowed endpoints and capture ordered Queue status without
+/// adding admission demands. Return an empty result when no rewrite is needed.
 mlir::FailureOr<mlir::OwningOpRef<ac::SourceModuleOp>>
-captureStructuredQueueStatus(ac::SourceModuleOp source);
+prepareStructuredQueues(ac::SourceModuleOp source);
 
 /// Create an executable native primitive declaration in the package, then
 /// return detached operations for the instance and any bound graph interfaces.

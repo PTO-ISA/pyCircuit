@@ -146,8 +146,7 @@ LogicalResult RegionWriter::call(gfir::CallOp op) {
   }
   if (auto it = clocked.fifoCalls.find(op); it != clocked.fifoCalls.end()) {
     auto &q = clocked.fifos[it->second.fifo];
-    auto key = owner.qname(q);
-    auto queue = "queue_" + key, slot = "req_" + key;
+    auto queue = owner.queueObject(q), slot = "req_" + owner.qname(q);
     using K = gfir::StructuredFifoAccess;
     if (it->second.access == K::In) {
       // This is the admission recipe of the bound physical Queue. The

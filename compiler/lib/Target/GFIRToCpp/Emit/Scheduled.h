@@ -66,6 +66,8 @@ struct ScheduledModule {
   std::string indexedChildField(ac::StaticGetOp get, unsigned source) const;
   void indexedCalls(llvm::function_ref<void(const WorkSegment &)> emit);
   void emitChildren();
+  void emitClocks();
+  std::string active(mlir::Operation *op) const;
   void emitQueues();
   mlir::LogicalResult body(mlir::Operation *callable, const Rule *rule);
   void work();
@@ -80,6 +82,10 @@ struct ScheduledModule {
     if (auto it = layout.indexedQueues.find(instance); it != layout.indexedQueues.end())
       return it->second.name + "[lane]";
     return nameOf(instance);
+  }
+  std::string queueObject(const gfir::StructuredFifo &fifo) const {
+    auto name = "queue_" + qname(fifo);
+    return fifo.instance->hasAttr("ac.async_endpoint") ? "(*" + name + ")" : name;
   }
   const std::string &get(mlir::Value value) const { return graph.at(value); }
 };

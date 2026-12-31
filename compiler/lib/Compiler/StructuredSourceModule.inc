@@ -111,6 +111,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (decl.executionModel)
     moduleAttrs.push_back(
         b.getNamedAttr("execution_model", decl.executionModel));
+  if (decl.clockRates)
+    moduleAttrs.push_back(b.getNamedAttr("ac.clock_rates", decl.clockRates));
   if (decl.systemSamples)
     moduleAttrs.push_back(
         b.getNamedAttr("system_samples", decl.systemSamples));
@@ -125,11 +127,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   OpBuilder at = OpBuilder::atBlockEnd(graph);
 
   llvm::StringMap<Value> moduleValues;
+  llvm::StringMap<StringAttr> clockDomains;
+  llvm::StringSet<> declaredClocks;
+  llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
   for (const Port &input : mergedInputs) {
     Value value = graph->addArgument(input.type, input.node.location(
                                                    b.getContext(), source.path));
     moduleValues[input.name] = value;
-    if (!isa<ac::ModuleRefType>(input.type)) {
+    if (isa<ac::QueueType>(input.type))
+      queuePayloadAnnotations.try_emplace(
+          value, input.node.child("annotation").child("slice"));
+    else if (!isa<ac::ModuleRefType>(input.type)) {
       remember(value, input.sourceKind);
       if (input.fixedBits)
         fixedValues.insert(value);
@@ -536,6 +544,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     ModuleCallInputs result;
     for (auto [index, node] : llvm::enumerate(actuals)) {
       Type target = signature.getInput(index);
+      if (auto queue = dyn_cast<ac::QueueType>(target)) {
+        Value handle = values.lookup(node.string("id"));
+        auto allocation = handle ? handle.getDefiningOp<ac::SourceQueueOp>()
+                                 : ac::SourceQueueOp();
+        if (!allocation || !allocation->hasAttr("ac.async_fifo") ||
+            !ac::areEquivalentHardwareTypes(queue.getPayload(),
+                                            allocation.getElement()))
+          return mlir::emitError(node.location(b.getContext(), source.path))
+                 << "AsyncFIFO requires a matching asynchronous queue allocation";
+        result.references.push_back(handle);
+        continue;
+      }
       if (isa<ac::ModuleRefType>(target)) {
         auto value = expression(node, at, decl.symbol, values, registers);
         if (failed(value))
@@ -652,7 +672,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     GraphBindings bindings;
   };
   SmallVector<PendingMemoryInputs, 0> pendingMemoryInputs;
-  llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
 
   auto collectActualNames = [&](auto &&self, DictionaryAttr node,
                                 llvm::StringSet<> &names,
@@ -815,6 +834,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!signature || signature.getNumInputs() != formals.size())
       return error() << "structured module call requires the callee signature";
     bool explicitPins = !bindingName.empty() && explicitPinNames.contains(bindingName);
+    // Normalize the static domain keyword beside the other arguments, then
+    // remove it before materializing data ports and instance parameters.
+    if (decl.clockRates) {
+      if (explicitPins || llvm::is_contained(formals, "domain") ||
+          call.array("args").size() > formals.size())
+        return error() << "a clocked System requires direct calls with domain=";
+      formals.push_back("domain");
+    }
     ArrayAttr integerActuals;
     auto actuals = [&]() -> FailureOr<SmallVector<AstNode>> {
       if (!parameterFormals || parameterFormals.empty()) {
@@ -855,6 +882,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }();
     if (failed(actuals))
       return failure();
+    StringAttr domain;
+    if (decl.clockRates) {
+      auto config = actuals->pop_back_val();
+      domain = clockDomains.lookup(config.string("id"));
+      if (!domain)
+        return mlir::emitError(config.location(b.getContext(), source.path))
+               << "domain= must name an earlier System clock declaration";
+    }
     GraphBindings bindings;
     if (!deferPins) {
       auto frozen = freezeGraphBindings(call, *actuals, values);
@@ -881,6 +916,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<NamedAttribute> instanceAttrs{
         at.getNamedAttr("sym_name", at.getStringAttr(name)),
         at.getNamedAttr("callee", binding->symbol)};
+    if (domain)
+      instanceAttrs.push_back(at.getNamedAttr(
+          "domains", at.getDictionaryAttr({at.getNamedAttr("default", domain)})));
     if (integerActuals && !integerActuals.empty())
       instanceAttrs.push_back(at.getNamedAttr("integer_actuals", integerActuals));
     Operation *instance = createOp(
@@ -891,7 +929,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<Type> callInputs{handleType};
     for (Type input : signature.getInputs())
-      if (!isa<ac::ModuleRefType>(input))
+      if (!isa<ac::ModuleRefType, ac::QueueType>(input))
         callInputs.push_back(input);
     SmallVector<Value> operands{instance->getResult(0)};
     llvm::append_range(operands, pins.inputs);
@@ -1105,7 +1143,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (failed(payload))
       return failure();
     ac::StaticExprAttr depthExpr, latencyExpr;
-    StringRef policy = named ? "downstream_pop" : "local_occupancy";
+    bool async = intrinsic(function.child("value"), "AsyncFIFO");
+    if (async && (!decl.clockRates || !named ||
+                  call.array("keywords").size() != 1 ||
+                  call.item("keywords", 0).string("arg") != "depth"))
+      return mlir::emitError(call.location(b.getContext(), source.path))
+             << "AsyncFIFO requires a named System allocation with depth=";
+    StringRef policy = named && !async ? "downstream_pop" : "local_occupancy";
     static constexpr StringRef pins[] = {"in_valid", "in_data", "out_ready"};
     SmallVector<std::optional<AstNode>, 3> sides(3);
     llvm::StringSet<> seen;
@@ -1193,6 +1237,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
          at.getNamedAttr("policy", at.getStringAttr(policy)),
          at.getNamedAttr("operandSegmentSizes",
                          b.getDenseI32ArrayAttr(segments))});
+    if (async)
+      queue->setAttr("ac.async_fifo", at.getUnitAttr());
     if (!activeSourceExpansion.empty())
       recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<AstNode, 3> actuals;
@@ -4115,6 +4161,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return mlir::emitError(leaf.location(b.getContext(), source.path))
                  << "a Module local cannot rebind an input or allocation";
       AstNode rhs = statement.child("value");
+      if (rhs.kind() == "Call" && intrinsic(rhs.child("func"), "domain")) {
+        auto clock = rhs.item("keywords", 0).child("value");
+        auto name = clock.kind() == "Constant" ? clock.string("value")
+                                                : StringRef();
+        if (!decl.clockRates || target.kind() != "Name" ||
+            !rhs.array("args").empty() || rhs.array("keywords").size() != 1 ||
+            rhs.item("keywords", 0).string("arg") != "clock" || name.empty() ||
+            !decl.clockRates.get(name) || !declaredClocks.insert(name).second)
+          return mlir::emitError(rhs.location(b.getContext(), source.path))
+                 << "domain(clock=...) requires a unique configured System clock";
+        clockDomains.try_emplace(target.string("id"), at.getStringAttr(name));
+        staticFormalNames.insert(target.string("id"));
+        continue;
+      }
       if (auto *callable = templateRule(rhs)) {
         auto results = emitTemplateRule(rhs, *callable, /*useResults=*/true);
         if (failed(results))
@@ -4336,6 +4396,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return error() << "unsupported Source ACIR module statement '" << statement.kind()
                    << "'";
   }
+  if (decl.clockRates && declaredClocks.size() != decl.clockRates.size())
+    return error() << "each configured clock requires a domain declaration";
   if (!moduleReturned && !decl.outputs.empty())
     return error() << "Source ACIR module requires a final return for declared outputs";
   if (decl.system && moduleReturned)

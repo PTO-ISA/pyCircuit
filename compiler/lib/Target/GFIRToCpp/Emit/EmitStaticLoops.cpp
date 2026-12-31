@@ -39,6 +39,8 @@ void ScheduledModule::emitChildren() {
       if (queues && !model.modules[child.definition].collectsQueues)
         continue;
       text += "    ";
+      if (root && plan.program.clocks && (queues || method == "Xfer"))
+        text += "if (" + active(child.declaration) + ") ";
       if (!child.coordinates.empty())
         text += "for (auto& child : " + child.bankName + ") ";
       if (queues)
@@ -73,8 +75,11 @@ void ScheduledModule::emitQueues() {
         h << storage;
       h << " " << prefix << key << ";\n";
     };
-    declare("queue_", "gfsim::SimQueue<" + type + ", " + std::to_string(fifo.depth) +
-                      ", " + std::to_string(fifo.latency) + ">");
+    if (inst->hasAttr("ac.async_endpoint"))
+      declare("queue_", "gfsim::SimAsyncFIFO<" + type + ">*");
+    else
+      declare("queue_", "gfsim::SimQueue<" + type + ", " + std::to_string(fifo.depth) +
+                        ", " + std::to_string(fifo.latency) + ">");
     declare("req_", "gfsim::QueueSlot<" + type + ", " + std::to_string(capacity) + ">");
   }
   auto calls = [&](std::string &text, const std::string &method, bool discard = false) {
@@ -86,7 +91,8 @@ void ScheduledModule::emitQueues() {
         text += "    for (unsigned lane = 0; lane < " +
                 std::to_string(entry->second.count) + "; ++lane) {\n";
       std::string indent = bank ? "        " : "    ";
-      text += indent + "queue_" + key + "." + method + "();\n";
+      if (!queue.instance->hasAttr("ac.async_endpoint"))
+        text += indent + "queue_" + key + "." + method + "();\n";
       if (discard)
         text += indent + "req_" + key + ".clear();\n";
       if (bank)

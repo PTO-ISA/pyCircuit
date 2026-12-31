@@ -2,8 +2,8 @@
 bool Importer::queueCall(const AstNode &node) const {
   if (node.kind() != "Call") return false;
   auto function = node.child("func");
-  return intrinsic(function.kind() == "Subscript" ? function.child("value")
-                                                  : function, "queue");
+  auto marker = function.kind() == "Subscript" ? function.child("value") : function;
+  return intrinsic(marker, "queue") || intrinsic(marker, "AsyncFIFO");
 }
 FailureOr<SmallVector<StringRef, 3>>
 Importer::queueTargets(const AstNode &assignment) const {

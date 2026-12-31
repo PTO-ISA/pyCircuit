@@ -944,6 +944,57 @@ the lowest unsigned key, with the lowest index breaking ties. Four-state
 predicates and keys retain the existing conditional-merge semantics; a logical
 range proof does not establish that a physical value is known.
 
+## Multiple clock domains in behavioral C++
+
+A closed System can bind separate instances of the same Module to different
+clocks. Declare each rate in integer Hz and bind each name once with
+`ac.domain`. Each direct child takes a `domain=` binding. Its descendants
+inherit the same clock. Put state and Rules inside the children.
+
+```python
+import pycircuit as ac
+
+@ac.module
+def Peer(outgoing: ac.AsyncFIFO[ac.u8], incoming: ac.AsyncFIFO[ac.u8]) -> None:
+    sent: ac.u8 = 0
+
+    @ac.rule
+    def send() -> None:
+        outgoing.push(sent)
+        sent = sent + 1
+
+    @ac.rule
+    def receive() -> None:
+        value = incoming.pop()
+        ac.log("info", "received", value)
+
+@ac.system(clocks={"core": 1650000000, "noc": 2000000000})
+def Bench():
+    core = ac.domain(clock="core")
+    noc = ac.domain(clock="noc")
+    tx = ac.AsyncFIFO[ac.u8](depth=2)
+    rx = ac.AsyncFIFO[ac.u8](depth=2)
+    Peer(tx, rx, domain=core)
+    Peer(rx, tx, domain=noc)
+```
+
+Each FIFO belongs to the System and connects one writer to one reader in
+distinct domains. Use two FIFOs for a round trip. Depth must be a power of
+two of at least two entries. Use `push` on the writer and `peek` or `pop` on
+the reader. A blocked operation stalls its entire Rule, including the update
+to `sent`. Ordinary data and Module references must stay within a domain,
+even if the two clocks have equal rates.
+
+All clocks start at time zero and share reset. Coincident rising edges
+observe the same committed state. Each endpoint takes two local edges to
+release reset and samples the peer's release through two stages. A committed
+push or pop is sampled on the next two strictly later edges of the opposite
+clock. The following Work can use the new data or space.
+
+Use the [scheduled C++ workflow](../development/source-unit-workflow.md#scheduled-c-directly-from-structured-gfir).
+The `clocks=` form currently supports behavioral GFSim only and cannot be
+combined with `samples=`.
+
 ## Queues
 
 Prefer a named Queue with typed calls inside Rules:
@@ -1832,9 +1883,9 @@ not by themselves establish that a particular candidate passed those checks.
 IR support for [Table/collections](spec-collections.md), packed structs and
 memory does not establish a Python authoring API for every operation. Beyond the
 bounded behavioral slice above, complete `@system`, general collection authoring,
-remaining source arithmetic,
-additional queue flow/head-read policies, automatic clock-domain scheduling and CDC still need bounded implementation
-and evidence. Closed systems execute reachable source assertions and publish
+remaining source arithmetic, additional queue flow/head-read policies and
+hardware lowering for rate-driven Systems still need implementation and
+evidence. Closed systems execute reachable source assertions and publish
 supported source observations after successful epochs. A registered nested rule
 in a closed system may contain only supported `log` or `report` calls, including
 statement-arm observations and systems with

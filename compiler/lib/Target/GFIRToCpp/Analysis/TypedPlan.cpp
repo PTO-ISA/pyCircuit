@@ -256,6 +256,10 @@ LogicalResult planTypedModel(CppModel &model,
         liveCallables.insert(effect.target);
   }
   Registry registry{plan, hardware};
+  if (program.clocks)
+    for (const auto &channel : program.clocks->channels)
+      if (failed(registry.add(channel.element, program.root)))
+        return failure();
   for (auto [index, def] : llvm::enumerate(program.definitions)) {
     gfir::ModuleOp op = def.module;
     auto &module = model.modules[index];
@@ -395,6 +399,8 @@ std::string typedSupport(const TypedPlan &plan) {
   llvm::raw_string_ostream out(text);
   if (!plan.memorySlots.empty())
     out << "#include <gfsim/sim_memory.h>\n";
+  if (plan.program.clocks)
+    out << "#include <gfsim/sim_async_fifo.h>\n";
   out << R"cpp(
 #include <gfsim/rule_frame.h>
 #include <gfsim/state_table.h>

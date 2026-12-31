@@ -313,11 +313,19 @@ admitted Rules. Aliases own no storage.
 All modules use the same Work plan, including scalar designs without Queues.
 The owning module keeps a typed `SimQueue` ring. Each transaction stages its
 payload and pop credit. Final enable publishes credit to subsequent Rules.
-After the last segment, collection prepares every Queue once, including
-idle delayed queues. A failed check discards the entire evaluation. Only
-Xfer changes the visible heads, delay and committed state. The first
-implementation supports a single clock, two-state data, assertions and
-non-repeating Rule logs with scalar payloads up to 64 bits.
+After the last segment, collection prepares every active Queue once, including
+idle delayed queues on that clock. A failed check discards the entire evaluation.
+Only Xfer changes the visible heads, delay and committed state. Scheduled C++
+supports two-state data, assertions and non-repeating Rule logs with scalar
+payloads up to 64 bits.
+
+[Rate-driven Systems](../reference/language.md#multiple-clock-domains-in-behavioral-c)
+require the preserved hierarchy workflow above. Each driver step selects
+the earliest rising edges using exact clock ratios. `--cycles` counts distinct
+edge times, so simultaneous edges consume one step. Only the selected subtrees
+run Work, collection and Xfer. The System commits shared AsyncFIFO requests
+and advances time once after all checks pass. Discard leaves the same edges
+pending for retry. Reset clears the FIFOs and restarts the schedule at zero.
 
 Transactional `sync_mem` has one request port and one masked write port.
 Rules and Methods may access it through the owning instance. Hierarchy

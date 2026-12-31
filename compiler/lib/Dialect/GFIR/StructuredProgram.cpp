@@ -142,14 +142,22 @@ SmallVector<StringAttr> symbolComponents(SymbolRefAttr symbol) {
 
 LogicalResult verifyRoot(RootOp root) {
   if (failed(verifyAttributes(root, {"callee", "kind", "domains", "execution_policy",
-                                     "system_samples", "functional_step"})))
+                                     "system_samples", "functional_step",
+                                     "ac.clock_rates", "ac.async_fifos"})))
     return failure();
   auto rawDomains = root->getAttr("domains");
   auto domains = dyn_cast_if_present<ArrayAttr>(rawDomains);
   if (rawDomains && !domains)
     return root.emitOpError("domains require an array of domain bindings");
   auto samples = root.getSystemSamplesAttr();
-  if (root.getKind() == "system" && !detail::hasGeneratedDomain(root) &&
+  bool scheduled = root->hasAttr("ac.clock_rates");
+  if (scheduled && (root.getKind() != "system" || !domains || domains.empty() ||
+                    samples || detail::hasGeneratedDomain(root) ||
+                    !root->getParentOp()->hasAttr("gfir.hierarchy")))
+    return root.emitOpError("clock rates require a hierarchical System with named domains");
+  if (!scheduled && root->hasAttr("ac.async_fifos"))
+    return root.emitOpError("AsyncFIFO requires a System clock schedule");
+  if (!scheduled && root.getKind() == "system" && !detail::hasGeneratedDomain(root) &&
       (!domains || domains.empty() || !samples || !samples.get("inputs")))
     return root.emitOpError("System requires a generated default or explicitly sampled domains");
   if (root.getKind() != "system" && samples)
@@ -627,7 +635,8 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   llvm::SmallDenseSet<Operation *> bound;
   for (auto instance : body->getOps<InstanceOp>()) {
     if (failed(verifyAttributes(instance, {"sym_name", "callee", "domains",
-                                          "ref_actuals", "ac.payload_constraint"})))
+                                          "ref_actuals", "ac.payload_constraint",
+                                          "ac.async_bindings", "ac.async_endpoint"})))
       return failure();
     auto *callee = hardware.lookupDefinition(instance.getCalleeAttr().getValue());
     if (result.root.getKind() == "system" &&
@@ -636,6 +645,15 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     if (!explicitInputs.empty() && instance.getCalleeAttr() == result.root.getCalleeAttr())
       return instance.emitOpError("explicit domain wrapper cannot be a child");
     const bool native = isa_and_nonnull<PrimitiveOp>(callee);
+    if (instance->hasAttr("ac.async_bindings") &&
+        (!explicitRoot || !result.root->hasAttr("ac.clock_rates") ||
+         !instance->getAttrOfType<DictionaryAttr>("ac.async_bindings")))
+      return instance.emitOpError("AsyncFIFO bindings require a scheduled System child");
+    if (instance->hasAttr("ac.async_endpoint") &&
+        (!native || !result.root->hasAttr("ac.clock_rates") ||
+         !instance->getAttrOfType<UnitAttr>("ac.async_endpoint") ||
+         cast<PrimitiveOp>(callee).getNativeKind() != "fifo"))
+      return instance.emitOpError("AsyncFIFO endpoint requires a scheduled FIFO");
     if (explicitRoot && native)
       return instance.emitOpError("explicit domain wrapper cannot own native resources");
     if (native) {
@@ -651,7 +669,7 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
     const bool inheritsClock = native || clockedModules.contains(callee);
     if (inheritsClock && !clocked && !explicitRoot)
       return instance.emitOpError("clocked child requires the parent's default domain");
-    if (explicitRoot && inheritsClock) {
+    if (explicitRoot && (inheritsClock || result.root->hasAttr("ac.clock_rates"))) {
       auto binding = instance->getAttrOfType<DictionaryAttr>("domains");
       auto name = binding ? binding.getAs<StringAttr>("default") : StringAttr();
       if (!binding || binding.size() != 1 || !name ||

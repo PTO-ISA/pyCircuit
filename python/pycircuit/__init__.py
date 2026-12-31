@@ -14,6 +14,8 @@ __all__ = [
     "table",
     "array",
     "queue",
+    "AsyncFIFO",
+    "domain",
     "encoding",
     "enum_to_bits",
     "enum_from_bits",
@@ -122,6 +124,7 @@ bits = _SourceType()
 table = _SourceType()
 array = _SourceType()
 queue = _SourceType()
+AsyncFIFO = _SourceType()
 enum_from_bits = _SourceType()
 for _width in range(1, 65):
     _name = f"u{_width}"
@@ -130,7 +133,12 @@ for _width in range(1, 65):
 del _width, _name
 
 
-def system(declaration=None, *, samples=None):
+def domain(*, clock):
+    """Bind the name of a clock configured by the enclosing System."""
+    raise RuntimeError("pyCircuit declarations require pycircuit compile")
+
+
+def system(declaration=None, *, samples=None, clocks=None):
     """Declare a system in compiler input; capability checks happen in MLIR."""
     raise RuntimeError("pyCircuit declarations require pycircuit compile")
 

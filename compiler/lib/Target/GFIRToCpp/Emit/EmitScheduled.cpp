@@ -40,6 +40,8 @@ LogicalResult ScheduledModule::declarations() {
   for (const auto &[formal, actual] : bindings.links)
     init += "    " + formal + " = " + actual + ";\n";
   emitChildren();
+  if (root && plan.program.clocks)
+    emitClocks();
   if (def.clocked) {
     emitQueues();
     for (const auto &memory : def.clocked->memories) {
@@ -86,6 +88,40 @@ LogicalResult ScheduledModule::declarations() {
   return success();
 }
 
+std::string ScheduledModule::active(Operation *op) const {
+  const auto &clocks = *plan.program.clocks;
+  if (isa<gfir::InstanceOp>(op))
+    return "edge_schedule.active(" + std::to_string(clocks.domains.at(op)) + ")";
+  auto found = clocks.computations.find(op);
+  if (found == clocks.computations.end())
+    return {}; // A constant expression is independent of all domains.
+  return "edge_schedule.active(" + std::to_string(found->second) + ")";
+}
+
+void ScheduledModule::emitClocks() {
+  const auto &clocks = *plan.program.clocks;
+  h << "    gfsim::EdgeSchedule<" << clocks.rates.size() << "> edge_schedule{{";
+  llvm::interleaveComma(clocks.rates, h, [&](uint64_t rate) { h << rate << "ULL"; });
+  h << "}};\n";
+  reset += "    edge_schedule.reset();\n";
+  for (auto [i, channel] : llvm::enumerate(clocks.channels)) {
+    std::string name = "async_fifo_" + std::to_string(i);
+    h << "    gfsim::SimAsyncFIFO<" << plan.type(channel.element) << "> "
+      << name << "{" << channel.depth << "};\n";
+    auto bind = [&](gfir::InstanceOp child, gfir::InstanceOp endpoint) {
+      const auto &member = module.instances[module.instanceByName.at(child.getSymName())].member;
+      init += "    " + member + ".queue_" + nameOf(endpoint) + " = &" + name + ";\n";
+    };
+    bind(channel.writer, channel.push);
+    bind(channel.reader, channel.pop);
+    clear += "    " + name + ".discard();\n";
+    reset += "    " + name + ".reset();\n";
+    commit += "    " + name + ".commit(" + active(channel.writer) + ", " +
+              active(channel.reader) + ");\n";
+  }
+  commit += "    edge_schedule.commit();\n";
+}
+
 std::string ScheduledModule::rawPop(const gfir::StructuredFifo &q) const {
   gfir::CallOp pop = q.rawOutput;
   if (!pop)
@@ -109,14 +145,35 @@ void ScheduledModule::invoke(unsigned definition, StringRef receiver, unsigned p
 
 void ScheduledModule::work() {
   auto cls = module.className;
+  const auto &clocks = plan.program.clocks;
+  // Preserve the existing static order. Only adjacent actions in the same
+  // domain share a guard, and the entire child subtree inherits that guard.
+  std::string guard;
+  auto select = [&](Operation *op) {
+    if (!root || !clocks)
+      return;
+    auto next = op ? active(op) : std::string();
+    if (next != guard) {
+      if (!guard.empty())
+        out << "    }\n";
+      if (!next.empty())
+        out << "    if (" << next << ") {\n";
+      guard = std::move(next);
+    }
+    if (!guard.empty())
+      out << "    ";
+  };
   auto call = [&](const WorkSegment &entry, StringRef failureName) {
     if (entry.child) {
       auto instance = cast<gfir::InstanceOp>(entry.child);
       auto &child = module.instances[module.instanceByName.lookup(instance.getSymName())];
+      select(instance);
       invoke(child.definition, child.member, entry.childSegment, failureName, "    ");
     }
-    for (const auto &action : entry.compute)
+    for (const auto &action : entry.compute) {
+      select(action.child ? action.child : def.wires[action.field].endpoint.value.getDefiningOp());
       evaluate(action);
+    }
     for (Operation *rule : entry.rules) {
       std::string name = nameOf(rule);
       out << "    {\n        pyc_model::Frame tx(fire_" << name << ");\n"
@@ -151,11 +208,14 @@ void ScheduledModule::work() {
   out << "bool " << cls << "::CanXfer() const noexcept {\n"
       << "    return prepared && failure.phase == gfsim::SimFailurePhase::None;\n}\n"
       << "void " << cls << "::Work() {\n    Discard();\n";
+  if (clocks)
+    out << "    edge_schedule.select();\n";
   if (def.construction)
     indexedCalls([&](const WorkSegment &s) { call(s, "failure"); });
   else
     for (const auto &step : plan.schedule.steps)
       call(segments[step.rootSegment], "failure");
+  select(nullptr);
   for (unsigned i = 0; i < signature(module.op).getNumResults(); ++i)
     out << "    try { output_" << i << " = read_output_" << i << "(); available_" << i
         << " = true; }\n    catch (pyc_model::Unavailable&) { available_" << i << " = false; }\n";
@@ -182,7 +242,7 @@ void ScheduledModule::lifecycle() {
                    ".input.edit(driven, {}) = payload;\n        }\n"
                    "    } catch (const pyc_model::Unavailable&) {}\n";
       }
-      collect += "    valid &= req_" + name + ".prepare(queue_" + name + ");\n";
+      collect += "    valid &= req_" + name + ".prepare(" + queueObject(q) + ");\n";
       if (indexed != bindings.layout.indexedQueues.end())
         collect += "    }\n";
     }

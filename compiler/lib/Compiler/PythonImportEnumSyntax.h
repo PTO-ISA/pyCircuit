@@ -22,6 +22,8 @@ enum class MarkerKind {
   Table,
   Array,
   Queue,
+  AsyncFIFO,
+  Domain,
   Concat,
   FourState,
   CaseEq,
