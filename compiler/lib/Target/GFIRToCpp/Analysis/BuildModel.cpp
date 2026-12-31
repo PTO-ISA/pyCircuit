@@ -347,8 +347,7 @@ LogicalResult Builder::planModules() {
   for (const ModuleBindings &binding : model.hierarchy->bindings)
     references |= !binding.references.empty();
   model.parallelWaves = parallelDepth > 0 && model.ports.has_value() &&
-                        model.slots.empty() && !references &&
-                        model.modules[model.rootModule].subtreeSites == 0;
+                        model.slots.empty() && !references;
   return planWorkSchedule(model, hardware);
 }
 
