@@ -20,11 +20,11 @@ int main(int argc, char **argv) {
     if (dut.system().Step() != gfsim::SimStepResult::Running)
       return 3;
     const auto output = dut.sample();
-    const unsigned values[5] = {output.result_0.value().value(),
-                                output.result_1.value().value(),
-                                output.result_2.value().value(),
-                                output.result_3.value().value(),
-                                output.result_4.value().value()};
+    const unsigned values[5] = {static_cast<unsigned>(output.result_0.value().value()),
+                                static_cast<unsigned>(output.result_1.value().value()),
+                                static_cast<unsigned>(output.result_2.value().value()),
+                                static_cast<unsigned>(output.result_3.value().value()),
+                                static_cast<unsigned>(output.result_4.value().value())};
     for (unsigned lane = 0; lane < 5; ++lane)
       if (values[lane] != expected[lane])
         return 4;

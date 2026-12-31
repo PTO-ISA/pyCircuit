@@ -11,38 +11,14 @@
 #include <source_location>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
-#include <utility>
 
 namespace {
 using namespace fixture;
 using gfsim::Bits;
-template <class T, class = void>
-struct HasClock : std::false_type {};
-template <class T>
-struct HasClock<T, std::void_t<
-    decltype(std::declval<T&>().pyc_7079635f636c6b),
-    decltype(std::declval<T&>().pyc_7079635f727374)>> : std::true_type {};
 using Command = align::CalendarCommand;
 template <unsigned W> auto known(unsigned value) {
   return gfsim::wire<Bits<W>>::known(Bits<W>{value});
 }
-template <class Inputs, bool PhysicalClock>
-struct ClockOps;
-template <class Inputs>
-struct ClockOps<Inputs, false> {
-  static void clock(Inputs &, bool) {}
-  static void reset(Inputs &, bool) {}
-};
-template <class Inputs>
-struct ClockOps<Inputs, true> {
-  static void clock(Inputs &pins, bool high) {
-    pins.pyc_7079635f636c6b = known<1>(high);
-  }
-  static void reset(Inputs &pins, bool high) {
-    pins.pyc_7079635f727374 = known<1>(high);
-  }
-};
 template <class Wire>
 auto value(const Wire &w,
            std::source_location where = std::source_location::current()) {
@@ -64,7 +40,6 @@ unsigned configured_workers() {
     return 1;
   return workers;
 }
-template <bool PhysicalClock>
 struct Simulation {
   pyc_dut dut{configured_workers()};
   Inputs pins{};
@@ -78,31 +53,16 @@ struct Simulation {
   }
   void reset() {
     epochs.fill(0);
-    if constexpr (PhysicalClock) {
-      ClockOps<Inputs, true>::reset(pins, true);
-      pins.command = decltype(pins.command)::known({});
-      sample();
-      commit();
-      ClockOps<Inputs, true>::reset(pins, false);
-    } else {
-      pins.command = decltype(pins.command)::known({});
-      dut.system().Reset();
-      ++cycles;
-    }
+    pins.command = decltype(pins.command)::known({});
+    dut.system().Reset();
   }
-  void edge(bool high) {
-    ClockOps<Inputs, PhysicalClock>::clock(pins, high);
+  Outputs sample() {
     dut.drive(pins);
     check(dut.system().Step() == gfsim::SimStepResult::Running,
           "simulation step failed");
-  }
-  Outputs sample() {
-    edge(false);
     return dut.sample();
   }
   void commit() {
-    if constexpr (PhysicalClock)
-      edge(true);
     ++cycles;
   }
   void issue(Command cmd) {
@@ -132,8 +92,6 @@ struct Simulation {
   }
 };
 
-using ActiveSimulation = Simulation<HasClock<pyc_dut::Inputs>::value>;
-
 types::TaskRequest request(const Round &r, unsigned n) {
   auto &t = r.tasks[n];
   const auto &a = r.adds[n];
@@ -157,8 +115,7 @@ types::TaskRequest request(const Round &r, unsigned n) {
       {Bits<32>{a.lhs}, Bits<32>{a.rhs}, Bits<32>{a.dst}, Bits<32>{a.bytes}}};
 }
 
-template <class Sim>
-void run_round(Sim &sim, const Round &r, const Image &image,
+void run_round(Simulation &sim, const Round &r, const Image &image,
                Swimlanes *lanes, bool fail = false) {
   Trace trace(r, image);
   std::array<Monitor, nodes> monitors{};
@@ -283,7 +240,7 @@ void check_failure() {
   bad.tasks[1].base = 1;
   bad.tasks[1].capacity = 4;
   bad.expected[1] = 4;
-  ActiveSimulation sim;
+  Simulation sim;
   sim.reset();
   sim.install(1, image);
   run_round(sim, bad, image, nullptr, true);
@@ -329,7 +286,7 @@ int main(int argc, char **argv) {
       lanes.emplace(output);
     }
     auto start = std::chrono::steady_clock::now();
-    ActiveSimulation sim;
+    Simulation sim;
     Mask setup_cycles = 0;
     unsigned load = 0;
     const Image local{};

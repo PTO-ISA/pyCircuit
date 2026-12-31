@@ -57,12 +57,15 @@ struct WaveGate {
     double serialUs = 0.0;
     unsigned strikes = 0;
     unsigned cooldown = 0;
-    static double environment(const char* name, double fallback) noexcept {
-        const char* text = std::getenv(name);
-        if (!text)
-            return fallback;
-        const double value = std::strtod(text, nullptr);
-        return value > 0.0 ? value : fallback;
+    static constexpr double minGainUs = 30.0;
+    // A wave turns parallel only once its serial time exceeds this threshold.
+    static double thresholdUs() noexcept {
+        static const double value = [] {
+            const char* text = std::getenv("PYC_PAR_MIN_US");
+            const double parsed = text ? std::strtod(text, nullptr) : 0.0;
+            return parsed > 0.0 ? parsed : 100.0;
+        }();
+        return value;
     }
     void record(double elapsedUs, bool ranParallel, unsigned workers) noexcept {
         if (workers <= 1) {
@@ -78,13 +81,13 @@ struct WaveGate {
                 return;
             }
             serialUs = elapsedUs;
-            if (elapsedUs >= environment("PYC_PAR_MIN_US", 100.0)) {
+            if (elapsedUs >= thresholdUs()) {
                 parallel = true;
                 strikes = 0;
             }
             return;
         }
-        if (elapsedUs + environment("PYC_PAR_MIN_GAIN_US", 30.0) > serialUs) {
+        if (elapsedUs + minGainUs > serialUs) {
             if (++strikes >= 2) {
                 parallel = false;
                 strikes = 0;

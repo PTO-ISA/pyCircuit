@@ -6,7 +6,6 @@ int main() {
   pins.enabled = known<1>(1);
   pins.read_req = decltype(pins.read_req)::known({});
   pins.write_req = decltype(pins.write_req)::known({});
-  sim.reset();
   types::Access read{}, write{};
   for (unsigned i = 0; i < 10; ++i) {
     types::Access next_read{Bits<1>{i < 8}, Bits<32>{0x6400000u + i * 52},

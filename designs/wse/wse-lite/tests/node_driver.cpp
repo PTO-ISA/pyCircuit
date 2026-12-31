@@ -20,8 +20,6 @@ int main(int argc, char **argv) {
   pins.path_mask = decltype(pins.path_mask)::known({});
   pins.delivery = decltype(pins.delivery)::known({});
   pins.request = decltype(pins.request)::known({});
-  sim.reset();
-
   types::TaskRequest task{};
   task.valid = Bits<1>{1};
   task.opcode = Bits<3>{1};
