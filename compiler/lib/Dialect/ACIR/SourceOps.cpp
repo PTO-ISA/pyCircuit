@@ -331,6 +331,19 @@ LogicalResult SourceModuleOp::verify() {
     if (domains.size() > 1)
       return emitOpError("v1 admits at most one clock domain");
   }
+  if (auto raw = (*this)->getAttr("ac.clock_rates")) {
+    auto rates = dyn_cast<DictionaryAttr>(raw);
+    if (!rates || rates.empty() || !getRootKindAttr() ||
+        getRootKindAttr().getValue() != "system" || getSystemSamplesAttr())
+      return emitOpError("clock rates require a System without sample rows");
+    for (auto item : rates) {
+      auto hz = dyn_cast<IntegerAttr>(item.getValue());
+      if (!hz || !hz.getType().isSignlessInteger(64) || hz.getInt() <= 0 ||
+          item.getName().getValue().empty() ||
+          item.getName().getValue().contains('\0'))
+        return emitOpError("each named clock requires a positive integer rate");
+    }
+  }
   if (auto rootKind = getRootKindAttr()) {
     if (rootKind.getValue() != "module" && rootKind.getValue() != "system")
       return emitOpError("root_kind must be module or system");
@@ -632,6 +645,16 @@ LogicalResult SourceQueueOp::verify() {
     return emitOpError("depth must be positive and fit u64");
   if (!ac::detail::isPositiveQueueSize(cast<IntegerAttr>(getLatencyAttr())))
     return emitOpError("latency must be positive and fit u64");
+  if (auto marker = (*this)->getAttr("ac.async_fifo")) {
+    auto depth = cast<IntegerAttr>(getDepthAttr()).getValue();
+    if (!isa<UnitAttr>(marker) ||
+        !(*this)->getParentOp()->hasAttr("ac.clock_rates") || depth == 1 ||
+        !depth.isPowerOf2() || cast<IntegerAttr>(getLatencyAttr()).getValue() != 1 ||
+        getPolicy() != "local_occupancy" || getInValid() || getInData() ||
+        getOutReady())
+      return emitOpError("AsyncFIFO requires a System allocation with "
+                         "power-of-two depth >= 2 and no raw pins");
+  }
   StringRef policy = getPolicy();
   if (policy != "local_occupancy" && policy != "downstream_pop")
     return emitOpError("policy must be local_occupancy or downstream_pop");
@@ -737,10 +760,13 @@ void SourceInstanceOp::print(OpAsmPrinter &printer) {
 LogicalResult SourceInstanceOp::verify() {
   if (failed(verifyModuleDeclaration(getOperation())))
     return failure();
-  if (llvm::any_of(getParams(), [](Value param) {
-        return !isa<ac::ModuleRefType>(param.getType());
-      }))
-    return emitOpError("instance parameters must be module_ref handles");
+  for (Value param : getParams()) {
+    if (isa<ac::ModuleRefType>(param.getType()))
+      continue;
+    auto queue = param.getDefiningOp<SourceQueueOp>();
+    if (!queue || !queue->hasAttr("ac.async_fifo"))
+      return emitOpError("instance parameters require Module references or AsyncFIFO handles");
+  }
   if (auto integerActuals = getIntegerActualsAttr()) {
     if (llvm::any_of(integerActuals, [](Attribute actual) {
           return !isa<ac::StaticExprAttr>(actual);

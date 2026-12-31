@@ -44,6 +44,7 @@ mlir::FailureOr<StructuredProgram> analyzeProgram(ac::HardwareAnalysis &hardware
   if (program->hierarchy &&
       (mlir::failed(analyzeTransactions(*program, budget)) ||
        mlir::failed(analyzeQueues(*program, budget)) ||
+       mlir::failed(analyzeClocks(*program, budget)) ||
        mlir::failed(analyzeMemories(*program, budget)) ||
        mlir::failed(analyzeDependencies(*program, budget, demand))))
     return mlir::failure();

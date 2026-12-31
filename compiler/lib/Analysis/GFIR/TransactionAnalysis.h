@@ -5,6 +5,8 @@
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 
 namespace acir::gfir {
+mlir::LogicalResult analyzeClocks(StructuredProgram &program,
+                                  ac::detail::SourceCheckBudget &budget);
 mlir::LogicalResult analyzeTransactions(StructuredProgram &program,
                                        ac::detail::SourceCheckBudget &budget);
 mlir::LogicalResult analyzeQueues(StructuredProgram &program,

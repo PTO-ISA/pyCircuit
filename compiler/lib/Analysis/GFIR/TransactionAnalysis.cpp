@@ -364,7 +364,8 @@ LogicalResult AnalysisSession::visit(Frame &frame, ArrayRef<Operation *> ops,
           return effect.emitOpError("report name must be unique within logical owner: ")
                  << name.getValue();
       }
-      if (effect.getKind() == "assert" && program.namedClockDomains)
+      if (effect.getKind() == "assert" && program.namedClockDomains &&
+          !program.root->hasAttr("ac.clock_rates"))
         return effect.emitOpError("assertions require a generated-default-domain root");
       record(Kind::Observe, op, frame, path);
     } else if (isa<YieldOp>(op) && isa<MethodOp, RuleOp>(op->getParentOp())) {

@@ -41,6 +41,8 @@ MarkerKind classifyImportedMarker(StringRef module, StringRef remoteName) {
       .Case("table", MarkerKind::Table)
       .Case("array", MarkerKind::Array)
       .Case("queue", MarkerKind::Queue)
+      .Case("AsyncFIFO", MarkerKind::AsyncFIFO)
+      .Case("domain", MarkerKind::Domain)
       .Case("concat", MarkerKind::Concat)
       .Case("four_state", MarkerKind::FourState)
       .Case("case_eq", MarkerKind::CaseEq)

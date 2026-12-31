@@ -749,9 +749,11 @@ Equivalent hardware types may have different source locations; provenance is
 preserved for diagnostics and declaration authority. Different widths and
 nominal types remain different types.
 
-The verified IR supports more than these source surfaces. Remaining collection
-forms, mathematical lowering, automatic clock-domain scheduling, CDC and some
-physical/four-state System inputs are separate unfinished work.
+For [multiple clock domains](../reference/language.md#multiple-clock-domains-in-behavioral-c),
+bind direct children in a closed System and use typed AsyncFIFO arguments
+for cross-domain transactions. This surface targets scheduled behavioral C++.
+Remaining collection forms, mathematical lowering and some physical/four-state
+System inputs are separate unfinished work.
 Do not infer Python support from a hand-authored IR test. Unsupported source
 and emission capabilities must diagnose; there is no old-route fallback.
 

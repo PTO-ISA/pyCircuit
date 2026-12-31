@@ -33,7 +33,7 @@ LogicalResult admitAttributes(Operation *op) {
       "output_names", "domains", "ref_formals", "ac.static_loops"};
   static const llvm::StringRef root[] = {
       "callee", "kind", "domains", "execution_policy", "system_samples",
-      "ac.system_samples", "functional_step"};
+      "ac.system_samples", "functional_step", "ac.clock_rates", "ac.async_fifos"};
   auto allowed = isa<gfir::ModuleOp>(op) ? llvm::ArrayRef(module)
                                          : llvm::ArrayRef(root);
   for (const NamedAttribute &attribute : op->getAttrDictionary())
@@ -179,8 +179,9 @@ LogicalResult Builder::analyzeRoot() {
   // storage or physical clock input is required to evaluate a combinational graph.
   bool combinational = model.ports.has_value() && domains && domains.empty() &&
                        !program.definitions[program.rootIndex].clocked;
-  if (!combinational && (!generated(clock, "pyc_clk") || !generated(reset, "pyc_rst") ||
-                         !edge || edge.getValue() != "rising"))
+  if (!program.clocks && !combinational &&
+      (!generated(clock, "pyc_clk") || !generated(reset, "pyc_rst") ||
+       !edge || edge.getValue() != "rising"))
     return reject("a generated clock and reset sampled on a single rising "
                   "edge");
   if (op->getAttr("system_samples") || op->getAttr("ac.system_samples") ||
@@ -209,7 +210,8 @@ LogicalResult Builder::declareModule(unsigned index) {
   if (failed(admitAttributes(op)))
     return failure();
   auto domains = op->getAttrOfType<ArrayAttr>("domains");
-  if ((!domains || domains.size() != 1) &&
+  if (!(program.clocks && index == program.rootIndex) &&
+      (!domains || domains.size() != 1) &&
       (definition.clocked || (domains && !domains.empty())))
     return reject("exactly one clock domain is required");
   auto owner = op->getAttrOfType<DictionaryAttr>("source_owner");
@@ -229,7 +231,10 @@ LogicalResult Builder::declareModule(unsigned index) {
       owner.getAs<StringAttr>("path").getValue().str()};
   // A definition named like a generated member would turn that member into a
   // constructor or hide the type inside its own class.
-  if (isGeneratedMember(module.className))
+  if (isGeneratedMember(module.className) ||
+      (program.clocks && index == program.rootIndex &&
+       (module.className == "edge_schedule" ||
+        StringRef(module.className).starts_with("async_fifo_"))))
     return reject("a definition name that collides with a generated member");
   switch (macroKind(module.className)) {
   case MacroKind::HeaderMacro:

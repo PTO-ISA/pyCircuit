@@ -11,6 +11,7 @@
 #include <compare>
 #include <optional>
 #include <memory>
+#include <vector>
 
 namespace acir::gfir {
 
@@ -375,6 +376,21 @@ struct StructuredReferenceActual {
   mlir::FlatSymbolRefAttr target;
 };
 
+/// The System owns each channel once. Endpoints are local declarations
+/// relative to their respective child, even for shared Module definitions.
+struct AsyncChannel {
+  mlir::Type element;
+  uint64_t depth;
+  InstanceOp writer, reader, push, pop;
+};
+
+struct ClockSchedule {
+  std::vector<uint64_t> rates;
+  llvm::DenseMap<mlir::Operation *, unsigned> domains;
+  llvm::DenseMap<mlir::Operation *, unsigned> computations;
+  std::vector<AsyncChannel> channels;
+};
+
 /// Verified facts reference the original, unmodified structured package.
 /// Definitions are in callee-before-caller order. Wire dependencies and output
 /// input summaries index leaf values in their enclosing definition.
@@ -383,6 +399,7 @@ struct StructuredProgram {
   mlir::DictionaryAttr executionModel;
   unsigned rootIndex;
   bool namedClockDomains = false;
+  std::optional<ClockSchedule> clocks;
   /// Present for a package with gfir.hierarchy, which has no hardware plan.
   std::optional<StructuredHierarchy> hierarchy;
   std::optional<TransactionAnalysis> transactions;

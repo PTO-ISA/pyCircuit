@@ -357,6 +357,7 @@ public:
       attrs.erase("root_kind");
       attrs.erase("execution_model");
       attrs.erase("system_samples");
+      attrs.erase("ac.clock_rates");
       attrs.erase("ac.declaration_role");
       // Loop templates refer to instances within the authored definition.
       // Closing transactions can merge definitions and rename their children.
@@ -379,7 +380,7 @@ public:
       results.clear();
       if (hierarchy == HierarchyMode::Preserve) {
         // Reference actuals become names; the handle operands do not survive.
-        auto actuals = referenceActuals(instance);
+        auto actuals = referenceActuals(instance, attrs);
         if (failed(actuals))
           return failure();
         operands.clear();
@@ -738,17 +739,17 @@ private:
 
   // An instance takes one actual per reference formal of its callee: a
   // formal of this module that is forwarded, or a declared instance.
-  FailureOr<ArrayAttr> referenceActuals(ac::SourceInstanceOp instance) {
-    struct CalleeFormal { Value argument; StringAttr name; FlatSymbolRefAttr target; };
+  FailureOr<ArrayAttr> referenceActuals(ac::SourceInstanceOp instance, NamedAttrList &attrs) {
+    struct CalleeFormal { Type type; StringAttr name; };
     SmallVector<CalleeFormal> accepted;
     auto definition = dyn_cast_if_present<ac::SourceModuleOp>(
         modules.lookup(instance.getCallee()));
     if (definition) {
       auto names = definition.getInputNamesAttr();
       for (BlockArgument argument : definition.getBody().front().getArguments())
-        if (auto reference = dyn_cast<ac::ModuleRefType>(argument.getType()))
-          accepted.push_back({argument, cast<StringAttr>(names[argument.getArgNumber()]),
-                              reference.getModule()});
+        if (isa<ac::ModuleRefType, ac::QueueType>(argument.getType()))
+          accepted.push_back({argument.getType(),
+                              cast<StringAttr>(names[argument.getArgNumber()])});
     }
     auto params = instance.getParams();
     if (params.size() != accepted.size())
@@ -756,8 +757,17 @@ private:
           "instance reference actuals must match the callee's reference formals");
     Builder builder(context);
     SmallVector<Attribute> rows;
+    NamedAttrList endpoints;
     for (auto [actual, formal] : llvm::zip(params, accepted)) {
-      if (cast<ac::ModuleRefType>(actual.getType()).getModule() != formal.target)
+      if (auto queue = dyn_cast<ac::QueueType>(formal.type)) {
+        auto fifo = actual.getDefiningOp<ac::SourceQueueOp>();
+        if (!fifo || !fifo->hasAttr("ac.async_fifo") ||
+            !ac::areEquivalentHardwareTypes(fifo.getElement(), queue.getPayload()))
+          return instance.emitOpError("AsyncFIFO requires a System allocation with matching payload");
+        endpoints.set(formal.name, reference(fifo));
+        continue;
+      }
+      if (actual.getType() != formal.type)
         return instance.emitOpError(
             "instance reference actual does not accept the callee formal's module type");
       DictionaryAttr row;
@@ -778,6 +788,8 @@ private:
       }
       rows.push_back(row);
     }
+    if (!endpoints.empty())
+      attrs.set("ac.async_bindings", endpoints.getDictionary(context));
     return builder.getArrayAttr(rows);
   }
 
@@ -870,6 +882,15 @@ private:
 
   LogicalResult appendBlock(Block &source, Block &destination, bool guard = false) {
     for (Operation &op : source) {
+      // The root allocation is recorded once in the System channel table.
+      if (isa<ac::SourceQueueOp>(op) && op.hasAttr("ac.async_fifo")) {
+        if (!source.getParentOp()->hasAttr("ac.clock_rates") ||
+            llvm::any_of(op.getUsers(), [](Operation *use) {
+              return !isa<ac::SourceInstanceOp>(use);
+            }))
+          return op.emitOpError("AsyncFIFO must bind direct children of a clocked System");
+        continue;
+      }
       auto copy = clone(op, &destination, guard && op.hasTrait<OpTrait::IsTerminator>());
       if (failed(copy))
         return failure();
@@ -1011,8 +1032,10 @@ private:
   buildSelection(ac::SourceModuleOp entry, StringRef resetSemantics,
                  DictionaryAttr parameterOverrides, StringRef execution) {
     root_ = entry;
+    if (root_->hasAttr("ac.clock_rates") && hierarchy != HierarchyMode::Preserve)
+      return root_.emitOpError("clock schedules require behavioral --preserve-hierarchy linking");
     if (llvm::any_of(root_.getFunctionType().getInputs(),
-                     [](Type type) { return isa<ac::ModuleRefType>(type); }))
+                     [](Type type) { return isa<ac::ModuleRefType, ac::QueueType>(type); }))
       return root_.emitOpError("structured root has unbound instance parameters");
     auto sourceUnit = root_->getParentOfType<ModuleOp>();
     if (failed(specializeRoot(parameterOverrides)))
@@ -1050,7 +1073,7 @@ private:
       auto kind = module.getRootKindAttr();
       if (selected_.contains(module) || (kind && kind.getValue() == "system") ||
           llvm::any_of(module.getFunctionType().getInputs(),
-                       [](Type type) { return isa<ac::ModuleRefType>(type); }))
+                       [](Type type) { return isa<ac::ModuleRefType, ac::QueueType>(type); }))
         continue;
       if (auto parameters = module.getParametersAttr(); parameters &&
           llvm::any_of(parameters, [](Attribute parameter) {
@@ -1625,14 +1648,14 @@ private:
     IRMapping mapping;
     StructuredCloner cloner(*package_, mapping, modules_, emittedDeclarations_,
                             emittedFields_, hierarchy);
-    OwningOpRef<ac::SourceModuleOp> queueStatus;
+    OwningOpRef<ac::SourceModuleOp> preparedModule;
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
-      auto captured = captureStructuredQueueStatus(module);
+      auto captured = prepareStructuredQueues(module);
       if (failed(captured))
         return failure();
-      queueStatus = std::move(*captured);
+      preparedModule = std::move(*captured);
     }
-    auto copy = cloner.clone(queueStatus ? *queueStatus->getOperation() : *definition);
+    auto copy = cloner.clone(preparedModule ? *preparedModule->getOperation() : *definition);
     if (failed(copy)) return failure();
     if (auto module = dyn_cast<ac::SourceModuleOp>(definition)) {
       DictionaryAttr owner = module.getSourceOwnerAttr();
@@ -1739,7 +1762,45 @@ private:
       return root_.emitOpError("missing converted GFIR root");
     auto declaredDomains = canonical->getAttrOfType<ArrayAttr>("domains");
     SmallVector<Attribute> domains;
-    if (declaredDomains) {
+    if (auto rates = root_->getAttrOfType<DictionaryAttr>("ac.clock_rates")) {
+      // Use the ordinary named-domain root ABI. Clock controls are internal
+      // to the System, with one common reset and one input per clock source.
+      if (kind != "system" || rates.empty())
+        return root_.emitOpError("clock rates require a closed System");
+      state.addAttribute("ac.clock_rates", rates);
+      NamedAttrList fifos;
+      for (auto fifo : root_.getBody().front().getOps<ac::SourceQueueOp>())
+        if (fifo->hasAttr("ac.async_fifo"))
+          fifos.set(fifo.getSymNameAttr(), builder.getDictionaryAttr({
+              builder.getNamedAttr("depth", fifo.getDepthAttr()),
+              builder.getNamedAttr("element", fifo.getElementAttr())}));
+      if (!fifos.empty())
+        state.addAttribute("ac.async_fifos", fifos.getDictionary(context));
+      auto bit = ac::BitsType::get(context, ac::MathIntAttr::get(
+          context, llvm::APSInt::getUnsigned(1)));
+      auto &block = canonical->getRegion(0).front();
+      SmallVector<Attribute> names, inputs;
+      auto pin = [&](unsigned index) {
+        return builder.getDictionaryAttr({
+            builder.getNamedAttr("input", builder.getI64IntegerAttr(index))});
+      };
+      for (auto [i, rate] : llvm::enumerate(rates)) {
+        names.push_back(rate.getName());
+        inputs.push_back(builder.getStringAttr("pyc_clk_" + std::to_string(i)));
+        block.addArgument(bit, root_.getLoc());
+        domains.push_back(builder.getDictionaryAttr({
+            builder.getNamedAttr("name", rate.getName()),
+            builder.getNamedAttr("edge", builder.getStringAttr("rising")),
+            builder.getNamedAttr("clock", pin(i)),
+            builder.getNamedAttr("reset", pin(rates.size()))}));
+      }
+      inputs.push_back(builder.getStringAttr("pyc_rst"));
+      block.addArgument(bit, root_.getLoc());
+      canonical->setAttr("domains", builder.getArrayAttr(names));
+      canonical->setAttr("input_names", builder.getArrayAttr(inputs));
+      canonical->setAttr("function_type", TypeAttr::get(
+          builder.getFunctionType(block.getArgumentTypes(), {})));
+    } else if (declaredDomains) {
       for (Attribute raw : declaredDomains) {
         StringRef name = cast<StringAttr>(raw).getValue();
         domains.push_back(builder.getDictionaryAttr(
@@ -2050,7 +2111,7 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   if (!rootModule)
     return root.emitOpError("root callee is not a structured module");
   if (llvm::any_of(rootModule.getFunctionType().getInputs(),
-                   [](Type type) { return isa<ac::ModuleRefType>(type); }))
+                   [](Type type) { return isa<ac::ModuleRefType, ac::QueueType>(type); }))
     return rootModule.emitOpError("structured root has unbound instance parameters");
   if (auto formals = rootModule.getRefFormalsAttr(); formals && !formals.empty())
     return rootModule.emitOpError("structured root has unbound module reference formals");

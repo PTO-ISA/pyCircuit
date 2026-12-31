@@ -110,18 +110,52 @@ std::string nativeName(ModuleOp package, ac::SourceModuleOp module, StringAttr l
 } // namespace
 
 FailureOr<OwningOpRef<ac::SourceModuleOp>>
-captureStructuredQueueStatus(ac::SourceModuleOp source) {
+prepareStructuredQueues(ac::SourceModuleOp source) {
   auto orderedStatus = [](ac::SourceCallOp call) {
     return call.getReceiver() && isa<ac::QueueType>(call.getReceiver().getType()) &&
            call.getInterfaceAttr() && call.getInterfaceAttr().getValue() == "status" &&
            !isa<ac::SourceModuleOp>(call->getParentOp());
   };
-  if (!source.walk([&](ac::SourceCallOp call) {
+  bool endpoints = llvm::any_of(source.getFunctionType().getInputs(),
+                                [](Type t) { return isa<ac::QueueType>(t); });
+  if (!endpoints && !source.walk([&](ac::SourceCallOp call) {
         return orderedStatus(call) ? WalkResult::interrupt() : WalkResult::advance();
       }).wasInterrupted())
     return OwningOpRef<ac::SourceModuleOp>{};
 
   OwningOpRef<ac::SourceModuleOp> module(cast<ac::SourceModuleOp>(source->clone()));
+  // A borrowed FIFO endpoint uses the ordinary local Queue call and
+  // transaction analysis. Its single request slot owns no FIFO storage.
+  // Capacity lives on the System allocation, never on the shared callee.
+  if (endpoints) {
+    Block &body = module->getBody().front();
+    OpBuilder b = OpBuilder::atBlockBegin(&body);
+    llvm::BitVector remove(body.getNumArguments());
+    SmallVector<Attribute> names;
+    for (BlockArgument arg : body.getArguments()) {
+      auto name = module->getInputNames()[arg.getArgNumber()];
+      auto queue = dyn_cast<ac::QueueType>(arg.getType());
+      if (!queue) {
+        names.push_back(name);
+        continue;
+      }
+      OperationState state(arg.getLoc(), ac::SourceQueueOp::getOperationName());
+      state.addTypes(queue);
+      state.addAttribute("sym_name", name);
+      state.addAttribute("element", TypeAttr::get(queue.getPayload()));
+      state.addAttribute("depth", b.getI64IntegerAttr(1));
+      state.addAttribute("latency", b.getI64IntegerAttr(1));
+      state.addAttribute("policy", b.getStringAttr("local_occupancy"));
+      state.addAttribute("operandSegmentSizes", b.getDenseI32ArrayAttr({0, 0, 0}));
+      state.addAttribute("ac.async_endpoint", b.getUnitAttr());
+      arg.replaceAllUsesWith(b.create(state)->getResult(0));
+      remove.set(arg.getArgNumber());
+    }
+    body.eraseArguments(remove);
+    module->setInputNamesAttr(b.getArrayAttr(names));
+    module->setFunctionType(b.getFunctionType(body.getArgumentTypes(),
+                                              source.getFunctionType().getResults()));
+  }
   SmallVector<ac::SourceCallOp> inspections;
   module->walk([&](ac::SourceCallOp call) {
     if (orderedStatus(call))
@@ -211,6 +245,8 @@ FailureOr<SmallVector<Operation *>> materializeStructuredResource(
 
   OperationState instance(source.getLoc(), gfir::InstanceOp::getOperationName());
   instance.addAttribute("sym_name", name);
+  if (source.hasAttr("ac.async_endpoint"))
+    instance.addAttribute("ac.async_endpoint", builder.getUnitAttr());
   instance.addAttribute("callee", FlatSymbolRefAttr::get(symbol));
   SmallVector<Operation *> result{Operation::create(instance)};
   auto ref = FlatSymbolRefAttr::get(name);

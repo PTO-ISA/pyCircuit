@@ -88,7 +88,8 @@ class Importer::StaticGraphBuilder {
     auto count = number(call.item("args", 0));
     if (failed(count))
       return failure();
-    if (!arrays.try_emplace(name, Array{*type, *count, position, {}}).second)
+    Array array{*type, *count, position, decltype(Array::slots){}};
+    if (!arrays.try_emplace(name, std::move(array)).second)
       return error(target) << "duplicate ac.array declaration: " << name;
     return success();
   }

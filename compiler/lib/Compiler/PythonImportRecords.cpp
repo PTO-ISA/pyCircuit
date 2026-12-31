@@ -110,6 +110,7 @@ struct ModuleDecl {
   bool needsDomain = false;
   bool system = false;
   DictionaryAttr systemSamples;
+  DictionaryAttr clockRates;
   bool methodOwner = false;
   bool transactionEffects = false;
   size_t sourceInputCount = 0;
@@ -2676,11 +2677,34 @@ FailureOr<ModuleDecl> Importer::signature(const AstNode &node) {
       if (!decorator.array("args").empty() ||
           decorator.array("keywords").size() > 1)
         return error()
-               << "@system accepts only samples=static clock/reset rows";
-      if (!decorator.array("keywords").empty()) {
+               << "@system accepts either samples= or clocks=";
+      if (!decorator.array("keywords").empty() &&
+          decorator.item("keywords", 0).string("arg") == "clocks") {
+        auto clocks = decorator.item("keywords", 0).child("value");
+        if (clocks.kind() != "Dict" || clocks.array("keys").empty() ||
+            clocks.array("keys").size() != clocks.array("values").size())
+          return error() << "clocks requires a nonempty dictionary of clock rates";
+        NamedAttrList rates;
+        for (size_t i = 0; i < clocks.array("keys").size(); ++i) {
+          auto key = clocks.item("keys", i);
+          auto value = clocks.item("values", i);
+          auto name = key.kind() == "Constant" ? key.string("value") : StringRef();
+          auto encoded = value.kind() == "Constant"
+                             ? dyn_cast_or_null<DictionaryAttr>(value.get("value"))
+                             : DictionaryAttr();
+          auto text = encoded ? encoded.getAs<StringAttr>("integer") : StringAttr();
+          int64_t hz;
+          if (name.empty() || name.contains('\0') || rates.get(name) || !text ||
+              text.getValue().getAsInteger(10, hz) || hz <= 0)
+            return mlir::emitError(value.location(b.getContext(), source.path))
+                   << "clocks requires unique names and positive integer Hz";
+          rates.append(name, b.getI64IntegerAttr(hz));
+        }
+        result.clockRates = rates.getDictionary(b.getContext());
+      } else if (!decorator.array("keywords").empty()) {
         auto keyword = decorator.item("keywords", 0);
         if (keyword.string("arg") != "samples")
-          return error() << "@system accepts only the samples keyword";
+          return error() << "@system accepts either samples= or clocks=";
         auto sequence = keyword.child("value");
         auto elements = sequence.array("elts");
         uint64_t count = elements ? elements.size() : 0;
@@ -2766,6 +2790,17 @@ FailureOr<ModuleDecl> Importer::signature(const AstNode &node) {
       return error() << "module input requires a unique name and annotation";
     FlatSymbolRefAttr referenceModule;
     auto annotation = arg.child("annotation");
+    if (annotation.kind() == "Subscript" &&
+        intrinsic(annotation.child("value"), "AsyncFIFO")) {
+      auto payload = portType(annotation.child("slice"), result.symbol);
+      if (failed(payload))
+        return failure();
+      result.inputs.push_back({arg.string("arg").str(),
+                               ac::QueueType::get(b.getContext(), *payload), arg,
+                               std::nullopt});
+      result.transactionEffects = true;
+      continue;
+    }
     if (auto binding = lookupBinding(annotation);
         binding && binding->category == BindingCategory::Module)
       referenceModule = binding->symbol;
