@@ -139,8 +139,14 @@ LogicalResult planAggregateTransfers(CppModel &model,
     if (failed(resolveSources(def, plan.schedule.live[i], sources)))
       return failure();
     TransferPlanner planner{plan, hardware, model.modules[i], def, sources};
-    for (auto &segment : plan.schedule.segments[i])
-      if (failed(planner.coalesce(segment.compute)))
+    auto coalesce = [&](const auto &self, WorkSegment &segment) -> LogicalResult {
+      for (WorkSegment &item : segment.items)
+        if (failed(self(self, item)))
+          return failure();
+      return planner.coalesce(segment.compute);
+    };
+    for (WorkSegment &segment : plan.schedule.segments[i])
+      if (failed(coalesce(coalesce, segment)))
         return failure();
   }
   return success();

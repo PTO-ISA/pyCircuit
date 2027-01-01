@@ -28,7 +28,9 @@ struct WorkSegment {
   mlir::Operation *child = nullptr;
   unsigned childSegment = 0;
   std::vector<Evaluation> compute;
-  auto operator<=>(const WorkSegment &) const = default;
+  // A merged segment runs these in order and has no work of its own.
+  std::vector<WorkSegment> items;
+  std::strong_ordering operator<=>(const WorkSegment &) const = default;
 };
 
 struct SchedulePlan {
@@ -54,6 +56,6 @@ struct SchedulePlan {
 mlir::FailureOr<SchedulePlan>
 buildSchedulePlan(const gfir::StructuredProgram &program,
                   MergePolicy policy = MergePolicy::LinearChain,
-                  bool fuseLoops = true);
+                  bool fuseLoops = true, bool batchChildren = false);
 } // namespace acir::gfir_to_cpp
 #endif

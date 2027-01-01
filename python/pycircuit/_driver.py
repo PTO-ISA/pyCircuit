@@ -339,6 +339,7 @@ def _link_structured(
     reset_semantics: str,
     execution: str | None,
     parameters: str | Path | None,
+    preserve_hierarchy: bool,
     replace: bool,
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
@@ -392,6 +393,8 @@ def _link_structured(
                 "--reset-semantics",
                 reset_semantics,
             ]
+            if preserve_hierarchy:
+                command.append("--preserve-hierarchy")
             if execution is not None:
                 command += ["--execution", execution]
             if parameter_bindings:
@@ -455,6 +458,7 @@ def link_command(
     target: str | None = None,
     from_gfir: str | Path | None = None,
     verify_only: bool = False,
+    preserve_hierarchy: bool = False,
     replace: bool = False,
     filesystem: _PublicationFileSystem | None = None,
 ) -> _PublicationResult:
@@ -467,6 +471,8 @@ def link_command(
     if execution not in (None, "timing", "functional"):
         raise _DriverError("execution requires timing or functional")
     if from_gfir is not None:
+        if preserve_hierarchy:
+            raise _DriverError("--from-gfir forbids --preserve-hierarchy")
         if (
             units
             or top is not None
@@ -489,6 +495,8 @@ def link_command(
         raise _DriverError("--verify-only requires --from-gfir")
     if target not in (None, "gfir", "final"):
         raise _DriverError("structured link target must be gfir or final")
+    if preserve_hierarchy and target != "gfir":
+        raise _DriverError("--preserve-hierarchy requires --target gfir")
     if top is None or output is None:
         raise _DriverError("structured link requires --top and -o")
     return _link_structured(
@@ -499,6 +507,7 @@ def link_command(
         reset_semantics=reset_semantics or "strict",
         execution=execution,
         parameters=parameters,
+        preserve_hierarchy=preserve_hierarchy,
         replace=replace,
         filesystem=filesystem,
     )

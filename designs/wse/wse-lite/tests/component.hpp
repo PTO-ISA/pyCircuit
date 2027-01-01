@@ -19,21 +19,10 @@ struct Component {
     dut.system().Build();
     dut.system().Reset();
   }
-  void edge(bool high) {
-    pins.pyc_7079635f636c6b = known<1>(high);
+  auto cycle() {
     dut.drive(pins);
     require(dut.system().Step() == gfsim::SimStepResult::Running,
             "component step failed");
-  }
-  auto cycle() {
-    edge(false);
-    auto result = dut.sample();
-    edge(true);
-    return result;
-  }
-  void reset() {
-    pins.pyc_7079635f727374 = known<1>(1);
-    cycle();
-    pins.pyc_7079635f727374 = known<1>(0);
+    return dut.sample();
   }
 };

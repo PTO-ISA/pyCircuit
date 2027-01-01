@@ -7,6 +7,7 @@ target_sources(ACIRCodegen PRIVATE
   Analysis/ObservationPlan.cpp
   Analysis/WorkPartition.cpp
   Analysis/SchedulePlan.cpp
+  Analysis/ChildBatching.cpp
   Analysis/LoopFusion.cpp
   Analysis/StaticLoopPlan.cpp
   Analysis/TypedPlan.cpp

@@ -2,11 +2,15 @@
 #include "swimlanes.hpp"
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <source_location>
+#include <string_view>
+#include <system_error>
 
 namespace {
 using namespace fixture;
@@ -22,8 +26,22 @@ auto value(const Wire &w,
         "unknown output at driver line " + std::to_string(where.line()));
   return w.value();
 }
+// PYC_WORKERS selects the simulation worker count; invalid values use one.
+unsigned configured_workers() {
+  const char *text = std::getenv("PYC_WORKERS");
+  if (!text)
+    return 1;
+  const std::string_view input{text};
+  unsigned workers = 0;
+  const auto parsed =
+      std::from_chars(input.data(), input.data() + input.size(), workers);
+  if (parsed.ec != std::errc{} ||
+      parsed.ptr != input.data() + input.size() || workers == 0)
+    return 1;
+  return workers;
+}
 struct Simulation {
-  pyc_dut dut;
+  pyc_dut dut{configured_workers()};
   Inputs pins{};
   Mask cycles = 0;
   std::array<unsigned, 8> epochs{};
@@ -35,24 +53,16 @@ struct Simulation {
   }
   void reset() {
     epochs.fill(0);
-    pins.pyc_7079635f727374 = known<1>(1);
     pins.command = decltype(pins.command)::known({});
-    sample();
-    commit();
-    pins.pyc_7079635f727374 = known<1>(0);
+    dut.system().Reset();
   }
-  void edge(bool high) {
-    pins.pyc_7079635f636c6b = known<1>(high);
+  Outputs sample() {
     dut.drive(pins);
     check(dut.system().Step() == gfsim::SimStepResult::Running,
           "simulation step failed");
-  }
-  Outputs sample() {
-    edge(false);
     return dut.sample();
   }
   void commit() {
-    edge(true);
     ++cycles;
   }
   void issue(Command cmd) {

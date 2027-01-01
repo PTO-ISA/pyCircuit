@@ -82,14 +82,18 @@ std::string emitPortBindings(const PortModel &model) {
   return text;
 }
 
-std::string emitPortDriver() {
-  return R"cpp(pyc_dut::pyc_dut(std::size_t workers) : impl_(std::make_unique<pyc_root::Session>()) {
-    if (workers != 1)
-        throw std::invalid_argument("module driver requires one worker");
-    if (!impl_->setup())
-        throw std::logic_error("DUT registration failed");
-}
-pyc_dut::~pyc_dut() = default;
+std::string emitPortDriver(bool parallel) {
+  std::string text;
+  llvm::raw_string_ostream out(text);
+  out << "pyc_dut::pyc_dut(std::size_t workers) : impl_(std::make_unique<pyc_root::Session>("
+      << (parallel ? "workers" : "") << ")) {\n";
+  if (!parallel)
+    out << "    if (workers != 1)\n"
+           "        throw std::invalid_argument(\"module driver requires one worker\");\n";
+  out << "    if (!impl_->setup())\n"
+         "        throw std::logic_error(\"DUT registration failed\");\n"
+         "}\n"
+      << R"cpp(pyc_dut::~pyc_dut() = default;
 gfsim::SimSystem& pyc_dut::system() { return impl_->system; }
 const gfsim::ObservationSlots& pyc_dut::observations() const { return impl_->slots; }
 std::span<const gfsim::RunnerObservation> pyc_dut::metadata() const {
@@ -109,6 +113,7 @@ pyc_dut::Outputs pyc_dut::sample() const {
     return ports.visible;
 }
 )cpp";
+  return text;
 }
 
 } // namespace acir::gfir_to_cpp

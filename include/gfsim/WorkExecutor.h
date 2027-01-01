@@ -88,7 +88,7 @@ public:
     // Back-to-back calibration misses the quiet part of a sampled run.
     // Keep recently active workers warm across a short measured interval,
     // then let them park normally during a longer pause.
-    constexpr auto warmLimit = std::chrono::microseconds(32);
+    constexpr auto warmLimit = std::chrono::microseconds(200);
     const auto warm = interval < warmLimit
                           ? std::min(2 * interval, Clock::duration(warmLimit))
                           : Clock::duration::zero();

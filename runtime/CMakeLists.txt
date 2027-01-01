@@ -39,6 +39,7 @@ install(FILES
   "${PROJECT_SOURCE_DIR}/include/gfsim/SimObj.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/SimModule.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/WorkExecutor.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/WorkWave.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/SimSystem.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/ObservationSlot.h"
   "${PROJECT_SOURCE_DIR}/include/gfsim/SimExecutor.h"

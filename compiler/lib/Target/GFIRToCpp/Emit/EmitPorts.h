@@ -9,7 +9,7 @@ namespace acir::gfir_to_cpp {
 // root registration, observations and all cycle transitions for both entries.
 std::string emitPortsHeader(const PortModel &model);
 std::string emitPortBindings(const PortModel &model);
-std::string emitPortDriver();
+std::string emitPortDriver(bool parallel = false);
 
 } // namespace acir::gfir_to_cpp
 
