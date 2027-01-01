@@ -12,12 +12,12 @@
 # RUN: %python %inputs/unpack_bundle.py %t.d/default.json %t.d/default
 # RUN: not grep -q "gfsim/WorkWave.h" %t.d/default/model_support.hpp
 # RUN: not grep -q "ParallelTask<" %t.d/default/sources/demo/structured_gfir_parallel_waves/Top.cpp
-# RUN: not grep -q "WavePool" %t.d/default/system.cpp
+# RUN: not grep -q "WorkExecutor" %t.d/default/system.cpp
 # RUN: env PYC_PARALLEL_DEPTH=1 %pycircuit_emit %t.d/design/design.gfir.mlir --input-stage gfir --target cpp > %t.d/parallel.json
 # RUN: %python %inputs/unpack_bundle.py %t.d/parallel.json %t.d/parallel
 # RUN: grep -q "gfsim/WorkWave.h" %t.d/parallel/model_support.hpp
 # RUN: grep -q "gfsim::ParallelTask<" %t.d/parallel/sources/demo/structured_gfir_parallel_waves/Top.cpp
-# RUN: grep -q "gfsim::WavePool" %t.d/parallel/system.cpp
+# RUN: grep -q "gfsim::WorkExecutor" %t.d/parallel/system.cpp
 # RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -O2 -pthread -I%include -I%t.d/parallel %inputs/structured_gfir_parallel_waves.cpp @%t.d/parallel/sources.rsp "$RTLIB" -o %t.d/parallel.exe
 # RUN: env PYC_PAR_MIN_US=0.001 %t.d/parallel.exe 1 > %t.d/w1.txt
 # RUN: env PYC_PAR_MIN_US=0.001 %t.d/parallel.exe 2 > %t.d/w2.txt

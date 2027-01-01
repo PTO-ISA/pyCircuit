@@ -87,10 +87,7 @@ std::string emitPortDriver(bool parallel) {
   llvm::raw_string_ostream out(text);
   out << "pyc_dut::pyc_dut(std::size_t workers) : impl_(std::make_unique<pyc_root::Session>("
       << (parallel ? "workers" : "") << ")) {\n";
-  if (parallel)
-    out << "    if (workers == 0)\n"
-           "        throw std::invalid_argument(\"worker count must be positive\");\n";
-  else
+  if (!parallel)
     out << "    if (workers != 1)\n"
            "        throw std::invalid_argument(\"module driver requires one worker\");\n";
   out << "    if (!impl_->setup())\n"

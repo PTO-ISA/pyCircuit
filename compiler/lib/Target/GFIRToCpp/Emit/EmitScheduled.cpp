@@ -310,7 +310,7 @@ void ScheduledModule::lifecycle() {
     << "    void Reset() noexcept;\n    void Xfer() noexcept;\n";
   out << cls << "::" << cls << "(pyc_model::ObservationSink* observer, unsigned base, ::std::string name";
   if (root && model.parallelWaves)
-    out << ", gfsim::WavePool* executor";
+    out << ", gfsim::WorkExecutor* executor";
   out << ")\n"
       << "    : sink(observer), site_base(base), path(::std::move(name))";
   if (root && model.parallelWaves)
@@ -355,14 +355,14 @@ LogicalResult ScheduledModule::run() {
     << "    explicit " << cls << "(pyc_model::ObservationSink* sink = nullptr, unsigned base = 0,"
        " ::std::string path = \"root\"";
   if (root && model.parallelWaves)
-    h << ", gfsim::WavePool* executor = nullptr";
+    h << ", gfsim::WorkExecutor* executor = nullptr";
   h << ");\n"
     << "    " << cls << "(const " << cls << "&) = delete;\n"
     << "    " << cls << "& operator=(const " << cls << "&) = delete;\n"
     << "    pyc_model::ObservationSink* sink;\n    unsigned site_base;\n"
     << "    ::std::string path;\n";
   if (root && model.parallelWaves)
-    h << "    gfsim::WavePool* executor_ = nullptr;\n";
+    h << "    gfsim::WorkExecutor* executor_ = nullptr;\n";
   if (module.ownSites) {
     h << "    ::std::array<::std::uint64_t, " << module.ownSites << "> logged{};\n"
       << "    ::std::array<bool, " << module.ownSites << "> reached{};\n";
