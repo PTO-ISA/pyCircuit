@@ -34,6 +34,18 @@ public:
   explicit WorkExecutor(std::size_t workers = 1) : workers_(workers) {
     if (workers == 0)
       throw std::invalid_argument("WorkExecutor workers must be positive");
+    if (workers == 1)
+      return;
+    try {
+      groups_ = std::make_unique<Signal[]>(1 + (workers - 2) / groupWidth);
+      completed_ = std::make_unique<Signal[]>(workers - 1);
+      threads_.reserve(workers - 1);
+      for (std::size_t lane = 1; lane < workers; ++lane)
+        threads_.emplace_back([this, lane] { workerLoop(lane); });
+    } catch (...) {
+      stopAndJoin();
+      throw;
+    }
   }
 
   ~WorkExecutor() {
@@ -64,9 +76,7 @@ public:
 
     std::lock_guard lock(runMutex_);
     const Frame frame = captureFrame();
-    if (items.size() > 1)
-      startWorkers();
-    const auto active = std::min({workers_, items.size(), threads_.size() + 1});
+    const std::size_t active = std::min(workers_, items.size());
     if (active == 1) {
       withFrame(frame, [&] { runSerial(items); });
       return;
@@ -87,8 +97,7 @@ public:
     publish(active - 1);
     runLane(batch, 0);
     for (std::size_t lane = 0; lane < active - 1; ++lane) {
-      const auto issued =
-          groups_[lane / groupWidth].value.load(std::memory_order_relaxed);
+      const auto issued = groups_[lane / groupWidth].value.load(std::memory_order_relaxed);
       const unsigned previous = (issued & (1u << (lane % groupWidth))) ? 0 : 1;
       waitForToggle(completed_[lane], 1, previous);
     }
@@ -133,8 +142,7 @@ public:
       loads[i % active] += estimates[i];
       total += estimates[i];
     }
-    const long double saved =
-        total - *std::max_element(loads.begin(), loads.end());
+    const long double saved = total - *std::max_element(loads.begin(), loads.end());
     if (saved <= coordinatorWords)
       return false;
     std::lock_guard lock(calibrationMutex_);
@@ -165,8 +173,8 @@ private:
       for (unsigned i = 0; i < iterations; ++i)
         word = std::rotl(word ^ 0x778ce194b5af230dULL, 7) + i;
       [[maybe_unused]] volatile std::uint64_t sink = word;
-      fastest =
-          std::min(fastest, nanoseconds(Clock::now() - start) / iterations);
+      fastest = std::min(fastest,
+                         nanoseconds(Clock::now() - start) / iterations);
     }
     return fastest;
   }
@@ -224,8 +232,7 @@ private:
   template <class Match>
   static bool anyFrame(const Frame *frame, Match match) noexcept {
     for (; frame; frame = frame->parent)
-      if (match(frame) ||
-          (frame->otherParent && anyFrame(frame->otherParent, match)))
+      if (match(frame) || (frame->otherParent && anyFrame(frame->otherParent, match)))
         return true;
     return false;
   }
@@ -235,12 +242,10 @@ private:
     const Frame *home = frameSlot_();
     if (!local)
       return {this, home, nullptr};
-    if (!home || local == home || anyFrame(local, [&](const Frame *ancestor) {
-          return ancestor == home;
-        }))
+    if (!home || local == home ||
+        anyFrame(local, [&](const Frame *ancestor) { return ancestor == home; }))
       return {this, local, nullptr};
-    if (anyFrame(home,
-                 [&](const Frame *ancestor) { return ancestor == local; }))
+    if (anyFrame(home, [&](const Frame *ancestor) { return ancestor == local; }))
       return {this, home, nullptr};
     // A callback reached through a different image can see two independent
     // views of its caller ancestry. Carry both to a new background lane.
@@ -283,8 +288,7 @@ private:
     // including when the worker's own image has a different TLS slot.
     FrameBinding binding(parent->pool->frameSlot_(), frame);
     const PendingBindings other{parent->otherParent, pending};
-    bindAncestors(parent->parent, frame, other.parent ? &other : pending,
-                  action);
+    bindAncestors(parent->parent, frame, other.parent ? &other : pending, action);
   }
 
   template <class Action>
@@ -293,8 +297,7 @@ private:
     FrameBinding local(localFrame(), frame);
     if (frame.parent) {
       const PendingBindings other{frame.otherParent, nullptr};
-      bindAncestors(frame.parent, frame, other.parent ? &other : nullptr,
-                    action);
+      bindAncestors(frame.parent, frame, other.parent ? &other : nullptr, action);
       return;
     }
     action();
@@ -330,8 +333,7 @@ private:
   // One publication toggles all participating workers' bits. Each bit remains
   // outstanding until its worker acknowledges, even if narrower batches have
   // passed while an inactive worker was asleep.
-  static constexpr unsigned groupWidth =
-      std::numeric_limits<unsigned>::digits - 1;
+  static constexpr unsigned groupWidth = std::numeric_limits<unsigned>::digits - 1;
   static constexpr unsigned parkedBit = 1u << groupWidth;
   struct alignas(64) Signal {
     std::atomic<unsigned> value{0};
@@ -339,8 +341,8 @@ private:
 
   static void waitForToggle(Signal &signal, unsigned bit, unsigned previous,
                             Clock::duration warm = {}) noexcept {
-    const auto deadline = warm == Clock::duration::zero() ? Clock::time_point{}
-                                                          : Clock::now() + warm;
+    const auto deadline = warm == Clock::duration::zero() ? Clock::time_point{} :
+                                                           Clock::now() + warm;
     for (;;) {
       unsigned seen;
       for (unsigned spin = 0; spin < 2048; ++spin) {
@@ -365,10 +367,8 @@ private:
 
   static void toggle(Signal &signal, unsigned bits) noexcept {
     // Each signal has one publisher. Waiters only set the parked bit.
-    const auto prior =
-        signal.value.load(std::memory_order_relaxed) & ~parkedBit;
-    if (signal.value.exchange(prior ^ bits, std::memory_order_release) &
-        parkedBit)
+    const auto prior = signal.value.load(std::memory_order_relaxed) & ~parkedBit;
+    if (signal.value.exchange(prior ^ bits, std::memory_order_release) & parkedBit)
       signal.value.notify_all();
   }
 
@@ -394,21 +394,7 @@ private:
     }
   }
 
-  // Threads start on the first batch that needs them and join on destruction.
-  void startWorkers() {
-    if (threads_.size() + 1 >= workers_)
-      return;
-    if (!groups_) {
-      groups_ = std::make_unique<Signal[]>(1 + (workers_ - 2) / groupWidth);
-      completed_ = std::make_unique<Signal[]>(workers_ - 1);
-    }
-    for (std::size_t lane = threads_.size() + 1; lane < workers_; ++lane)
-      threads_.emplace_back([this, lane] { workerLoop(lane); });
-  }
-
   void stopAndJoin() noexcept {
-    if (!groups_)
-      return;
     stop_ = true;
     publish(threads_.size());
     for (auto &thread : threads_)

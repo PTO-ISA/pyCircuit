@@ -205,9 +205,8 @@ a failure discards the whole tree before any commit.
 
 `WorkWave.h` adds `WaveGate`, which sends a wave of whole-child WorkItems to the
 DUT's `WorkExecutor` only when its serial time exceeds `PYC_PAR_MIN_US` (100 µs
-by default) and falls back after two waves without a 30 µs gain. The executor
-starts its threads on the first batch that needs them and keeps them spinning
-for up to 200 µs after a batch before they park.
+by default) and falls back after two waves without a 30 µs gain. The executor keeps
+its threads spinning for up to 200 µs after a batch before they park.
 
 `SystemRunner` accepts `--workers N` and borrowed `RunnerCallbacks`: initialize
 after configuration and before Reset, drive before Step, sample after a
